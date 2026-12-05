@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 
 const schema = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -43,6 +44,7 @@ function skillName(root, directory) {
 }
 
 export function validateMarketplace(root = defaultRoot) {
+  readFactoryConfig(join(root, 'skills', 'factory', 'config.json'));
   for (const directory of ['.github/plugin', '.claude-plugin', '.codex-plugin', '.agents/plugins']) {
     const entry = lstatSync(join(root, directory));
     assert(

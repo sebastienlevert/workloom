@@ -71,6 +71,15 @@ Explicit draft/ready Ship, review, approval and policy files alone grant no merg
    Require refreshed target/evidence after grant; queued/unknown delivery retains
    the turn until native reconciliation and parent-verified cleanup. This is
    coordination, not a cross-process GitHub lock or a bypass of normal gates.
+   For a phase-coordinated Factory caller, the parent binding and any merge turn
+   name the persistent feature coordinator. Additionally verify this distinct
+   delivery worker's exact active attempt/generation/start, profile and candidate
+   under the [phase contract](../factory/references/phase-contract.md).
+   Both bindings must pass; do not substitute the worker ID for the coordinator
+   or interpret it as a replacement feature executor. The worker returns
+   closure/queue receipts to the coordinator, which alone updates Ship state;
+   the parent alone releases any merge turn after native reconciliation.
+   Legacy direct callers retain their existing executor identity checks.
 5. Require **all merge prerequisites**, unlike merely contributing an approval:
    current required checks with accepted conclusions/source apps, independent
    approvals and CODEOWNER/path/team requirements, discussion resolution, no

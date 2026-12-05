@@ -113,6 +113,17 @@ owns the outcome; its verified comment owns planning, not permission to reopen
 closed work, change original scope or create another PR.
 ### Factory executor entry
 
+For a verified new Factory phase binding, execute only the started
+`implementation` attempt under the
+[phase contract](../factory/references/phase-contract.md). Verify both the
+parent's persistent coordinator binding and your distinct worker/start/profile/
+candidate binding. Parent and coordinator ledgers are read-only here.
+Recover the planning worker's exact original-issue comment through plan-issue
+before editing; do not post another plan or create another worktree.
+Return the validated draft and consumed repairs/usage to the coordinator, which
+continues the selected lifecycle. Do not launch Ship or another worker here.
+Without a phase binding, retain the legacy/direct entry below.
+
 An actual Factory start authorizes its bound single-item delegation. In that
 executor session, follow the
 [Factory executor contract](../factory/references/executor-contract.md): verify
@@ -122,7 +133,7 @@ Keep the parent binding read-only; stopped or mismatched bindings block writes.
 Retain the parent's original consent reference, actual invocation, verified
 actor/scope and normalized endpoint in the item receipt and Ship handoff.
 This implementation is not the whole Factory endpoint: a merge-selected child
-continues in the same executor after current gates pass without another
+continues under the same feature coordinator after current gates pass without another
 ready/merge consent question. Explicit draft/ready endpoints remain non-merging;
 native permission approvals and required independent reviews are not inherited consent.
 For parallel callers, verify your own admitted-item membership and reserved slot;

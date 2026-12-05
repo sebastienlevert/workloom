@@ -121,10 +121,11 @@ still apply. Real blockers pause new admissions while admitted work may settle.
 Shared-branch merge/queue submission uses one parent-granted exclusive turn,
 with refreshed target and normal Ship/policy/native gates.
 
-Factory stays the orchestrator; **one fresh executor per issue** runs the whole
-implementation, verification and review/Ship lifecycle through the selected
-endpoint. It uses Flight Deck sub sessions when that plugin and its native tools
-are available, otherwise regular host subagents. Parent and executor exchange
+Factory stays the orchestrator; **one fresh feature coordinator per issue**
+retains the lifecycle while separate phase agents perform planning,
+implementation, review, proof and delivery. It uses one Flight Deck coordinator
+session per worktree when available, otherwise a host coordinator subagent;
+phase workers run inside it, not in competing CLI sessions. Parent and coordinator exchange
 scoped progress, context requests, replies and terminal evidence. Their IDs and
 budgets survive resume; uncertain launch/cleanup or an unusable advertised
 Flight Deck route never triggers a silent fallback or duplicate worker.
@@ -133,6 +134,22 @@ parent continuation, the batch pauses for resume rather than promising unattende
 progress. Child sessions are not automatically closed. The parent periodically
 summarizes all occupied executor slots for the developer, choosing suitable
 timing and delivery without a fixed mechanism or cadence.
+
+The editable [Factory config](skills/factory/config.json) is the single source
+of model and reasoning-effort profiles. The
+[read-only selector](skills/factory/scripts/phase-config.mjs) validates/fingerprints
+the profile and refuses unsupported advertised model/effort combinations.
+See the [phase contract](skills/factory/references/phase-contract.md) for selection,
+handoffs, native capability holds and safe resume. Change the JSON, not duplicated
+model names in skill prose or global settings. New starts pin a profile; active
+or legacy runs do not silently adopt an edited configuration.
+
+`--max-agents` remains a feature cap: N coordinators reserve at most N sequential
+phase workers, for a total child-agent bound of 2N intersected with host limits.
+One worker owns a feature phase at a time; verified quiescence precedes handoff.
+Every phase retains the original plan/PR, consent, repair budget and usage start.
+Reports include actual phase model/effort, elapsed/AIC and coverage; new models
+do not justify rerunning valid tests or replace native approval/merge gates.
 
 `/triage owner/repo --next 5` answers "what should I work on next?" without writes,
 using current priorities and readiness and explaining blocked higher priorities.

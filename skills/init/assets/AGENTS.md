@@ -70,14 +70,18 @@ Only a genuinely missing feature issue is created through new-issue before
 planning, never a linked planning tracker. Other callers reuse that comment
 owner; a local/chat or legacy issue-body plan does not replace its receipt.
 
-`factory` coordinates one end-to-end executor per selected issue: sequential by
+`factory` coordinates one persistent feature coordinator per selected issue: sequential by
 default, or `--parallel --max-agents N` within an explicit positive cap. Starting,
 waiting and unknown cleanup occupy slots; only verified endpoints/cleanup release
 them. Merge submission uses one parent-granted turn with refreshed target/gates.
 Use the Flight Deck plugin's native sessions when available, regular host
-subagents otherwise. The same executor runs implement through the selected
-Ship/optional merge endpoint, communicating context, progress and receipts with
-the parent. Only the parent advances the cursor after verified completion and
+subagents otherwise. Fresh sequential phase workers inside that coordinator run
+planning, implementation, review, proof and delivery under Factory's bundled
+config.json model/effort profile. Preserve the feature cap and the explicit
+coordinator-plus-worker total bound, native capability checks and single-writer
+handoffs. The coordinator retains Ship sequencing, consent, budgets and usage;
+legacy or resumed runs do not silently adopt an edited profile.
+Only the parent advances the cursor after verified completion and
 cleanup. Recover exact executor IDs on resume; never launch duplicate workers
 or silently fall back from an advertised native hold.
 

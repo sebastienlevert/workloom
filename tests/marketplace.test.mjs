@@ -57,6 +57,14 @@ test('all native catalogs resolve the same toolkit and discover bundled skills',
   assert(!result.skills.includes('post-pr-comments'));
 });
 
+test('marketplace validation rejects a malformed bundled phase profile', (t) => {
+  const directory = fixture(t);
+  editJson(directory, 'skills/factory/config.json', (config) => {
+    config.phases.review.reasoningEffort = 'unsupported';
+  });
+  assert.throws(() => validateMarketplace(directory), /invalid reasoning effort/);
+});
+
 test('clarify researches facts and gates dependent questions on actual user answers', () => {
   const text = readFileSync(join(root, 'skills', 'clarify', 'SKILL.md'), 'utf8');
   assert.match(text, /Research discoverable facts yourself/);
@@ -242,7 +250,7 @@ test('Factory selects native sessions or regular subagents without duplicating o
   assert.match(factory, /changed backend or replacement executor requires explicit owner\s+intent and verified prior quiescence/);
 });
 
-test('Factory executor owns the complete feature chain and communicates scoped results to the parent', () => {
+test('Factory coordinator owns the feature lifecycle through bounded phase workers', () => {
   const file = join(root, 'skills', 'factory', 'references', 'executor-contract.md');
   const executor = readFileSync(file, 'utf8');
   assert.match(executor, /one selected feature end to end/);
@@ -256,7 +264,8 @@ test('Factory executor owns the complete feature chain and communicates scoped r
   assert.match(executor, /original issue and plan-comment receipt/);
   assert.doesNotMatch(executor, /full-plan issue|source\/plan issue/);
   assert.match(executor, /Continue in this executor after implement returns/);
-  assert.match(executor, /Do not create another agent\/session for post-implementation work/);
+  assert.match(executor, /Do not create another feature coordinator\/session for[\s\S]*post-implementation work/);
+  assert.match(executor, /fresh phase workers/);
   assert.match(executor, /context-needed[\s\S]*Bind each to batch\/item ordinal\/slot\/generation/);
   assert.match(executor, /Pause the affected work until the\s+parent replies/);
   assert.match(executor, /parent independently verifies them and alone advances/);
@@ -316,7 +325,7 @@ test('Parallel Factory closure stays in the exact executor and requires an exclu
   const turn = factory.slice(factory.indexOf('### Exclusive merge turn'),
     factory.indexOf('## Automatic triaged delivery'));
   assert.match(turn, /one exclusive merge turn at a time[\s\S]*executor ID\/generation, PR and turn ID/);
-  assert.match(turn, /same executor runs Ship and merge; the parent never[\s\S]*merges on its behalf/);
+  assert.match(turn, /same coordinator runs Ship; its started delivery worker runs merge[\s\S]*parent never merges on its behalf/);
   assert.match(turn, /refresh the actual target[\s\S]*current affected review\/tests\/proof/);
   assert.match(turn, /not new consent, permission or a[\s\S]*cross-process GitHub lock/);
   assert.match(turn, /Do not issue another turn while[\s\S]*native queue entry or delivery receipt is unresolved/);
@@ -342,11 +351,11 @@ test('Implement and Ship preserve distinct Factory parent and executor bindings 
   assert.match(implement, /satisfying this execution's\s+plan-issue gate/);
   const ship = readFileSync(join(root, 'skills', 'ship', 'SKILL.md'), 'utf8');
   assert.match(ship, /parent session and execution session are\s+distinct/);
-  assert.match(ship, /same feature executor, not the\s+orchestrator or a newly launched worker/);
+  assert.match(ship, /same feature coordinator, not the\s+orchestrator or a replacement coordinator/);
   assert.match(ship, /separate Ship run ID/);
   const watch = readFileSync(join(root, 'skills', 'ship', 'references', 'watch-contract.md'), 'utf8');
   assert.match(watch, /executor identity\/generation\s+and start binding/);
-  assert.match(watch, /watch's session is the executor, not the original\s+orchestrator/);
+  assert.match(watch, /watch's session is the coordinator, not the original\s+orchestrator/);
   assert.match(watch, /superseded executor blocks new writes/);
   assert.match(watch, /without\s+editing the parent cursor/);
   assert.match(watch, /Legacy same-session bindings remain same-session/);

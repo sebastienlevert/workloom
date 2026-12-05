@@ -1,0 +1,161 @@
+# Factory phase workers
+
+One persistent feature coordinator owns the item lifecycle. Fresh **phase
+workers** execute bounded owning-skill work; they do not become another feature
+coordinator, Factory batch, Ship scheduler or CLI session.
+
+This is a dispatch adapter for existing owners, not a copied delivery pipeline.
+Only a new actual Factory start with a verified phase binding selects it.
+Standalone owners and legacy no-profile runs keep their direct execution.
+
+## One editable model profile
+
+[config.json](../config.json) is the single source of model IDs, default reasoning
+effort and optional higher effort. Edit that file to change routing; do not copy
+model names into skill prose, worker frontmatter or global CLI settings.
+
+The dependency-free reader performs no network access, installation or execution:
+
+```text
+node <toolkit>\skills\factory\scripts\phase-config.mjs
+node <toolkit>\skills\factory\scripts\phase-config.mjs <config.json> <capabilities.json>
+node <toolkit>\skills\factory\scripts\phase-config.mjs <config.json> <capabilities.json> <phase> --escalate
+```
+
+Inspection alone returns `capabilitiesChecked: false`, never launch readiness.
+For resolution, supply the host's current advertised model metadata in bounded
+session-local JSON: `{"models":[{"id":"<exact ID>","reasoningEfforts":["<supported level>"]}]}`.
+Do not assume model names, aliases or effort support. Missing/ambiguous models
+or unsupported default/escalation efforts block before the first launch; never
+silently choose another model, provider or effort. The canonical fingerprint
+ignores whitespace/key ordering, not changes to effective routing.
+
+Bind the actual authorized invocation's model/effort requirements, profile path,
+version, fingerprint and resolved selections before creating the coordinator.
+Use native model/effort parameters only when user/persistent instructions and
+host policy authorize those overrides. Otherwise require verified matching
+native agent/profile settings; an unsupported override is a hold, not permission
+to edit settings or run another CLI. Configuration is routing data, not authority.
+Current native receipts must corroborate the requested model/effort; a child
+report alone is not proof of native selection.
+
+Pin the resolved profile for the run. Resume does not reread an edited file as
+new authority. A routing change requires explicit owner intent, prior quiescence,
+validated capabilities and a newly recorded binding, retaining consumed budgets
+and original scope/consent. No-profile legacy runs stay on their original direct
+executor path until an explicit, quiescent migration.
+
+## Phase ownership
+
+| Profile key | Bounded owning-skill work |
+|---|---|
+| `coordinator` | Item state, parent communication and Ship sequencing/checkpoint; no feature authoring. |
+| `planning` | Selected-issue readiness, optional investigation, verification plan and the original issue's full `plan-issue` comment. No implementation edits. |
+| `implementation` | `implement` and its initial validation/draft; later source-writing `resolve` or `address` work under the same issue/PR and repair budget. |
+| `review` | `review` and authorized `post`; advisory findings or COMMENT, not source fixes or approval. |
+| `proof` | `prove`, reusing valid tests and capturing only missing acceptance evidence. No source fixes or scheduler. |
+| `delivery` | `pr` assessment/publication verification/authorized readying, eligible `approve` and guarded `merge`, using current evidence and original endpoint. No integration or source fixes. |
+
+Each due major phase uses a fresh worker and context, not an unrelated work item
+sent to an old worker. Same-phase clarification may use its known ID while it
+still owns that attempt. No worker delegates further.
+The coordinator does metadata bookkeeping and observations itself; it does not
+create a worker per API call, probe or tool, or repeat an unchanged completed phase.
+
+Planning publishes the full plan on the original issue. Implementation invokes
+plan-issue to recover/verify that exact receipt before edits; it does not publish
+a second planning comment. Contract/ADR prerequisites retain their existing
+owners and separate acceptance; their creation alone does not unblock the item.
+
+## Bound launch, handoff and cleanup
+
+The parent still admits only feature coordinators. Each occupied feature slot
+reserves one coordinator and one phase-worker allowance. For feature cap N,
+Factory-created children are bounded by **N coordinators + N workers = 2N**;
+the already-running Factory parent is not a newly created child. Intersect
+stricter host limits before admission, counting existing owned work and reserving
+worker headroom. Do not launch N coordinators and then discover no worker can run.
+Report both the occupied-feature cap and total child-agent bound at kickoff.
+
+Keep one active phase worker per feature, including starting, waiting, blocked
+and cleanup-unknown attempts. Do not overlap reviewers/proof writers with an
+implementation attempt, count only visibly running processes, release an unknown
+worker, or bypass the bound through deeper nesting. Read-only phases are also
+sequential initially; distinct admitted features may overlap within their caps.
+
+With Flight Deck, keep one ordinary native coordinator session per worktree and
+use advertised phase subagents inside it, not another Flight Deck/Copilot session
+for each phase. Without that plugin, use the feature coordinator subagent's
+advertised nested-agent capability. Verify nested depth, capacity and model
+support before launch. Unavailable capabilities hold the item, without replacing
+the configured feature backend or inventing native task/callback ancestry.
+
+Retain the coordinator's generation and immutable admitted-item binding. Before
+each worker launch, reserve a unique phase attempt/generation and fingerprint a
+bounded handoff:
+
+```text
+Phase readiness: batch/item/slot <binding>; coordinator <ID/generation>.
+Phase/attempt <key/ID/generation>; owning skill/operation <bounded scope>.
+Original issue/plan/PR <exact references>; worktree <prepared path>.
+Candidate <head/base>; profile <version/fingerprint>; model/effort <resolved pair>.
+Original request/consent <reference, actor/access, scope and selected endpoint>.
+Remaining/consumed corrections <counts>; usage <original start and native binding>.
+Evidence <receipt references/findings/input hashes>; return route <coordinator>.
+Load this phase contract and required owners. Report ready; make no writes before start.
+```
+
+Load required skills in the worker; parent loading is not inheritance. Verify the
+parent and coordinator are active and still own this admitted item. The first
+turn performs no writes. Record the native worker identity, requested/effective
+model/effort and readiness receipt, then send one bound start. Unknown creation
+or start remains reserved; reconcile the exact ID/receipt before another launch.
+Do not automatically replay, replace or adopt an uncertain attempt.
+
+Only the started worker owns its bounded phase actions; coordinator and siblings
+must not simultaneously write the feature. Worker input/parent records are
+read-only. Only the coordinator applies verified phase results to its item/Ship
+record, and only the Factory parent changes admission/cursor/merge-turn records.
+Every worker returns to the coordinator, not another feature or the parent cursor.
+
+Return exact phase/coordinator/worker identities and generations, profile/model/
+effort, candidate, action/result receipts, finding dispositions, consumed repairs,
+usage/as-of/coverage and artifact/cleanup references. Verify native outcomes and
+quiescence of owned commands, jobs and pending writes before releasing the phase
+allowance. An idle or completed agent turn alone does not establish cleanup.
+Do not close feature tabs, delete worktrees/history or terminate unknown owners.
+
+## Evidence, reasoning and closure
+
+Raise effort only for the configured phase's difficult reasoning, recording the
+trigger, supported higher level and new selection before its bounded attempt.
+Do not escalate for pending CI, missing access/input, routine metadata or merely
+to spend the remaining allowance. Model/effort changes retain the same start,
+scope and repair budget; they do not authorize an automatic retry or reset.
+
+A changed candidate returns affected integration/repair to an implementation
+worker and affected review/proof to their own phases. Reuse valid unchanged
+checks; a new model, phase or effort alone does not invalidate evidence.
+Delivery returns target movement or missing/stale proof to the coordinator,
+rather than integrating, repairing or inventing proof in a cheap delivery turn.
+
+Ship stays in the coordinator and owns its one checkpoint. Invoke its actual
+component owners through these workers, with the same existing due-phase order,
+not a second Factory review/repair/proof pipeline. Standalone Ship does not opt
+into workers. A worker cannot create/rearm a watch or launch another Ship run;
+pending checks/queue return to coordinator observation before another due worker.
+
+Original consent is retained and verified through every phase. Fresh models or
+review contexts are not independent GitHub approvals. Before parallel closure,
+the exact delivery worker must additionally carry the coordinator's live
+parent-granted merge turn, admitted item, PR and worker attempt binding.
+The coordinator retains that turn while integration/review/proof are renewed;
+it neither merges on the worker's behalf nor grants/releases its own turn.
+Queued/unknown closure keeps feature capacity and the merge turn reserved even
+when the delivery worker is quiescent and coordinator observation takes over.
+
+Apply [task usage](../../implement/references/task-usage.md) per phase: retain
+model/effort, elapsed, measured native AIC, scope/as-of/coverage and consumed
+repairs in existing reports. Include retired attempts only with verified disjoint
+attribution; do not add inclusive coordinator totals to their worker totals.
+Usage never supplies authority, completion proof, a spending cap or another timer.
