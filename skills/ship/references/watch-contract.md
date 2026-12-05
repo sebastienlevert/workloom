@@ -19,6 +19,7 @@ Record these fields and persist after every meaningful transition:
 | Identity | Run ID, session binding, GitHub hostname, owner/repo, PR number/URL, authenticated login. |
 | Owners | Actual registered owner skill names, including resolve/prove, plugin version and absolute watch-contract path from the loaded skill. |
 | Target | Head repository/branch, actual base branch, verified task worktree and push remote. |
+| Task usage | Verified same-task usage binding or this standalone operation's original task/start, native source/scope/boundary or baselines, exact executor generations, last snapshots/watermarks and as-of/coverage. Retain across owners/resume; do not substitute whole-session/account totals or reset elapsed. |
 | Factory caller, only when explicitly bound | Parent batch ID/state reference, original orchestrator session/request/actor, canonical source issue and frozen-list cursor or automatic admission ordinal/immutable triage receipt fingerprint, execution mode/cap and immutable item ordinal/slot, frozen selection scope/source for automatic mode, distinct execution session/agent ID and generation with verified start binding when delegated, exclusive merge-turn PR/ID/owner when required, separate Ship run ID, selected endpoint/Ship arguments, remaining and consumed correction cycles, and parent-owned terminal handoff/continuation. Parent records are read-only to the executor. No second scheduler, guessed native ancestry or authority inferred from issue content. |
 | Authority | Original actual invocation/consent reference, verified actor/access, exact scope, normalized draft/ready/merge endpoint and explicit overrides; merge is the new-run default only for an actual merge-selecting start. Exact allowed effects, target integration, `COMMENT` publication, proof, approval on/off and original interpretation/contract reference remain recorded. Bind the original consent to current candidate/policy/evidence; it is not a new human reply or GitHub approval. |
 | Lifetime | Start/expiry timestamps, starting/active/handoff/stopped/blocked/expired/closed/merged run status, stop reason; separate step states/blockers. |
@@ -39,6 +40,14 @@ record is missing, malformed, belongs to another session/run/target, or its
 authority cannot be established, **perform no GitHub writes**. Stop the current
 tick's actual schedule ID if supplied by the host; report unrecoverable other IDs
 instead of guessing, deleting unrelated jobs, or reconstructing permissions.
+
+Apply [automatic task usage reporting](../../implement/references/task-usage.md)
+to the existing meaningful/periodic developer updates and terminal receipts.
+Reuse native metering or one bounded authorized read; missing or stale metrics
+remain labelled. Usage creates no extra checkpoint/wake and changes no active,
+permission, budget or completion gate. Component calls retain the same binding,
+not a new clock or a duplicate parent/child total.
+Legacy missing usage alone is unavailable, not malformed work authority.
 
 Normalize only new actual invocations under the current defaults. Recover an
 existing run's original endpoint and consent before interpreting options:
@@ -257,7 +266,9 @@ Only changed-step owners need loading/execution; reuse loaded context. Reviews
 use authored-delta re-review and stable finding IDs, repairs batch related concerns,
 and approval reuses exact-revision review/validation rather than another pipeline.
 Never print raw tool envelopes/pages/logs or copy the whole PR into the ledger.
-Report actual changes, changed blockers and terminal states; otherwise remain quiet.
+Report actual changes, changed blockers and terminal states; otherwise remain quiet
+except a selected periodic elapsed/AIC check-in while work is genuinely pending.
+It creates no extra wake, changed-work claim or repeated terminal-blocker report.
 Clear a step's dirty flag only after its pass records a verified result for those
 inputs; keep pending dependent work due. Initial resolve/proof/approval/opted-in merge are
 due after kickoff; legacy records without ancestry/proof mark them due. A repair or integration push marks

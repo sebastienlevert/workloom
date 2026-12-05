@@ -46,6 +46,14 @@ tracked by issue59, not permission to launch or merge work.
 **Status:** Documented.
 **Evidence:** [Workflow entry point](https://github.com/sebastienlevert/workloom/blob/b892dac2f2a5cb54a4305b2b14bc1eb7e04719c0/skills/init-toolkit/assets/AGENTS.md).
 
+### Task usage report
+**Definition:** A bounded developer-facing observation of elapsed wall-clock time and measured AI Credits (AIC) for one original task, with native units/source, as-of and coverage.
+**Scope:** Implementation/delivery check-ins, not unrelated prior work in a reused session.
+**Relationships:** Describes a [workflow](#workflow) within its [scope](#scope), including exactly bound [feature executors](#feature-executor).
+**Distinctions:** Native credits are not estimated from tokens or money; inclusive parent/child totals are not counted twice. It is not context-window occupancy, an account budget, an ETA, [authority](#authority) or completion proof.
+**Status:** Proposed.
+**Evidence:** [Task usage work issue](https://github.com/sebastienlevert/workloom/issues/66), [implementation plan](https://github.com/sebastienlevert/workloom/issues/66#issuecomment-7442571903).
+
 ### Owner skill
 **Definition:** The skill responsible for a particular operation and its verification; callers reuse its contract rather than copying it.
 **Aliases:** Owning skill.

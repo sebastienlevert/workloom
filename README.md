@@ -82,6 +82,16 @@ real feature issue before planning; no additional planning issue is created.
 Read-only planning publishes nothing. Historical issue-body plans are preserved,
 not silently deleted or treated as the new comment receipt.
 
+Implement, Factory and Ship automatically include
+[task usage check-ins](skills/implement/references/task-usage.md) with existing
+progress: elapsed wall-clock time and measured AI Credits (AIC), including native
+units/conversion, source, as-of and coverage. Same-task handoffs/resume retain the
+original boundary; unrelated work in a reused session is excluded. Factory keeps
+batch/per-feature elapsed separate and avoids inclusive parent/child double
+counting. Missing metering stays unavailable/partial, not a guess or zero.
+Credits are never estimated from tokens/prices or replaced by account-wide totals.
+Reports add no worker, timer, telemetry setup, spending limit or delivery gate.
+
 PR publication always uses Conventional Commit subjects/titles and at least one
 real `Closes #ID` line in the body. Reuse the qualifying original work issue first;
 when none exists, explicit publication creates one scoped delivery-tracking issue

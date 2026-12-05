@@ -93,6 +93,14 @@ is one-shot and never owns a watcher.
 
 ## Keep responsibilities clear
 
+Implement/Factory/Ship include automatic task usage check-ins with existing
+milestone, periodic and terminal progress. Use Workloom's shared task usage
+contract: retain the original task/start and native metering boundary, report
+measured AIC with native units/as-of/coverage, and label unavailable
+or partial data honestly. Keep batch/per-feature elapsed and disjoint executor
+usage separate. Do not add a worker/timer, scrape private stores, change settings
+or treat metering as permission, a spending cap or a delivery gate.
+
 - `setup-repo` owns checkout layout, approved identities, and local registry
   maintenance. Read the local registry before repository work when one exists;
   preserve unrelated work and keep edits in the task's actual checkout.

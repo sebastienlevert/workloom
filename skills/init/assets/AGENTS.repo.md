@@ -74,6 +74,11 @@ Do not create a policy file or rewrite existing instructions to apply this guide
 7. **Report observed results.** Name the exact PR/revision, executed versus reused
    checks, real blockers and verification limits. Draft, ready, queued, merged
    and issue-closed are distinct states. Stop owned helpers when no longer needed.
+   Include automatic task usage check-ins at milestones, periodically during long
+   work and at delivery: elapsed from the original task start, measured AIC
+   with native source/units/as-of/coverage, or explicit unavailable/
+   partial data. Retain the same boundary across owners/resume, not whole-session
+   or duplicate executor totals. Reporting changes no permissions, budgets or gates.
 
 This file is guidance, not authorization to start a task, create issues, publish,
 approve, merge, schedule work, change trust/settings or install anything.

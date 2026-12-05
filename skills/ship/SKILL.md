@@ -259,6 +259,15 @@ human blocker. This option adds no approval, ready or merge authority.
 
 ## Start one run
 
+Apply the [shared task usage contract](../implement/references/task-usage.md)
+before kickoff. Inherit only a verified same-task Implement/Factory usage binding;
+otherwise establish this standalone Ship operation's original boundary. Retain
+it through owner calls, candidate updates and resume. Default check-ins include
+elapsed and measured AIC with native units and source/as-of/coverage at milestones,
+periodically during long work and at the selected terminal endpoint or blocker.
+Use existing progress/checkpoint behavior; missing metrics do not block delivery
+and never create an extra schedule, reporting-only worker or permission.
+
 1. Resolve the exact GitHub host/repository, `gh` identity, finished change,
    writable head repository/branch, actual base and task worktree. Refresh remote
    state and preserve unrelated work. Use `gh`, never GitHub MCP. First recover
@@ -476,7 +485,10 @@ fields in one bounded `gh` program; keep raw API pages/diffs/logs out of model
 context. Read full relevant evidence only for a changed input, preserve stable finding IDs, reuse exact-tree
 verification and review authored deltas rather than re-reviewing unchanged code.
 Idle ticks emit no user-facing recap; report only new work, a changed blocker or
-terminal state. Do not trade correctness for savings: incomplete reads cannot
+terminal state, except a selected periodic usage check-in while work is genuinely
+pending. Report measured elapsed/AIC without inventing changed work or another
+wake; do not repeat a stable terminal blocker. Do not trade correctness for
+savings: incomplete reads cannot
 establish an unchanged/pass verdict, and each write still needs fresh guards.
 
 ## Status, stop and completion

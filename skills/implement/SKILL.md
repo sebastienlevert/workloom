@@ -27,6 +27,11 @@ draft, enable auto-merge, or merge.
 
 ## 1. Resolve the authorized task
 
+Automatic task usage check-ins are part of delivery. Establish or recover the
+original task start and metering boundary during task resolution, before
+preparation where available, under the
+[shared usage contract](references/task-usage.md).
+
 1. Preserve the full original request, explicit scope, constraints, and acceptance.
    A skill-loading message is not missing task input.
 2. Resolve the correct repository and host through the selected checkout or
@@ -137,6 +142,17 @@ stable-candidate review -> complete required unit validation -> delivery.**
 Task-caused failures return to scope before another edit batch. Keep successful
 evidence whose inputs remain unchanged; do not restart every check mechanically.
 Mandatory repository gates take precedence over this default ordering.
+
+### Automatic task usage
+
+By default, report elapsed time and measured AI Credits (AIC) at milestones,
+periodically during long work, and at delivery or a terminal blocker/stop.
+Follow the [shared usage contract](references/task-usage.md), including source,
+native units/conversion, as-of and partial/stale/unavailable coverage. Use existing
+progress; do not start a reporting-only agent, timer or telemetry configuration.
+Retain the same usage binding through the verified same-task Factory/Ship/owner
+chain and resume, rather than restarting its clock or using whole-session totals.
+Missing metrics are reported honestly and do not block authorized implementation.
 
 ## 3. Scope each iteration before editing
 

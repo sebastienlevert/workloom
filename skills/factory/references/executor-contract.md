@@ -19,6 +19,7 @@ Original consent <reference, actual invocation, verified actor/access and scope>
 Endpoint <draft/ready/merge>; Ship arguments <normalized arguments or none>.
 Worktree <absolute path>; branch <name>; refreshed base <ref and revision>.
 Correction maximum/consumed/remaining <counts>; constraints <relevant constraints>.
+Task usage <feature binding/reference, original start, native scope/boundary or baseline and coverage>.
 Load Factory's executor contract and required owners. Report ready with your
 identity and binding; make no item writes until the parent's bound start.
 Merge consent is inherited only for the parent's verified merge endpoint.
@@ -96,6 +97,15 @@ selects subsequent work under the execution-mode capacity and endpoint gates.
    after implement, Ship, a message, resume or a changed candidate.
 
 ## Two-way coordination
+
+Retain the feature's original task usage binding through Implement, Ship and
+component handoffs under the
+[shared usage contract](../../implement/references/task-usage.md). Include
+measured elapsed/AIC, native units, source/as-of and partial/stale/unavailable coverage
+in existing milestone, periodic and terminal reports. Do not reset accounting on
+resume or a new owner, invent missing counts, add another worker/timer, or edit
+the parent's rollup. The parent deduplicates exactly bound executor snapshots;
+usage is not completion evidence or another correction budget.
 
 Send concise **ready**, **progress**, **context-needed**, **blocked**,
 **waiting**, or **terminal** reports. Bind each to batch/item ordinal/slot/generation and

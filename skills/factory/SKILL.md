@@ -215,6 +215,15 @@ and next steps, distinguishing reported work from verified outcomes. Choose
 appropriate timing and delivery for the host and task; no fixed mechanism or
 cadence is required. In parallel mode, summarize all occupied slots concisely.
 
+Include automatic elapsed/AIC check-ins under the
+[shared task usage contract](../implement/references/task-usage.md). Keep batch
+elapsed distinct from per-feature elapsed. Pass each feature's original usage
+binding in readiness/start and all owner handoffs; roll up only disjoint parent
+and exactly bound executor usage, never an inclusive total plus its children.
+Include source/as-of and partial/stale/unavailable coverage. Reuse these progress
+updates without another timer, polling loop or reporting-only worker; metrics
+do not change admission, budgets, authority or completion/cleanup gates.
+
 ## Bounded parallel admission and closure
 
 An occupied slot includes reserved/starting, active, context-needed, waiting,
@@ -375,6 +384,7 @@ artifact directory, outside source worktrees:
 | Binding/authority | Unique batch ID, original actual invocation/consent reference, session, repository/host, verified actor/access, selection mode and normalized endpoint/Ship arguments with explicit overrides. Manual mode freezes the ordered canonical issue list; automatic mode freezes criteria/source/limit instead. |
 | Execution | Sequential or explicit parallel mode, configured agent cap, occupied/reserved slots, immutable item ordinals and admission-pass ownership. No cap inferred from idle processes. |
 | Limits | Issue/resource limits when supplied, per-issue correction maximum and consumed cycles; no resets on resume. |
+| Task usage | Original batch/feature task IDs and starts, native source/scope/boundaries or baselines, exact executor generations, last applied usage receipts/watermarks, as-of/coverage and separate batch/per-feature elapsed. No unrelated-session or inclusive-parent/child double counting. |
 | Cursor/state | Separate next admission position and completed-prefix cursor; batch active/paused/blocked/stopped/completed, admission-pause reason and admitted-item set; each item's actual state/result. Sequential has one occupied slot; parallel stays within its cap. |
 | Executor binding | Per-item backend/capability evidence, parent session, immutable item ordinal/slot, executor generation, exact agent/session and native fences when applicable; original launch/start receipts, last-applied report IDs and continuation route. No guessed native ancestry or callback binding. |
 | Per-item ownership | Canonical work issue and plan-comment ID/permalink/author/fingerprint, refreshed base, worktree/branch, canonical PR/head/base, executor-owned item record, distinct Ship run ID/state path when used, check/review/proof/merge/closure receipts and blockers. |
