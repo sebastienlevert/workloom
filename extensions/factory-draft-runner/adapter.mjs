@@ -5,7 +5,7 @@ import { readFactoryConfig, resolveFactoryProfile } from '../../skills/factory/s
 import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, phasesFor, runFactory, readTimeline, seedCheckpoint } from './runner.mjs';
 import { bindCheckpoint } from './checkpoint.mjs';
-import { describeProgress, formatFinish, localTimestamp, logProgress, readUsage } from './progress.mjs';
+import { describeProgress, formatFinish, formatStatus, localTimestamp, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
 
@@ -453,7 +453,10 @@ export function createController({ session, journal, workflow, resolveProfile = 
         if (retry && digest(existing.binding.scope) !== digest(scope)) {
           return { status: 'blocked', reason: 'The one replacement for this issue is already reserved.', runId: native.runId };
         }
-        if (args.action !== 'resume') return statusView(native, existing, journal, session.workflow);
+        if (args.action !== 'resume') {
+          const status = await statusView(native, existing, journal, session.workflow);
+          return args.action === 'status' ? { ...status, report: formatStatus(status, existing.binding.profile?.modelNames) } : status;
+        }
         assert(!legacyAdoption || ownerAdoption, 'Legacy claim-based continuation cannot resume');
         assert(['paused', 'halted', 'error'].includes(native.status), 'Run is not settled and resumable');
         const hold = await executionModeHold(session);

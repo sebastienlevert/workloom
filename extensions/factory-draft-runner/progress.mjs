@@ -164,7 +164,45 @@ const duration = (milliseconds) => {
   return parts.filter(Boolean).join(' ');
 };
 const row = (...cells) => `| ${cells.map((cell) => cell.replaceAll('|', '\\|').replace(/\s+/g, ' ').trim()).join(' | ')} |`;
-const columns = '| Phase | Status | Summary | Elapsed | AIC | Model / thinking |\n| --- | --- | --- | ---: | ---: | --- |';
+const columns = '| Phase | Status | Summary | Elapsed | AIC | Model | Thinking |\n| --- | --- | --- | ---: | ---: | --- | --- |';
+const missing = '—';
+const setting = (requested, resolved, name) => resolved === requested ? name(resolved)
+  : `${name(resolved)} (requested: ${name(requested)})`;
+
+function phaseRows(item, names, { summary, reconciled = false, asOf } = {}) {
+  const { phase, status, usage, detail, reason } = item;
+  const links = item.links?.map(({ label, url }) => link(label, url)) ?? [];
+  const description = [summary ?? detail, reason, ...links].filter(Boolean).join(' ');
+  const label = status === 'pending' ? 'Not started'
+    : status === 'awaiting-evidence' && item.nativeStatus === 'running' ? 'Running'
+      : capitalize(status.replaceAll('-', ' '));
+  if (!usage.length) return [row(phase, label, description, missing, missing, missing, missing)];
+  return usage.map((step) => {
+    const recovery = step.attempt === 'reconcile';
+    const superseded = reconciled && !recovery;
+    const end = step.endedAt ?? (label === 'Running' && !superseded ? asOf : null);
+    return row(`${phase}${recovery ? ' (recovery)' : ''}`, superseded ? 'Reconciled' : label,
+      superseded ? 'Original attempt; see read-only recovery below.' : description,
+      duration(Date.parse(end) - Date.parse(step.startedAt)),
+      step.aiCredits === null ? 'Unavailable' : `${step.aiCredits}${step.coverage === 'so-far' ? ' so far' : ''}`,
+      setting(step.model.requested, step.model.resolved, (id) => modelName(id, names)),
+      setting(step.reasoningEffort.requested, step.reasoningEffort.resolved, thinkingName));
+  });
+}
+
+export function formatStatus(status, modelNames) {
+  const sections = (status.items ?? [status]).map(({ issue, endpoint, timeline, timelineStatus }) => {
+    const number = issue.split('/').at(-1);
+    const pr = timeline?.findLast((entry) => entry.pr)?.pr;
+    const title = `${link(`Issue #${number}`, issue)} | ${pr ? link(`PR #${pr.number}`, pr.url) : 'No verified PR'} | Endpoint: ${endpoint}`;
+    const rows = timeline?.flatMap((item) => phaseRows(item, modelNames, {
+      asOf: status.asOf, reconciled: item.usage.some((step) => step.attempt === 'reconcile'),
+    }));
+    return `${title}\n\n${rows ? [columns, ...rows].join('\n') : `Timeline ${timelineStatus ?? 'unavailable'}.`}`;
+  });
+  return [`Factory status: ${capitalize(status.nativeStatus)}${status.result?.status ? ` — ${outcomeLabel[status.result.status] ?? status.result.status}` : ''}${status.attention === 'input-required' ? ' — Input required' : ''}`,
+    ...sections].join('\n\n');
+}
 
 export function formatFinish(items, labels, modelNames, startedAt) {
   const counts = new Map();
@@ -201,24 +239,11 @@ export function formatFinish(items, labels, modelNames, startedAt) {
     ];
     const rows = timeline.flatMap((entry) => {
       const item = describeProgress(entry, scope, undefined, labels);
-      const { id, title } = entry.phase;
-      if (!item.usage.length) {
-        const skipped = entry.status === 'skipped';
-        return row(title, skipped ? 'Skipped' : 'Not started',
-          skipped && id !== 'critique' ? 'No correction attempt was scheduled.' : item.detail, '—', '—', '—');
-      }
-      return item.usage.map((step) => {
-        observed.push(step);
-        const recovery = step.attempt === 'reconcile';
-        const superseded = entry.mode === 'reconcile' && !recovery;
-        const status = superseded ? 'Reconciled' : capitalize(item.status.replaceAll('-', ' '));
-        const detail = superseded ? 'Original attempt; see read-only recovery below.'
-          : [item.detail, item.reason, entry.receipt?.summary].filter(Boolean).join(' ');
-        return row(`${title}${recovery ? ' (recovery)' : ''}`, status, detail,
-          duration(Date.parse(step.endedAt) - Date.parse(step.startedAt)),
-          step.aiCredits === null ? 'Unavailable' : `${step.aiCredits}${step.coverage === 'so-far' ? ' so far' : ''}`,
-          formatModel(step.model.requested, step.reasoningEffort.requested, step, modelNames));
-      });
+      const { id } = entry.phase;
+      observed.push(...item.usage);
+      const summary = entry.status === 'skipped' && id !== 'critique' ? 'No correction attempt was scheduled.'
+        : [item.detail, entry.receipt?.summary].filter(Boolean).join(' ');
+      return phaseRows(item, modelNames, { summary, reconciled: entry.mode === 'reconcile' });
     });
     return { outcome: outcome.join('\n'), rows };
   });
@@ -233,7 +258,8 @@ export function formatFinish(items, labels, modelNames, startedAt) {
   ].filter(Boolean).join(', ');
   const total = row('**Total**', '—', 'Run wall-clock time; measured worker AIC.',
     Number.isSafeInteger(startedAt) && startedAt > 0 ? duration(endedAt - startedAt) : 'Unavailable',
-    measured.length ? `${credits}${coverage ? ` (${coverage})` : ''}` : observed.length ? 'Unavailable' : '—', '—');
+    measured.length ? `${credits}${coverage ? ` (${coverage})` : ''}` : observed.length ? 'Unavailable' : missing,
+    missing, missing);
   return [`${logStamp()} Factory summary: ${summary}`, ...details.map(({ outcome, rows }, i) =>
     `${outcome}\n\n${[columns, ...rows, ...(i === details.length - 1 ? [total] : [])].join('\n')}`)].join('\n\n');
 }
