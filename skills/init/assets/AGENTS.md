@@ -91,6 +91,12 @@ Only the parent advances the cursor after verified completion and
 cleanup. Recover exact executor IDs on resume; never launch duplicate workers
 or silently fall back from an advertised native hold.
 
+For Flight Deck Factory children, correlate native status capture with the
+original parent's received/applied ledger acknowledgement. Use existing binding
+reads and necessary replies, not another worker or approval loop. Unknown return
+routes and unreconciled candidate/budget fields stay explicit; confirmation
+never grants permissions or releases capacity without endpoint/cleanup proof.
+
 `address`, `resolve` and `review` accept explicit `--watch`: run now, then after
 1h, 2h, 4h, 12h and every 24h until stopped, within the original operation's
 authority. New actionable GitHub activity detected at a check resets the next

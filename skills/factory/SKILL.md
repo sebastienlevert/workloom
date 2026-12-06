@@ -225,6 +225,12 @@ checkpoint with a finite pinned check allowance and expiry. Missing scheduler
 capability or an unknown receipt holds admission, rather than ending the parent
 turn with no wake path. Regular subagent runs create no Factory checkpoint.
 
+For Flight Deck, bind the [status return protocol](references/status-contract.md)
+with distinct tab/session/process identities. Verify readiness capture/readback
+before the bound start; pin protocol/contract revision, not just a plugin version
+label. Missing return capability is an explicit admission hold, never fabricated
+parentage or a second session.
+
 Before launch, reserve the selected item's slot in the parent record, then prepare
 only that item's isolated worktree from the
 refreshed actual base using setup-repo/implement's checkout rules. Retain its
@@ -267,6 +273,13 @@ second feature session for the same worktree:
   The [parent continuation contract](references/continuation-contract.md)
   wakes this same Factory parent for one bounded exact-child reconciliation
   pass. It does not create a schedule in each child or duplicate Ship watching.
+
+Flight Deck status has separate **captured**, **received** and **applied**
+receipts under the status contract. Only the original parent reconciles its
+budget/candidate and persists/read-backs an applied acknowledgement. A report
+or queued ACK alone cannot update authority or release a slot. Piggyback status
+confirmation on existing binding reads and necessary replies, not another worker
+or heartbeat prompt. Surface received-but-unapplied updates and their exact owner.
 
 Children report milestones, context-needed, blockers, waiting and terminal
 results with batch/item ordinal/slot/generation, identity, consumed cycles and bounded
@@ -464,6 +477,7 @@ artifact directory, outside source worktrees:
 | Cursor/state | Separate next admission position and completed-prefix cursor; batch active/paused/blocked/stopped/completed, admission-pause reason and admitted-item set; each item's actual state/result. Sequential has one occupied slot; parallel stays within its cap. |
 | Executor binding | Per-item backend/capability evidence, parent session, immutable item ordinal/slot, executor generation, exact agent/session and native fences when applicable; original launch/start receipts, last-applied report IDs and continuation route. No guessed native ancestry or callback binding. |
 | Flight Deck continuation, only for that backend | One original-parent checkpoint ID/generation and native schedule receipt; pinned interval/check maximum, consumed checks, absolute expiry, next eligibility, active/settled pass and cancellation/unknown receipts. Regular subagents retain native notifications instead. |
+| Flight Deck status confirmation | Pinned protocol/contract revision, exact native return target, latest status event/sequence/fingerprint, capture readback, parent record revision and received/applied acknowledgement. Unknown capture or reply remains pending; no authority, candidate or budget inferred from the report. |
 | Phase routing | Pinned config version/fingerprint and supported model/effort pairs; coordinator identity, reserved phase allowance, active worker/attempt/generation/start, candidate/handoff fingerprint, result/usage/repair and quiescence receipts. Total child-agent bound includes both coordinators and workers. |
 | Convergence | Pinned process policy/risk signals, current full-plan fingerprint and distinct critic receipt; stable invariant groups, total corrections, unresolved findings and verified group replan watermarks. No counter resets or implicit legacy migration. |
 | Per-item ownership | Canonical work issue and plan-comment ID/permalink/author/fingerprint, refreshed base, worktree/branch, canonical PR/head/base, executor-owned item record, distinct Ship run ID/state path when used, check/review/proof/merge/closure receipts and blockers. |

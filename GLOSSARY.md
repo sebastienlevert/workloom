@@ -253,6 +253,13 @@ tracked by issue59, not permission to launch or merge work.
 **Status:** Proposed.
 **Evidence:** [Continuation work issue](https://github.com/sebastienlevert/workloom/issues/72).
 
+### Status acknowledgement
+**Definition:** The original Factory parent's correlated record that a Flight Deck child status was received or applied after exact native capture and ledger reconciliation.
+**Relationships:** Connects a [feature executor](#feature-executor) and [Factory batch](#factory-batch) through the [continuation checkpoint](#factory-continuation-checkpoint).
+**Distinctions:** Capture, receipt and application are separate; an acknowledgement is not [authority](#authority), a new start, approval or [terminal handoff](#terminal-handoff).
+**Status:** Proposed.
+**Evidence:** [Status confirmation work issue](https://github.com/sebastienlevert/workloom/issues/74).
+
 ### Phase profile
 **Definition:** The versioned, fingerprinted model/default-effort/escalation mapping and correction-budget default from Factory's bundled config.json, with execution settings resolved against advertised host capabilities.
 **Relationships:** Selects execution settings for [phase workers](#phase-worker) and their [feature executor](#feature-executor), reported by [task usage](#task-usage-report).

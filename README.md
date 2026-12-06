@@ -141,6 +141,14 @@ plugin installed. Child sessions are not automatically closed. The parent period
 summarizes all occupied executor slots for the developer, choosing suitable
 timing and delivery without a fixed mechanism or cadence.
 
+[Confirmed status return](skills/factory/references/status-contract.md) separates
+native capture, parent receipt and applied ledger acknowledgement. Flight Deck
+children correlate event IDs/sequences and exact identities; only the original
+parent reconciles candidate/budget metadata and confirms the persisted result.
+Confirmation piggybacks on existing reads/replies, not another approval prompt,
+heartbeat loop or worker. An unavailable old-session adapter is reported, not
+silently fixed by reinstalling the plugin or restarting a session.
+
 The editable [Factory config](skills/factory/config.json) is the single source
 of model, reasoning-effort, correction-budget and Flight Deck continuation defaults. The
 [read-only selector](skills/factory/scripts/phase-config.mjs) validates/fingerprints
