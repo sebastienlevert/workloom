@@ -10,7 +10,8 @@
   "continuation": {
     "flightDeck": {
       "intervalSeconds": 120,
-      "maximumChecks": 240
+      "maximumChecks": 240,
+      "signalPollSeconds": 5
     }
   },
   "phases": {

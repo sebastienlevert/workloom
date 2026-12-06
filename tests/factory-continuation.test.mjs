@@ -148,8 +148,8 @@ test('skill wiring arms one original-parent checkpoint, reconciles signals and p
   const read = (path) => readFileSync(join(root, path), 'utf8');
   const factory = read('skills/factory/SKILL.md');
   const contract = read('skills/factory/references/continuation-contract.md');
-  assert.match(factory, /Before child launch, arm and read back one original-parent native/);
-  assert.match(factory, /Regular subagent runs create no Factory checkpoint/);
+  assert.match(factory, /Only verified legacy runs retain the existing/);
+  assert.match(factory, /Regular subagent runs create\s+no Factory checkpoint/);
   assert.match(contract, /one parent-owned native[\s\S]*checkpoint per batch/i);
   assert.match(contract, /progress, context-needed, permission attention, failure and terminal/);
   assert.match(contract, /before native child reads/);

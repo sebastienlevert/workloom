@@ -61,7 +61,8 @@ Ordinary future changed statuses retain monotonic sequence/history.
 
 ## Original-parent acknowledgement
 
-During its existing bounded checkpoint, the original parent verifies capture and
+On a [runtime notice](runtime-signals.md), or a verified legacy checkpoint,
+the original parent verifies capture and
 the original start/authority. Independently verify PR ownership/revision and any
 actual owner budget amendment before changing its ledger. Never accept a larger
 maximum just because the child reported one. Preserve monotonic consumption.

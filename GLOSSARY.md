@@ -253,6 +253,13 @@ tracked by issue59, not permission to launch or merge work.
 **Status:** Proposed.
 **Evidence:** [Continuation work issue](https://github.com/sebastienlevert/workloom/issues/72).
 
+### Factory runtime notice
+**Definition:** A coalesced SDK message to the original Factory parent about a bound Flight Deck child's observed completion, response end, attention or observation gap.
+**Relationships:** Notifies the [Factory batch](#factory-batch) about its [feature executor](#feature-executor); keeps SDK admission, consumption and parent read separate from [status acknowledgement](#status-acknowledgement).
+**Distinctions:** A notice is not authority, completion proof or a scheduled model turn. New runs use the runtime bridge instead of the [legacy continuation checkpoint](#factory-continuation-checkpoint).
+**Status:** Proposed.
+**Evidence:** [Runtime signal work issue](https://github.com/sebastienlevert/workloom/issues/76).
+
 ### Status acknowledgement
 **Definition:** The original Factory parent's correlated record that a Flight Deck child status was received or applied after exact native capture and ledger reconciliation.
 **Relationships:** Connects a [feature executor](#feature-executor) and [Factory batch](#factory-batch) through the [continuation checkpoint](#factory-continuation-checkpoint).

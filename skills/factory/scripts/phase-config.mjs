@@ -36,13 +36,17 @@ export function validateFactoryConfig(config) {
   if (config.continuation !== undefined) {
     keys(config.continuation, ['flightDeck'], 'Factory continuation');
     const policy = config.continuation.flightDeck;
-    keys(policy, ['intervalSeconds', 'maximumChecks'], 'Flight Deck continuation');
+    keys(policy, ['intervalSeconds', 'maximumChecks', 'signalPollSeconds'], 'Flight Deck continuation');
     assert(Number.isSafeInteger(policy.intervalSeconds) && policy.intervalSeconds >= 60,
       'Continuation interval must be a safe integer of at least 60 seconds');
     assert(Number.isSafeInteger(policy.maximumChecks) && policy.maximumChecks > 0 &&
       Number.isSafeInteger(policy.intervalSeconds * policy.maximumChecks * 1000) &&
       policy.intervalSeconds * policy.maximumChecks * 1000 <= 8.64e15,
     'Continuation maximum checks must define a positive finite lifetime');
+    if (policy.signalPollSeconds !== undefined) {
+      assert(Number.isSafeInteger(policy.signalPollSeconds) && policy.signalPollSeconds >= 1 &&
+        policy.signalPollSeconds <= 60, 'Signal polling must be a safe integer from 1 to 60 seconds');
+    }
   }
   keys(config.phases, phases, 'Factory phases');
   const normalized = {};
@@ -73,6 +77,8 @@ export function validateFactoryConfig(config) {
       ? { continuation: { flightDeck: {
         intervalSeconds: config.continuation.flightDeck.intervalSeconds,
         maximumChecks: config.continuation.flightDeck.maximumChecks,
+        ...(config.continuation.flightDeck.signalPollSeconds !== undefined
+          ? { signalPollSeconds: config.continuation.flightDeck.signalPollSeconds } : {}),
       } } } : {}),
     phases: normalized,
   };

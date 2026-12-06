@@ -39,6 +39,12 @@ to edit settings or run another CLI. Configuration is routing data, not authorit
 Current native receipts must corroborate the requested model/effort; a child
 report alone is not proof of native selection.
 
+For a Flight Deck coordinator, follow the [runtime setup](runtime-signals.md):
+select and verify the pinned model/effort through the joined child SDK during
+its setup-only readiness turn. Native `task` launches inside the coordinator
+take their own pinned `model` and `reasoning_effort`; verify the effective
+worker before starting its phase, without changing the coordinator selection.
+
 Pin the resolved profile for the run. Resume does not reread an edited file as
 new authority. A routing change requires explicit owner intent, prior quiescence,
 validated capabilities and a newly recorded binding, retaining consumed budgets

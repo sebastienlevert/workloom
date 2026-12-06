@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "initialization": "module",
+  "tools": [{
+    "name": "workloom_factory_events",
+    "description": "Workloom Factory: resolve pinned model routing, configure/check this new coordinator, and manage exact Flight Deck parent/child signals. No model-setting changes outside the joined session.",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": { "type": "string", "enum": ["status", "arm", "read", "acknowledge", "send", "reconcile", "stop", "resolve", "configure-coordinator", "check-coordinator", "check-phase"] },
+        "batchId": { "type": "string", "maxLength": 160 },
+        "registrationId": { "type": "string", "maxLength": 160 },
+        "parentGeneration": { "type": "string", "maxLength": 160 },
+        "appInstanceId": { "type": "string", "maxLength": 160 },
+        "endpoint": { "type": "string", "enum": ["http://127.0.0.1:57292/mcp", "http://127.0.0.1:57293/mcp"] },
+        "noticeId": { "type": "string", "maxLength": 160 },
+        "configFingerprint": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "phase": { "type": "string", "enum": ["planning", "implementation", "review", "proof", "delivery"] },
+        "agentId": { "type": "string", "maxLength": 160 },
+        "escalate": { "type": "boolean" },
+        "resume": { "type": "boolean" },
+        "childKey": { "type": "string", "maxLength": 160 },
+        "operationId": { "type": "string", "maxLength": 160 },
+        "requestId": { "type": "string", "maxLength": 160 },
+        "prompt": { "type": "string", "maxLength": 8192 },
+        "response": { "type": "object" },
+        "eventIds": { "type": "array", "maxItems": 17, "items": { "type": "string", "maxLength": 160 } },
+        "children": { "type": "array", "minItems": 1, "maxItems": 16, "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "key": { "type": "string", "maxLength": 160 },
+            "temporaryTaskId": { "type": "string", "maxLength": 160 },
+            "tabId": { "type": "string", "maxLength": 160 },
+            "sessionId": { "type": "string", "maxLength": 160 },
+            "processInstanceId": { "type": "string", "maxLength": 160 },
+            "ownerGeneration": { "type": "integer", "minimum": 1 },
+            "notBefore": { "type": "integer", "minimum": 1 }
+          },
+          "required": ["key"]
+        }}
+      },
+      "required": ["action"]
+    }
+  }]
+}

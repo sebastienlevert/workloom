@@ -41,6 +41,11 @@ If the host does not expose your own ID, say so rather than inventing one.
 The parent's exact launch/read receipts correlate your readiness response; its
 start message supplies the recorded executor ID for subsequent binding checks.
 
+For a new Flight Deck run, use the [runtime setup](runtime-signals.md) to select
+and read back the pinned coordinator model/effort before reporting readiness.
+This turn is setup only. Recheck the effective selection at the bound start;
+if it differs or the tool is missing, report a hold without writing source.
+
 Begin only after a matching parent start message and recorded launch identity
 are verified. The parent record must name this executor and generation, current
 issue and endpoint, original actor/authority, and remaining budget. A missing,
@@ -162,7 +167,8 @@ budget amendment cannot bypass the parent's unreconciled maximum.
 Piggyback checks on normal parent-binding reads and necessary replies. Do not
 create acknowledgement workers, heartbeat ACK prompts or replacement sessions.
 
-The original parent owns the [Flight Deck continuation checkpoint](continuation-contract.md).
+The original parent owns the [Flight Deck runtime observer](runtime-signals.md)
+or an existing [legacy checkpoint](continuation-contract.md).
 Report meaningful context/attention/terminal transitions promptly with the same
 binding, so its next bounded read can reconcile them. Do not create, rearm or
 cancel the parent's schedule. Phase workers remain native subagents; your Ship

@@ -5,7 +5,7 @@ description: >
   by default, or in explicit parallel mode with --max-agents N,
   with one feature coordinator and fresh configurable phase agents per feature:
   Flight Deck coordinator sessions when selected or verified in use, regular subagents
-  otherwise. Flight Deck runs arm one bounded parent checkpoint. Model/effort and
+  otherwise. New Flight Deck runs use bounded bidirectional runtime signals. Model/effort and
   continuation profiles live in config.json. --auto selects fresh eligible issues
   within the execution cap, default at most five admissions. Default manual mode is one
   issue and draft delivery; --ship
@@ -201,7 +201,7 @@ Choose from the host's current capabilities, not environment guesses:
 
 | Evidence | Executor route |
 |---|---|
-| Flight Deck explicitly selected or verified in use for this run | Load that plugin's current `session` skill, discover and call `flight_deck_status`, then verify its advertised create, queue, status/progress and receipt-reconciliation operations. Arm the original parent's checkpoint below, then create one ordinary session in the prepared worktree using its native tools. |
+| Flight Deck explicitly selected or verified in use for this run | Load that plugin's current `session` skill, discover and call `flight_deck_status`, verify native create/status/delivery and the Workloom runtime tool, then create one ordinary session in the prepared worktree using its native tools. Bind the observer and verify the configured model before sending a bound start. |
 | Flight Deck not selected or verified in use, even if its plugin is installed | Use the host's advertised full-capability subagent tool, such as Copilot's `task`; retain its returned agent ID. Use a fresh agent for each independent issue, not a recycled worker pool. Native completion notifications need no Factory schedule. |
 | Selected/bound Flight Deck offline, disabled, unsupported, or ambiguously targeted | Hold the item with the precise native capability/target blocker. Do not silently fall back to a regular subagent or another CLI. |
 
@@ -219,11 +219,13 @@ session does not establish native parentage or a task/callback binding.
 Plugin presence also does not prove this run uses Flight Deck. Require the
 original request's selection or a verified current native session/workspace
 binding; an enabled unrelated desktop is insufficient. Freeze the selected
-backend and use [continuation](references/continuation-contract.md) only for
-Flight Deck. Before child launch, arm and read back one original-parent native
-checkpoint with a finite pinned check allowance and expiry. Missing scheduler
-capability or an unknown receipt holds admission, rather than ending the parent
-turn with no wake path. Regular subagent runs create no Factory checkpoint.
+backend. New Flight Deck runs require the [runtime signals and model selection
+contract](references/runtime-signals.md). Check the tool and model profile
+before creating a child, then arm and read back the bound observer before
+sending its start. Missing runtime capability or an unknown receipt holds
+admission. Only verified legacy runs retain the existing
+[checkpoint](references/continuation-contract.md). Regular subagent runs create
+no Factory checkpoint.
 
 For Flight Deck, bind the [status return protocol](references/status-contract.md)
 with distinct tab/session/process identities. Verify readiness capture/readback
@@ -270,9 +272,10 @@ second feature session for the same worktree:
   terminal input. Use callbacks only when the host actually registered and
   correlated the task; a prompt cannot create that binding. Otherwise use
   ordinary progress, not a fabricated callback or context-response API.
-  The [parent continuation contract](references/continuation-contract.md)
-  wakes this same Factory parent for one bounded exact-child reconciliation
-  pass. It does not create a schedule in each child or duplicate Ship watching.
+  For runtime-bound runs, the extension sends through this native route and
+  delivers coalesced SDK notices back to the original parent. Read and
+  acknowledge exact event IDs only after reconciliation. Do not duplicate the
+  extension with a scheduled checkpoint or a child Ship watcher.
 
 Flight Deck status has separate **captured**, **received** and **applied**
 receipts under the status contract. Only the original parent reconciles its
@@ -476,7 +479,7 @@ artifact directory, outside source worktrees:
 | Task usage | Original batch/feature task IDs and starts, native source/scope/boundaries or baselines, exact executor generations, last applied usage receipts/watermarks, as-of/coverage and separate batch/per-feature elapsed. No unrelated-session or inclusive-parent/child double counting. |
 | Cursor/state | Separate next admission position and completed-prefix cursor; batch active/paused/blocked/stopped/completed, admission-pause reason and admitted-item set; each item's actual state/result. Sequential has one occupied slot; parallel stays within its cap. |
 | Executor binding | Per-item backend/capability evidence, parent session, immutable item ordinal/slot, executor generation, exact agent/session and native fences when applicable; original launch/start receipts, last-applied report IDs and continuation route. No guessed native ancestry or callback binding. |
-| Flight Deck continuation, only for that backend | One original-parent checkpoint ID/generation and native schedule receipt; pinned interval/check maximum, consumed checks, absolute expiry, next eligibility, active/settled pass and cancellation/unknown receipts. Regular subagents retain native notifications instead. |
+| Flight Deck continuation, only for that backend | Original-parent runtime registration and bound child identities, pinned polling/expiry, outgoing operation receipts and incoming notice/admission/consumed/read receipts. Retain existing schedule receipts only for verified legacy runs. Regular subagents retain native notifications. |
 | Flight Deck status confirmation | Pinned protocol/contract revision, exact native return target, latest status event/sequence/fingerprint, capture readback, parent record revision and received/applied acknowledgement. Unknown capture or reply remains pending; no authority, candidate or budget inferred from the report. |
 | Phase routing | Pinned config version/fingerprint and supported model/effort pairs; coordinator identity, reserved phase allowance, active worker/attempt/generation/start, candidate/handoff fingerprint, result/usage/repair and quiescence receipts. Total child-agent bound includes both coordinators and workers. |
 | Convergence | Pinned process policy/risk signals, current full-plan fingerprint and distinct critic receipt; stable invariant groups, total corrections, unresolved findings and verified group replan watermarks. No counter resets or implicit legacy migration. |
@@ -559,10 +562,9 @@ Child component timers do not invoke implement or start a
 later issue. A changed backend or replacement executor requires explicit owner
 intent and verified prior quiescence, never an automatic retry. If that
 continuation is unavailable, return an honest paused batch
-awaiting resume, not a promise of unattended progress. Flight Deck uses its one
-bounded original-parent reconciliation checkpoint; regular subagents use native
-notifications without a schedule. Stop/recover the exact owned checkpoint under
-the continuation contract. Factory adds no shell polling loop, daemon, recurring
+awaiting resume, not a promise of unattended progress. Stop/recover the exact
+original-parent observer or existing legacy checkpoint under its own contract.
+Regular subagents use native notifications without a schedule. Factory adds no shell polling loop, daemon, recurring
 backlog admissions or duplicate Ship watcher.
 
 ## Endpoint gates

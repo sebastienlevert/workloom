@@ -22,7 +22,7 @@ and writing with **GitHub Copilot CLI**, **Claude Code**, and **Codex**.
 | [test-plan](skills/test-plan/SKILL.md) | Plan focused, risk-based verification. |
 | [implement](skills/implement/SKILL.md) | Verify a full-plan comment on the work issue first, then deliver validated code and a draft PR. |
 | [prototype](skills/prototype/SKILL.md) | Test one product assumption with a clearly labeled interactive slice. |
-| [factory](skills/factory/SKILL.md) | Coordinate sequential or explicitly capped parallel feature executors; use Flight Deck when selected/in use with one bounded parent checkpoint, regular subagents and native notifications otherwise. |
+| [factory](skills/factory/SKILL.md) | Coordinate sequential or capped parallel feature executors; use Flight Deck with bidirectional runtime signals when selected, native subagents otherwise. |
 | [pr](skills/pr/SKILL.md) | Assess readiness or publish with Conventional Commit subjects/titles and real closing issues. |
 | [review](skills/review/SKILL.md) | Review code, contracts, and follow-up fixes. |
 | [prove](skills/prove/SKILL.md) | Demonstrate acceptance with real experience evidence and PR-hosted proof. |
@@ -132,10 +132,12 @@ budgets survive resume; uncertain launch/cleanup or an unusable advertised
 Flight Deck route never triggers a silent fallback or duplicate worker.
 The parent alone verifies completion and advances the batch. Without supported
 parent continuation, the batch pauses for resume rather than promising unattended
-progress. Flight Deck runs arm [one bounded parent checkpoint](skills/factory/references/continuation-contract.md)
-before child launch; its default two-minute checks stop at 240 checks/eight hours,
-completion, stop or stable blockers. These are periodic reconciliation signals,
-not real-time callbacks or endpoint proof. Regular subagent runs use native
+progress. New Flight Deck batches use [bounded runtime signals](skills/factory/references/runtime-signals.md):
+the extension delivers scoped messages to bound children and queues notices to
+the exact parent SDK session when children need reconciliation. Native reads
+default to five-second intervals, without model polling turns. The coordinator
+applies and verifies its pinned model/effort during setup before feature work;
+native phase workers use their own pinned selections. Regular subagent runs use native
 completion notifications and no extra schedule, even with an unused Flight Deck
 plugin installed. Child sessions are not automatically closed. The parent periodically
 summarizes all occupied executor slots for the developer, choosing suitable

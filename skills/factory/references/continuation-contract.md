@@ -1,5 +1,9 @@
 # Flight Deck parent continuation
 
+This is the compatibility contract for verified existing checkpoint-bound
+batches. New Flight Deck batches use [runtime signals](runtime-signals.md) and
+must not create this checkpoint as a fallback or run both.
+
 Use this contract only when this Factory run actually selects Flight Deck.
 Regular subagents use native completion notifications, known-ID reads and scoped
 messaging; they create no Factory checkpoint. Plugin installation or an enabled
