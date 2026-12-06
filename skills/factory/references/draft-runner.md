@@ -85,3 +85,20 @@ the same issue in another session, or change its endpoint on resume.
 Use the native workflow status and result to distinguish a verified draft from
 a blocked, interrupted, or merely admitted run. No runner state grants
 approval, merges a PR, or releases other Factory slots.
+
+## Retry a terminal Triage hold
+
+After resolving the prerequisite, explicitly invoke
+`/factory owner/repo#123 --runner --retry`. Include `--merge` if the original
+endpoint was guarded merge. Follow the kickoff checks again, verifying the issue
+is still open and the reserved branch and checkout are still unused. Call
+`retry` with the same single-issue kickoff scope, a fresh `authorityRef`, and
+the refreshed `baseSha`. Keep the original actor, branch, checkout, base branch,
+backend and endpoint. Do not create the worktree or post the plan at kickoff.
+
+Retry requires native completion and a matching verified Triage hold in the
+original journal. It starts at Triage in one replacement run and preserves
+the predecessor as `retryOf` in status. A second retry, batch, later hold or
+unknown admission cannot start another run. Status and resume address the
+replacement once reserved. Use resume, not retry, for interrupted attempts
+that may have made changes.

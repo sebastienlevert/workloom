@@ -24,7 +24,7 @@ const mergeCommit = 'd'.repeat(40);
 function passed(attempt, risky) {
   const { scope } = attempt;
   const pr = scope.issue + 5;
-  const candidate = { ...target, pr };
+  const candidate = { ...target, baseSha: scope.baseSha, pr };
   const current = { ...candidate, head: attempt.inputs.correct?.head ?? candidate.head };
   const receipts = {
     triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices` },
@@ -40,10 +40,10 @@ function passed(attempt, risky) {
     're-review': { ...current, clean: true, source: 'corrected diff review' },
     proof: { ...current, commentId: 19, url: `https://github.com/${scope.repository}/pull/${pr}#issuecomment-19`, result: 'proven' },
     assess: { ...current, draft: true, planFingerprint: planHash, proofCommentId: 19, closingIssue: scope.issue, verified: true },
-    'merge-check': { ...target, checksPassed: true, reviewVerified: true, proofCommentId: 19,
+    'merge-check': { ...candidate, checksPassed: true, reviewVerified: true, proofCommentId: 19,
       policyVerified: true, source: 'bound merge-readiness receipt' },
-    ship: { ...target, mergeCommit, merged: true },
-    'verify-merge': { ...target, mergeCommit, merged: true, closedIssue: 7, issueClosed: true },
+    ship: { ...candidate, mergeCommit, merged: true },
+    'verify-merge': { ...candidate, mergeCommit, merged: true, closedIssue: 7, issueClosed: true },
   };
   return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed',
     receipt: { baseSha: scope.baseSha, ...receipts[attempt.phase] } };
@@ -79,12 +79,14 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   const agents = [];
   const getRunDetail = async (runId) => ({ runId, agents: projectUsage(agents) });
   let ctx, native, limits, starts = 0;
+  const nativeRuns = new Map();
   async function settle() {
     try {
       native = { runId: ctx.runId, status: 'completed', result: await workflow.run(ctx) };
     } catch (error) {
       native = { runId: ctx.runId, status: error.code === 'paused' ? 'paused' : 'halted' };
     }
+    nativeRuns.set(native.runId, native);
     return native;
   }
   const session = {
@@ -94,9 +96,9 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
         assert.equal(definition, workflow);
         starts++;
         limits = options.limits;
-        if (failAdmission) throw new Error('SDK admission reply lost');
+        if (failAdmission === true || failAdmission?.(starts)) throw new Error('SDK admission reply lost');
         ctx = {
-          args: options.args, runId: 'native-run',
+          args: options.args, runId: starts === 1 ? 'native-run' : `native-run-${starts}`,
           phase() { assert.fail('Bare native phase titles duplicate the contextual status line'); },
           log(line) { logs.push(line); },
           session: { ...human, workflow: { getRunDetail }, log: async (message) => { finishReports.push(message); } },
@@ -129,9 +131,10 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
           },
         };
         native = { runId: ctx.runId, status: 'running' };
+        nativeRuns.set(native.runId, native);
         return native;
       },
-      getRun: async (id) => { assert.equal(id, native.runId); return native; },
+      getRun: async (id) => { assert(nativeRuns.has(id)); return nativeRuns.get(id); },
       getRunDetail,
       resume: async (id) => { assert.equal(id, native.runId); return settle(); },
     },
@@ -253,6 +256,65 @@ test('Plan and unknown modes cannot admit a run', async (t) => {
     assert.equal((await h.invoke({ action: 'start', scope })).status, 'blocked');
     assert.equal(h.starts, 0);
     assert.equal(h.questions.length, 0);
+  }
+});
+
+test('a terminal Triage hold permits one fresh same-scope retry and preserves the original', async (t) => {
+  const retryScope = { ...mergeScope, authorityRef: 'user-turn-2', baseSha: 'f'.repeat(40) };
+  const h = await harness(t, {
+    respond: ({ attempt, result }) => attempt.phase === 'triage' && attempt.scope.authorityRef === scope.authorityRef
+      ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Enable Pages first' }
+      : result,
+  });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  const original = await h.settle();
+  assert.equal(original.result.phase, 'triage');
+  assert.equal(h.calls.length, 1);
+  h.connect();
+  for (const rejected of [
+    { ...retryScope, authorityRef: scope.authorityRef }, { ...scope, authorityRef: 'user-turn-2' },
+  ]) {
+    assert.equal((await h.invoke({ action: 'retry', scope: rejected })).status, 'blocked');
+  }
+  assert.equal((await h.invoke({ action: 'start', scope: mergeScope })).runId, original.runId);
+  const concurrent = await Promise.allSettled(
+    [1, 2].map(() => h.invoke({ action: 'retry', scope: retryScope })),
+  );
+  assert(concurrent.some(({ value }) => value?.nativeStatus === 'running'));
+  assert.equal(h.starts, 2);
+  const status = await h.invoke({ action: 'status', ...select });
+  assert.equal(status.retryOf, original.runId);
+  assert.notEqual(status.runId, original.runId);
+  assert.equal((await h.settle()).result.status, 'verified-merge');
+  assert.deepEqual((await h.invoke({ action: 'retry', scope: retryScope })).result,
+    (await h.invoke({ action: 'status', ...select })).result);
+  assert.equal((await h.invoke({ action: 'retry', scope: { ...retryScope, authorityRef: 'user-turn-3' } })).status, 'blocked');
+  assert.equal(original.result.reason, 'Enable Pages first');
+  assert.equal(h.starts, 2);
+});
+
+test('retry refuses later holds and never replays unknown replacement admission', async (t) => {
+  const retryScope = { ...scope, authorityRef: 'user-turn-2' };
+  for (const phase of ['triage', 'implement']) {
+    const h = await harness(t, {
+      failAdmission: (starts) => starts === 2,
+      respond: ({ attempt, result }) => attempt.phase === phase
+        ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Required prerequisite' }
+        : result,
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.invoke({ action: 'retry', scope: retryScope })).status, 'blocked');
+    assert.equal((await h.settle()).result.phase, phase);
+    if (phase === 'implement') {
+      assert.equal((await h.invoke({ action: 'retry', scope: retryScope })).status, 'blocked');
+      assert.equal(h.starts, 1);
+    } else {
+      await assert.rejects(h.invoke({ action: 'retry', scope: retryScope }), /admission reply lost/);
+      h.connect();
+      assert.equal((await h.invoke({ action: 'retry', scope: retryScope })).status, 'admission-unknown');
+      assert.equal((await h.invoke({ action: 'status', ...select })).status, 'admission-unknown');
+      assert.equal(h.starts, 2);
+    }
   }
 });
 

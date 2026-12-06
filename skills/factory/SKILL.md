@@ -38,6 +38,8 @@ the [executor contract](references/executor-contract.md), not another batch.
 /factory owner/repo#123 owner/repo#124 --runner --parallel --max-agents 2
 /factory owner/repo#123 --runner --status
 /factory owner/repo#123 --runner --resume
+/factory owner/repo#123 --runner --retry
+/factory owner/repo#123 --runner --retry --merge
 /factory owner/repo#123 --ship
 /factory owner/repo#123 --merge
 /factory owner/repo#123 owner/repo#124 owner/repo#125 --ship
@@ -58,7 +60,7 @@ repository, ordered issue references, selected endpoint and explicit finite limi
 
 The opt-in `--runner` route defaults to verified draft. Follow the
 [deterministic draft runner](references/draft-runner.md) for single issue
-kickoff, `--status` or `--resume`, or the [batch runner](references/batch-runner.md)
+kickoff, `--status`, `--resume` or an explicit pre-write `--retry`, or the [batch runner](references/batch-runner.md)
 for multiple explicit issues in order, sequentially or with `--parallel --max-agents N`.
 The only endpoint override for a single issue is explicit
 `--runner --merge`, which uses the [deterministic merge endpoint](references/merge-runner.md).

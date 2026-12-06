@@ -12,6 +12,8 @@ contract's draft-only scope. Pass `endpoint: "merge"` and
 together with its stable `authorityRef`. An existing draft run cannot be
 promoted by status, resume, or Autopilot. No other execution or delivery flags
 may be combined with this route except its explicit endpoint selection.
+After a terminal Triage hold, `--runner --retry --merge` explicitly preserves
+the original merge endpoint under the single-issue retry rules.
 
 The runner completes the same draft checkpoint first, including plan critique
 where triggered, implementation validation, review and published proof.
