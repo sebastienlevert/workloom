@@ -108,6 +108,11 @@ notifications return to their coordinator; no phase worker creates a Factory
 schedule. Regular-subagent feature coordinators also use native notifications,
 even when an unused Flight Deck plugin is installed.
 
+The feature coordinator, not its phase workers, returns Flight Deck
+[status confirmations](status-contract.md) to the original parent. Phase workers
+use native completion/messages; no acknowledgement agent or scheduler is added.
+Confirmation preserves the existing start, scope, budget and native gates.
+
 Retain the coordinator's generation and immutable admitted-item binding. Before
 each worker launch, reserve a unique phase attempt/generation and fingerprint a
 bounded handoff:

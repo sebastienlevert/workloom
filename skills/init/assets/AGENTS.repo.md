@@ -43,6 +43,12 @@ Do not create a policy file or rewrite existing instructions to apply this guide
 
 ## Required development discipline
 
+Flight Deck Factory status must distinguish native capture, parent receipt and
+applied acknowledgement. Only the original parent reconciles its ledger; use
+existing binding reads/replies rather than extra ACK workers or approval prompts.
+Regular subagents retain native notifications; unknown delivery and unchanged
+authority/cleanup gates are never converted into permission by a status report.
+
 Factory process policy adds risk-triggered original-plan critique and stable
 invariant-group convergence checks. Keep current plan/critic/replan receipts
 and counters with the coordinator; replan related failures before another

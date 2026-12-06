@@ -16,6 +16,7 @@ The parent supplies a bounded brief, not its private transcript:
 ```text
 Factory executor readiness: batch <id>, item ordinal <index>, slot <id>, generation <generation>.
 Parent session <id>; parent binding <state reference>; report route <supported route>.
+Flight Deck only: exact tab/session/process/generation return target and pinned status protocol/contract revision.
 Execution mode <sequential/parallel>; configured agent cap <N>.
 Issue <canonical URL>; original request/authority <scoped request and reference>.
 Original consent <reference, actual invocation, verified actor/access and scope>.
@@ -150,6 +151,16 @@ exact session and replies through its supported queue. Use an actual host-bound
 task callback only if one exists; ordinary session creation or prompt wording
 does not register it. Callback admission is not owner receipt, and unsupported
 context-response APIs must not be invented.
+
+Follow [status confirmation](status-contract.md) for Flight Deck: retain a
+versioned event/sequence and packet fingerprint, verify exact native capture,
+then check the original parent's persisted received/applied acknowledgement.
+Only applied is confirmation of this status; it is not another start, permission
+or endpoint proof. Keep reporting best-effort and existing authority guards:
+unconfirmed telemetry alone does not interrupt authorized work, but a reported
+budget amendment cannot bypass the parent's unreconciled maximum.
+Piggyback checks on normal parent-binding reads and necessary replies. Do not
+create acknowledgement workers, heartbeat ACK prompts or replacement sessions.
 
 The original parent owns the [Flight Deck continuation checkpoint](continuation-contract.md).
 Report meaningful context/attention/terminal transitions promptly with the same

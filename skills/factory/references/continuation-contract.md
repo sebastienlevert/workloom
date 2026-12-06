@@ -78,6 +78,9 @@ The pass ID is a local ownership fence, not a fabricated native notification ID.
    IDs and monotonic usage/correction watermarks. Discard stale or foreign reports;
    partial/evicted progress is unavailable, not a completed job. Idle/readiness
    turns do not satisfy a started feature's selected endpoint.
+   Use the [status return protocol](status-contract.md) to read back the exact
+   native tab/report and correlate its event/sequence/fingerprint. Captured status
+   is not yet parent application; unavailable or mismatched capture stays pending.
 4. Reconcile progress, context-needed, permission attention, failure and terminal
    signals. Queue one scoped same-child reply only when existing authority permits
    it, retaining its native receipt. Unknown delivery is not replayed. Ask the user
@@ -89,6 +92,10 @@ The pass ID is a local ownership fence, not a fabricated native notification ID.
    parent may apply a verified result once, release capacity, advance the completed
    prefix, grant a merge turn and admit eligible next work within the original
    finite batch scope. Child Ship/component ticks do none of those actions.
+   Reconcile the parent-owned candidate/budget and persist/read back its status
+   acknowledgement before confirming application. Received-but-unapplied updates
+   name the missing fields/owner, not generic silence. Reuse acknowledgements
+   without another prompt; piggyback only a necessary bound reply.
 6. Report meaningful changes, not every quiet check. Settle this exact pass after
    its owned bounded work finishes, preserving consumed counts and scheduling the
    next eligible check from settlement, not replaying missed periods.
