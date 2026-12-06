@@ -179,6 +179,8 @@ export function formatFinish(items, labels, modelNames, startedAt) {
     const implementation = timeline.find(({ phase }) => phase.id === 'implement')?.receipt;
     const correction = timeline.find(({ phase }) => phase.id === 'correct')?.receipt;
     const proof = timeline.find(({ phase }) => phase.id === 'proof')?.receipt;
+    const shipped = timeline.find(({ phase }) => phase.id === 'ship')?.receipt;
+    const deferred = plan?.postMergeChecks;
     const links = [
       implementation && link(`PR #${implementation.pr}`, implementation.url),
       plan && link('Plan', plan.url),
@@ -188,6 +190,9 @@ export function formatFinish(items, labels, modelNames, startedAt) {
     const outcome = [
       `${issue}${title ? `: ${title}` : ''}`,
       `Outcome: ${label}${result.phase ? ` (${result.phase})` : ''}`,
+      ...(shipped && result.status !== 'verified-merge'
+        ? ['Ship recorded a merge; final acceptance is not verified.'] : []),
+      ...(deferred ? [`Post-merge checks: ${result.status === 'verified-merge' ? 'Verified' : 'Not yet verified'} (${deferred.length}).`] : []),
       ...(result.reason ? [`Why: ${result.reason}`] : []),
       ...(implementation ? [`Implemented: ${implementation.summary ?? 'A description was not recorded in the implementation receipt.'}`]
         : ['PR: No verified PR receipt']),

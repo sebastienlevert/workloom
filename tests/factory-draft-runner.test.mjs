@@ -262,6 +262,44 @@ test('explicit interactive draft and guarded merge start without a native form',
   }
 });
 
+test('merge-dependent acceptance needs matching pre-merge proof and exact post-merge evidence', async (t) => {
+  const check = 'Verify the first Pages deployment serves the merged revision';
+  for (const scenario of ['verified', 'missing proof scope', 'site pending', 'foreign merge', 'draft']) {
+    const h = await harness(t, {
+      respond({ attempt, prompt, result }) {
+        const { phase, inputs } = attempt;
+        if (phase === 'plan') result.receipt.postMergeChecks = [check];
+        if (phase === 'proof') {
+          assert.match(prompt, /pending, not passed/);
+          if (scenario !== 'missing proof scope') result.receipt.postMergeChecks = [check];
+        }
+        if (phase === 'verify-merge') {
+          assert.deepEqual(inputs.proof.postMergeChecks, [check]);
+          assert.equal(inputs.ship.mergeCommit, mergeCommit);
+          if (scenario === 'site pending') return {
+            attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Pages deployment pending',
+          };
+          if (scenario === 'foreign merge') result.receipt.mergeCommit = 'f'.repeat(40);
+          result.receipt.postMergeEvidence = [{ check, source: 'Verified deployment and public revision' }];
+        }
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope: scenario === 'draft' ? scope : mergeScope });
+    const { result } = await h.settle();
+    const dispatchedShip = h.calls.filter(({ attempt }) => attempt.phase === 'ship').length;
+    if (scenario === 'verified') {
+      assert.equal(result.status, 'verified-merge');
+      assert.deepEqual(result.postMergeEvidence, [{ check, source: 'Verified deployment and public revision' }]);
+      assert.equal(dispatchedShip, 1);
+    } else {
+      assert.equal(result.status, 'blocked');
+      assert.equal(dispatchedShip, ['site pending', 'foreign merge'].includes(scenario) ? 1 : 0);
+      if (dispatchedShip) assert.match(result.report, /merge; final acceptance is not verified/);
+    }
+  }
+});
+
 test('Plan and unknown modes cannot admit a run', async (t) => {
   for (const mode of ['plan', null]) {
     const h = await harness(t, { mode });

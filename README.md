@@ -184,6 +184,10 @@ The finish report links the issue and any verified PR and shows each applicable
 phase's outcome, elapsed time, AIC and model in a Markdown table. The final row
 reports run wall-clock time and combined measured worker AIC, including recovery
 attempts and labeling partial coverage. Parallel phases are not added into elapsed time.
+For guarded merge, [merge-dependent acceptance](skills/factory/references/split-proof.md)
+can be planned for after merge when trusted policy permits. Pre-merge proof
+and all other merge gates still apply. Factory does not report delivery complete
+until it verifies the deferred checks against the actual merge commit.
 New runs can [reconcile a rejected receipt read-only or route an actionable
 review finding back to Address](skills/factory/references/runner-feedback.md).
 One bounded correction is followed by fresh review and proof on the new head.

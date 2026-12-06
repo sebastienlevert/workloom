@@ -43,11 +43,11 @@ const replySchema = {
 };
 const batchKey = (batch) => `batch:${issueKey(batch.issues[0])}`;
 
-function loadOwners(endpoint, feedback) {
+function loadOwners(endpoint, feedback, splitProof) {
   const mergeOwners = endpoint === 'merge' ? ['merge-runner', 'ship', 'merge'] : [];
-  return Object.fromEntries([...owners, 'draft-runner', ...mergeOwners,
+  return Object.fromEntries([...owners, 'draft-runner', ...mergeOwners, ...(splitProof ? ['split-proof'] : []),
     ...(feedback ? ['address', 'runner-feedback'] : [])].map((owner) => {
-    const path = new URL(['draft-runner', 'merge-runner', 'runner-feedback'].includes(owner)
+    const path = new URL(['draft-runner', 'merge-runner', 'runner-feedback', 'split-proof'].includes(owner)
       ? `../../skills/factory/references/${owner}.md` : `../../skills/${owner}/SKILL.md`, import.meta.url);
     const file = lstatSync(path);
     assert(file.isFile() && file.size <= (owner === 'ship' ? 49152 : 32768),
@@ -78,6 +78,11 @@ export async function pinProfile(modelApi, config = readFactoryConfig(fileURLToP
 function describeWorker(phase, attempt, mode, instructions, journal) {
   const scope = JSON.stringify(attempt);
   const repairRoute = instructions['runner-feedback'] && phase.id === 'review';
+  const proofFields = !attempt.splitProof ? '' : ({
+    plan: ', optional postMergeChecks: ordered string array (omit unless applicable)',
+    proof: ', postMergeChecks: exact plan array when present, otherwise omit',
+    'verify-merge': ', postMergeEvidence: ordered array of {check, source} for the exact merge commit if the plan deferred checks, otherwise omit',
+  }[phase.id] ?? '');
   const work = repairRoute
     ? 'Review the exact draft; return passed with clean: true when no actionable finding remains, or clean: false plus one precise, in-scope corrective finding on that head (one plain-text line, at most 1024 characters). Return a hold for a material scope or authority change. Do not edit or post feedback.'
     : phase.work;
@@ -98,11 +103,12 @@ function describeWorker(phase, attempt, mode, instructions, journal) {
       'Verify this exact journal entry before any phase work: version 1, matching key, value equal to the bound input fingerprint, and matching entry hash. Do not call the root-only runner tool from a worker. The bundled instructions below are the pinned owner references; an older globally installed copy is not this run’s contract. Hold if the entry or any required dependency cannot be read through native permissions.',
     ] : []),
     'Return only structured JSON. Echo attemptId and binding exactly. Use status passed with a verified receipt, blocked with reason for a concrete hold, or unknown with reason for ambiguous side effects.',
-    `For passed, receipt fields are exactly baseSha: string and ${fields[phase.id]}${repairRoute ? ', finding: string only when clean is false' : ''}. Do not return raw logs, prompts or credentials.`,
+    `For passed, receipt fields are exactly baseSha: string and ${fields[phase.id]}${proofFields}${repairRoute ? ', finding: string only when clean is false' : ''}. Do not return raw logs, prompts or credentials.`,
     ...(instructions['runner-feedback'] ? [instructions['runner-feedback']] : []),
     `Owning skill from the installed Workloom package:\n${instructions[phase.skill]}`,
     `Runner contract from the same package:\n${instructions['draft-runner']}`,
     ...(instructions['merge-runner'] ? [`Explicit merge endpoint overlay:\n${instructions['merge-runner']}`] : []),
+    ...(instructions['split-proof'] ? [instructions['split-proof']] : []),
     ...(phase.id === 'ship' ? [`Existing Merge owner from the same package:\n${instructions.merge}`] : []),
     'The bounded phase operation above controls which effects are authorized. A read-only recovery never publishes or edits, even if the skill normally can.',
   ].join('\n');
@@ -136,7 +142,8 @@ export function defineDraftWorkflow(journal) {
         }), 'Batch reservations are incomplete or changed');
       }
       const feedback = kickoff.binding.feedback === true;
-      const instructions = loadOwners(scope?.endpoint ?? 'draft', feedback);
+      const splitProof = kickoff.binding.splitProof === true;
+      const instructions = loadOwners(scope?.endpoint ?? 'draft', feedback, splitProof);
       assert(digest(instructions) === kickoff.binding.owners, 'Pinned owning skills changed; hold original run');
       const run = { runId: ctx.runId, fingerprint: kickoff.fingerprint };
       const nativeKey = `${key}:native`;
@@ -152,7 +159,7 @@ export function defineDraftWorkflow(journal) {
       const runItem = (item, ordinal) => {
         let usage;
         return runFactory({
-          binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId, scope: item, configFingerprint, feedback },
+          binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId, scope: item, configFingerprint, feedback, splitProof },
           config, select: (phase) => selections[phase], journal, signal: ctx.signal,
           progress: (entry) => logProgress(ctx, item, entry, usage, modelNames),
           async dispatch(phase, attempt, mode) {
@@ -191,7 +198,7 @@ export function defineDraftWorkflow(journal) {
       try {
         const items = (batch?.issues ?? [scope]).map((item, ordinal) => {
           const timeline = readTimeline({ binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId,
-            scope: item, configFingerprint, feedback }, config, select: (phase) => selections[phase], journal });
+            scope: item, configFingerprint, feedback, splitProof }, config, select: (phase) => selections[phase], journal });
           const byPhase = new Map(timeline.map((entry) => [entry.phase.id, entry]));
           return { scope: item, result: batch ? result.items[ordinal] : result,
             timeline: phasesFor(item).map((phase) => byPhase.get(phase.id) ?? { phase, status: 'skipped' }) };
@@ -212,13 +219,13 @@ const compact = (native) => ({ runId: native.runId, nativeStatus: native.status,
   ...(native.status === 'completed' ? { result: native.result } : {}),
   ...(native.failure?.type ? { nativeFailure: native.failure.type } : {}) });
 
-function itemView(native, scope, profile, journal, usage, feedback, runId = native.runId) {
+function itemView(native, scope, profile, journal, usage, feedback, splitProof, runId = native.runId) {
   const issue = `https://github.com/${scope.repository}/issues/${scope.issue}`;
   const summary = { issue, endpoint: scope.endpoint };
   let timeline;
   try {
     timeline = readTimeline({
-      binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback },
+      binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof },
       config: profile.config, select: (phase) => profile.selections[phase], journal,
     }).map((entry) => describeProgress(entry, scope, native.status, usage));
   } catch {
@@ -230,15 +237,15 @@ function itemView(native, scope, profile, journal, usage, feedback, runId = nati
 }
 
 async function statusView(native, kickoff, journal, workflow) {
-  const { scope, profile, batch, feedback, retryOf } = kickoff.binding;
+  const { scope, profile, batch, feedback, retryOf, splitProof } = kickoff.binding;
   const usage = await readUsage(workflow, native.runId);
   const summary = { asOf: localTimestamp(Date.now()), ...compact(native),
     ...(retryOf ? { retryOf } : {}),
     ...(native.status === 'running' && pendingInput(journal, native.runId) ? { attention: 'input-required' } : {}) };
-  if (!batch) return { ...summary, ...itemView(native, scope, profile, journal, usage, feedback) };
+  if (!batch) return { ...summary, ...itemView(native, scope, profile, journal, usage, feedback, splitProof) };
   return { ...summary, mode: batch.mode, concurrency: batch.concurrency,
     items: batch.issues.map((item, ordinal) => itemView(
-      native, item, profile, journal, usage, feedback, batchItemId(native.runId, ordinal))) };
+      native, item, profile, journal, usage, feedback, splitProof, batchItemId(native.runId, ordinal))) };
 }
 
 const singleKey = (scope, retry) => `${issueKey(scope)}${retry ? ':retry' : ''}`;
@@ -246,9 +253,9 @@ const singleKey = (scope, retry) => `${issueKey(scope)}${retry ? ':retry' : ''}`
 function canRetry(native, kickoff, journal) {
   if (native.status !== 'completed' || native.result?.status !== 'blocked' || native.result.phase !== 'triage' ||
     pendingInput(journal, native.runId)) return false;
-  const { scope, profile, feedback } = kickoff.binding;
+  const { scope, profile, feedback, splitProof } = kickoff.binding;
   const [triage] = readTimeline({
-    binding: { runId: native.runId, scope, configFingerprint: profile.configFingerprint, feedback },
+    binding: { runId: native.runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof },
     config: profile.config, select: (phase) => profile.selections[phase], journal,
   });
   return triage?.phase.id === 'triage' && triage.status === 'blocked' && triage.reason === native.result.reason;
@@ -328,8 +335,10 @@ export function createController({ session, journal, workflow, resolveProfile = 
     invocation.signal?.throwIfAborted();
     const profile = await resolveProfile();
     invocation.signal?.throwIfAborted();
+    const splitProof = scope?.endpoint === 'merge';
     const binding = { ...(batch ? { batch } : { scope }), profile, feedback: true, humanInput: true, reportClock: true,
-      owners: digest(loadOwners(scope?.endpoint ?? 'draft', true)), ...(retryOf ? { retryOf } : {}) };
+      ...(splitProof ? { splitProof } : {}),
+      owners: digest(loadOwners(scope?.endpoint ?? 'draft', true, splitProof)), ...(retryOf ? { retryOf } : {}) };
     const kickoff = { version: 1, fingerprint: digest(binding), binding };
     assert(journal.claim(key, kickoff), 'Kickoff already reserved; read the original run instead');
     if (batch) {

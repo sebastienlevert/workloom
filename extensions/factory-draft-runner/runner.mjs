@@ -66,6 +66,8 @@ const commentLink = (scope, path, receipt) =>
   positive(receipt.commentId) &&
   receipt.url === `https://github.com/${scope.repository}/${path}#issuecomment-${receipt.commentId}`;
 const keysAre = (value, keys) => Object.keys(value).every((key) => keys.includes(key));
+const postMergeChecks = (value) => Array.isArray(value) && value.length > 0 && value.length <= 5 &&
+  value.every((check) => bounded(check, 300)) && new Set(value).size === value.length;
 
 function validateReceipt(attempt, result) {
   const { phase, scope, inputs } = attempt;
@@ -81,9 +83,11 @@ function validateReceipt(attempt, result) {
     'Receipt is stale, incomplete or has a different base');
   const exact = (keys) => keysAre(r, ['baseSha', ...keys]);
   const current = () => r.pr === candidate(inputs).pr && r.head === candidate(inputs).head;
+  const deferred = inputs.plan?.postMergeChecks;
   const checks = {
     triage: () => exact(['ready', 'title']) && r.ready === true,
-    plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals']) &&
+    plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals', 'postMergeChecks']) &&
+      (r.postMergeChecks === undefined || attempt.splitProof === true && scope.endpoint === 'merge' && postMergeChecks(r.postMergeChecks)) &&
       commentLink(scope, `issues/${scope.issue}`, r) && fingerprint(r.fingerprint) && Array.isArray(r.riskSignals) &&
       r.riskSignals.length <= 3 && r.riskSignals.every((value) => ['concurrency', 'lifecycle', 'process-boundary'].includes(value)) &&
       new Set(r.riskSignals).size === r.riskSignals.length,
@@ -101,8 +105,9 @@ function validateReceipt(attempt, result) {
       r.branch === scope.branch && r.draft === true && bounded(r.validation, 512) &&
       (r.summary === undefined || bounded(r.summary, 500)),
     're-review': () => exact(['pr', 'head', 'source', 'clean']) && current() && r.clean === true && bounded(r.source, 512),
-    proof: () => exact(['pr', 'head', 'commentId', 'url', 'result']) && current() &&
-      commentLink(scope, `pull/${r.pr}`, r) && r.result === 'proven',
+    proof: () => exact(['pr', 'head', 'commentId', 'url', 'result', 'postMergeChecks']) && current() &&
+      commentLink(scope, `pull/${r.pr}`, r) && r.result === 'proven' &&
+      (deferred ? digest(r.postMergeChecks ?? null) === digest(deferred) : r.postMergeChecks === undefined),
     assess: () => exact(['pr', 'head', 'closingIssue', 'draft', 'planFingerprint', 'proofCommentId', 'verified']) &&
       current() && r.closingIssue === scope.issue && r.draft === true && r.verified === true &&
       r.planFingerprint === inputs.plan.fingerprint && r.proofCommentId === inputs.proof.commentId,
@@ -110,9 +115,14 @@ function validateReceipt(attempt, result) {
       current() && r.checksPassed === true && r.reviewVerified === true && r.policyVerified === true &&
       r.proofCommentId === inputs.proof.commentId && bounded(r.source, 512),
     ship: () => exact(['pr', 'head', 'mergeCommit', 'merged']) && current() && r.merged === true && sha(r.mergeCommit),
-    'verify-merge': () => exact(['pr', 'head', 'mergeCommit', 'merged', 'closedIssue', 'issueClosed']) &&
+    'verify-merge': () => exact(['pr', 'head', 'mergeCommit', 'merged', 'closedIssue', 'issueClosed', 'postMergeEvidence']) &&
       current() && r.merged === true && r.mergeCommit === inputs.ship.mergeCommit &&
-      r.closedIssue === scope.issue && r.issueClosed === true,
+      r.closedIssue === scope.issue && r.issueClosed === true &&
+      (deferred ? Array.isArray(r.postMergeEvidence) && r.postMergeEvidence.length === deferred.length &&
+        deferred.every((check, index) => {
+          const evidence = r.postMergeEvidence[index];
+          return evidence && keysAre(evidence, ['check', 'source']) && evidence.check === check && bounded(evidence.source, 512);
+        }) : r.postMergeEvidence === undefined),
   };
   assert(checks[phase](), `Incomplete or mismatched ${phase} receipt`);
   if (phase === 'triage' && !bounded(r.title, 180)) {
@@ -135,9 +145,9 @@ function planGate(runId, config, inputs) {
   });
 }
 
-function makeAttempt({ runId, scope, configFingerprint }, phase, inputs, select) {
+function makeAttempt({ runId, scope, configFingerprint, splitProof }, phase, inputs, select) {
   const attempt = { attemptId: `${runId}:${phase.id}`, phase: phase.id, scope, configFingerprint,
-    inputs: { ...inputs }, selection: select(phase.profile) };
+    inputs: { ...inputs }, selection: select(phase.profile), ...(splitProof ? { splitProof: true } : {}) };
   attempt.binding = digest(attempt);
   return attempt;
 }
@@ -217,7 +227,8 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     url: inputs.implement.url, head: inputs.assess.head, base: scope.baseSha,
     plan: inputs.plan.url, proof: inputs.proof.url,
     ...(merged ? { mergeCommit: inputs['verify-merge'].mergeCommit,
-      mergeUrl: `https://github.com/${scope.repository}/commit/${inputs['verify-merge'].mergeCommit}` } : {}) };
+      mergeUrl: `https://github.com/${scope.repository}/commit/${inputs['verify-merge'].mergeCommit}`,
+      ...(inputs['verify-merge'].postMergeEvidence ? { postMergeEvidence: inputs['verify-merge'].postMergeEvidence } : {}) } : {}) };
 }
 
 export function readTimeline({ binding, config, select, journal }) {
