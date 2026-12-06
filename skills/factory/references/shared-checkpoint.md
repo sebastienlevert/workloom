@@ -39,11 +39,15 @@ and remote evidence without creating a ref or changing GitHub state. The
 session journal reserves one continuation locally. The comment identifies the
 owner but is not a lock across sessions: do not run two continuations for the
 same issue. Unknown prior effects or active work still block continuation.
-A terminal legacy claim failure may be superseded only before any recovery
-receipt or delivery phase was recorded; preserve the original run.
+A terminal recovery failure may be retried once with a fresh invocation in the
+same scope, only if no recovery receipt was recorded and delivery never began.
+The original attempt remains in history. A known active or uncertain attempt
+cannot be replaced.
 
-The continuation reuses verified planning and implementation, re-reviews the
-existing candidate, and proceeds to Proof and the selected delivery gates.
+If the original run is in the current journal, the continuation reuses its
+verified planning and implementation receipts after read-only live verification.
+Otherwise the worker reconstructs those receipts from current evidence. Both
+paths re-review the existing candidate before Proof and the selected delivery gates.
 No policy, review requirement or deployment acceptance is waived. The original
 run and usage remain separate. Status and ordinary resumable native interruptions
 belong to the new session after admission. Report the exact blocker instead of

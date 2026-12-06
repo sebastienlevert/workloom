@@ -336,7 +336,8 @@ test('a second session can checkpoint a settled draft and continue without repla
     assert.equal(result.status, verified ? 'verified-merge' : 'blocked');
     assert.equal(other.calls[0]?.attempt.phase, verified ? 'review' : undefined);
     assert(!other.calls.some(({ attempt }) => ['triage', 'plan', 'implement'].includes(attempt.phase)));
-    await assert.rejects(other.invoke({ action: 'continue', scope: local, checkpoint }), /already owns/);
+    await assert.rejects(other.invoke({ action: 'continue', scope: local, checkpoint }), /uncertain or recovery already succeeded/);
+    assert.equal(other.starts, 1);
   }
   const legacy = await harness(t);
   const previous = { scope: { ...local, authorityRef: 'old-handoff' }, checkpoint };
@@ -349,6 +350,43 @@ test('a second session can checkpoint a settled draft and continue without repla
   active.recordLegacyContinuation(previous, blocked, 'running');
   await assert.rejects(active.invoke({ action: 'continue', scope: local, checkpoint }), /did not settle/);
   assert.equal(active.starts, 0);
+});
+
+test('same-session continuation reuses original receipts after a settled read-only recovery failure', async (t) => {
+  let recoveryCalls = 0;
+  const check = 'Verify the live site at the merged revision';
+  const h = await harness(t, {
+    risky: true,
+    recoverCheckpoint(prompt) {
+      assert.match(prompt, /Do not reconstruct them/);
+      return ++recoveryCalls === 1 ? { blocker: 'checkout' } : { owner: scope.actor, postMergeChecks: [check] };
+    },
+    respond({ attempt, result }) {
+      if (attempt.phase === 'proof' && attempt.scope.authorityRef === scope.authorityRef) {
+        return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Deployment needs merge' };
+      }
+      if (attempt.phase === 'proof') result.receipt.postMergeChecks = [check];
+      if (attempt.phase === 'verify-merge') result.receipt.postMergeEvidence = [{ check, source: 'Verified live revision' }];
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  assert.equal((await h.settle()).result.phase, 'proof');
+  const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
+  const continuation = { ...mergeScope, authorityRef: 'first-handoff' };
+  await h.invoke({ action: 'continue', scope: continuation, checkpoint });
+  const retry = { ...continuation, authorityRef: 'second-handoff' };
+  await assert.rejects(h.invoke({ action: 'continue', scope: retry, checkpoint }), /did not settle/);
+  assert.match((await h.settle()).result.reason, /clean checkout/);
+  await assert.rejects(h.invoke({ action: 'continue', scope: { ...retry, worktree: 'F:\\other' }, checkpoint }),
+    /scope differs/);
+  h.connect();
+  const admitted = await h.invoke({ action: 'continue', scope: retry, checkpoint });
+  assert.equal((await h.settle()).result.status, 'verified-merge');
+  assert.equal((await h.invoke({ action: 'status', ...select })).runId, admitted.runId);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.scope.authorityRef === retry.authorityRef)
+    .map(({ attempt }) => attempt.phase), ['review', 'proof', 'assess', 'merge-check', 'ship', 'verify-merge']);
+  await assert.rejects(h.invoke({ action: 'continue', scope: retry, checkpoint }), /already owns/);
 });
 
 test('Plan and unknown modes cannot admit a run', async (t) => {
