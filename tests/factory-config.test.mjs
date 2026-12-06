@@ -34,9 +34,28 @@ test('editing only the model profile changes selection and preserves canonical f
   assert.notEqual(after.configFingerprint, before.configFingerprint);
   const reordered = {
     phases: Object.fromEntries(Object.entries(edited.phases).reverse()),
+    continuation: { flightDeck: Object.fromEntries(
+      Object.entries(edited.continuation.flightDeck).reverse()) },
     limits: edited.limits, version: 1,
   };
   assert.equal(resolveFactoryProfile(reordered, native).configFingerprint, after.configFingerprint);
+});
+
+test('continuation policy changes fingerprints without promoting legacy or recorded limits', () => {
+  const original = config(), native = capabilities(original);
+  const edited = structuredClone(original);
+  edited.continuation.flightDeck.maximumChecks += 1;
+  assert.notEqual(resolveFactoryProfile(original, native).configFingerprint,
+    resolveFactoryProfile(edited, native).configFingerprint);
+  const legacy = structuredClone(original);
+  delete legacy.continuation;
+  assert.equal(validateFactoryConfig(legacy).continuation, undefined);
+  for (const [field, value] of [['intervalSeconds', 59], ['intervalSeconds', 1.5],
+    ['maximumChecks', 0], ['maximumChecks', Number.MAX_SAFE_INTEGER]]) {
+    const invalid = structuredClone(original);
+    invalid.continuation.flightDeck[field] = value;
+    assert.throws(() => validateFactoryConfig(invalid), /Continuation/);
+  }
 });
 
 test('phase selection uses supported configured effort and refuses missing models or silent escalation', () => {

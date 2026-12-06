@@ -17,12 +17,23 @@ function keys(value, allowed, label) {
 }
 
 export function validateFactoryConfig(config) {
-  keys(config, ['version', 'limits', 'phases'], 'Factory config');
+  keys(config, ['version', 'limits', 'continuation', 'phases'], 'Factory config');
   assert.equal(config.version, 1, 'Unsupported Factory config version');
   if (config.limits !== undefined) {
     keys(config.limits, ['correctionCycles'], 'Factory limits');
     assert(Number.isSafeInteger(config.limits.correctionCycles) && config.limits.correctionCycles > 0,
       'Correction cycles must be a positive safe integer');
+  }
+  if (config.continuation !== undefined) {
+    keys(config.continuation, ['flightDeck'], 'Factory continuation');
+    const policy = config.continuation.flightDeck;
+    keys(policy, ['intervalSeconds', 'maximumChecks'], 'Flight Deck continuation');
+    assert(Number.isSafeInteger(policy.intervalSeconds) && policy.intervalSeconds >= 60,
+      'Continuation interval must be a safe integer of at least 60 seconds');
+    assert(Number.isSafeInteger(policy.maximumChecks) && policy.maximumChecks > 0 &&
+      Number.isSafeInteger(policy.intervalSeconds * policy.maximumChecks * 1000) &&
+      policy.intervalSeconds * policy.maximumChecks * 1000 <= 8.64e15,
+    'Continuation maximum checks must define a positive finite lifetime');
   }
   keys(config.phases, phases, 'Factory phases');
   const normalized = {};
@@ -45,6 +56,11 @@ export function validateFactoryConfig(config) {
   return {
     version: 1,
     ...(config.limits !== undefined ? { limits: { correctionCycles: config.limits.correctionCycles } } : {}),
+    ...(config.continuation !== undefined
+      ? { continuation: { flightDeck: {
+        intervalSeconds: config.continuation.flightDeck.intervalSeconds,
+        maximumChecks: config.continuation.flightDeck.maximumChecks,
+      } } } : {}),
     phases: normalized,
   };
 }

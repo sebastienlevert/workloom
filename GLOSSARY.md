@@ -245,6 +245,14 @@ tracked by issue59, not permission to launch or merge work.
 **Status:** Proposed.
 **Evidence:** [Phase-agent work issue](https://github.com/sebastienlevert/workloom/issues/68).
 
+### Factory continuation checkpoint
+**Definition:** One finite, parent-owned scheduled reconciliation pass source for a Factory batch using Flight Deck feature coordinators.
+**Relationships:** Observes [feature executors](#feature-executor) in a [Factory batch](#factory-batch); the original parent verifies [terminal handoffs](#terminal-handoff) before releasing slots.
+**Distinctions:** It is not a callback binding, real-time completion proof, a child Ship checkpoint, a correction budget or a recurring backlog factory. Regular subagents use native notifications without this schedule.
+**Code mappings:** Factory config.json continuation.flightDeck and continuation.mjs; original-parent schedule/pass/expiry receipts.
+**Status:** Proposed.
+**Evidence:** [Continuation work issue](https://github.com/sebastienlevert/workloom/issues/72).
+
 ### Phase profile
 **Definition:** The versioned, fingerprinted model/default-effort/escalation mapping and correction-budget default from Factory's bundled config.json, with execution settings resolved against advertised host capabilities.
 **Relationships:** Selects execution settings for [phase workers](#phase-worker) and their [feature executor](#feature-executor), reported by [task usage](#task-usage-report).
