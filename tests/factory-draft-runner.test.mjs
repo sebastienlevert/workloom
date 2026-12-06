@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createController, defineDraftWorkflow, pinProfile } from '../extensions/factory-draft-runner/adapter.mjs';
 import { openJournal } from '../extensions/factory-draft-runner/journal.mjs';
+import { localTimestamp } from '../extensions/factory-draft-runner/progress.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 
 const scope = {
@@ -144,10 +146,11 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.match(outcome.result.report, /Issue #7: Clarify issue 7 workflow choices/);
   assert.match(outcome.result.report, /Implemented: Added a README table/);
   assert.match(outcome.result.report, /PR #12: https:\/\/github\.com\/test-owner\/project\/pull\/12/);
-  assert.match(outcome.result.report, /Triage: start 2026-12-06T18:00:01\.000Z \| end 2026-12-06T18:00:01\.500Z \| 0 AI Credits/);
+  const triageStart = Date.UTC(2026, 11, 6, 18, 0, 1);
+  const triageUsage = `start ${localTimestamp(triageStart)} | end ${localTimestamp(triageStart + 500)} | 0 AI Credits`;
+  assert(outcome.result.report.includes(`Triage: ${triageUsage}`));
   assert.match(outcome.result.report, /Implement: start .* \| end .* \| 0\.7 AI Credits/);
-  assert.match(h.logs.find((line) => line.includes('Triage: passed')),
-    /Usage: start 2026-12-06T18:00:01\.000Z \| end 2026-12-06T18:00:01\.500Z \| 0 AI Credits/);
+  assert(h.logs.find((line) => line.includes('Triage: passed')).includes(`Usage: ${triageUsage}`));
   assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
     ['triage', 'plan', 'critique', 'implement', 'review', 'proof', 'assess']);
   assert(h.calls[3].prompt.includes('registered Workloom implement skill'));
@@ -162,7 +165,9 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
     ['Plan comment', 'Draft PR', 'Proof comment', 'Verified draft']);
   assert(h.logs.some((line) => line.includes('Plan comment: https://github.com/test-owner/project/issues/7#issuecomment-9')));
   assert(h.logs.some((line) => line.includes('Review and proof are still required.')));
-  assert(h.logs.every((line) => line.startsWith('Issue #7 https://github.com/test-owner/project/issues/7 | ')));
+  assert(h.logs.every((line) =>
+    /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d\] Issue #7 https:\/\/github\.com\/test-owner\/project\/issues\/7 \| /.test(line)));
+  assert.match(report.asOf, /[+-]\d\d:\d\d$/);
   assert.match(h.logs.find((line) => line.includes('Plan: started')), /PR not yet published/);
   assert.match(h.logs.find((line) => line.includes('Review: started')),
     /PR #12 \(bbbbbbb\) https:\/\/github\.com\/test-owner\/project\/pull\/12 \| Review: started.*Review the exact draft candidate/);
@@ -283,7 +288,7 @@ test('read-only status shows a dispatched phase and verified links before that p
     assert.equal(status.current.phase, 'Implement');
     assert.equal(status.current.status, 'awaiting-evidence');
     assert.equal(status.current.pr, null);
-    assert.deepEqual(status.current.usage[0], { attempt: 'execute', startedAt: '2026-12-06T18:00:03.000Z',
+    assert.deepEqual(status.current.usage[0], { attempt: 'execute', startedAt: localTimestamp(Date.UTC(2026, 11, 6, 18, 0, 3)),
       endedAt: null, nanoAiu: 700_000_000, aiCredits: 0.7, coverage: 'so-far' });
     assert.equal(status.timeline[1].links[0].url, 'https://github.com/test-owner/project/issues/7#issuecomment-9');
     assert.equal(status.timeline[2].status, 'skipped');
@@ -292,6 +297,17 @@ test('read-only status shows a dispatched phase and verified links before that p
     finish();
     await work;
   }
+});
+
+test('host local timestamps honor the offset at each instant across a daylight-saving fold', () => {
+  const moduleUrl = new URL('../extensions/factory-draft-runner/progress.mjs', import.meta.url).href;
+  const output = execFileSync(process.execPath, ['--input-type', 'module', '-e', `
+    import { localTimestamp } from ${JSON.stringify(moduleUrl)};
+    console.log(localTimestamp(Date.parse('2026-11-01T05:50:00Z')));
+    console.log(localTimestamp(Date.parse('2026-11-01T06:10:00Z')));
+  `], { encoding: 'utf8', env: { ...process.env, TZ: 'America/New_York' } });
+  assert.deepEqual(output.trim().split(/\r?\n/),
+    ['2026-11-01T01:50:00.000-04:00', '2026-11-01T01:10:00.000-05:00']);
 });
 
 test('lost kickoff admission is retained and rejected scope cannot start any workflow', async (t) => {

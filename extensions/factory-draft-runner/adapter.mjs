@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { readFactoryConfig, resolveFactoryProfile } from '../../skills/factory/scripts/phase-config.mjs';
 import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, runFactory, readTimeline } from './runner.mjs';
-import { describeProgress, formatFinish, logProgress, readUsage } from './progress.mjs';
+import { describeProgress, formatFinish, localTimestamp, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
@@ -200,8 +200,9 @@ function itemView(native, scope, profile, journal, usage, feedback, runId = nati
 async function statusView(native, kickoff, journal, workflow) {
   const { scope, profile, batch, feedback } = kickoff.binding;
   const usage = await readUsage(workflow, native.runId);
-  if (!batch) return { ...compact(native), ...itemView(native, scope, profile, journal, usage, feedback) };
-  return { ...compact(native), mode: batch.mode, concurrency: batch.concurrency,
+  const summary = { asOf: localTimestamp(Date.now()), ...compact(native) };
+  if (!batch) return { ...summary, ...itemView(native, scope, profile, journal, usage, feedback) };
+  return { ...summary, mode: batch.mode, concurrency: batch.concurrency,
     items: batch.issues.map((item, ordinal) => itemView(
       native, item, profile, journal, usage, feedback, batchItemId(native.runId, ordinal))) };
 }

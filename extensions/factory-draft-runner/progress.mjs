@@ -25,8 +25,15 @@ const narrative = {
     'The merged PR and original issue closure were independently verified.'],
 };
 
-const timestamp = (value) => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15
-  ? new Date(value).toISOString() : null;
+export function localTimestamp(value) {
+  if (!Number.isSafeInteger(value) || value <= 0 || value > 8.64e15) return null;
+  const minutes = -new Date(value).getTimezoneOffset();
+  const wallClock = new Date(value + minutes * 60_000);
+  if (!Number.isFinite(wallClock.getTime())) return null;
+  const pad = (part) => String(part).padStart(2, '0');
+  const offset = `${minutes < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(minutes) / 60))}:${pad(Math.abs(minutes) % 60)}`;
+  return `${wallClock.toISOString().slice(0, -1)}${offset}`;
+}
 
 export async function readUsage(workflow, runId) {
   const labels = new Map();
@@ -46,9 +53,9 @@ function stepUsage({ attempt, mode, status }, labels) {
   if (!attempt || ['skipped', 'pending'].includes(status)) return [];
   return (mode === 'reconcile' ? ['execute', 'reconcile'] : ['execute']).map((kind) => {
     const agent = labels.get(`${attempt.attemptId}:${kind}`);
-    const startedAt = timestamp(agent?.startedAt);
-    const end = timestamp(agent?.completedAt);
-    const endedAt = end && (!startedAt || end >= startedAt) ? end : null;
+    const startedAt = localTimestamp(agent?.startedAt);
+    const end = localTimestamp(agent?.completedAt);
+    const endedAt = end && (!startedAt || agent.completedAt >= agent.startedAt) ? end : null;
     const nanoAiu = Number.isSafeInteger(agent?.consumedNanoAiu) && agent.consumedNanoAiu >= 0
       ? agent.consumedNanoAiu : null;
     return { attempt: kind, startedAt, endedAt, nanoAiu,
@@ -112,7 +119,7 @@ export function logProgress(ctx, scope, entry, usage) {
   const measurement = step ? ` Usage${step.attempt === 'reconcile' ? ' (recovery)' : ''}: ${formatUsage(step)}.` : '';
   // A visibility failure must not change execution or receipt handling.
   try {
-    ctx.log(`Issue #${item.issue.number} ${item.issue.url} | ${pr} | ${item.phase}: ${item.status}. ${item.detail}${reason}${model}${measurement}${links ? ` ${links}` : ''}`);
+    ctx.log(`[${localTimestamp(Date.now())}] Issue #${item.issue.number} ${item.issue.url} | ${pr} | ${item.phase}: ${item.status}. ${item.detail}${reason}${model}${measurement}${links ? ` ${links}` : ''}`);
   } catch { /* The native run and local journal remain authoritative. */ }
 }
 
@@ -141,7 +148,7 @@ export function formatFinish(items, labels) {
         `PR #${implementation.pr}: ${implementation.url}`] : ['PR: No verified PR receipt']),
       ...(correction?.summary ? [`Corrected after review: ${correction.summary}`] : []),
       ...(result.mergeUrl ? [`Merge commit: ${result.mergeUrl}`] : []),
-      'Step usage (UTC; native worker timestamps and reported credits):',
+      'Step usage (runner host local time; native worker timestamps and reported credits):',
       ...timeline.flatMap((entry) => {
         const usage = stepUsage(entry, labels);
         return usage.length ? usage.map((step) => {
@@ -154,5 +161,5 @@ export function formatFinish(items, labels) {
   });
   const summary = items.length === 1 ? [...counts.keys()][0]
     : [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`).join('; ');
-  return [`Factory summary: ${summary}`, ...details].join('\n\n');
+  return [`[${localTimestamp(Date.now())}] Factory summary: ${summary}`, ...details].join('\n\n');
 }
