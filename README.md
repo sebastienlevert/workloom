@@ -154,7 +154,10 @@ silently fixed by reinstalling the plugin or restarting a session.
 dispatches existing Workloom skill workers in order and persists the intent
 and receipt for each stage. A restart reconciles unknown work without
 replaying it. This first route uses Copilot's native workflow workers for one
-issue and stops at a verified draft; no Flight Deck child, parallelism, or merge.
+issue and defaults to a verified draft; no Flight Deck child or parallelism.
+Explicit [`--runner --merge`](skills/factory/references/merge-runner.md) adds
+an independent readiness check, existing guarded Ship gates, and final merge
+verification. It works in Autopilot without turning that mode into merge consent.
 Each workflow update names the issue and the PR (or says none is published),
 explains the phase's purpose or outcome, and links to the verified plan, draft
 PR, and proof as they arrive. Use the same `--runner`

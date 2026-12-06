@@ -14,15 +14,17 @@ const likelyRef = (value) => bounded(value) && /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.t
   !value.endsWith('.');
 
 export function bindScope(input) {
-  assert(input?.endpoint === 'draft' && input.backend === 'subagent' &&
+  assert((input?.endpoint === 'draft' && input.mergeConsent === undefined ||
+    input?.endpoint === 'merge' && input.mergeConsent === '--runner --merge') && input.backend === 'subagent' &&
     bounded(input.repository) && /^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(input.repository) &&
     positive(input.issue) && bounded(input.actor) && /^[a-zA-Z0-9-]+$/.test(input.actor) &&
     bounded(input.authorityRef) && likelyRef(input.base) && sha(input.baseSha) &&
     likelyRef(input.branch) && distinct(input.branch, input.base) &&
     bounded(input.worktree, 1024) && (isAbsolute(input.worktree) || /^[a-zA-Z]:[\\/]/.test(input.worktree) &&
-      win32.isAbsolute(input.worktree)), 'One bound GitHub issue, base, isolated checkout and draft-only authority are required');
+      win32.isAbsolute(input.worktree)), 'One bound GitHub issue, base, isolated checkout and explicit endpoint authority are required');
   const { repository, issue, actor, authorityRef, base, baseSha, branch, worktree, endpoint, backend } = input;
-  return { repository, issue, actor, authorityRef, base, baseSha, branch, worktree, endpoint, backend };
+  return { repository, issue, actor, authorityRef, base, baseSha, branch, worktree, endpoint, backend,
+    ...(endpoint === 'merge' ? { mergeConsent: input.mergeConsent } : {}) };
 }
 
 export const issueKey = ({ repository, issue }) => `kickoff:${repository}#${issue}`;
@@ -40,8 +42,17 @@ export const phases = [
   { id: 'proof', title: 'Prove', profile: 'proof', skill: 'prove',
     work: 'Run Prove on the exact candidate and verify its published delivery proof with the existing checker. Proof marker uses attemptId. Return the canonical verified proof comment and result proven. No source changes.' },
   { id: 'assess', title: 'Verify draft', profile: 'delivery', skill: 'pr',
-    work: 'Use PR assessment only. Independently re-read GitHub for the exact draft, head/base, original issue closing link and actual validation and current proof receipts. Verify review evidence and no pending owned effects; no writes or readying. Pass only for the verified draft endpoint.' },
+    work: 'Use PR assessment only. Independently re-read GitHub for the exact draft, head/base, original issue closing link and actual validation and current proof receipts. Verify review evidence and no pending owned effects; no writes or readying. Pass only for the verified draft checkpoint.' },
+  { id: 'merge-check', title: 'Check merge readiness', profile: 'review', skill: 'review',
+    work: 'Read the exact draft, current target, trusted base policy, required CI, review discussions, proof and native requirements. Return passed only if current checks, review and proof are positive and the candidate is eligible for the existing Ship policy gate. Do not ready, approve, repair or merge. If an independent approval, check or policy decision is outstanding, name the hold.' },
+  { id: 'ship', title: 'Ship the verified candidate', profile: 'delivery', skill: 'ship',
+    work: 'Run the existing Ship --merge owner with the recorded original --runner --merge consent. Reuse the exact review, proof and merge-readiness evidence. Recheck actual head and base immediately before any ready, approval or merge action. Use normal Ship and Merge policy/native gates, including exact-head guard and native queue where required. No source repairs, target integration, nested workers or scheduled watch in this runner version; changed head or target is a hold. Return passed only on verified merged state. If admitted to a queue but not merged, or the result is uncertain, return unknown with precise reason; never report a queue entry as merged.' },
+  { id: 'verify-merge', title: 'Verify merged outcome', profile: 'proof', skill: 'pr',
+    work: 'Read-only final delivery verification. Re-read GitHub to verify this exact PR was merged with the recorded commit and candidate, and that it closed the original issue. Do not close it yourself or make any other writes.' },
 ];
+
+const finalDraftPhase = phases.findIndex(({ id }) => id === 'assess');
+const phasesFor = (scope) => scope.endpoint === 'merge' ? phases : phases.slice(0, finalDraftPhase + 1);
 
 const commentLink = (scope, path, receipt) =>
   positive(receipt.commentId) &&
@@ -80,6 +91,13 @@ function validateReceipt(attempt, result) {
     assess: () => exact(['pr', 'head', 'closingIssue', 'draft', 'planFingerprint', 'proofCommentId', 'verified']) &&
       current() && r.closingIssue === scope.issue && r.draft === true && r.verified === true &&
       r.planFingerprint === inputs.plan.fingerprint && r.proofCommentId === inputs.proof.commentId,
+    'merge-check': () => exact(['pr', 'head', 'checksPassed', 'reviewVerified', 'proofCommentId', 'policyVerified', 'source']) &&
+      current() && r.checksPassed === true && r.reviewVerified === true && r.policyVerified === true &&
+      r.proofCommentId === inputs.proof.commentId && bounded(r.source, 512),
+    ship: () => exact(['pr', 'head', 'mergeCommit', 'merged']) && current() && r.merged === true && sha(r.mergeCommit),
+    'verify-merge': () => exact(['pr', 'head', 'mergeCommit', 'merged', 'closedIssue', 'issueClosed']) &&
+      current() && r.merged === true && r.mergeCommit === inputs.ship.mergeCommit &&
+      r.closedIssue === scope.issue && r.issueClosed === true,
   };
   assert(checks[phase](), `Incomplete or mismatched ${phase} receipt`);
   return { status: 'passed', receipt: r };
@@ -101,10 +119,10 @@ function makeAttempt({ runId, scope, configFingerprint }, phase, inputs, select)
   return attempt;
 }
 
-export async function runDraft({ binding, config, select, journal, dispatch, signal, progress = () => {} }) {
+export async function runFactory({ binding, config, select, journal, dispatch, signal, progress = () => {} }) {
   const { runId, scope } = binding;
   const inputs = {};
-  for (const phase of phases) {
+  for (const phase of phasesFor(scope)) {
     signal?.throwIfAborted();
     if (['critique', 'implement'].includes(phase.id)) {
       const gate = planGate(runId, config, inputs);
@@ -157,16 +175,19 @@ export async function runDraft({ binding, config, select, journal, dispatch, sig
     if (checked.status !== 'passed') return { ...checked, phase: phase.id };
     inputs[phase.id] = checked.receipt;
   }
-  return { status: 'verified-draft', repository: scope.repository, issue: scope.issue,
+  const merged = scope.endpoint === 'merge';
+  return { status: merged ? 'verified-merge' : 'verified-draft', repository: scope.repository, issue: scope.issue,
     url: inputs.implement.url, head: inputs.assess.head, base: scope.baseSha,
-    plan: inputs.plan.url, proof: inputs.proof.url };
+    plan: inputs.plan.url, proof: inputs.proof.url,
+    ...(merged ? { mergeCommit: inputs['verify-merge'].mergeCommit,
+      mergeUrl: `https://github.com/${scope.repository}/commit/${inputs['verify-merge'].mergeCommit}` } : {}) };
 }
 
 export function readTimeline({ binding, config, select, journal }) {
   const inputs = {};
   const timeline = [];
   let pastFrontier = false;
-  for (const phase of phases) {
+  for (const phase of phasesFor(binding.scope)) {
     if (pastFrontier) {
       timeline.push({ phase, status: 'pending', candidate: inputs.implement });
       continue;

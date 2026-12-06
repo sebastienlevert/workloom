@@ -4,7 +4,7 @@
   "tools": [
     {
       "name": "workloom_factory_draft_runner",
-      "description": "Kick off, inspect, or explicitly resume one authorized Workloom issue through a verified draft PR. No parallelism, Flight Deck child sessions, or merge.",
+      "description": "Kick off, inspect, or explicitly resume one authorized Workloom issue through draft or explicit guarded merge. No parallelism or Flight Deck child sessions.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -26,7 +26,8 @@
               "baseSha": { "type": "string" },
               "branch": { "type": "string" },
               "worktree": { "type": "string" },
-              "endpoint": { "const": "draft" },
+              "endpoint": { "type": "string", "enum": ["draft", "merge"] },
+              "mergeConsent": { "type": "string", "const": "--runner --merge" },
               "backend": { "const": "subagent" }
             }
           }

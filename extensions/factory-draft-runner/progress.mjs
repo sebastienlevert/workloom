@@ -12,7 +12,13 @@ const narrative = {
   proof: ['Verify the requested outcome and publish evidence on the same draft.',
     'The proof worker published and verified delivery evidence for the bound candidate.'],
   assess: ['Independently verify the draft state, issue linkage, and current review and proof.',
-    'The draft, original issue linkage, and required evidence passed final assessment. The runner stops at draft.'],
+    'The draft, original issue linkage, and required evidence passed assessment.'],
+  'merge-check': ['Check current CI, review, proof and trusted policy before Ship can act.',
+    'The independent readiness check passed. Ship still rechecks all merge gates before acting.'],
+  ship: ['Use the explicitly authorized Ship endpoint on the exact candidate; never bypass a merge gate.',
+    'Ship reported the merge commit. The runner will independently verify the PR and issue closure.'],
+  'verify-merge': ['Independently verify the recorded merge and original issue closure on GitHub.',
+    'The merged PR and original issue closure were independently verified.'],
 };
 
 export function describeProgress({ phase, attempt, candidate, status, receipt, reason, mode }, scope, nativeStatus) {
@@ -22,11 +28,14 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
   const links = [];
   if (receipt?.url) links.push({ label: ({ plan: 'Plan comment', implement: 'Draft PR', proof: 'Proof comment' })[id], url: receipt.url });
   if (id === 'assess' && receipt) links.push({ label: 'Verified draft', url: attempt.inputs.implement.url });
+  if (id === 'verify-merge' && receipt) links.push({ label: 'Verified merge commit',
+    url: `https://github.com/${scope.repository}/commit/${receipt.mergeCommit}` });
   const detail = {
     started: mode === 'reconcile'
       ? 'The previous dispatch has no verified result. Check existing evidence read-only; do not repeat the write.'
       : purpose,
-    passed: mode === 'reconcile' ? `Recovered existing evidence without replaying the work. ${passed}` : passed,
+    passed: `${mode === 'reconcile' ? 'Recovered existing evidence without replaying the work. ' : ''}${passed}${
+      id === 'assess' ? (scope.endpoint === 'merge' ? ' Next: merge-readiness checks.' : ' The runner stops at draft.') : ''}`,
     blocked: 'This step is on hold. No later phase was dispatched.',
     interrupted: 'No verified result. Pausing for read-only reconciliation; no write was replayed.',
     skipped: 'No recorded plan risk triggered a separate critique under the pinned policy.',

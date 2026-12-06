@@ -16,6 +16,8 @@ const select = { repository: scope.repository, issue: scope.issue };
 const invoker = { sessionId: 'parent' };
 const target = { baseSha: scope.baseSha, pr: 12, head: 'b'.repeat(40) };
 const planHash = 'c'.repeat(64);
+const mergeScope = { ...scope, endpoint: 'merge', mergeConsent: '--runner --merge' };
+const mergeCommit = 'd'.repeat(40);
 
 function passed(attempt, risky) {
   const receipts = {
@@ -28,6 +30,10 @@ function passed(attempt, risky) {
     review: { ...target, clean: true, source: 'observed diff review' },
     proof: { ...target, commentId: 19, url: `https://github.com/${scope.repository}/pull/12#issuecomment-19`, result: 'proven' },
     assess: { ...target, draft: true, planFingerprint: planHash, proofCommentId: 19, closingIssue: 7, verified: true },
+    'merge-check': { ...target, checksPassed: true, reviewVerified: true, proofCommentId: 19,
+      policyVerified: true, source: 'bound merge-readiness receipt' },
+    ship: { ...target, mergeCommit, merged: true },
+    'verify-merge': { ...target, mergeCommit, merged: true, closedIssue: 7, issueClosed: true },
   };
   return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed',
     receipt: { baseSha: scope.baseSha, ...receipts[attempt.phase] } };
@@ -75,7 +81,8 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
             const mode = opts.label.split(':').at(-1);
             assert.equal(journal.read(`${attempt.attemptId}:intent`), attempt.binding);
             const profileKey = { triage: 'planning', plan: 'planning', critique: 'review',
-              implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery' }[attempt.phase];
+              implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery',
+              'merge-check': 'review', ship: 'delivery', 'verify-merge': 'proof' }[attempt.phase];
             assert.equal(opts.model, profile.selections[profileKey].model);
             assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
             calls.push({ attempt, mode, prompt });
@@ -220,13 +227,64 @@ test('read-only status shows a dispatched phase and verified links before that p
 test('lost kickoff admission is retained and rejected scope cannot start any workflow', async (t) => {
   const h = await harness(t, { failAdmission: true });
   await assert.rejects(h.invoke({ action: 'start', scope }, { ...invoker, agentId: 'worker' }), /root session/);
-  await assert.rejects(h.invoke({ action: 'start', scope: { ...scope, endpoint: 'merge' } }), /draft-only/);
+  await assert.rejects(h.invoke({ action: 'start', scope: { ...scope, endpoint: 'merge' } }), /explicit endpoint authority/);
   await assert.rejects(h.workflow().run({ args: { scope }, runId: 'foreign-run' }), /No exact original/);
   await assert.rejects(h.invoke({ action: 'start', scope }), /reply lost/);
   h.connect();
   assert.equal((await h.invoke({ action: 'start', scope })).status, 'admission-unknown');
   assert.equal((await h.invoke({ action: 'resume', ...select })).status, 'admission-unknown');
   assert.equal(h.starts, 1);
+});
+
+test('explicit merge selection runs quality and independent closure gates without another kickoff', async (t) => {
+  const h = await harness(t);
+  await h.invoke({ action: 'start', scope: mergeScope });
+  const result = (await h.settle()).result;
+  assert.equal(result.status, 'verified-merge');
+  assert.equal(result.mergeUrl, `https://github.com/${scope.repository}/commit/${mergeCommit}`);
+  assert.deepEqual(h.calls.slice(-3).map(({ attempt }) => attempt.phase), ['merge-check', 'ship', 'verify-merge']);
+  const shipping = h.calls.at(-2);
+  assert.equal(shipping.attempt.scope.mergeConsent, '--runner --merge');
+  assert.equal(shipping.attempt.inputs['merge-check'].proofCommentId, 19);
+  assert.match(shipping.prompt, /Existing Merge owner from the same package/);
+  assert.match(h.logs.at(-1), /Issue #7.*PR #12.*Verify merged outcome: passed.*Verified merge commit/);
+  assert.equal(h.starts, 1);
+});
+
+test('missing merge quality evidence blocks Ship and a draft kickoff cannot be promoted', async (t) => {
+  const h = await harness(t, {
+    respond: ({ attempt, result }) => attempt.phase === 'merge-check'
+      ? { ...result, receipt: { ...result.receipt, checksPassed: false } } : result,
+  });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  assert.equal((await h.settle()).status, 'paused');
+  assert(!h.calls.some(({ attempt }) => attempt.phase === 'ship'));
+  const d = await harness(t);
+  await d.invoke({ action: 'start', scope });
+  await assert.rejects(d.invoke({ action: 'start', scope: mergeScope }), /Original kickoff binding differs/);
+  assert.equal(d.starts, 1);
+});
+
+test('queued or interrupted Ship reconciles read-only and never fabricates closure', async (t) => {
+  const h = await harness(t, {
+    respond({ attempt, mode, result, prompt }) {
+      if (attempt.phase === 'ship') {
+        if (mode === 'execute') return { attemptId: attempt.attemptId, binding: attempt.binding,
+          status: 'unknown', reason: 'Native queue admitted, not merged' };
+        assert.match(prompt, /Do not resubmit, withdraw, ready or rerun Ship/);
+      }
+      if (attempt.phase === 'verify-merge') return { ...result, receipt: { ...result.receipt, issueClosed: false } };
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  assert.equal((await h.settle()).status, 'paused');
+  assert.match(h.logs.at(-1), /Native queue admitted, not merged/);
+  h.connect();
+  assert.equal((await h.invoke({ action: 'resume', ...select })).nativeStatus, 'paused');
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'ship').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  assert.equal((await h.invoke({ action: 'status', ...select })).current.phase, 'Verify merged outcome');
 });
 
 test('the shared catalog discovers the opt-in Factory runner and the skill routes to the same tool', () => {
