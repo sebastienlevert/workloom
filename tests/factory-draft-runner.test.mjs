@@ -94,7 +94,9 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
         limits = options.limits;
         if (failAdmission) throw new Error('SDK admission reply lost');
         ctx = {
-          args: options.args, runId: 'native-run', phase() {}, log(line) { logs.push(line); },
+          args: options.args, runId: 'native-run',
+          phase() { assert.fail('Bare native phase titles duplicate the contextual status line'); },
+          log(line) { logs.push(line); },
           session: { ...human, workflow: { getRunDetail }, log: async (message) => { finishReports.push(message); } },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
@@ -156,10 +158,13 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.match(outcome.result.report, /Implemented: Added a README table/);
   assert.match(outcome.result.report, /PR #12: https:\/\/github\.com\/test-owner\/project\/pull\/12/);
   const triageStart = Date.UTC(2026, 11, 6, 18, 0, 1);
-  const triageUsage = `start ${localTimestamp(triageStart)} | end ${localTimestamp(triageStart + 500)} | 0 AI Credits`;
+  const triageTime = localTimestamp(triageStart).slice(0, 19);
+  const triageUsage = `start ${triageTime} | end ${triageTime} | 0 AI Credits`;
   assert(outcome.result.report.includes(`Triage: ${triageUsage}`));
   assert.match(outcome.result.report, /Implement: start .* \| end .* \| 0\.7 AI Credits/);
-  assert(h.logs.find((line) => line.includes('Triage: passed')).includes(`Usage: ${triageUsage}`));
+  const triageLog = h.logs.find((line) => line.includes('Triage: passed'));
+  assert.match(triageLog, /Usage: 0 AI Credits\./);
+  assert.doesNotMatch(triageLog, /\b(?:start|end) \d{4}-/);
   assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
     ['triage', 'plan', 'critique', 'implement', 'review', 'proof', 'assess']);
   assert(h.calls[3].prompt.includes('registered Workloom implement skill'));
@@ -175,11 +180,14 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert(h.logs.some((line) => line.includes('Plan comment: https://github.com/test-owner/project/issues/7#issuecomment-9')));
   assert(h.logs.some((line) => line.includes('Review and proof are still required.')));
   assert(h.logs.every((line) =>
-    /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d\] Issue #7 https:\/\/github\.com\/test-owner\/project\/issues\/7 \| /.test(line)));
+    /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\] Issue #7 https:\/\/github\.com\/test-owner\/project\/issues\/7 \| /.test(line)));
+  assert.match(outcome.result.report, /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\] Factory summary:/);
   assert.match(report.asOf, /[+-]\d\d:\d\d$/);
   assert.match(h.logs.find((line) => line.includes('Plan: started')), /PR not yet published/);
   assert.match(h.logs.find((line) => line.includes('Review: started')),
     /PR #12 \(bbbbbbb\) https:\/\/github\.com\/test-owner\/project\/pull\/12 \| Review: started.*Review the exact draft candidate/);
+  assert.match(h.logs.find((line) => line.includes('Verify draft: started')),
+    /Issue #7.*PR #12.*Verify draft: started.*Independently verify the draft state/);
   assert.equal(report.timeline.find(({ phase }) => phase === 'Review').pr.head, target.head);
   await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
 });

@@ -168,11 +168,12 @@ phases and any attempt still awaiting evidence.
 At finish, Factory posts a plain-language summary in the session: outcome,
 issue title and link, what changed, and the verified PR link. Batches include
 one entry per issue and distinguish holds and items that did not start.
-The finish report and `--status` show native worker start/end times (runner
-host local time with offset) and
+The finish report and `--status` show native worker start/end times in runner
+host local time and
 reported AI Credits for each step, with recovery attempts listed separately.
-Live updates start with a local log timestamp and include measurements when
-the worker settles. Missing
+Live updates start with a whole-second local log timestamp such as
+`[2026-12-06T14:45:51]` and report AI Credits without repeating worker times.
+Structured status retains precision and the local offset for machines. Missing
 measurements are marked unavailable, not zero.
 New runs can [reconcile a rejected receipt read-only or route an actionable
 review finding back to Address](skills/factory/references/runner-feedback.md).

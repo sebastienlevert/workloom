@@ -142,7 +142,6 @@ export function defineDraftWorkflow(journal) {
           config, select: (phase) => selections[phase], journal, signal: ctx.signal,
           progress: (entry) => logProgress(ctx, item, entry, usage),
           async dispatch(phase, attempt, mode) {
-            if (!batch || batch.concurrency === 1) ctx.phase(phase.title);
             logProgress(ctx, item, { phase, attempt, mode, status: 'started' });
             const result = await ctx.agent(describeWorker(phase, attempt, mode, instructions, journal), {
               label: `${attempt.attemptId}:${mode}`, schema: replySchema,
@@ -254,7 +253,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
       const native = await session.workflow.getRun(run.runId);
       if (args.action !== 'resume') return statusView(native, existing, journal, session.workflow);
       assert(['paused', 'halted', 'error'].includes(native.status), 'Run is not settled and resumable');
-      return statusView(await session.workflow.resume(run.runId, { notifyOnComplete: true }),
+      return statusView(await session.workflow.resume(run.runId, { notifyOnComplete: true, logPhaseNames: false }),
         existing, journal, session.workflow);
     }
     assert(reservation === undefined, 'Original batch reservation is incomplete; do not launch again');

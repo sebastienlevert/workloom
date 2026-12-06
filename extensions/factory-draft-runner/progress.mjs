@@ -102,10 +102,12 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
   };
 }
 
-function formatUsage(step) {
-  const credits = step.aiCredits === null ? 'AI Credits unavailable'
+const displayTime = (value) => value?.slice(0, 19) ?? 'unavailable';
+const logStamp = () => `[${displayTime(localTimestamp(Date.now()))}]`;
+
+function formatCredits(step) {
+  return step.aiCredits === null ? 'AI Credits unavailable'
     : `${step.aiCredits} AI Credits${step.coverage === 'so-far' ? ' so far' : ''}`;
-  return `start ${step.startedAt ?? 'unavailable'} | end ${step.endedAt ?? 'unavailable'} | ${credits}`;
 }
 
 export function logProgress(ctx, scope, entry, usage) {
@@ -116,10 +118,10 @@ export function logProgress(ctx, scope, entry, usage) {
   const model = item.status === 'started' ? ` Requested: ${item.requestedModel} / ${item.requestedEffort}.` : '';
   const reason = item.reason ? ` Reason: ${item.reason}` : '';
   const step = item.usage?.find((record) => record.attempt === entry.mode);
-  const measurement = step ? ` Usage${step.attempt === 'reconcile' ? ' (recovery)' : ''}: ${formatUsage(step)}.` : '';
+  const measurement = step ? ` Usage${step.attempt === 'reconcile' ? ' (recovery)' : ''}: ${formatCredits(step)}.` : '';
   // A visibility failure must not change execution or receipt handling.
   try {
-    ctx.log(`[${localTimestamp(Date.now())}] Issue #${item.issue.number} ${item.issue.url} | ${pr} | ${item.phase}: ${item.status}. ${item.detail}${reason}${model}${measurement}${links ? ` ${links}` : ''}`);
+    ctx.log(`${logStamp()} Issue #${item.issue.number} ${item.issue.url} | ${pr} | ${item.phase}: ${item.status}. ${item.detail}${reason}${model}${measurement}${links ? ` ${links}` : ''}`);
   } catch { /* The native run and local journal remain authoritative. */ }
 }
 
@@ -153,7 +155,7 @@ export function formatFinish(items, labels) {
         const usage = stepUsage(entry, labels);
         return usage.length ? usage.map((step) => {
           const recovery = step.attempt === 'reconcile' ? ' (recovery)' : '';
-          return `- ${entry.phase.title}${recovery}: ${formatUsage(step)}`;
+          return `- ${entry.phase.title}${recovery}: start ${displayTime(step.startedAt)} | end ${displayTime(step.endedAt)} | ${formatCredits(step)}`;
         }) : [`- ${entry.phase.title}: ${entry.status === 'skipped' ? 'skipped' : 'not started'}`];
       }),
     ];
@@ -161,5 +163,5 @@ export function formatFinish(items, labels) {
   });
   const summary = items.length === 1 ? [...counts.keys()][0]
     : [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`).join('; ');
-  return [`[${localTimestamp(Date.now())}] Factory summary: ${summary}`, ...details].join('\n\n');
+  return [`${logStamp()} Factory summary: ${summary}`, ...details].join('\n\n');
 }
