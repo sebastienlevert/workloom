@@ -20,16 +20,19 @@ const mergeScope = { ...scope, endpoint: 'merge', mergeConsent: '--runner --merg
 const mergeCommit = 'd'.repeat(40);
 
 function passed(attempt, risky) {
+  const { scope } = attempt;
+  const pr = scope.issue + 5;
+  const candidate = { ...target, pr };
   const receipts = {
     triage: { ready: true },
-    plan: { commentId: 9, url: `https://github.com/${scope.repository}/issues/7#issuecomment-9`,
+    plan: { commentId: 9, url: `https://github.com/${scope.repository}/issues/${scope.issue}#issuecomment-9`,
       fingerprint: planHash, riskSignals: risky ? ['lifecycle'] : [] },
     critique: { planFingerprint: planHash, accepted: true, source: 'observed plan review' },
-    implement: { ...target, planFingerprint: planHash, branch: scope.branch, draft: true,
-      url: `https://github.com/${scope.repository}/pull/12`, validation: 'bound check receipt' },
-    review: { ...target, clean: true, source: 'observed diff review' },
-    proof: { ...target, commentId: 19, url: `https://github.com/${scope.repository}/pull/12#issuecomment-19`, result: 'proven' },
-    assess: { ...target, draft: true, planFingerprint: planHash, proofCommentId: 19, closingIssue: 7, verified: true },
+    implement: { ...candidate, planFingerprint: planHash, branch: scope.branch, draft: true,
+      url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'bound check receipt' },
+    review: { ...candidate, clean: true, source: 'observed diff review' },
+    proof: { ...candidate, commentId: 19, url: `https://github.com/${scope.repository}/pull/${pr}#issuecomment-19`, result: 'proven' },
+    assess: { ...candidate, draft: true, planFingerprint: planHash, proofCommentId: 19, closingIssue: scope.issue, verified: true },
     'merge-check': { ...target, checksPassed: true, reviewVerified: true, proofCommentId: 19,
       policyVerified: true, source: 'bound merge-readiness receipt' },
     ship: { ...target, mergeCommit, merged: true },
@@ -56,7 +59,7 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
   };
   const profile = await pinProfile(model, config);
   const calls = [], logs = [], publications = new Map();
-  let ctx, native, starts = 0;
+  let ctx, native, limits, starts = 0;
   async function settle() {
     try {
       native = { runId: ctx.runId, status: 'completed', result: await workflow.run(ctx) };
@@ -71,6 +74,7 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
       start: async (definition, options) => {
         assert.equal(definition, workflow);
         starts++;
+        limits = options.limits;
         if (failAdmission) throw new Error('SDK admission reply lost');
         ctx = {
           args: options.args, runId: 'native-run', phase() {}, log(line) { logs.push(line); },
@@ -105,7 +109,7 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
   };
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
-    calls, logs, publications, workflow: () => workflow, get starts() { return starts; } };
+    calls, logs, publications, workflow: () => workflow, get starts() { return starts; }, get limits() { return limits; } };
 }
 
 test('one kickoff runs all skills in order, critiques risk and independently verifies a draft', async (t) => {
@@ -265,6 +269,89 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
   assert.equal(d.starts, 1);
 });
 
+  const batchScopes = [scope, ...[8, 9].map((issue) => ({
+    ...scope, issue, branch: `feat/${issue}-example`, worktree: `E:\\project\\${issue}-example`,
+  }))];
+
+  test('a sequential batch finishes each draft before starting the next in input order', async (t) => {
+    const h = await harness(t);
+    await h.invoke({ action: 'start', scopes: batchScopes });
+    assert.equal(h.limits.maxConcurrentSubagents, 1);
+    const execution = await h.settle();
+    assert.equal(execution.result.status, 'verified-drafts');
+    assert.deepEqual(h.calls.map(({ attempt }) => attempt.scope.issue), [7, 8, 9].flatMap((issue) => Array(6).fill(issue)));
+    const status = await h.invoke({ action: 'status', repository: scope.repository, issue: 8 });
+    assert.deepEqual(status.result.items.map(({ issue }) => issue), [7, 8, 9]);
+    assert.equal(status.items[1].timeline.find(({ phase }) => phase === 'Review').pr.number, 13);
+    assert.deepEqual((await h.invoke({ action: 'start', scopes: batchScopes })).result, execution.result);
+    assert.equal(h.starts, 1);
+  });
+
+  test('a capped parallel batch refills a completed slot without waiting for a slow earlier issue', async (t) => {
+    let release, refilled;
+    const slow = new Promise((resolve) => { release = resolve; });
+    const third = new Promise((resolve) => { refilled = resolve; });
+    let running = 0, max = 0;
+    const h = await harness(t, {
+      async respond({ attempt, result }) {
+        running++;
+        max = Math.max(running, max);
+        if (attempt.phase === 'triage' && attempt.scope.issue === 7) await slow;
+        if (attempt.phase === 'triage' && attempt.scope.issue === 9) refilled();
+        running--;
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scopes: batchScopes, mode: 'parallel', maxAgents: 2 });
+    assert.equal(h.limits.maxConcurrentSubagents, 2);
+    const work = h.settle();
+    try {
+      await third;
+      assert.equal(max, 2);
+      assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'triage').map(({ attempt }) => attempt.scope.issue), [7, 8, 9]);
+      assert(!h.calls.some(({ attempt }) => attempt.scope.issue === 7 && attempt.phase !== 'triage'));
+    } finally { release(); }
+    assert.equal((await work).result.status, 'verified-drafts');
+  });
+
+  test('batch reservations prevent overlapping starts and a hold stops new admissions', async (t) => {
+    const h = await harness(t, {
+      respond({ attempt, result }) {
+        return attempt.phase === 'triage' && attempt.scope.issue === 7
+          ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Missing prerequisite' }
+          : result;
+      },
+    });
+    await assert.rejects(h.invoke({ action: 'start', scopes: batchScopes, mode: 'parallel' }), /positive explicit cap/);
+    await assert.rejects(h.invoke({ action: 'start', scopes: [scope, scope] }), /must be distinct/);
+    await assert.rejects(h.invoke({ action: 'start', scopes: [mergeScope, batchScopes[1]] }), /draft endpoint/);
+    await assert.rejects(h.invoke({ action: 'start', scopes: [scope,
+      { ...batchScopes[1], worktree: `${scope.worktree}\\nested` }] }), /cannot be nested/);
+    await h.invoke({ action: 'start', scopes: batchScopes, mode: 'parallel', maxAgents: 2 });
+    await assert.rejects(h.invoke({ action: 'start', scope: batchScopes[1] }), /Original batch kickoff binding differs/);
+    const result = (await h.settle()).result;
+    assert.deepEqual(result.items.map(({ status }) => status), ['blocked', 'verified-draft', 'pending']);
+    assert.equal(h.starts, 1);
+  });
+
+  test('batch restart reconciles one lost writer and preserves the original order and run', async (t) => {
+    const h = await harness(t, {
+      respond({ attempt, mode, result, publications }) {
+        if (attempt.phase !== 'implement' || attempt.scope.issue !== 8) return result;
+        if (mode === 'execute') { publications.set(attempt.attemptId, result); return null; }
+        return publications.get(attempt.attemptId);
+      },
+    });
+    await h.invoke({ action: 'start', scopes: batchScopes });
+    assert.equal((await h.settle()).status, 'paused');
+    assert(!h.calls.some(({ attempt }) => attempt.scope.issue === 9));
+    h.connect();
+    assert.equal((await h.invoke({ action: 'resume', repository: scope.repository, issue: 8 })).result.status, 'verified-drafts');
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'implement' && attempt.scope.issue === 8)
+      .map(({ mode }) => mode), ['execute', 'reconcile']);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.scope.issue === 7).length, 6);
+    assert.equal(h.starts, 1);
+  });
 test('queued or interrupted Ship reconciles read-only and never fabricates closure', async (t) => {
   const h = await harness(t, {
     respond({ attempt, mode, result, prompt }) {

@@ -5,6 +5,7 @@ import { readFactoryConfig, resolveFactoryProfile } from '../../skills/factory/s
 import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, runFactory, readTimeline } from './runner.mjs';
 import { describeProgress, logProgress } from './progress.mjs';
+import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
 const configPath = new URL('../../skills/factory/config.json', import.meta.url);
@@ -35,7 +36,7 @@ const replySchema = {
     reason: { type: 'string' }, receipt: { type: 'object' },
   },
 };
-const scopeKey = (scope) => `${issueKey(scope)}:native`;
+const batchKey = (batch) => `batch:${issueKey(batch.issues[0])}`;
 
 function loadOwners(endpoint) {
   const mergeOwners = endpoint === 'merge' ? ['merge-runner', 'ship', 'merge'] : [];
@@ -84,42 +85,55 @@ export function defineDraftWorkflow(journal) {
   return {
     meta: {
       name: workflowName,
-      description: 'Run one Workloom issue sequentially to a verified draft or explicitly authorized merge; requires an original Factory kickoff receipt.',
+      description: 'Run Workloom draft delivery for exact issues, or a guarded merge for one explicitly authorized issue.',
       phases: phases.map(({ title }) => ({ title })),
       limits: { maxConcurrentSubagents: 1 },
     },
     async run(ctx) {
-      const scope = bindScope(ctx.args?.scope);
       assert(typeof ctx.runId === 'string' && ctx.runId.length > 0, 'Native run identity is missing');
-      const kickoff = journal.read(issueKey(scope));
+      const scope = ctx.args?.batch ? undefined : bindScope(ctx.args?.scope);
+      const key = scope ? issueKey(scope) : ctx.args.batch;
+      assert(typeof key === 'string' && key.length <= 256, 'Original kickoff key is missing');
+      const kickoff = journal.read(key);
       assert(kickoff?.version === 1 && kickoff.fingerprint === ctx.args.fingerprint &&
-        digest(kickoff.binding) === kickoff.fingerprint && digest(kickoff.binding.scope) === digest(scope),
+        digest(kickoff.binding) === kickoff.fingerprint,
       'No exact original Factory kickoff; refusing direct or foreign workflow start');
-      const instructions = loadOwners(scope.endpoint);
+      const batch = kickoff.binding.batch;
+      if (scope) {
+        assert(!batch && digest(kickoff.binding.scope) === digest(scope), 'Original kickoff scope differs');
+      } else {
+        assert(batch && key === batchKey(batch) && batch.issues.every((item) => {
+          const reservation = journal.read(issueKey(item));
+          return reservation?.batch === key && reservation.fingerprint === kickoff.fingerprint;
+        }), 'Batch reservations are incomplete or changed');
+      }
+      const instructions = loadOwners(scope?.endpoint ?? 'draft');
       assert(digest(instructions) === kickoff.binding.owners, 'Pinned owning skills changed; hold original run');
       const run = { runId: ctx.runId, fingerprint: kickoff.fingerprint };
-      if (!journal.claim(scopeKey(scope), run)) {
-        assert(digest(journal.read(scopeKey(scope))) === digest(run), 'A different native run owns this issue');
+      const nativeKey = `${key}:native`;
+      if (!journal.claim(nativeKey, run)) {
+        assert(digest(journal.read(nativeKey)) === digest(run), 'A different native run owns this kickoff');
       }
       const { config, configFingerprint, selections } = kickoff.binding.profile;
-      const progress = (entry) => logProgress(ctx, scope, entry);
-      const work = () => runFactory({
-        binding: { runId: ctx.runId, scope, configFingerprint },
+      const runItem = (item, ordinal) => runFactory({
+        binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId, scope: item, configFingerprint },
         config, select: (phase) => selections[phase], journal, signal: ctx.signal,
-        progress,
+        progress: (entry) => logProgress(ctx, item, entry),
         async dispatch(phase, attempt, mode) {
-          ctx.phase(phase.title);
-          progress({ phase, attempt, mode, status: 'started' });
+          if (!batch || batch.concurrency === 1) ctx.phase(phase.title);
+          logProgress(ctx, item, { phase, attempt, mode, status: 'started' });
           return ctx.agent(describeWorker(phase, attempt, mode, instructions), {
             label: `${attempt.attemptId}:${mode}`, schema: replySchema,
             model: attempt.selection.model, reasoningEffort: attempt.selection.reasoningEffort,
           });
         },
       });
+      const work = () => batch ? runBatch(batch, runItem, ctx.signal) : runItem(scope);
       const result = await work();
       if (result.status !== 'interrupted') return result;
       // Only an explicit resume crosses this checkpoint. The journal still owns write safety.
-      await ctx.pause(`recover-v1:${result.phase}`);
+      const interrupted = batch ? result.items.find((item) => item.status === 'interrupted') : result;
+      await ctx.pause(`recover-v1:${interrupted.issue ?? scope?.issue}:${interrupted.phase}`);
       return work();
     },
   };
@@ -129,14 +143,13 @@ const compact = (native) => ({ runId: native.runId, nativeStatus: native.status,
   ...(native.status === 'completed' ? { result: native.result } : {}),
   ...(native.failure?.type ? { nativeFailure: native.failure.type } : {}) });
 
-function statusView(native, kickoff, journal) {
-  const { scope, profile } = kickoff.binding;
+function itemView(native, scope, profile, journal, runId = native.runId) {
   const issue = `https://github.com/${scope.repository}/issues/${scope.issue}`;
-  const summary = { ...compact(native), issue, endpoint: scope.endpoint };
+  const summary = { issue, endpoint: scope.endpoint };
   let timeline;
   try {
     timeline = readTimeline({
-      binding: { runId: native.runId, scope, configFingerprint: profile.configFingerprint },
+      binding: { runId, scope, configFingerprint: profile.configFingerprint },
       config: profile.config, select: (phase) => profile.selections[phase], journal,
     }).map((entry) => describeProgress(entry, scope, native.status));
   } catch {
@@ -147,23 +160,40 @@ function statusView(native, kickoff, journal) {
   return { ...summary, timeline, current: current ?? null };
 }
 
+function statusView(native, kickoff, journal) {
+  const { scope, profile, batch } = kickoff.binding;
+  if (!batch) return { ...compact(native), ...itemView(native, scope, profile, journal) };
+  return { ...compact(native), mode: batch.mode, concurrency: batch.concurrency,
+    items: batch.issues.map((item, ordinal) => itemView(native, item, profile, journal, batchItemId(native.runId, ordinal))) };
+}
+
 export function createController({ session, journal, workflow, resolveProfile = () => pinProfile(session.rpc?.model) }) {
   return async (args, invocation) => {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
     assert(['start', 'status', 'resume'].includes(args?.action), 'Unknown runner action');
     const start = args.action === 'start';
-    const scope = start ? bindScope(args.scope) : undefined;
-    const target = scope ?? { repository: args.repository, issue: args.issue };
+    const batch = start && args.scopes !== undefined ? bindBatch(args) : undefined;
+    assert(batch ? args.scope === undefined : args.mode === undefined && args.maxAgents === undefined,
+      'Choose one issue scope or one explicitly configured batch');
+    const scope = start && !batch ? bindScope(args.scope) : undefined;
+    const target = scope ?? batch?.issues[0] ?? { repository: args.repository, issue: args.issue };
     assert(typeof target.repository === 'string' && /^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(target.repository) &&
       target.repository.length <= 160 && Number.isSafeInteger(target.issue) && target.issue > 0,
     'Exact original issue is required');
-    const key = issueKey(target);
+    const reservation = journal.read(issueKey(target));
+    const key = batch ? batchKey(batch) : reservation?.batch ?? issueKey(target);
     const existing = journal.read(key);
     if (existing) {
-      assert(existing.version === 1 && existing.fingerprint === digest(existing.binding) &&
-        key === issueKey(bindScope(existing.binding.scope)) &&
-        (!start || digest(existing.binding.scope) === digest(scope)), 'Original kickoff binding differs');
-      const run = journal.read(scopeKey(target));
+      assert(existing.version === 1 && existing.fingerprint === digest(existing.binding), 'Original kickoff is invalid');
+      const recordedBatch = existing.binding.batch;
+      if (recordedBatch) {
+        assert(key === batchKey(recordedBatch) && recordedBatch.issues.some((item) => issueKey(item) === issueKey(target)) &&
+          (!start || batch && digest(recordedBatch) === digest(batch)), 'Original batch kickoff binding differs');
+      } else {
+        assert(key === issueKey(bindScope(existing.binding.scope)) &&
+          (!start || digest(existing.binding.scope) === digest(scope)), 'Original kickoff binding differs');
+      }
+      const run = journal.read(`${key}:native`);
       if (!run) return { status: 'admission-unknown', reason: 'Original native run ID unavailable; do not start again' };
       assert(run.fingerprint === existing.fingerprint, 'Native run does not match the kickoff intent');
       const native = await session.workflow.getRun(run.runId);
@@ -171,19 +201,32 @@ export function createController({ session, journal, workflow, resolveProfile = 
       assert(['paused', 'halted', 'error'].includes(native.status), 'Run is not settled and resumable');
       return statusView(await session.workflow.resume(run.runId, { notifyOnComplete: true }), existing, journal);
     }
+    assert(reservation === undefined, 'Original batch reservation is incomplete; do not launch again');
     if (args.action !== 'start') return { status: 'not-found' };
+    if (batch) {
+      assert(batch.issues.every((item) => journal.read(issueKey(item)) === undefined),
+        'An issue is already reserved by a runner');
+    }
     const profile = await resolveProfile();
     invocation.signal?.throwIfAborted();
-    const binding = { scope, profile, owners: digest(loadOwners(scope.endpoint)) };
+    const binding = { ...(batch ? { batch } : { scope }), profile, owners: digest(loadOwners(scope?.endpoint ?? 'draft')) };
     const kickoff = { version: 1, fingerprint: digest(binding), binding };
     assert(journal.claim(key, kickoff), 'Kickoff already reserved; read the original run instead');
+    if (batch) {
+      for (const item of batch.issues) {
+        assert(journal.claim(issueKey(item), { batch: key, fingerprint: kickoff.fingerprint }),
+          'Batch reservation incomplete; no workflow was admitted');
+      }
+    }
     const admitted = await session.workflow.start(workflow, {
-      args: { scope, fingerprint: kickoff.fingerprint }, notifyOnComplete: true, logPhaseNames: false,
+      args: { ...(batch ? { batch: key } : { scope }), fingerprint: kickoff.fingerprint },
+      ...(batch && { limits: { maxConcurrentSubagents: batch.concurrency } }),
+      notifyOnComplete: true, logPhaseNames: false,
     });
     assert(typeof admitted.runId === 'string' && admitted.runId.length > 0, 'Native run admission is unknown');
     const run = { runId: admitted.runId, fingerprint: kickoff.fingerprint };
-    if (!journal.claim(scopeKey(scope), run)) {
-      assert(digest(journal.read(scopeKey(scope))) === digest(run), 'Native admission receipt differs');
+    if (!journal.claim(`${key}:native`, run)) {
+      assert(digest(journal.read(`${key}:native`)) === digest(run), 'Native admission receipt differs');
     }
     return statusView(admitted, kickoff, journal);
   };

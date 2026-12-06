@@ -34,6 +34,8 @@ the [executor contract](references/executor-contract.md), not another batch.
 /factory owner/repo#123 --mode ready
 /factory owner/repo#123 --runner
 /factory owner/repo#123 --runner --merge
+/factory owner/repo#123 owner/repo#124 --runner
+/factory owner/repo#123 owner/repo#124 --runner --parallel --max-agents 2
 /factory owner/repo#123 --runner --status
 /factory owner/repo#123 --runner --resume
 /factory owner/repo#123 --ship
@@ -54,9 +56,11 @@ the [executor contract](references/executor-contract.md), not another batch.
 These are skill-request options, not executable CLI commands. Resolve the exact
 repository, ordered issue references, selected endpoint and explicit finite limits.
 
-The opt-in `--runner` route takes exactly one explicit issue and defaults to
-verified draft. Follow the [deterministic draft runner](references/draft-runner.md)
-for kickoff, `--status` or `--resume`. The only endpoint override is explicit
+The opt-in `--runner` route defaults to verified draft. Follow the
+[deterministic draft runner](references/draft-runner.md) for single issue
+kickoff, `--status` or `--resume`, or the [batch runner](references/batch-runner.md)
+for multiple explicit issues in order, sequentially or with `--parallel --max-agents N`.
+The only endpoint override for a single issue is explicit
 `--runner --merge`, which uses the [deterministic merge endpoint](references/merge-runner.md).
 Autopilot does not grant merge consent. Do not combine these controls or also
 enter the model-coordinated path below.
