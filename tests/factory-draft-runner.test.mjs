@@ -389,7 +389,52 @@ test('same-session continuation reuses original receipts after a settled read-on
   assert.equal((await h.invoke({ action: 'status', ...select })).runId, admitted.runId);
   assert.deepEqual(h.calls.filter(({ attempt }) => attempt.scope.authorityRef === retry.authorityRef)
     .map(({ attempt }) => attempt.phase), ['review', 'proof', 'assess', 'merge-check', 'ship', 'verify-merge']);
-  await assert.rejects(h.invoke({ action: 'continue', scope: retry, checkpoint }), /already owns/);
+  await assert.rejects(h.invoke({ action: 'continue', scope: retry, checkpoint }), /uncertain or recovery already succeeded/);
+});
+
+test('a settled merge-readiness hold reuses verified proof without replaying earlier phases', async (t) => {
+  for (const validProof of [true, false]) {
+    let recoveryCount = 0;
+    const check = 'Verify the live site against the merge commit';
+    const proofUrl = `https://github.com/${scope.repository}/pull/12#issuecomment-19`;
+    const h = await harness(t, {
+      recoverCheckpoint(prompt) {
+        if (++recoveryCount === 1) return { owner: scope.actor, postMergeChecks: [check] };
+        assert.match(prompt, /Do not reconstruct them or republish proof/);
+        assert.match(prompt, /#issuecomment-19/);
+        return { owner: scope.actor, proofUrl: validProof ? proofUrl : `${proofUrl}0` };
+      },
+      respond({ attempt, prompt, result }) {
+        if (attempt.phase === 'proof' && attempt.scope.authorityRef === scope.authorityRef ||
+            attempt.phase === 'merge-check' && attempt.scope.authorityRef === 'first-continuation') {
+          return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Prerequisite pending' };
+        }
+        if (attempt.phase === 'proof') result.receipt.postMergeChecks = [check];
+        if (attempt.phase === 'merge-check') {
+          assert.match(prompt, /check-suite state or overall rollup color/);
+          assert.equal(attempt.inputs.proof.url, proofUrl);
+          assert.deepEqual(attempt.inputs.proof.postMergeChecks, [check]);
+        }
+        if (attempt.phase === 'verify-merge') result.receipt.postMergeEvidence = [{ check, source: 'Verified deployment' }];
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope: mergeScope });
+    assert.equal((await h.settle()).result.phase, 'proof');
+    const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
+    await h.invoke({ action: 'continue', scope: { ...mergeScope, authorityRef: 'first-continuation' }, checkpoint });
+    assert.equal((await h.settle()).result.phase, 'merge-check');
+    assert(!h.calls.some(({ attempt }) => attempt.phase === 'ship'));
+    h.connect();
+    const retry = { ...mergeScope, authorityRef: 'retry-readiness' };
+    const admitted = await h.invoke({ action: 'continue', scope: retry, checkpoint });
+    const { result } = await h.settle();
+    assert.equal(result.status, validProof ? 'verified-merge' : 'blocked');
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.scope.authorityRef === retry.authorityRef)
+      .map(({ attempt }) => attempt.phase), validProof ? ['merge-check', 'ship', 'verify-merge'] : []);
+    assert.equal((await h.invoke({ action: 'status', ...select })).runId, admitted.runId);
+    await assert.rejects(h.invoke({ action: 'continue', scope: retry, checkpoint }), /already owns/);
+  }
 });
 
 test('Plan and unknown modes cannot admit a run', async (t) => {

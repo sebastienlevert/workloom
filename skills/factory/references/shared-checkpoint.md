@@ -48,6 +48,11 @@ If the original run is in the current journal, the continuation reuses its
 verified planning and implementation receipts after read-only live verification.
 Otherwise the worker reconstructs those receipts from current evidence. Both
 paths re-review the existing candidate before Proof and the selected delivery gates.
+If that continuation later ends on hold at Check merge readiness, the same
+session can use the same checkpoint with a fresh `--runner --continue --merge`
+invocation once. Factory requires an unchanged candidate, saved receipts
+through Verify draft, and no Ship dispatch. It rechecks the published proof
+read-only and reruns merge readiness without republishing proof.
 No policy, review requirement or deployment acceptance is waived. The original
 run and usage remain separate. Status and ordinary resumable native interruptions
 belong to the new session after admission. Report the exact blocker instead of

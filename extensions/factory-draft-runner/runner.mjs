@@ -155,8 +155,10 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof }, phase, inp
 export function seedCheckpoint({ binding, config, select, journal, receipts, checkpoint }) {
   const inputs = {};
   const seeds = [];
-  for (const phase of phases.slice(0, 4)) {
+  const through = receipts.assess ? finalDraftPhase : phases.findIndex(({ id }) => id === 'implement');
+  for (const phase of phases.slice(0, through + 1)) {
     if (phase.id === 'critique' && planGate(binding.runId, config, inputs).action === 'proceed') continue;
+    if (repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
     const attempt = makeAttempt(binding, phase, inputs, select);
     const result = { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt: receipts[phase.id] };
     inputs[phase.id] = validateReceipt(attempt, result).receipt;
