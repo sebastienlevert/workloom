@@ -188,6 +188,9 @@ For guarded merge, [merge-dependent acceptance](skills/factory/references/split-
 can be planned for after merge when trusted policy permits. Pre-merge proof
 and all other merge gates still apply. Factory does not report delivery complete
 until it verifies the deferred checks against the actual merge commit.
+The deterministic runner distinguishes required gates from advisory signals.
+Repositories can tailor phase evidence with a root `FACTORY.md` on the trusted
+base. See [required gates and project overrides](skills/factory/references/required-checks.md).
 New runs can [reconcile a rejected receipt read-only or route an actionable
 review finding back to Address](skills/factory/references/runner-feedback.md).
 One bounded correction is followed by fresh review and proof on the new head.

@@ -198,6 +198,8 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
     ['triage', 'plan', 'critique', 'implement', 'review', 'proof', 'assess']);
   assert.deepEqual(h.nativePhases, ['Triage', 'Plan', 'Plan critique', 'Implement', 'Review', 'Prove', 'Verify draft']);
   assert(h.calls[3].prompt.includes('registered Workloom implement skill'));
+  assert(h.calls.every(({ prompt }) => prompt.includes('At every Factory phase, separate the evidence')));
+  assert(h.calls.every(({ prompt }) => prompt.includes('optional root `FACTORY.md` from')));
   assert.match(h.calls[3].prompt, /Owning skill from the installed Workloom package:\n---\r?\nname: implement/);
   assert.equal(h.calls[3].attempt.inputs.critique.planFingerprint, planHash);
   assert.equal(h.calls[6].attempt.inputs.proof.commentId, 19);
@@ -359,6 +361,7 @@ test('same-session continuation reuses original receipts after a settled read-on
     risky: true,
     recoverCheckpoint(prompt) {
       assert.match(prompt, /Do not reconstruct them/);
+      assert.match(prompt, /At every Factory phase, separate the evidence/);
       return ++recoveryCalls === 1 ? { blocker: 'checkout' } : { owner: scope.actor, postMergeChecks: [check] };
     },
     respond({ attempt, result }) {
@@ -625,7 +628,14 @@ test('lost kickoff admission is retained and rejected scope cannot start any wor
 });
 
 test('explicit merge selection runs quality and independent closure gates without another kickoff', async (t) => {
-  const h = await harness(t);
+  const h = await harness(t, { respond({ attempt, prompt, result }) {
+    if (attempt.phase === 'merge-check') {
+      assert.match(prompt, /unrelated check runs, statuses, and suites as advisory/);
+      assert.match(prompt, /verified empty set/);
+      result.receipt.source = 'Required package check passed; queued optional integration suite has no runs.';
+    }
+    return result;
+  } });
   await h.invoke({ action: 'start', scope: mergeScope });
   const result = (await h.settle()).result;
   assert.equal(result.status, 'verified-merge');
@@ -634,6 +644,9 @@ test('explicit merge selection runs quality and independent closure gates withou
   const shipping = h.calls.at(-2);
   assert.equal(shipping.attempt.scope.mergeConsent, '--runner --merge');
   assert.equal(shipping.attempt.inputs['merge-check'].proofCommentId, 19);
+  assert.match(shipping.attempt.inputs['merge-check'].source, /queued optional integration suite/);
+  assert.match(shipping.prompt, /Do not use aggregate check-suite state/);
+  assert.match(shipping.prompt, /not the working tree, PR head, or issue text/);
   assert.match(shipping.prompt, /Existing Merge owner from the same package/);
   assert.match(shipping.prompt, /# Deterministic draft runner[\s\S]*# Deterministic merge endpoint/);
   assert.match(h.logs.at(-1), /Issue #7.*PR #12.*Verify merged outcome: Passed.*Verified merge commit/);
@@ -642,8 +655,11 @@ test('explicit merge selection runs quality and independent closure gates withou
 
 test('missing merge quality evidence blocks Ship and a draft kickoff cannot be promoted', async (t) => {
   const h = await harness(t, {
-    respond: ({ attempt, result }) => attempt.phase === 'merge-check'
-      ? { ...result, receipt: { ...result.receipt, checksPassed: false } } : result,
+    respond: ({ attempt, prompt, result }) => {
+      if (attempt.phase !== 'merge-check') return result;
+      assert.match(prompt, /unacceptable required result blocks/);
+      return { ...result, receipt: { ...result.receipt, checksPassed: false } };
+    },
   });
   await h.invoke({ action: 'start', scope: mergeScope });
   assert.equal((await h.settle()).result.status, 'blocked');

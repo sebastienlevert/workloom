@@ -45,11 +45,12 @@ const replySchema = {
 };
 const batchKey = (batch) => `batch:${issueKey(batch.issues[0])}`;
 
-function loadOwners(endpoint, feedback, splitProof) {
+function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly) {
   const mergeOwners = endpoint === 'merge' ? ['merge-runner', 'ship', 'merge'] : [];
   return Object.fromEntries([...owners, 'draft-runner', ...mergeOwners, ...(splitProof ? ['split-proof'] : []),
+    ...(requiredChecksOnly ? ['required-checks'] : []),
     ...(feedback ? ['address', 'runner-feedback'] : [])].map((owner) => {
-    const path = new URL(['draft-runner', 'merge-runner', 'runner-feedback', 'split-proof'].includes(owner)
+    const path = new URL(['draft-runner', 'merge-runner', 'runner-feedback', 'split-proof', 'required-checks'].includes(owner)
       ? `../../skills/factory/references/${owner}.md` : `../../skills/${owner}/SKILL.md`, import.meta.url);
     const file = lstatSync(path);
     assert(file.isFile() && file.size <= (owner === 'ship' ? 49152 : 32768),
@@ -111,6 +112,7 @@ function describeWorker(phase, attempt, mode, instructions, journal) {
     `Runner contract from the same package:\n${instructions['draft-runner']}`,
     ...(instructions['merge-runner'] ? [`Explicit merge endpoint overlay:\n${instructions['merge-runner']}`] : []),
     ...(instructions['split-proof'] ? [instructions['split-proof']] : []),
+    ...(instructions['required-checks'] ? [instructions['required-checks']] : []),
     ...(phase.id === 'ship' ? [`Existing Merge owner from the same package:\n${instructions.merge}`] : []),
     'The bounded phase operation above controls which effects are authorized. A read-only recovery never publishes or edits, even if the skill normally can.',
   ].join('\n');
@@ -148,7 +150,7 @@ export function defineDraftWorkflow(journal) {
       }
       const feedback = kickoff.binding.feedback === true;
       const splitProof = kickoff.binding.splitProof === true;
-      const instructions = loadOwners(scope?.endpoint ?? 'draft', feedback, splitProof);
+      const instructions = loadOwners(scope?.endpoint ?? 'draft', feedback, splitProof, kickoff.binding.requiredChecksOnly);
       assert(digest(instructions) === kickoff.binding.owners, 'Pinned owning skills changed; hold original run');
       const run = { runId: ctx.runId, fingerprint: kickoff.fingerprint };
       const nativeKey = `${key}:native`;
@@ -175,8 +177,9 @@ export function defineDraftWorkflow(journal) {
               ? 'The local journal already has validated receipts. Do not reconstruct them. After all live checks pass, return owner (the verified login). For merge only, optionally return postMergeChecks from the exact verified plan, only for checks that require the actual merge.'
               : 'Only after verification return owner (the verified GitHub login) and receipts for triage, plan, implement, and critique if required. Each receipt must include baseSha. Use the real recorded evidence. Carry any clearly planned merge-dependent checks into the plan receipt only on the merge endpoint.',
             'If blocked, omit owner and return blocker: ownership, candidate, checkout, validation, prior-effects, or unavailable.',
+            instructions['required-checks'],
             `Bound data: ${JSON.stringify({ scope, checkpoint, fields })}`,
-          ].join('\n'), {
+          ].filter(Boolean).join('\n'), {
             label: recoveryKey, schema: { type: 'object', properties: {
               owner: { type: 'string' }, receipts: { type: 'object' },
               postMergeChecks: { type: 'array', items: { type: 'string' } },
@@ -483,10 +486,11 @@ export function createController({ session, journal, workflow, resolveProfile = 
     invocation.signal?.throwIfAborted();
     const splitProof = scope?.endpoint === 'merge';
     const binding = { ...(batch ? { batch } : { scope }), profile, feedback: true, humanInput: true, reportClock: true,
+      requiredChecksOnly: true,
       ...(splitProof ? { splitProof } : {}),
       ...(checkpoint ? { checkpoint, ownerContinuation: true,
         ...(localReceipts ? { localReceipts } : {}), ...(recoveryRetry ? { recoveryRetry } : {}) } : {}),
-      owners: digest(loadOwners(scope?.endpoint ?? 'draft', true, splitProof)), ...(retryOf ? { retryOf } : {}) };
+      owners: digest(loadOwners(scope?.endpoint ?? 'draft', true, splitProof, true)), ...(retryOf ? { retryOf } : {}) };
     const kickoff = { version: 1, fingerprint: digest(binding), binding };
     assert(journal.claim(key, kickoff), 'Kickoff already reserved; read the original run instead');
     if (batch) {
