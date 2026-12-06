@@ -38,21 +38,13 @@ async function ask(session, message, choices) {
   } catch { return 'unavailable'; }
 }
 
-export async function confirmKickoff(session, scopes) {
+export async function executionModeHold(session) {
   let mode;
   try { mode = await session.rpc?.mode?.get(); } catch { /* Unknown mode cannot authorize an unattended start. */ }
-  if (mode === 'plan') return { status: 'blocked', reason: 'Leave Plan mode and explicitly start Factory again.' };
-  if (mode === 'autopilot') return null;
-  const list = scopes.map(({ repository, issue }) => `${repository}#${issue}`).join(', ');
-  const endpoint = scopes[0].endpoint === 'merge' ? 'guarded merge' : 'verified draft';
-  const decision = await ask(session,
-    `Factory input required: start ${list} through ${endpoint}?\n` +
-    'Autopilot is not active. Starting continues the exact scope you already selected; it does not approve tools or waive any delivery gate.',
-    [['start', 'Start this Factory run'], ['hold', 'Do not start']]);
-  if (decision === 'start') return null;
-  return decision === 'unavailable'
-    ? { status: 'input-required', reason: 'Native input is unavailable. Start in an interactive host that supports input forms, or explicitly use Autopilot.' }
-    : { status: 'cancelled', reason: 'Factory did not start; no workers were admitted.' };
+  if (mode === 'interactive' || mode === 'autopilot') return null;
+  return { status: 'blocked', reason: mode === 'plan'
+    ? 'Leave Plan mode before starting or resuming Factory.'
+    : 'Factory could not verify that the host is in Interactive or Autopilot mode.' };
 }
 
 export async function escalateHold({ session, journal, runId, items, signal }) {

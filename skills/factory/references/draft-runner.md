@@ -27,8 +27,11 @@ scope: { repository, issue, actor, authorityRef, base, baseSha,
 
 The joined Copilot host must expose plugin extensions, native workflow
 execution and the selectable model catalog. Respect normal launch consent,
-tool permissions and workflow eligibility; do not edit settings, invoke an
-unbound workflow, or silently fall back. The extension resolves the bundled
+tool permissions and workflow eligibility. An explicit start needs no second
+confirmation in Interactive or Autopilot mode. Plan mode and an unverified
+host mode cannot execute. Native Input Required is reserved for real holds,
+not kickoff. Do not edit settings, invoke an unbound workflow, or silently
+fall back. The extension resolves the bundled
 profile once, preserves the model/effort pairs and process policy, and returns
 the native run ID. The native host owns execution and emits completion. The
 start receipt is not draft delivery. Do not issue the next phase from chat.

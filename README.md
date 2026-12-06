@@ -183,8 +183,9 @@ measurements are marked unavailable, not zero.
 New runs can [reconcile a rejected receipt read-only or route an actionable
 review finding back to Address](skills/factory/references/runner-feedback.md).
 One bounded correction is followed by fresh review and proof on the new head.
-Outside Autopilot, Factory uses a native **Input Required** form to confirm
-the selected run before admitting workers. On a hold, the same session shows
+An explicit runner invocation starts without a second confirmation in
+Interactive or Autopilot mode. Plan mode cannot execute. On a hold, the original
+session shows native **Input Required** with
 the affected issue, phase, reason and next step. Unknown effects can only be
 reconciled read-only; the form does not grant approvals or clear required gates.
 

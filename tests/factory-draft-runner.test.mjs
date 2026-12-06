@@ -144,6 +144,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   };
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
+    setMode: (next) => { mode = next; },
     calls, logs, finishReports, questions, publications, workflow: () => workflow,
     get starts() { return starts; }, get limits() { return limits; } };
 }
@@ -215,6 +216,11 @@ test('parent restart after draft creation recovers read-only without dispatching
   await h.invoke({ action: 'start', scope });
   assert.equal((await h.settle()).status, 'halted');
   h.connect();
+  h.setMode('plan');
+  assert.equal((await h.invoke({ action: 'status', ...select })).nativeStatus, 'halted');
+  assert.equal((await h.invoke({ action: 'resume', ...select })).status, 'blocked');
+  assert.equal(h.calls.length, 3);
+  h.setMode('interactive');
   const resumed = await h.invoke({ action: 'resume', ...select });
   assert.equal(resumed.result.status, 'verified-draft');
   assert.match(resumed.result.report, /Implement \(recovery\): start .* \| end .* \| 0\.7 AI Credits/);
@@ -232,31 +238,21 @@ test('parent restart after draft creation recovers read-only without dispatching
   assert.equal(h.questions.length, 0);
 });
 
-test('interactive kickoff waits for native input before admitting workers', async (t) => {
-  let answerForm, entered;
-  const started = new Promise((resolve) => { entered = resolve; });
-  const waiting = new Promise((resolve) => { answerForm = resolve; });
-  const h = await harness(t, { mode: 'interactive', answer(form) { entered(form); return waiting; } });
-  const start = h.invoke({ action: 'start', scope: mergeScope });
-  try {
-    const form = await started;
-    assert.match(form.message, /input required.*test-owner\/project#7 through guarded merge/i);
-    assert.equal(h.starts, 0);
-    assert.equal((await h.invoke({ action: 'start', scope: mergeScope })).status, 'input-required');
-  } finally { answerForm({ action: 'accept', content: { decision: 'start' } }); }
-  assert.equal((await start).nativeStatus, 'running');
-  assert.equal(h.starts, 1);
+test('explicit interactive draft and guarded merge start without a native form', async (t) => {
+  for (const [selected, supportsInput] of [[scope, false], [mergeScope, true]]) {
+    const h = await harness(t, { mode: 'interactive', supportsInput });
+    assert.equal((await h.invoke({ action: 'start', scope: selected })).nativeStatus, 'running');
+    assert.equal(h.starts, 1);
+    assert.equal(h.questions.length, 0);
+  }
 });
 
-test('cancelled, unavailable, and Plan-mode kickoff cannot admit a run', async (t) => {
-  for (const [settings, expected] of [
-    [{ mode: 'interactive', answer: () => ({ action: 'cancel' }) }, 'cancelled'],
-    [{ mode: 'interactive', supportsInput: false }, 'input-required'],
-    [{ mode: 'plan' }, 'blocked'],
-  ]) {
-    const h = await harness(t, settings);
-    assert.equal((await h.invoke({ action: 'start', scope })).status, expected);
+test('Plan and unknown modes cannot admit a run', async (t) => {
+  for (const mode of ['plan', null]) {
+    const h = await harness(t, { mode });
+    assert.equal((await h.invoke({ action: 'start', scope })).status, 'blocked');
     assert.equal(h.starts, 0);
+    assert.equal(h.questions.length, 0);
   }
 });
 

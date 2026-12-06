@@ -6,7 +6,7 @@ import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, runFactory, readTimeline } from './runner.mjs';
 import { describeProgress, formatFinish, localTimestamp, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
-import { confirmKickoff, escalateHold, pendingInput } from './human-input.mjs';
+import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
 const configPath = new URL('../../skills/factory/config.json', import.meta.url);
@@ -228,7 +228,6 @@ async function statusView(native, kickoff, journal, workflow) {
 }
 
 export function createController({ session, journal, workflow, resolveProfile = () => pinProfile(session.rpc?.model) }) {
-  const awaitingStart = new Set();
   return async (args, invocation) => {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
     assert(['start', 'status', 'resume'].includes(args?.action), 'Unknown runner action');
@@ -260,6 +259,9 @@ export function createController({ session, journal, workflow, resolveProfile = 
       const native = await session.workflow.getRun(run.runId);
       if (args.action !== 'resume') return statusView(native, existing, journal, session.workflow);
       assert(['paused', 'halted', 'error'].includes(native.status), 'Run is not settled and resumable');
+      const hold = await executionModeHold(session);
+      if (hold) return hold;
+      invocation.signal?.throwIfAborted();
       return statusView(await session.workflow.resume(run.runId, { notifyOnComplete: true, logPhaseNames: false }),
         existing, journal, session.workflow);
     }
@@ -269,13 +271,9 @@ export function createController({ session, journal, workflow, resolveProfile = 
       assert(batch.issues.every((item) => journal.read(issueKey(item)) === undefined),
         'An issue is already reserved by a runner');
     }
-    if (awaitingStart.has(key)) return { status: 'input-required', reason: 'A start decision is already open in this session.' };
-    awaitingStart.add(key);
-    try {
-      const hold = await confirmKickoff(session, batch?.issues ?? [scope]);
-      if (hold) return hold;
-      invocation.signal?.throwIfAborted();
-    } finally { awaitingStart.delete(key); }
+    const hold = await executionModeHold(session);
+    if (hold) return hold;
+    invocation.signal?.throwIfAborted();
     const profile = await resolveProfile();
     invocation.signal?.throwIfAborted();
     const binding = { ...(batch ? { batch } : { scope }), profile, feedback: true, humanInput: true,
