@@ -129,9 +129,11 @@ export function defineDraftWorkflow(journal) {
     async run(ctx) {
       assert(typeof ctx.runId === 'string' && ctx.runId.length > 0, 'Native run identity is missing');
       const scope = ctx.args?.batch ? undefined : bindScope(ctx.args?.scope);
-      const key = scope ? singleKey(scope, ctx.args.retry === true, ctx.args.continuation === true,
+      const key = scope ? (ctx.args.shipPredecessor
+        ? shipSuccessorKey(scope, ctx.args.shipPredecessor)
+        : singleKey(scope, ctx.args.retry === true, ctx.args.continuation === true,
         ctx.args.ownerContinuation === true, ctx.args.recoveryRetry === true, ctx.args.readinessRetry === true,
-        ctx.args.shipRetry === true) : ctx.args.batch;
+        ctx.args.shipRetry === true)) : ctx.args.batch;
       assert(typeof key === 'string' && key.length <= 256, 'Original kickoff key is missing');
       const kickoff = journal.read(key);
       assert(kickoff?.version === 1 && kickoff.fingerprint === ctx.args.fingerprint &&
@@ -144,6 +146,7 @@ export function defineDraftWorkflow(journal) {
           Boolean(kickoff.binding.recoveryRetry) === (ctx.args.recoveryRetry === true) &&
           Boolean(kickoff.binding.readinessRetry) === (ctx.args.readinessRetry === true) &&
           Boolean(kickoff.binding.shipRetryOf) === (ctx.args.shipRetry === true) &&
+          (ctx.args.shipPredecessor === undefined || ctx.args.shipPredecessor === kickoff.binding.shipRetryOf) &&
           digest(kickoff.binding.scope) === digest(scope), 'Original kickoff scope differs');
       } else {
         assert(batch && key === batchKey(batch) && batch.issues.every((item) => {
@@ -209,6 +212,7 @@ export function defineDraftWorkflow(journal) {
             'If blocked, omit owner and return blocker: ownership, candidate, checkout, validation, prior-effects, or unavailable.',
             instructions['required-checks'],
             shipRetryOf && 'Reconcile the prior settled Ship attempt read-only. Verify the exact PR is still open, draft, unmerged and at the same head/base; read current native merge queue and auto-merge state and the PR timeline during and after the prior attempt. Require no readying, approval, queue, auto-merge or merge effects from that attempt, and no unresolved submission. If any evidence is unknown or missing, return blocker prior-effects. Only on success return shipUnchanged: true and the exact prior run ID as shipRetryOf. Never submit any operation in this recovery phase.',
+            shipRetryOf && 'A separately published advisory COMMENT review is not an approval or merge effect. If present, revalidate it against the exact head and base and let the delivery owners reuse it.',
             `Bound data: ${JSON.stringify({ scope, checkpoint, fields, ...(readinessRetry && { proof: localReceipts.proof }),
               ...(shipRetryOf && { shipRetryOf }) })}`,
           ].filter(Boolean).join('\n'), {
@@ -359,6 +363,29 @@ const singleKey = (scope, retry, continuation, ownerContinuation, recoveryRetry,
   `${issueKey(scope)}${continuation ? shipRetry ? ':continue-ship' : readinessRetry ? ':continue-readiness' : recoveryRetry ? ':continue-recovery-retry' :
     ownerContinuation ? ':continue-owner' : ':continue' : retry ? ':retry' : ''}`;
 
+const shipSuccessorKey = (scope, predecessor) => `${issueKey(scope)}:continue-ship:${digest(predecessor)}`;
+
+function latestShipAttempt(scope, journal, firstKey) {
+  let key = firstKey;
+  let kickoff = journal.read(key);
+  const seen = new Set();
+  while (kickoff) {
+    assert(!seen.has(key) && kickoff.fingerprint === digest(kickoff.binding), 'Invalid Ship retry chain');
+    seen.add(key);
+    const run = journal.read(`${key}:native`);
+    if (!run) break;
+    assert(run.fingerprint === kickoff.fingerprint && typeof run.runId === 'string' && run.runId,
+      'Ship retry admission does not match its kickoff');
+    const successorKey = shipSuccessorKey(scope, run.runId);
+    const successor = journal.read(successorKey);
+    if (!successor) break;
+    assert(successor.binding?.shipRetryOf === run.runId, 'Ship retry predecessor differs');
+    key = successorKey;
+    kickoff = successor;
+  }
+  return { key, kickoff };
+}
+
 function checkpointTimeline(native, kickoff, journal) {
   const { scope, profile, feedback, splitProof } = kickoff.binding;
   return readTimeline({
@@ -421,7 +448,8 @@ export function createController({ session, journal, workflow, resolveProfile = 
     const recoveryRetryKey = singleKey(target, false, true, true, true);
     const readinessRetryKey = singleKey(target, false, true, true, false, true);
     const shipRetryKey = singleKey(target, false, true, true, false, true, true);
-    const shipAdoption = !batch && journal.read(shipRetryKey);
+    const ship = batch ? undefined : latestShipAttempt(target, journal, shipRetryKey);
+    const shipAdoption = ship?.kickoff;
     const readinessAdoption = !batch && journal.read(readinessRetryKey);
     const recoveryAdoption = !batch && journal.read(recoveryRetryKey);
     const ownerAdoption = !batch && journal.read(continuationKey);
@@ -431,10 +459,10 @@ export function createController({ session, journal, workflow, resolveProfile = 
     let readinessRetry = false;
     let shipRetryOf;
     if (continuation) {
-      assert(!reservation?.batch && !shipAdoption, 'A batch or continuation already owns this issue');
-      const superseded = readinessAdoption || recoveryAdoption || ownerAdoption || legacyAdoption;
+      assert(!reservation?.batch, 'A batch already owns this issue');
+      const superseded = adopted;
       if (superseded) {
-        const prior = journal.read(`${readinessAdoption ? readinessRetryKey : recoveryAdoption ? recoveryRetryKey :
+        const prior = journal.read(`${shipAdoption ? ship.key : readinessAdoption ? readinessRetryKey : recoveryAdoption ? recoveryRetryKey :
           ownerAdoption ? continuationKey : legacyKey}:native`);
         assert(prior && prior.fingerprint === superseded.fingerprint &&
           digest(superseded.binding) === prior.fingerprint &&
@@ -451,11 +479,11 @@ export function createController({ session, journal, workflow, resolveProfile = 
           localReceipts = readinessReceipts(native, superseded, journal, checkpoint, true);
           readinessRetry = true;
           shipRetryOf = native.runId;
-        } else if (!readinessAdoption && scope.endpoint === 'merge' && native.result.phase === 'merge-check') {
+        } else if (!shipAdoption && !readinessAdoption && scope.endpoint === 'merge' && native.result.phase === 'merge-check') {
           localReceipts = readinessReceipts(native, superseded, journal, checkpoint);
           readinessRetry = true;
         } else {
-          assert(!readinessAdoption && !recoveryAdoption && native.result.phase === 'checkpoint' &&
+          assert(!shipAdoption && !readinessAdoption && !recoveryAdoption && native.result.phase === 'checkpoint' &&
             journal.read(`${prior.runId}:checkpoint-recovery:result`) === undefined,
           'Continuation ownership is uncertain or recovery already succeeded');
         }
@@ -488,7 +516,9 @@ export function createController({ session, journal, workflow, resolveProfile = 
     const retryKey = singleKey(target, true);
     const replacement = !batch && !reservation?.batch ? journal.read(retryKey) : undefined;
     const recoveryRetry = continuation && !readinessRetry && Boolean(ownerAdoption);
-    let key = shipRetryOf || shipAdoption ? shipRetryKey : readinessRetry || readinessAdoption ? readinessRetryKey :
+    const shipPredecessor = shipRetryOf && shipAdoption ? shipRetryOf : undefined;
+    let key = shipRetryOf ? (shipPredecessor ? shipSuccessorKey(target, shipPredecessor) : shipRetryKey) :
+      shipAdoption ? ship.key : readinessRetry || readinessAdoption ? readinessRetryKey :
       recoveryRetry || recoveryAdoption ? recoveryRetryKey : continuation || ownerAdoption ? continuationKey :
       legacyAdoption ? legacyKey : replacement ? retryKey : originalKey;
     const existing = continuation ? undefined : adopted || replacement || journal.read(originalKey);
@@ -501,8 +531,11 @@ export function createController({ session, journal, workflow, resolveProfile = 
           (!start || batch && digest(recordedBatch) === digest(batch)), 'Original batch kickoff binding differs');
       } else {
         const originalScope = bindScope(existing.binding.scope);
-        assert(key === singleKey(originalScope, Boolean(replacement), Boolean(adopted), Boolean(ownerAdoption),
-          Boolean(recoveryAdoption), Boolean(readinessAdoption || shipAdoption), Boolean(shipAdoption)) &&
+        const expectedKey = shipAdoption && ship.key !== shipRetryKey
+          ? shipSuccessorKey(originalScope, existing.binding.shipRetryOf)
+          : singleKey(originalScope, Boolean(replacement), Boolean(adopted), Boolean(ownerAdoption),
+            Boolean(recoveryAdoption), Boolean(readinessAdoption || shipAdoption), Boolean(shipAdoption));
+        assert(key === expectedKey &&
           (!start || digest(originalScope) === digest(scope)), 'Original kickoff binding differs');
       }
       const run = journal.read(`${key}:native`);
@@ -592,7 +625,8 @@ export function createController({ session, journal, workflow, resolveProfile = 
     const admitted = await session.workflow.start(workflow, {
       args: { ...(batch ? { batch: key } : { scope }), ...(retryOf ? { retry: true } : {}),
         ...(checkpoint ? { continuation: true, ownerContinuation: true, ...(recoveryRetry ? { recoveryRetry } : {}),
-          ...(readinessRetry ? { readinessRetry } : {}), ...(shipRetryOf ? { shipRetry: true } : {}) } : {}),
+          ...(readinessRetry ? { readinessRetry } : {}), ...(shipRetryOf ? { shipRetry: true } : {}),
+          ...(shipPredecessor ? { shipPredecessor } : {}) } : {}),
         fingerprint: kickoff.fingerprint },
       ...(batch && { limits: { maxConcurrentSubagents: batch.concurrency } }),
       notifyOnComplete: true, logPhaseNames: false,

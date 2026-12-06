@@ -448,6 +448,7 @@ test('a settled Ship hold reruns readiness only after matching no-effect reconci
     let priorRun;
     const previous = { ...mergeScope, authorityRef: 'first-ship' };
     const next = { ...mergeScope, authorityRef: 'retry-ship' };
+    const final = { ...mergeScope, authorityRef: 'next-retry-ship' };
     const h = await harness(t, {
       recoverCheckpoint(prompt) {
         if (!priorRun) return { owner: scope.actor };
@@ -457,7 +458,7 @@ test('a settled Ship hold reruns readiness only after matching no-effect reconci
       },
       respond({ attempt, result }) {
         if ((attempt.phase === 'proof' && attempt.scope.authorityRef === scope.authorityRef) ||
-            (attempt.phase === 'ship' && attempt.scope.authorityRef === previous.authorityRef)) {
+            (attempt.phase === 'ship' && [previous.authorityRef, next.authorityRef].includes(attempt.scope.authorityRef))) {
           return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Preflight hold' };
         }
         return result;
@@ -471,11 +472,25 @@ test('a settled Ship hold reruns readiness only after matching no-effect reconci
     assert.equal((await h.settle()).result.phase, 'ship');
     priorRun = first.runId;
     const resumed = await h.invoke({ action: 'continue', scope: next, checkpoint });
-    assert.equal((await h.settle()).result.status, shipUnchanged ? 'verified-merge' : 'blocked');
+    const settled = (await h.settle()).result;
+    assert.equal(settled.phase, shipUnchanged ? 'ship' : 'checkpoint');
     assert.equal((await h.invoke({ action: 'status', ...select })).runId, resumed.runId);
     assert.deepEqual(h.calls.filter(({ attempt }) => attempt.scope.authorityRef === next.authorityRef)
-      .map(({ attempt }) => attempt.phase), shipUnchanged ? ['merge-check', 'ship', 'verify-merge'] : []);
-    await assert.rejects(h.invoke({ action: 'continue', scope: next, checkpoint }), /already owns/);
+      .map(({ attempt }) => attempt.phase), shipUnchanged ? ['merge-check', 'ship'] : []);
+    await assert.rejects(h.invoke({ action: 'continue', scope: next, checkpoint }), /ownership is uncertain/);
+    if (shipUnchanged) {
+      priorRun = resumed.runId;
+      h.connect();
+      const attempts = await Promise.allSettled([1, 2].map(() => h.invoke({ action: 'continue', scope: final, checkpoint })));
+      const admitted = attempts.filter(({ status }) => status === 'fulfilled');
+      assert.equal(admitted.length, 1);
+      assert.equal(h.starts, 4);
+      assert.equal((await h.settle()).result.status, 'verified-merge');
+      assert.equal((await h.invoke({ action: 'status', ...select })).runId, admitted[0].value.runId);
+    } else {
+      await assert.rejects(h.invoke({ action: 'continue', scope: final, checkpoint }), /ownership is uncertain/);
+      assert.equal(h.starts, 3);
+    }
   }
 });
 

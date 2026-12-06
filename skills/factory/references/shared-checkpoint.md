@@ -54,7 +54,8 @@ invocation once. Factory requires an unchanged candidate, saved receipts
 through Verify draft, and no Ship dispatch. It rechecks the published proof
 read-only and reruns merge readiness without republishing proof.
 
-A settled Ship hold can similarly be continued once. Before starting another
+A settled Ship hold can similarly be continued by a fresh explicit invocation.
+Each settled attempt permits at most one successor. Before starting another
 delivery attempt, Factory independently checks the unchanged draft, published
 proof, and GitHub's timeline, queue and auto-merge state for effects of the
 prior attempt. Uncertain submissions, changed candidates and observed effects
