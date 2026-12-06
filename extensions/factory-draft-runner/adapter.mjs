@@ -130,7 +130,8 @@ export function defineDraftWorkflow(journal) {
       assert(typeof ctx.runId === 'string' && ctx.runId.length > 0, 'Native run identity is missing');
       const scope = ctx.args?.batch ? undefined : bindScope(ctx.args?.scope);
       const key = scope ? singleKey(scope, ctx.args.retry === true, ctx.args.continuation === true,
-        ctx.args.ownerContinuation === true, ctx.args.recoveryRetry === true, ctx.args.readinessRetry === true) : ctx.args.batch;
+        ctx.args.ownerContinuation === true, ctx.args.recoveryRetry === true, ctx.args.readinessRetry === true,
+        ctx.args.shipRetry === true) : ctx.args.batch;
       assert(typeof key === 'string' && key.length <= 256, 'Original kickoff key is missing');
       const kickoff = journal.read(key);
       assert(kickoff?.version === 1 && kickoff.fingerprint === ctx.args.fingerprint &&
@@ -142,6 +143,7 @@ export function defineDraftWorkflow(journal) {
           Boolean(kickoff.binding.checkpoint) === (ctx.args.continuation === true) &&
           Boolean(kickoff.binding.recoveryRetry) === (ctx.args.recoveryRetry === true) &&
           Boolean(kickoff.binding.readinessRetry) === (ctx.args.readinessRetry === true) &&
+          Boolean(kickoff.binding.shipRetryOf) === (ctx.args.shipRetry === true) &&
           digest(kickoff.binding.scope) === digest(scope), 'Original kickoff scope differs');
       } else {
         assert(batch && key === batchKey(batch) && batch.issues.every((item) => {
@@ -167,7 +169,7 @@ export function defineDraftWorkflow(journal) {
       } catch { /* Reporting must not block delivery. */ }
       try { resumed = !journal.claim(entryKey, true); } catch { announce = false; }
       const { config, configFingerprint, selections, modelNames } = kickoff.binding.profile;
-      const { checkpoint, localReceipts, readinessRetry } = kickoff.binding;
+      const { checkpoint, localReceipts, readinessRetry, shipRetryOf } = kickoff.binding;
       if (announce) {
         const action = resumed ? 'Resuming' : checkpoint ? 'Continuing' : kickoff.binding.retryOf ? 'Retrying' : 'Starting';
         for (const [ordinal, item] of (batch?.issues ?? [scope]).entries()) {
@@ -206,16 +208,22 @@ export function defineDraftWorkflow(journal) {
               : 'Only after verification return owner (the verified GitHub login) and receipts for triage, plan, implement, and critique if required. Each receipt must include baseSha. Use the real recorded evidence. Carry any clearly planned merge-dependent checks into the plan receipt only on the merge endpoint.',
             'If blocked, omit owner and return blocker: ownership, candidate, checkout, validation, prior-effects, or unavailable.',
             instructions['required-checks'],
-            `Bound data: ${JSON.stringify({ scope, checkpoint, fields, ...(readinessRetry && { proof: localReceipts.proof }) })}`,
+            shipRetryOf && 'Reconcile the prior settled Ship attempt read-only. Verify the exact PR is still open, draft, unmerged and at the same head/base; read current native merge queue and auto-merge state and the PR timeline during and after the prior attempt. Require no readying, approval, queue, auto-merge or merge effects from that attempt, and no unresolved submission. If any evidence is unknown or missing, return blocker prior-effects. Only on success return shipUnchanged: true and the exact prior run ID as shipRetryOf. Never submit any operation in this recovery phase.',
+            `Bound data: ${JSON.stringify({ scope, checkpoint, fields, ...(readinessRetry && { proof: localReceipts.proof }),
+              ...(shipRetryOf && { shipRetryOf }) })}`,
           ].filter(Boolean).join('\n'), {
             label: recoveryKey, schema: { type: 'object', properties: {
               owner: { type: 'string' }, receipts: { type: 'object' },
               proofUrl: { type: 'string' },
+              shipUnchanged: { type: 'boolean' }, shipRetryOf: { type: 'string' },
               postMergeChecks: { type: 'array', items: { type: 'string' } },
               blocker: { type: 'string', enum: ['ownership', 'candidate', 'checkout', 'validation', 'prior-effects', 'unavailable'] },
             } },
             model: selections.planning.model, reasoningEffort: selections.planning.reasoningEffort,
           });
+          if (shipRetryOf && (response?.shipUnchanged !== true || response.shipRetryOf !== shipRetryOf)) {
+            return { status: 'blocked', phase: 'checkpoint', reason: 'Prior Ship effects could not be ruled out; no new submission was started.' };
+          }
           if (response?.blocker || (!localReceipts && !response?.receipts) ||
             (readinessRetry && response?.proofUrl !== localReceipts.proof.url) || typeof response?.owner !== 'string' ||
             response.owner.toLowerCase() !== scope.actor.toLowerCase()) {
@@ -347,8 +355,8 @@ async function statusView(native, kickoff, journal, workflow) {
       native, item, profile, journal, usage, feedback, splitProof, batchItemId(native.runId, ordinal))) };
 }
 
-const singleKey = (scope, retry, continuation, ownerContinuation, recoveryRetry, readinessRetry) =>
-  `${issueKey(scope)}${continuation ? readinessRetry ? ':continue-readiness' : recoveryRetry ? ':continue-recovery-retry' :
+const singleKey = (scope, retry, continuation, ownerContinuation, recoveryRetry, readinessRetry, shipRetry) =>
+  `${issueKey(scope)}${continuation ? shipRetry ? ':continue-ship' : readinessRetry ? ':continue-readiness' : recoveryRetry ? ':continue-recovery-retry' :
     ownerContinuation ? ':continue-owner' : ':continue' : retry ? ':retry' : ''}`;
 
 function checkpointTimeline(native, kickoff, journal) {
@@ -359,19 +367,19 @@ function checkpointTimeline(native, kickoff, journal) {
   });
 }
 
-function readinessReceipts(native, kickoff, journal, checkpoint) {
+function readinessReceipts(native, kickoff, journal, checkpoint, shipRetry = false) {
   const timeline = checkpointTimeline(native, kickoff, journal);
-  const hold = timeline.find(({ phase }) => phase.id === 'merge-check');
-  const receipts = Object.fromEntries(timeline.filter(({ status }) => status === 'passed')
+  const hold = timeline.find(({ phase }) => phase.id === (shipRetry ? 'ship' : 'merge-check'));
+  const receipts = Object.fromEntries(timeline.filter(({ phase, status }) => status === 'passed' && phase.id !== 'merge-check')
     .map(({ phase, receipt }) => [phase.id, receipt]));
   assert(!pendingInput(journal, native.runId) && hold?.status === 'blocked' && hold.reason === native.result.reason &&
-    ['ship', 'verify-merge'].every((phase) => journal.read(`${native.runId}:${phase}:intent`) === undefined &&
+    (shipRetry ? ['verify-merge'] : ['ship', 'verify-merge']).every((phase) => journal.read(`${native.runId}:${phase}:intent`) === undefined &&
       journal.read(`${native.runId}:${phase}:result`) === undefined &&
       journal.read(`${native.runId}:${phase}:reconcile`) === undefined) &&
     receipts.plan?.commentId === checkpoint.plan && receipts.plan?.fingerprint === checkpoint.planHash &&
     receipts.implement?.pr === checkpoint.pr && receipts.implement?.head === checkpoint.head &&
     receipts.assess?.head === checkpoint.head && receipts.proof?.head === checkpoint.head,
-  'Merge readiness retry requires unchanged draft and proof receipts and no Ship dispatch');
+  'Delivery retry requires unchanged draft and proof receipts and a verified hold before any later dispatch');
   return receipts;
 }
 
@@ -412,18 +420,22 @@ export function createController({ session, journal, workflow, resolveProfile = 
     const continuationKey = singleKey(target, false, true, true);
     const recoveryRetryKey = singleKey(target, false, true, true, true);
     const readinessRetryKey = singleKey(target, false, true, true, false, true);
+    const shipRetryKey = singleKey(target, false, true, true, false, true, true);
+    const shipAdoption = !batch && journal.read(shipRetryKey);
     const readinessAdoption = !batch && journal.read(readinessRetryKey);
     const recoveryAdoption = !batch && journal.read(recoveryRetryKey);
     const ownerAdoption = !batch && journal.read(continuationKey);
     const legacyAdoption = !batch && journal.read(legacyKey);
-    const adopted = readinessAdoption || recoveryAdoption || ownerAdoption || legacyAdoption;
+    const adopted = shipAdoption || readinessAdoption || recoveryAdoption || ownerAdoption || legacyAdoption;
     let localReceipts;
     let readinessRetry = false;
+    let shipRetryOf;
     if (continuation) {
-      assert(!reservation?.batch && !readinessAdoption, 'A batch or continuation already owns this issue');
-      const superseded = recoveryAdoption || ownerAdoption || legacyAdoption;
+      assert(!reservation?.batch && !shipAdoption, 'A batch or continuation already owns this issue');
+      const superseded = readinessAdoption || recoveryAdoption || ownerAdoption || legacyAdoption;
       if (superseded) {
-        const prior = journal.read(`${recoveryAdoption ? recoveryRetryKey : ownerAdoption ? continuationKey : legacyKey}:native`);
+        const prior = journal.read(`${readinessAdoption ? readinessRetryKey : recoveryAdoption ? recoveryRetryKey :
+          ownerAdoption ? continuationKey : legacyKey}:native`);
         assert(prior && prior.fingerprint === superseded.fingerprint &&
           digest(superseded.binding) === prior.fingerprint &&
           digest(superseded.binding.checkpoint) === digest(checkpoint) &&
@@ -435,11 +447,15 @@ export function createController({ session, journal, workflow, resolveProfile = 
         const native = await session.workflow.getRun(prior.runId);
         assert(native.runId === prior.runId && native.status === 'completed' &&
           native.result?.status === 'blocked', 'Continuation did not settle before delivery');
-        if (scope.endpoint === 'merge' && native.result.phase === 'merge-check') {
+        if (scope.endpoint === 'merge' && native.result.phase === 'ship') {
+          localReceipts = readinessReceipts(native, superseded, journal, checkpoint, true);
+          readinessRetry = true;
+          shipRetryOf = native.runId;
+        } else if (!readinessAdoption && scope.endpoint === 'merge' && native.result.phase === 'merge-check') {
           localReceipts = readinessReceipts(native, superseded, journal, checkpoint);
           readinessRetry = true;
         } else {
-          assert(!recoveryAdoption && native.result.phase === 'checkpoint' &&
+          assert(!readinessAdoption && !recoveryAdoption && native.result.phase === 'checkpoint' &&
             journal.read(`${prior.runId}:checkpoint-recovery:result`) === undefined,
           'Continuation ownership is uncertain or recovery already succeeded');
         }
@@ -472,7 +488,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
     const retryKey = singleKey(target, true);
     const replacement = !batch && !reservation?.batch ? journal.read(retryKey) : undefined;
     const recoveryRetry = continuation && !readinessRetry && Boolean(ownerAdoption);
-    let key = readinessRetry || readinessAdoption ? readinessRetryKey :
+    let key = shipRetryOf || shipAdoption ? shipRetryKey : readinessRetry || readinessAdoption ? readinessRetryKey :
       recoveryRetry || recoveryAdoption ? recoveryRetryKey : continuation || ownerAdoption ? continuationKey :
       legacyAdoption ? legacyKey : replacement ? retryKey : originalKey;
     const existing = continuation ? undefined : adopted || replacement || journal.read(originalKey);
@@ -486,7 +502,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
       } else {
         const originalScope = bindScope(existing.binding.scope);
         assert(key === singleKey(originalScope, Boolean(replacement), Boolean(adopted), Boolean(ownerAdoption),
-          Boolean(recoveryAdoption), Boolean(readinessAdoption)) &&
+          Boolean(recoveryAdoption), Boolean(readinessAdoption || shipAdoption), Boolean(shipAdoption)) &&
           (!start || digest(originalScope) === digest(scope)), 'Original kickoff binding differs');
       }
       const run = journal.read(`${key}:native`);
@@ -548,7 +564,8 @@ export function createController({ session, journal, workflow, resolveProfile = 
         journal.read(singleKey(item, false, true)) === undefined &&
         journal.read(singleKey(item, false, true, true)) === undefined &&
         journal.read(singleKey(item, false, true, true, true)) === undefined &&
-        journal.read(singleKey(item, false, true, true, false, true)) === undefined),
+        journal.read(singleKey(item, false, true, true, false, true)) === undefined &&
+        journal.read(singleKey(item, false, true, true, false, true, true)) === undefined),
         'An issue is already reserved by a runner');
     }
     const hold = await executionModeHold(session);
@@ -562,7 +579,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
       ...(splitProof ? { splitProof } : {}),
       ...(checkpoint ? { checkpoint, ownerContinuation: true,
         ...(localReceipts ? { localReceipts } : {}), ...(recoveryRetry ? { recoveryRetry } : {}),
-        ...(readinessRetry ? { readinessRetry } : {}) } : {}),
+        ...(readinessRetry ? { readinessRetry } : {}), ...(shipRetryOf ? { shipRetryOf } : {}) } : {}),
       owners: digest(loadOwners(scope?.endpoint ?? 'draft', true, splitProof, true)), ...(retryOf ? { retryOf } : {}) };
     const kickoff = { version: 1, fingerprint: digest(binding), binding };
     assert(journal.claim(key, kickoff), 'Kickoff already reserved; read the original run instead');
@@ -575,7 +592,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
     const admitted = await session.workflow.start(workflow, {
       args: { ...(batch ? { batch: key } : { scope }), ...(retryOf ? { retry: true } : {}),
         ...(checkpoint ? { continuation: true, ownerContinuation: true, ...(recoveryRetry ? { recoveryRetry } : {}),
-          ...(readinessRetry ? { readinessRetry } : {}) } : {}),
+          ...(readinessRetry ? { readinessRetry } : {}), ...(shipRetryOf ? { shipRetry: true } : {}) } : {}),
         fingerprint: kickoff.fingerprint },
       ...(batch && { limits: { maxConcurrentSubagents: batch.concurrency } }),
       notifyOnComplete: true, logPhaseNames: false,

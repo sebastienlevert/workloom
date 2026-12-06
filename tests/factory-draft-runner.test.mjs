@@ -438,7 +438,43 @@ test('a settled merge-readiness hold reuses verified proof without replaying ear
     assert.deepEqual(h.calls.filter(({ attempt }) => attempt.scope.authorityRef === retry.authorityRef)
       .map(({ attempt }) => attempt.phase), validProof ? ['merge-check', 'ship', 'verify-merge'] : []);
     assert.equal((await h.invoke({ action: 'status', ...select })).runId, admitted.runId);
-    await assert.rejects(h.invoke({ action: 'continue', scope: retry, checkpoint }), /already owns/);
+    await assert.rejects(h.invoke({ action: 'continue', scope: retry, checkpoint }), /uncertain or recovery already succeeded/);
+  }
+});
+
+test('a settled Ship hold reruns readiness only after matching no-effect reconciliation', async (t) => {
+  for (const shipUnchanged of [true, false]) {
+    let priorRun;
+    const previous = { ...mergeScope, authorityRef: 'first-ship' };
+    const next = { ...mergeScope, authorityRef: 'retry-ship' };
+    const h = await harness(t, {
+      recoverCheckpoint(prompt) {
+        if (!priorRun) return { owner: scope.actor };
+        assert.match(prompt, /native merge queue and auto-merge state/);
+        return { owner: scope.actor, shipUnchanged, shipRetryOf: priorRun,
+          proofUrl: `https://github.com/${scope.repository}/pull/12#issuecomment-19` };
+      },
+      respond({ attempt, result }) {
+        if ((attempt.phase === 'proof' && attempt.scope.authorityRef === scope.authorityRef) ||
+            (attempt.phase === 'ship' && attempt.scope.authorityRef === previous.authorityRef)) {
+          return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Preflight hold' };
+        }
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope: mergeScope });
+    await h.settle();
+    const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
+    const first = await h.invoke({ action: 'continue', scope: previous, checkpoint });
+    await assert.rejects(h.invoke({ action: 'continue', scope: next, checkpoint }), /did not settle/);
+    assert.equal((await h.settle()).result.phase, 'ship');
+    priorRun = first.runId;
+    const resumed = await h.invoke({ action: 'continue', scope: next, checkpoint });
+    assert.equal((await h.settle()).result.status, shipUnchanged ? 'verified-merge' : 'blocked');
+    assert.equal((await h.invoke({ action: 'status', ...select })).runId, resumed.runId);
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.scope.authorityRef === next.authorityRef)
+      .map(({ attempt }) => attempt.phase), shipUnchanged ? ['merge-check', 'ship', 'verify-merge'] : []);
+    await assert.rejects(h.invoke({ action: 'continue', scope: next, checkpoint }), /already owns/);
   }
 });
 

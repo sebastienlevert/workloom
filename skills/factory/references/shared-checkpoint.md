@@ -53,6 +53,12 @@ session can use the same checkpoint with a fresh `--runner --continue --merge`
 invocation once. Factory requires an unchanged candidate, saved receipts
 through Verify draft, and no Ship dispatch. It rechecks the published proof
 read-only and reruns merge readiness without republishing proof.
+
+A settled Ship hold can similarly be continued once. Before starting another
+delivery attempt, Factory independently checks the unchanged draft, published
+proof, and GitHub's timeline, queue and auto-merge state for effects of the
+prior attempt. Uncertain submissions, changed candidates and observed effects
+block this path. It reruns readiness before Ship can act.
 No policy, review requirement or deployment acceptance is waived. The original
 run and usage remain separate. Status and ordinary resumable native interruptions
 belong to the new session after admission. Report the exact blocker instead of
