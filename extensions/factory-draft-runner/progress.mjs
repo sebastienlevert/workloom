@@ -169,19 +169,19 @@ const missing = '—';
 const setting = (requested, resolved, name) => resolved === requested ? name(resolved)
   : `${name(resolved)} (requested: ${name(requested)})`;
 
-function phaseRows(item, names, { summary, reconciled = false, asOf } = {}) {
+function phaseRows(item, names, { summary, reconciled = false, asOf, prefix = [] } = {}) {
   const { phase, status, usage, detail, reason } = item;
   const links = item.links?.map(({ label, url }) => link(label, url)) ?? [];
   const description = [summary ?? detail, reason, ...links].filter(Boolean).join(' ');
   const label = status === 'pending' ? 'Not started'
     : status === 'awaiting-evidence' && item.nativeStatus === 'running' ? 'Running'
       : capitalize(status.replaceAll('-', ' '));
-  if (!usage.length) return [row(phase, label, description, missing, missing, missing, missing)];
+  if (!usage.length) return [row(...prefix, phase, label, description, missing, missing, missing, missing)];
   return usage.map((step) => {
     const recovery = step.attempt === 'reconcile';
     const superseded = reconciled && !recovery;
     const end = step.endedAt ?? (label === 'Running' && !superseded ? asOf : null);
-    return row(`${phase}${recovery ? ' (recovery)' : ''}`, superseded ? 'Reconciled' : label,
+    return row(...prefix, `${phase}${recovery ? ' (recovery)' : ''}`, superseded ? 'Reconciled' : label,
       superseded ? 'Original attempt; see read-only recovery below.' : description,
       duration(Date.parse(end) - Date.parse(step.startedAt)),
       step.aiCredits === null ? 'Unavailable' : `${step.aiCredits}${step.coverage === 'so-far' ? ' so far' : ''}`,
@@ -191,17 +191,22 @@ function phaseRows(item, names, { summary, reconciled = false, asOf } = {}) {
 }
 
 export function formatStatus(status, modelNames) {
-  const sections = (status.items ?? [status]).map(({ issue, endpoint, timeline, timelineStatus }) => {
+  const rows = (status.items ?? [status]).map(({ issue, endpoint, timeline, current, timelineStatus }, index) => {
     const number = issue.split('/').at(-1);
     const pr = timeline?.findLast((entry) => entry.pr)?.pr;
-    const title = `${link(`Issue #${number}`, issue)} | ${pr ? link(`PR #${pr.number}`, pr.url) : 'No verified PR'} | Endpoint: ${endpoint}`;
-    const rows = timeline?.flatMap((item) => phaseRows(item, modelNames, {
-      asOf: status.asOf, reconciled: item.usage.some((step) => step.attempt === 'reconcile'),
-    }));
-    return `${title}\n\n${rows ? [columns, ...rows].join('\n') : `Timeline ${timelineStatus ?? 'unavailable'}.`}`;
+    const prefix = [link(`Issue #${number}`, issue), pr ? link(`PR #${pr.number}`, pr.url) : missing, endpoint];
+    const result = status.items ? status.result?.items?.[index] : status.result;
+    const phase = current ?? timeline?.findLast((entry) => entry.status === 'passed');
+    if (!phase || (result?.phase && phase.status === 'pending')) {
+      return row(...prefix, result?.phase ?? missing, outcomeLabel[result?.status] ?? 'Unavailable',
+        result?.reason ?? (timelineStatus ? `Timeline ${timelineStatus}.` : 'No verified phase.'), missing, missing, missing, missing);
+    }
+    return phaseRows({ ...phase, usage: phase.usage.slice(-1) }, modelNames, { asOf: status.asOf, prefix })[0];
   });
+  const header = columns.split('\n').map((line, index) => index === 0
+    ? `| Issue | PR | Endpoint ${line}` : `| --- | --- | --- ${line}`);
   return [`Factory status: ${capitalize(status.nativeStatus)}${status.result?.status ? ` — ${outcomeLabel[status.result.status] ?? status.result.status}` : ''}${status.attention === 'input-required' ? ' — Input required' : ''}`,
-    ...sections].join('\n\n');
+    '', ...header, ...rows].join('\n');
 }
 
 export function formatFinish(items, labels, modelNames, startedAt) {

@@ -591,8 +591,9 @@ test('read-only status shows a dispatched phase and verified links before that p
     assert.equal(status.timeline[2].status, 'skipped');
     assert.match(status.report, /\| Model \| Thinking \|/);
     assert.match(status.report, /\| Implement \| Running \| .* \| 0\.7 so far \| GPT-6\.2 Sol \| High \|/);
-    assert.match(status.report, /\[Plan comment\]\(https:\/\/github\.com\/test-owner\/project\/issues\/7#issuecomment-9\)/);
-    assert.match(status.report, /\| Review \| Not started \|/);
+    assert.equal(status.report.split('\n').filter((line) => line.startsWith('|')).length, 3);
+    assert.match(status.report, /\[Issue #7\].*\| Implement \| Running \|/);
+    assert.doesNotMatch(status.report, /\| Review \| Not started \|/);
     assert.equal(h.calls.length, 3);
   } finally {
     finish();
@@ -723,7 +724,8 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
     assert.match(result.report, /\| Implement \| Not started \|/);
     assert.match(result.report, /\| \*\*Total\*\* \| .+ \| 4 \| — \| — \|$/);
     const status = await h.invoke({ action: 'status', ...select });
-    assert.equal(status.report.match(/\| Model \| Thinking \|/g).length, 3);
+    assert.equal(status.report.match(/\| Model \| Thinking \|/g).length, 1);
+    assert.equal(status.report.split('\n').filter((line) => line.startsWith('|')).length, 5);
     assert.match(status.report, /\[Issue #8\].*\[PR #13\]/);
     assert.equal(h.starts, 1);
   });
