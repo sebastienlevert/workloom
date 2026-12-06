@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createController, defineDraftWorkflow, pinProfile } from '../extensions/factory-draft-runner/adapter.mjs';
+import { openJournal } from '../extensions/factory-draft-runner/journal.mjs';
+import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
+
+const scope = {
+  repository: 'test-owner/project', issue: 7, actor: 'maintainer', authorityRef: 'user-turn-1',
+  base: 'main', baseSha: 'a'.repeat(40), branch: 'feat/7-example', worktree: 'E:\\project\\7-example',
+  endpoint: 'draft', backend: 'subagent',
+};
+const select = { repository: scope.repository, issue: scope.issue };
+const invoker = { sessionId: 'parent' };
+const target = { baseSha: scope.baseSha, pr: 12, head: 'b'.repeat(40) };
+const planHash = 'c'.repeat(64);
+
+function passed(attempt, risky) {
+  const receipts = {
+    triage: { ready: true },
+    plan: { commentId: 9, url: `https://github.com/${scope.repository}/issues/7#issuecomment-9`,
+      fingerprint: planHash, riskSignals: risky ? ['lifecycle'] : [] },
+    critique: { planFingerprint: planHash, accepted: true, source: 'observed plan review' },
+    implement: { ...target, planFingerprint: planHash, branch: scope.branch, draft: true,
+      url: `https://github.com/${scope.repository}/pull/12`, validation: 'bound check receipt' },
+    review: { ...target, clean: true, source: 'observed diff review' },
+    proof: { ...target, commentId: 19, url: `https://github.com/${scope.repository}/pull/12#issuecomment-19`, result: 'proven' },
+    assess: { ...target, draft: true, planFingerprint: planHash, proofCommentId: 19, closingIssue: 7, verified: true },
+  };
+  return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed',
+    receipt: { baseSha: scope.baseSha, ...receipts[attempt.phase] } };
+}
+
+async function harness(t, { risky = false, respond, failAdmission } = {}) {
+  const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  let journal = openJournal(path);
+  let workflow = defineDraftWorkflow(journal);
+  const config = readFactoryConfig();
+  const models = [...new Set(Object.values(config.phases).map((phase) => phase.model))].map((modelId) => ({
+    modelId, needsEnablement: false, reasoningEfforts: Object.values(config.phases)
+      .filter((phase) => phase.model === modelId).flatMap(({ reasoningEffort, escalationEffort }) =>
+        [reasoningEffort, escalationEffort].filter(Boolean)),
+  }));
+  const model = {
+    list: async () => ({ list: models.map(({ modelId: id }) => ({ id })) }),
+    getSelectionPolicy: async () => ({ ready: true, models }),
+  };
+  const profile = await pinProfile(model, config);
+  const calls = [], publications = new Map();
+  let ctx, native, starts = 0;
+  async function settle() {
+    try {
+      native = { runId: ctx.runId, status: 'completed', result: await workflow.run(ctx) };
+    } catch (error) {
+      native = { runId: ctx.runId, status: error.code === 'paused' ? 'paused' : 'halted' };
+    }
+    return native;
+  }
+  const session = {
+    sessionId: invoker.sessionId, rpc: { model },
+    workflow: {
+      start: async (definition, options) => {
+        assert.equal(definition, workflow);
+        starts++;
+        if (failAdmission) throw new Error('SDK admission reply lost');
+        ctx = {
+          args: options.args, runId: 'native-run', phase() {}, log() {},
+          pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
+          agent: async (prompt, opts) => {
+            const attempt = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound input (data): '))
+              .slice('Bound input (data): '.length));
+            const mode = opts.label.split(':').at(-1);
+            assert.equal(journal.read(`${attempt.attemptId}:intent`), attempt.binding);
+            const profileKey = { triage: 'planning', plan: 'planning', critique: 'review',
+              implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery' }[attempt.phase];
+            assert.equal(opts.model, profile.selections[profileKey].model);
+            assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
+            calls.push({ attempt, mode, prompt });
+            const result = passed(attempt, risky);
+            return respond ? respond({ attempt, mode, prompt, result, publications }) : result;
+          },
+        };
+        native = { runId: ctx.runId, status: 'running' };
+        return native;
+      },
+      getRun: async (id) => { assert.equal(id, native.runId); return native; },
+      resume: async (id) => { assert.equal(id, native.runId); return settle(); },
+    },
+  };
+  let controller;
+  const connect = () => {
+    journal = openJournal(path);
+    workflow = defineDraftWorkflow(journal);
+    controller = createController({ session, journal, workflow });
+  };
+  connect();
+  return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
+    calls, publications, workflow: () => workflow, get starts() { return starts; } };
+}
+
+test('one kickoff runs all skills in order, critiques risk and independently verifies a draft', async (t) => {
+  const h = await harness(t, { risky: true });
+  assert.equal((await h.invoke({ action: 'start', scope })).nativeStatus, 'running');
+  assert.equal((await h.invoke({ action: 'start', scope })).runId, 'native-run');
+  assert.equal(h.starts, 1);
+  const outcome = await h.settle();
+  assert.equal(outcome.result.status, 'verified-draft');
+  assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
+    ['triage', 'plan', 'critique', 'implement', 'review', 'proof', 'assess']);
+  assert(h.calls[3].prompt.includes('registered Workloom implement skill'));
+  assert.match(h.calls[3].prompt, /Owning skill from the installed Workloom package:\n---\r?\nname: implement/);
+  assert.equal(h.calls[3].attempt.inputs.critique.planFingerprint, planHash);
+  assert.equal(h.calls[6].attempt.inputs.proof.commentId, 19);
+  assert.equal((await h.invoke({ action: 'status', ...select })).result.url, outcome.result.url);
+  await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
+});
+
+test('parent restart after draft creation recovers read-only without dispatching a second writer', async (t) => {
+  const h = await harness(t, {
+    respond({ attempt, mode, prompt, result, publications }) {
+      if (attempt.phase !== 'implement') return result;
+      if (mode === 'execute') {
+        publications.set(attempt.attemptId, result);
+        throw new Error('Lost result after publication');
+      }
+      assert.match(prompt, /Read-only recovery/);
+      assert.match(prompt, /do not rerun, write, post, push/);
+      return publications.get(attempt.attemptId);
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).status, 'halted');
+  h.connect();
+  const resumed = await h.invoke({ action: 'resume', ...select });
+  assert.equal(resumed.result.status, 'verified-draft');
+  assert.deepEqual(h.calls.map(({ attempt, mode }) => [attempt.phase, mode]), [
+    ['triage', 'execute'], ['plan', 'execute'], ['implement', 'execute'], ['implement', 'reconcile'],
+    ['review', 'execute'], ['proof', 'execute'], ['assess', 'execute'],
+  ]);
+  assert.equal(h.publications.size, 1);
+  assert.equal(h.starts, 1);
+});
+
+test('stale proof pauses, then a missing exact recovered receipt blocks readiness without replay', async (t) => {
+  const h = await harness(t, {
+    respond({ attempt, mode, result }) {
+      if (attempt.phase !== 'proof') return result;
+      return mode === 'execute' ? { ...result, receipt: { ...result.receipt, head: 'f'.repeat(40) } } : null;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).status, 'paused');
+  h.connect();
+  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'blocked');
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'proof').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  assert(!h.calls.some(({ attempt }) => attempt.phase === 'assess'));
+});
+
+test('a substantive review blocker stops autonomously before proof or endpoint assessment', async (t) => {
+  const h = await harness(t, { respond: ({ attempt, result }) => attempt.phase === 'review'
+    ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Required correction' }
+    : result });
+  await h.invoke({ action: 'start', scope });
+  const envelope = await h.settle();
+  assert.deepEqual(envelope.result, { status: 'blocked', phase: 'review', reason: 'Required correction' });
+  assert.equal(h.calls.at(-1).attempt.phase, 'review');
+});
+
+test('lost kickoff admission is retained and rejected scope cannot start any workflow', async (t) => {
+  const h = await harness(t, { failAdmission: true });
+  await assert.rejects(h.invoke({ action: 'start', scope }, { ...invoker, agentId: 'worker' }), /root session/);
+  await assert.rejects(h.invoke({ action: 'start', scope: { ...scope, endpoint: 'merge' } }), /draft-only/);
+  await assert.rejects(h.workflow().run({ args: { scope }, runId: 'foreign-run' }), /No exact original/);
+  await assert.rejects(h.invoke({ action: 'start', scope }), /reply lost/);
+  h.connect();
+  assert.equal((await h.invoke({ action: 'start', scope })).status, 'admission-unknown');
+  assert.equal((await h.invoke({ action: 'resume', ...select })).status, 'admission-unknown');
+  assert.equal(h.starts, 1);
+});
+
+test('the shared catalog discovers the opt-in Factory runner and the skill routes to the same tool', () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
+  assert.equal(JSON.parse(read('../plugin.json')).extensions, './extensions');
+  const manifest = JSON.parse(read('../extensions/factory-draft-runner/extension.json'));
+  assert.match(read('../skills/factory/references/draft-runner.md'), new RegExp(manifest.tools[0].name));
+  assert.match(read('../skills/factory/SKILL.md'), /--runner[\s\S]*references\/draft-runner\.md/);
+});

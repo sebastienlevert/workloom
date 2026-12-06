@@ -32,6 +32,9 @@ the [executor contract](references/executor-contract.md), not another batch.
 ```text
 /factory owner/repo
 /factory owner/repo#123 --mode ready
+/factory owner/repo#123 --runner
+/factory owner/repo#123 --runner --status
+/factory owner/repo#123 --runner --resume
 /factory owner/repo#123 --ship
 /factory owner/repo#123 --merge
 /factory owner/repo#123 owner/repo#124 owner/repo#125 --ship
@@ -49,6 +52,13 @@ the [executor contract](references/executor-contract.md), not another batch.
 
 These are skill-request options, not executable CLI commands. Resolve the exact
 repository, ordered issue references, selected endpoint and explicit finite limits.
+
+The opt-in `--runner` route takes exactly one explicit issue and no other
+delivery or execution flags, except `--status` or `--resume` by itself with
+`--runner`. Follow the [deterministic draft runner](references/draft-runner.md)
+to kick off, read or explicitly resume the same native run. Do not also enter
+the model-coordinated path below. The runner automatically dispatches the
+existing owning skills; it never readies or merges a PR.
 A repository-only request selects **one issue by default**, through triage in the
 authorized backlog scope. An explicit list authorizes exactly that finite list,
 not an account-wide or continually refilled queue.

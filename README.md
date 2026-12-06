@@ -149,6 +149,13 @@ Confirmation piggybacks on existing reads/replies, not another approval prompt,
 heartbeat loop or worker. An unavailable old-session adapter is reported, not
 silently fixed by reinstalling the plugin or restarting a session.
 
+**Opt-in:** `/factory owner/repo#123 --runner` starts the
+[deterministic draft runner](skills/factory/references/draft-runner.md). Code
+dispatches existing Workloom skill workers in order and persists the intent
+and receipt for each stage. A restart reconciles unknown work without
+replaying it. This first route uses Copilot's native workflow workers for one
+issue and stops at a verified draft; no Flight Deck child, parallelism, or merge.
+
 The editable [Factory config](skills/factory/config.json) is the single source
 of model, reasoning-effort, correction-budget and Flight Deck continuation defaults. The
 [read-only selector](skills/factory/scripts/phase-config.mjs) validates/fingerprints

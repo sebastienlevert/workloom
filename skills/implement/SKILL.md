@@ -113,6 +113,17 @@ owns the outcome; its verified comment owns planning, not permission to reopen
 closed work, change original scope or create another PR.
 ### Factory executor entry
 
+For the opt-in [deterministic draft runner](../factory/references/draft-runner.md),
+the runner's durable attempt binds the native worker start. Before effects,
+verify the original scope, actual base, reserved worktree/branch, exact
+original-issue plan comment and any required accepted critique. Use the
+existing issue-first and worktree gates below, recovering that plan in
+read/verify mode before edits. An inaccessible or materially changed plan,
+new target, conflicting destination or missing evidence is a hold for this
+attempt, not authority to change the scope or rerun planning. Return the
+verified draft/head/validation receipt to the runner. Do not start Ship or use
+the model-coordinated handshake for this separate route.
+
 For a verified new Factory phase binding, execute only the started
 `implementation` attempt under the
 [phase contract](../factory/references/phase-contract.md). Verify both the

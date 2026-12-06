@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "initialization": "module",
+  "tools": [
+    {
+      "name": "workloom_factory_draft_runner",
+      "description": "Kick off, inspect, or explicitly resume one authorized Workloom issue through a verified draft PR. No parallelism, Flight Deck child sessions, or merge.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "enum": ["start", "status", "resume"] },
+          "repository": { "type": "string" },
+          "issue": { "type": "integer", "minimum": 1 },
+          "scope": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["repository", "issue", "actor", "authorityRef", "base", "baseSha", "branch", "worktree", "endpoint", "backend"],
+            "properties": {
+              "repository": { "type": "string" },
+              "issue": { "type": "integer", "minimum": 1 },
+              "actor": { "type": "string" },
+              "authorityRef": { "type": "string" },
+              "base": { "type": "string" },
+              "baseSha": { "type": "string" },
+              "branch": { "type": "string" },
+              "worktree": { "type": "string" },
+              "endpoint": { "const": "draft" },
+              "backend": { "const": "subagent" }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
