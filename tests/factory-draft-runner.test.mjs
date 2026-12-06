@@ -49,7 +49,7 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
     getSelectionPolicy: async () => ({ ready: true, models }),
   };
   const profile = await pinProfile(model, config);
-  const calls = [], publications = new Map();
+  const calls = [], logs = [], publications = new Map();
   let ctx, native, starts = 0;
   async function settle() {
     try {
@@ -67,7 +67,7 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
         starts++;
         if (failAdmission) throw new Error('SDK admission reply lost');
         ctx = {
-          args: options.args, runId: 'native-run', phase() {}, log() {},
+          args: options.args, runId: 'native-run', phase() {}, log(line) { logs.push(line); },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
             const attempt = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound input (data): '))
@@ -98,7 +98,7 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
   };
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
-    calls, publications, workflow: () => workflow, get starts() { return starts; } };
+    calls, logs, publications, workflow: () => workflow, get starts() { return starts; } };
 }
 
 test('one kickoff runs all skills in order, critiques risk and independently verifies a draft', async (t) => {
@@ -114,7 +114,19 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.match(h.calls[3].prompt, /Owning skill from the installed Workloom package:\n---\r?\nname: implement/);
   assert.equal(h.calls[3].attempt.inputs.critique.planFingerprint, planHash);
   assert.equal(h.calls[6].attempt.inputs.proof.commentId, 19);
-  assert.equal((await h.invoke({ action: 'status', ...select })).result.url, outcome.result.url);
+  const report = await h.invoke({ action: 'status', ...select });
+  assert.equal(report.result.url, outcome.result.url);
+  assert.equal(report.issue, 'https://github.com/test-owner/project/issues/7');
+  assert.equal(report.current, null);
+  assert.deepEqual(report.timeline.flatMap(({ links }) => links?.map(({ label }) => label) ?? []),
+    ['Plan comment', 'Draft PR', 'Proof comment', 'Verified draft']);
+  assert(h.logs.some((line) => line.includes('Plan comment: https://github.com/test-owner/project/issues/7#issuecomment-9')));
+  assert(h.logs.some((line) => line.includes('Review and proof are still required.')));
+  assert(h.logs.every((line) => line.startsWith('Issue #7 https://github.com/test-owner/project/issues/7 | ')));
+  assert.match(h.logs.find((line) => line.includes('Plan: started')), /PR not yet published/);
+  assert.match(h.logs.find((line) => line.includes('Review: started')),
+    /PR #12 \(bbbbbbb\) https:\/\/github\.com\/test-owner\/project\/pull\/12 \| Review: started.*Review the exact draft candidate/);
+  assert.equal(report.timeline.find(({ phase }) => phase === 'Review').pr.head, target.head);
   await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
 });
 
@@ -136,6 +148,9 @@ test('parent restart after draft creation recovers read-only without dispatching
   h.connect();
   const resumed = await h.invoke({ action: 'resume', ...select });
   assert.equal(resumed.result.status, 'verified-draft');
+  assert.match(resumed.timeline.find((event) => event.phase === 'Implement').detail, /Recovered existing evidence/);
+  assert(h.logs.some((line) => line.includes('previous dispatch has no verified result')));
+  assert(h.logs.some((line) => line.includes('No recorded plan risk triggered')));
   assert.deepEqual(h.calls.map(({ attempt, mode }) => [attempt.phase, mode]), [
     ['triage', 'execute'], ['plan', 'execute'], ['implement', 'execute'], ['implement', 'reconcile'],
     ['review', 'execute'], ['proof', 'execute'], ['assess', 'execute'],
@@ -158,6 +173,9 @@ test('stale proof pauses, then a missing exact recovered receipt blocks readines
   assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'proof').map(({ mode }) => mode),
     ['execute', 'reconcile']);
   assert(!h.calls.some(({ attempt }) => attempt.phase === 'assess'));
+  const status = await h.invoke({ action: 'status', ...select });
+  assert.equal(status.current.phase, 'Prove');
+  assert.equal(status.current.links, undefined);
 });
 
 test('a substantive review blocker stops autonomously before proof or endpoint assessment', async (t) => {
@@ -168,6 +186,35 @@ test('a substantive review blocker stops autonomously before proof or endpoint a
   const envelope = await h.settle();
   assert.deepEqual(envelope.result, { status: 'blocked', phase: 'review', reason: 'Required correction' });
   assert.equal(h.calls.at(-1).attempt.phase, 'review');
+  assert.equal((await h.invoke({ action: 'status', ...select })).current.reason, 'Required correction');
+  assert.match(h.logs.at(-1), /PR #12.*Review: blocked.*No later phase was dispatched.*Reason: Required correction/);
+});
+
+test('read-only status shows a dispatched phase and verified links before that phase settles', async (t) => {
+  let entered, finish;
+  const active = new Promise((resolve) => { entered = resolve; });
+  const hold = new Promise((resolve) => { finish = resolve; });
+  const h = await harness(t, {
+    async respond({ attempt, result }) {
+      if (attempt.phase === 'implement') { entered(); await hold; }
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  const work = h.settle();
+  try {
+    await active;
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.equal(status.current.phase, 'Implement');
+    assert.equal(status.current.status, 'awaiting-evidence');
+    assert.equal(status.current.pr, null);
+    assert.equal(status.timeline[1].links[0].url, 'https://github.com/test-owner/project/issues/7#issuecomment-9');
+    assert.equal(status.timeline[2].status, 'skipped');
+    assert.equal(h.calls.length, 3);
+  } finally {
+    finish();
+    await work;
+  }
 });
 
 test('lost kickoff admission is retained and rejected scope cannot start any workflow', async (t) => {

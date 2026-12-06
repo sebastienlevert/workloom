@@ -155,6 +155,11 @@ dispatches existing Workloom skill workers in order and persists the intent
 and receipt for each stage. A restart reconciles unknown work without
 replaying it. This first route uses Copilot's native workflow workers for one
 issue and stops at a verified draft; no Flight Deck child, parallelism, or merge.
+Each workflow update names the issue and the PR (or says none is published),
+explains the phase's purpose or outcome, and links to the verified plan, draft
+PR, and proof as they arrive. Use the same `--runner`
+invocation with `--status` for an ordered recap, including skipped or blocked
+phases and any attempt still awaiting evidence.
 
 The editable [Factory config](skills/factory/config.json) is the single source
 of model, reasoning-effort, correction-budget and Flight Deck continuation defaults. The

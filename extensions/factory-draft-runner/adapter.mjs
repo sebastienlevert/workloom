@@ -3,7 +3,8 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readFactoryConfig, resolveFactoryProfile } from '../../skills/factory/scripts/phase-config.mjs';
 import { digest } from './journal.mjs';
-import { bindScope, issueKey, phases, runDraft } from './runner.mjs';
+import { bindScope, issueKey, phases, runDraft, readTimeline } from './runner.mjs';
+import { describeProgress, logProgress } from './progress.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
 const configPath = new URL('../../skills/factory/config.json', import.meta.url);
@@ -94,12 +95,14 @@ export function defineDraftWorkflow(journal) {
         assert(digest(journal.read(scopeKey(scope))) === digest(run), 'A different native run owns this issue');
       }
       const { config, configFingerprint, selections } = kickoff.binding.profile;
+      const progress = (entry) => logProgress(ctx, scope, entry);
       const work = () => runDraft({
         binding: { runId: ctx.runId, scope, configFingerprint },
         config, select: (phase) => selections[phase], journal, signal: ctx.signal,
+        progress,
         async dispatch(phase, attempt, mode) {
           ctx.phase(phase.title);
-          ctx.log(`${mode === 'execute' ? 'Running' : 'Reconciling'} ${phase.title}`);
+          progress({ phase, attempt, mode, status: 'started' });
           return ctx.agent(describeWorker(phase, attempt, mode, instructions), {
             label: `${attempt.attemptId}:${mode}`, schema: replySchema,
             model: attempt.selection.model, reasoningEffort: attempt.selection.reasoningEffort,
@@ -118,6 +121,24 @@ export function defineDraftWorkflow(journal) {
 const compact = (native) => ({ runId: native.runId, nativeStatus: native.status,
   ...(native.status === 'completed' ? { result: native.result } : {}),
   ...(native.failure?.type ? { nativeFailure: native.failure.type } : {}) });
+
+function statusView(native, kickoff, journal) {
+  const { scope, profile } = kickoff.binding;
+  const issue = `https://github.com/${scope.repository}/issues/${scope.issue}`;
+  const summary = { ...compact(native), issue, endpoint: scope.endpoint };
+  let timeline;
+  try {
+    timeline = readTimeline({
+      binding: { runId: native.runId, scope, configFingerprint: profile.configFingerprint },
+      config: profile.config, select: (phase) => profile.selections[phase], journal,
+    }).map((entry) => describeProgress(entry, scope, native.status));
+  } catch {
+    // A concurrent journal write can be incomplete at the instant of a read.
+    return { ...summary, timelineStatus: 'unavailable; could not verify current journal receipts' };
+  }
+  const current = timeline.find((item) => item.status !== 'passed' && item.status !== 'skipped');
+  return { ...summary, timeline, current: current ?? null };
+}
 
 export function createController({ session, journal, workflow, resolveProfile = () => pinProfile(session.rpc?.model) }) {
   return async (args, invocation) => {
@@ -139,9 +160,9 @@ export function createController({ session, journal, workflow, resolveProfile = 
       if (!run) return { status: 'admission-unknown', reason: 'Original native run ID unavailable; do not start again' };
       assert(run.fingerprint === existing.fingerprint, 'Native run does not match the kickoff intent');
       const native = await session.workflow.getRun(run.runId);
-      if (args.action !== 'resume') return compact(native);
+      if (args.action !== 'resume') return statusView(native, existing, journal);
       assert(['paused', 'halted', 'error'].includes(native.status), 'Run is not settled and resumable');
-      return compact(await session.workflow.resume(run.runId, { notifyOnComplete: true }));
+      return statusView(await session.workflow.resume(run.runId, { notifyOnComplete: true }), existing, journal);
     }
     if (args.action !== 'start') return { status: 'not-found' };
     const profile = await resolveProfile();
@@ -150,13 +171,13 @@ export function createController({ session, journal, workflow, resolveProfile = 
     const kickoff = { version: 1, fingerprint: digest(binding), binding };
     assert(journal.claim(key, kickoff), 'Kickoff already reserved; read the original run instead');
     const admitted = await session.workflow.start(workflow, {
-      args: { scope, fingerprint: kickoff.fingerprint }, notifyOnComplete: true, logPhaseNames: true,
+      args: { scope, fingerprint: kickoff.fingerprint }, notifyOnComplete: true, logPhaseNames: false,
     });
     assert(typeof admitted.runId === 'string' && admitted.runId.length > 0, 'Native run admission is unknown');
     const run = { runId: admitted.runId, fingerprint: kickoff.fingerprint };
     if (!journal.claim(scopeKey(scope), run)) {
       assert(digest(journal.read(scopeKey(scope))) === digest(run), 'Native admission receipt differs');
     }
-    return compact(admitted);
+    return statusView(admitted, kickoff, journal);
   };
 }

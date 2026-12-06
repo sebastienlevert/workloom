@@ -85,27 +85,36 @@ function validateReceipt(attempt, result) {
   return { status: 'passed', receipt: r };
 }
 
-export async function runDraft({ binding, config, select, journal, dispatch, signal }) {
-  const { runId, scope, configFingerprint } = binding;
+function planGate(runId, config, inputs) {
+  return evaluateFactoryProcess(config, {
+    stage: 'plan', plannerId: `${runId}:plan`, planFingerprint: inputs.plan.fingerprint,
+    riskSignals: inputs.plan.riskSignals,
+    ...(inputs.critique ? { critique: { planFingerprint: inputs.critique.planFingerprint,
+      reviewerId: `${runId}:critique`, source: inputs.critique.source, outcome: 'accepted' } } : {}),
+  });
+}
+
+function makeAttempt({ runId, scope, configFingerprint }, phase, inputs, select) {
+  const attempt = { attemptId: `${runId}:${phase.id}`, phase: phase.id, scope, configFingerprint,
+    inputs: { ...inputs }, selection: select(phase.profile) };
+  attempt.binding = digest(attempt);
+  return attempt;
+}
+
+export async function runDraft({ binding, config, select, journal, dispatch, signal, progress = () => {} }) {
+  const { runId, scope } = binding;
   const inputs = {};
   for (const phase of phases) {
     signal?.throwIfAborted();
     if (['critique', 'implement'].includes(phase.id)) {
-      const gate = evaluateFactoryProcess(config, {
-        stage: 'plan', plannerId: `${runId}:plan`, planFingerprint: inputs.plan.fingerprint,
-        riskSignals: inputs.plan.riskSignals,
-        ...(inputs.critique ? { critique: { planFingerprint: inputs.critique.planFingerprint,
-          reviewerId: `${runId}:critique`, source: inputs.critique.source, outcome: 'accepted' } } : {}),
-      });
+      const gate = planGate(runId, config, inputs);
       if (phase.id === 'critique' && gate.action === 'proceed') continue;
       if (gate.action !== (phase.id === 'critique' ? 'critique' : 'proceed')) {
         return { status: 'blocked', phase: phase.id, reason: gate.reason };
       }
     }
-    const key = `${runId}:${phase.id}`;
-    const attempt = { attemptId: key, phase: phase.id, scope, configFingerprint,
-      inputs: { ...inputs }, selection: select(phase.profile) };
-    attempt.binding = digest(attempt);
+    const attempt = makeAttempt(binding, phase, inputs, select);
+    const key = attempt.attemptId;
     const cached = journal.read(`${key}:result`);
     const existing = journal.read(`${key}:intent`);
     if (existing !== undefined) assert(existing === attempt.binding, 'Attempt inputs changed');
@@ -113,28 +122,37 @@ export async function runDraft({ binding, config, select, journal, dispatch, sig
     let result = cached;
     if (cached === undefined) {
       const isNew = journal.claim(`${key}:intent`, attempt.binding);
-      // Never let a second caller mistake an in-progress write for an absent operation.
-      if (!isNew && existing === undefined) return { status: 'interrupted', phase: phase.id };
       const mode = isNew ? 'execute' : 'reconcile';
+      const hold = (reason, status = isNew ? 'interrupted' : 'blocked') => {
+        progress({ phase, attempt, mode, status, reason });
+        return { status, phase: phase.id, reason };
+      };
+      // Never let a second caller mistake an in-progress write for an absent operation.
+      if (!isNew && existing === undefined) {
+        return hold('An existing dispatch reserved the attempt; no duplicate worker was started.', 'interrupted');
+      }
       const reconcileKey = `${key}:reconcile`;
       if (!isNew && !journal.claim(reconcileKey, attempt.binding)) {
-        return { status: 'blocked', phase: phase.id, reason: 'Previous reconciliation is unresolved; no write replay' };
+        return hold('Previous reconciliation is unresolved; no write replay');
       }
       const response = await dispatch(phase, attempt, mode);
       signal?.throwIfAborted();
       try {
-        if (response == null) return { status: isNew ? 'interrupted' : 'blocked', phase: phase.id,
-          reason: 'No verified outcome; original dispatch remains reserved' };
+        if (response == null) return hold('No verified outcome; original dispatch remains reserved');
         const checked = validateReceipt(attempt, response);
-        if (checked.status === 'unknown') return { status: isNew ? 'interrupted' : 'blocked',
-          phase: phase.id, reason: checked.reason };
+        if (checked.status === 'unknown') return hold(checked.reason);
         result = { attemptId: attempt.attemptId, binding: attempt.binding, ...checked };
       } catch {
-        return { status: isNew ? 'interrupted' : 'blocked', phase: phase.id,
-          reason: 'Worker returned invalid or stale evidence; no write replay' };
+        return hold('Worker returned invalid or stale evidence; no write replay');
       }
       assert(journal.claim(`${key}:result`, result), 'Outcome already recorded; stop concurrent processing');
+      progress({ phase, attempt, ...result, mode });
+      if (phase.id === 'plan' && result.status === 'passed' &&
+        planGate(runId, config, { plan: result.receipt }).action === 'proceed') {
+        progress({ phase: phases.find(({ id }) => id === 'critique'), status: 'skipped' });
+      }
     }
+
     const checked = validateReceipt(attempt, result);
     if (checked.status !== 'passed') return { ...checked, phase: phase.id };
     inputs[phase.id] = checked.receipt;
@@ -142,4 +160,38 @@ export async function runDraft({ binding, config, select, journal, dispatch, sig
   return { status: 'verified-draft', repository: scope.repository, issue: scope.issue,
     url: inputs.implement.url, head: inputs.assess.head, base: scope.baseSha,
     plan: inputs.plan.url, proof: inputs.proof.url };
+}
+
+export function readTimeline({ binding, config, select, journal }) {
+  const inputs = {};
+  const timeline = [];
+  let pastFrontier = false;
+  for (const phase of phases) {
+    if (pastFrontier) {
+      timeline.push({ phase, status: 'pending', candidate: inputs.implement });
+      continue;
+    }
+    if (phase.id === 'critique' && planGate(binding.runId, config, inputs).action === 'proceed') {
+      timeline.push({ phase, status: 'skipped' });
+      continue;
+    }
+    const attempt = makeAttempt(binding, phase, inputs, select);
+    const key = attempt.attemptId;
+    const intent = journal.read(`${key}:intent`);
+    const stored = journal.read(`${key}:result`);
+    if (intent !== undefined || stored !== undefined) {
+      assert(intent === attempt.binding, 'Timeline receipt does not match its original attempt');
+    }
+    const mode = journal.read(`${key}:reconcile`) ? 'reconcile' : 'execute';
+    if (stored !== undefined) {
+      const outcome = validateReceipt(attempt, stored);
+      timeline.push({ phase, attempt, ...outcome, mode });
+      if (outcome.status === 'passed') inputs[phase.id] = outcome.receipt;
+      else pastFrontier = true;
+    } else {
+      timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode });
+      pastFrontier = true;
+    }
+  }
+  return timeline;
 }

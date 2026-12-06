@@ -1,0 +1,61 @@
+const narrative = {
+  triage: ['Check the exact issue, ownership, and checkout prerequisites before planning.',
+    'The issue and its prerequisites passed the readiness check.'],
+  plan: ['Publish a plan on the original issue before any implementation writes.',
+    'The planning worker published and read back the original-issue plan.'],
+  critique: ['The pinned process policy requires a separate plan review for the recorded risks.',
+    'A separate reviewer accepted the exact plan and its verification coverage.'],
+  implement: ['Implement only the bound plan in the reserved worktree; validate and push one draft.',
+    'The implementation worker validated the candidate and published a draft. Review and proof are still required.'],
+  review: ['Review the exact draft candidate before investing in proof or accepting delivery.',
+    'The review found no actionable findings on the bound candidate.'],
+  proof: ['Verify the requested outcome and publish evidence on the same draft.',
+    'The proof worker published and verified delivery evidence for the bound candidate.'],
+  assess: ['Independently verify the draft state, issue linkage, and current review and proof.',
+    'The draft, original issue linkage, and required evidence passed final assessment. The runner stops at draft.'],
+};
+
+export function describeProgress({ phase, attempt, candidate, status, receipt, reason, mode }, scope, nativeStatus) {
+  const { id, title } = phase;
+  const [purpose, passed] = narrative[id];
+  const draft = id === 'implement' && status === 'passed' ? receipt : attempt?.inputs.implement ?? candidate;
+  const links = [];
+  if (receipt?.url) links.push({ label: ({ plan: 'Plan comment', implement: 'Draft PR', proof: 'Proof comment' })[id], url: receipt.url });
+  if (id === 'assess' && receipt) links.push({ label: 'Verified draft', url: attempt.inputs.implement.url });
+  const detail = {
+    started: mode === 'reconcile'
+      ? 'The previous dispatch has no verified result. Check existing evidence read-only; do not repeat the write.'
+      : purpose,
+    passed: mode === 'reconcile' ? `Recovered existing evidence without replaying the work. ${passed}` : passed,
+    blocked: 'This step is on hold. No later phase was dispatched.',
+    interrupted: 'No verified result. Pausing for read-only reconciliation; no write was replayed.',
+    skipped: 'No recorded plan risk triggered a separate critique under the pinned policy.',
+    pending: purpose,
+    'awaiting-evidence': mode === 'reconcile' ? 'Read-only recovery intent recorded; no verified result is recorded yet.'
+      : ['paused', 'halted', 'error'].includes(nativeStatus)
+        ? 'Original intent has no verified outcome. On explicit resume, reconcile the existing effect without replay.'
+        : 'Dispatch intent recorded; no verified result is recorded yet.',
+  }[status];
+  return {
+    issue: { number: scope.issue, url: `https://github.com/${scope.repository}/issues/${scope.issue}` },
+    pr: draft ? { number: draft.pr, url: draft.url, head: draft.head } : null,
+    phase: title, status, detail, ...(reason ? { reason } : {}),
+    ...(links.length ? { links } : {}),
+    ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)
+      ? { requestedModel: attempt.selection.model, requestedEffort: attempt.selection.reasoningEffort } : {}),
+    ...(status === 'awaiting-evidence' && nativeStatus ? { nativeStatus } : {}),
+  };
+}
+
+export function logProgress(ctx, scope, entry) {
+  const item = describeProgress(entry, scope);
+  const links = item.links?.filter(({ url }) => url !== item.pr?.url)
+    .map(({ label, url }) => `${label}: ${url}`).join(' | ');
+  const pr = item.pr ? `PR #${item.pr.number} (${item.pr.head.slice(0, 7)}) ${item.pr.url}` : 'PR not yet published';
+  const model = item.status === 'started' ? ` Requested: ${item.requestedModel} / ${item.requestedEffort}.` : '';
+  const reason = item.reason ? ` Reason: ${item.reason}` : '';
+  // A visibility failure must not change execution or receipt handling.
+  try {
+    ctx.log(`Issue #${item.issue.number} ${item.issue.url} | ${pr} | ${item.phase}: ${item.status}. ${item.detail}${reason}${model}${links ? ` ${links}` : ''}`);
+  } catch { /* The native run and local journal remain authoritative. */ }
+}
