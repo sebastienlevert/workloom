@@ -165,11 +165,11 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.match(outcome.result.report, /Implemented: Added a README table/);
   assert(outcome.result.report.includes('[PR #12](https://github.com/test-owner/project/pull/12)'));
   assert(outcome.result.report.includes('[Proof](https://github.com/test-owner/project/pull/12#issuecomment-19)'));
-  const triageStart = Date.UTC(2026, 11, 6, 18, 0, 1);
-  const triageTime = localTimestamp(triageStart).slice(0, 19);
-  const triageUsage = `start ${triageTime} | end ${triageTime} | 0 AI Credits`;
-  assert(outcome.result.report.includes(`Triage: ${triageUsage}`));
-  assert.match(outcome.result.report, /Implement: start .* \| end .* \| 0\.7 AI Credits/);
+  assert.match(outcome.result.report, /\| Phase \| Status \| Summary \| Elapsed \| AIC \| Model/);
+  assert.match(outcome.result.report, /\| Triage \| Passed \| .+ \| 500ms \| 0 \|/);
+  assert.match(outcome.result.report, /\| Implement \| Passed \| .+ \| 500ms \| 0\.7 \|/);
+  assert.match(outcome.result.report, /\| Correct the draft \| Skipped \|/);
+  assert.match(outcome.result.report, /\| \*\*Total\*\* \| .+ \| \d+(?:ms|s) \| 4\.2 \| — \|$/);
   const triageLog = h.logs.find((line) => line.includes('Triage: Passed'));
   assert.match(triageLog, /Usage: 0 AI Credits\./);
   assert.match(triageLog, /Model \/ thinking used: GPT-6\.2 Astra \/ High/);
@@ -226,7 +226,8 @@ test('parent restart after draft creation recovers read-only without dispatching
   h.setMode('interactive');
   const resumed = await h.invoke({ action: 'resume', ...select });
   assert.equal(resumed.result.status, 'verified-draft');
-  assert.match(resumed.result.report, /Implement \(recovery\): start .* \| end .* \| 0\.7 AI Credits/);
+  assert.match(resumed.result.report, /\| Implement \(recovery\) \| Passed \| .+ \| 500ms \| 0\.7 \|/);
+  assert.match(resumed.result.report, /\| \*\*Total\*\* \| .+ \| 4\.2 \| — \|$/);
   assert.deepEqual(resumed.timeline.find(({ phase }) => phase === 'Implement').usage.map(({ attempt }) => attempt),
     ['execute', 'reconcile']);
   assert.match(resumed.timeline.find((event) => event.phase === 'Implement').detail, /Recovered existing evidence/);
@@ -576,6 +577,8 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
     assert.deepEqual(result.items.map(({ status }) => status), ['blocked', 'verified-draft', 'pending']);
     assert.match(result.report, /Factory summary: 1 on hold; 1 verified draft pr; 1 not started/i);
     assert.match(result.report, /\[Issue #9\]\([^\n]+\nOutcome: Not started\nPR: No verified PR receipt/);
+    assert.match(result.report, /\| Implement \| Not started \|/);
+    assert.match(result.report, /\| \*\*Total\*\* \| .+ \| 4 \| — \|$/);
     assert.equal(h.starts, 1);
   });
 
@@ -594,10 +597,11 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
     const { result } = await h.settle();
     assert.equal(result.status, 'verified-draft');
     assert.match(result.report, /Implemented: A description was not recorded/);
-    assert.match(result.report, /Plan: start .* \| end .* \| AI Credits unavailable/);
-    assert.match(result.report, /Implement: start unavailable \| end unavailable \| AI Credits unavailable/);
+    assert.match(result.report, /\| Plan \| Passed \| .+ \| 500ms \| Unavailable \|/);
+    assert.match(result.report, /\| Implement \| Passed \| .+ \| Unavailable \| Unavailable \|/);
     assert.match(result.report, /Model \/ thinking used: unreported \/ unreported \(requested: GPT-6\.2 Sol \/ High\)/);
-    assert.match(result.report, /Plan critique: Skipped/);
+    assert.match(result.report, /\| Plan critique \| Skipped \|/);
+    assert.match(result.report, /\| \*\*Total\*\* \| .+ \| 2\.1 \(partial\) \| — \|$/);
     assert.doesNotMatch(result.report, /oversized/);
   });
 

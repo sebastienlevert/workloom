@@ -155,8 +155,21 @@ const outcomeLabel = {
   interrupted: 'Interrupted; awaiting reconciliation',
 };
 
-export function formatFinish(items, labels, modelNames) {
+const duration = (milliseconds) => {
+  if (!Number.isSafeInteger(milliseconds) || milliseconds < 0) return 'Unavailable';
+  if (milliseconds > 0 && milliseconds < 1000) return `${milliseconds}ms`;
+  const seconds = Math.floor(milliseconds / 1000);
+  const parts = [Math.floor(seconds / 3600) && `${Math.floor(seconds / 3600)}h`,
+    Math.floor(seconds / 60) % 60 && `${Math.floor(seconds / 60) % 60}m`, `${seconds % 60}s`];
+  return parts.filter(Boolean).join(' ');
+};
+const row = (...cells) => `| ${cells.map((cell) => cell.replaceAll('|', '\\|').replace(/\s+/g, ' ').trim()).join(' | ')} |`;
+const columns = '| Phase | Status | Summary | Elapsed | AIC | Model / thinking |\n| --- | --- | --- | ---: | ---: | --- |';
+
+export function formatFinish(items, labels, modelNames, startedAt) {
   const counts = new Map();
+  const observed = [];
+  const endedAt = Date.now();
   const details = items.map(({ scope, result, timeline }) => {
     const label = outcomeLabel[result.status] ?? 'Outcome unavailable';
     counts.set(label, (counts.get(label) ?? 0) + 1);
@@ -180,18 +193,42 @@ export function formatFinish(items, labels, modelNames) {
         : ['PR: No verified PR receipt']),
       ...(correction?.summary ? [`Corrected after review: ${correction.summary}`] : []),
       ...(links.length ? [`Links: ${links.join(' | ')}`] : []),
-      'Step usage (runner host local time; native worker timestamps and reported credits):',
-      ...timeline.flatMap((entry) => {
-        const usage = stepUsage(entry, labels);
-        return usage.length ? usage.map((step) => {
-          const recovery = step.attempt === 'reconcile' ? ' (recovery)' : '';
-          return `- ${entry.phase.title}${recovery}: start ${displayTime(step.startedAt)} | end ${displayTime(step.endedAt)} | ${formatCredits(step)} | ${formatModel(step.model.requested, step.reasoningEffort.requested, step, modelNames)}`;
-        }) : [`- ${entry.phase.title}: ${entry.status === 'skipped' ? 'Skipped' : 'Not started'}`];
-      }),
     ];
-    return outcome.join('\n');
+    const rows = timeline.flatMap((entry) => {
+      const item = describeProgress(entry, scope, undefined, labels);
+      const { id, title } = entry.phase;
+      if (!item.usage.length) {
+        const skipped = entry.status === 'skipped';
+        return row(title, skipped ? 'Skipped' : 'Not started',
+          skipped && id !== 'critique' ? 'No correction attempt was scheduled.' : item.detail, '—', '—', '—');
+      }
+      return item.usage.map((step) => {
+        observed.push(step);
+        const recovery = step.attempt === 'reconcile';
+        const superseded = entry.mode === 'reconcile' && !recovery;
+        const status = superseded ? 'Reconciled' : capitalize(item.status.replaceAll('-', ' '));
+        const detail = superseded ? 'Original attempt; see read-only recovery below.'
+          : [item.detail, item.reason, entry.receipt?.summary].filter(Boolean).join(' ');
+        return row(`${title}${recovery ? ' (recovery)' : ''}`, status, detail,
+          duration(Date.parse(step.endedAt) - Date.parse(step.startedAt)),
+          step.aiCredits === null ? 'Unavailable' : `${step.aiCredits}${step.coverage === 'so-far' ? ' so far' : ''}`,
+          formatModel(step.model.requested, step.reasoningEffort.requested, step, modelNames));
+      });
+    });
+    return { outcome: outcome.join('\n'), rows };
   });
   const summary = items.length === 1 ? [...counts.keys()][0]
     : [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`).join('; ');
-  return [`${logStamp()} Factory summary: ${summary}`, ...details].join('\n\n');
+  const measured = observed.filter((step) => step.nanoAiu !== null);
+  const nanoAiu = measured.reduce((sum, step) => sum + BigInt(step.nanoAiu), 0n);
+  const credits = `${nanoAiu / 1_000_000_000n}${`.${String(nanoAiu % 1_000_000_000n).padStart(9, '0')}`.replace(/\.?0+$/, '')}`;
+  const coverage = [
+    measured.length !== observed.length && 'partial',
+    measured.some(({ coverage }) => coverage === 'so-far') && 'so far',
+  ].filter(Boolean).join(', ');
+  const total = row('**Total**', '—', 'Run wall-clock time; measured worker AIC.',
+    Number.isSafeInteger(startedAt) && startedAt > 0 ? duration(endedAt - startedAt) : 'Unavailable',
+    measured.length ? `${credits}${coverage ? ` (${coverage})` : ''}` : observed.length ? 'Unavailable' : '—', '—');
+  return [`${logStamp()} Factory summary: ${summary}`, ...details.map(({ outcome, rows }, i) =>
+    `${outcome}\n\n${[columns, ...rows, ...(i === details.length - 1 ? [total] : [])].join('\n')}`)].join('\n\n');
 }

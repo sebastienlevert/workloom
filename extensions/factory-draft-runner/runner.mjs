@@ -56,7 +56,7 @@ export const phases = [
 ];
 
 const finalDraftPhase = phases.findIndex(({ id }) => id === 'assess');
-const phasesFor = (scope) => scope.endpoint === 'merge' ? phases : phases.slice(0, finalDraftPhase + 1);
+export const phasesFor = (scope) => scope.endpoint === 'merge' ? phases : phases.slice(0, finalDraftPhase + 1);
 const repairPhase = (id) => id === 'correct' || id === 're-review';
 const candidate = (inputs) => inputs.correct ?? inputs.implement;
 const repairAllowed = (binding, config, inputs) =>

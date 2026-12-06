@@ -3,7 +3,7 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readFactoryConfig, resolveFactoryProfile } from '../../skills/factory/scripts/phase-config.mjs';
 import { digest } from './journal.mjs';
-import { bindScope, issueKey, phases, runFactory, readTimeline } from './runner.mjs';
+import { bindScope, issueKey, phases, phasesFor, runFactory, readTimeline } from './runner.mjs';
 import { describeProgress, formatFinish, localTimestamp, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
@@ -142,6 +142,10 @@ export function defineDraftWorkflow(journal) {
       if (!journal.claim(nativeKey, run)) {
         assert(digest(journal.read(nativeKey)) === digest(run), 'A different native run owns this kickoff');
       }
+      const startedKey = `${ctx.runId}:report-start`;
+      try {
+        if (kickoff.binding.reportClock && journal.read(startedKey) === undefined) journal.claim(startedKey, Date.now());
+      } catch { /* Reporting must not block delivery. */ }
       const { config, configFingerprint, selections, modelNames } = kickoff.binding.profile;
       const runItem = (item, ordinal) => {
         let usage;
@@ -181,13 +185,17 @@ export function defineDraftWorkflow(journal) {
         if (decision === 'unavailable') result = { ...result, inputRequired: true };
       }
       try {
-        const items = (batch?.issues ?? [scope]).map((item, ordinal) => ({
-          scope: item, result: batch ? result.items[ordinal] : result,
-          timeline: readTimeline({ binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId,
-            scope: item, configFingerprint, feedback }, config, select: (phase) => selections[phase], journal }),
-        }));
+        const items = (batch?.issues ?? [scope]).map((item, ordinal) => {
+          const timeline = readTimeline({ binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId,
+            scope: item, configFingerprint, feedback }, config, select: (phase) => selections[phase], journal });
+          const byPhase = new Map(timeline.map((entry) => [entry.phase.id, entry]));
+          return { scope: item, result: batch ? result.items[ordinal] : result,
+            timeline: phasesFor(item).map((phase) => byPhase.get(phase.id) ?? { phase, status: 'skipped' }) };
+        });
         const usage = await readUsage(ctx.session?.workflow, ctx.runId);
-        const report = formatFinish(items, usage, modelNames);
+        let startedAt;
+        try { startedAt = journal.read(startedKey); } catch { /* Elapsed is unavailable. */ }
+        const report = formatFinish(items, usage, modelNames, startedAt);
         try { await ctx.session.log(report); }
         catch { try { ctx.log(report); } catch { /* Return the report with the outcome. */ } }
         return { report, ...result };
@@ -316,7 +324,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
     invocation.signal?.throwIfAborted();
     const profile = await resolveProfile();
     invocation.signal?.throwIfAborted();
-    const binding = { ...(batch ? { batch } : { scope }), profile, feedback: true, humanInput: true,
+    const binding = { ...(batch ? { batch } : { scope }), profile, feedback: true, humanInput: true, reportClock: true,
       owners: digest(loadOwners(scope?.endpoint ?? 'draft', true)), ...(retryOf ? { retryOf } : {}) };
     const kickoff = { version: 1, fingerprint: digest(binding), binding };
     assert(journal.claim(key, kickoff), 'Kickoff already reserved; read the original run instead');
