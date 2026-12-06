@@ -9,6 +9,7 @@ import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
+const parallelPhase = 'Run parallel batch';
 const configPath = new URL('../../skills/factory/config.json', import.meta.url);
 const owners = [...new Set(phases.filter(({ skill }) => !['ship', 'address'].includes(skill)).map(({ skill }) => skill))];
 const fields = {
@@ -112,7 +113,7 @@ export function defineDraftWorkflow(journal) {
     meta: {
       name: workflowName,
       description: 'Run Workloom draft delivery for exact issues, or a guarded merge for one explicitly authorized issue.',
-      phases: phases.map(({ title }) => ({ title })),
+      phases: [...phases.map(({ title }) => ({ title })), { title: parallelPhase }],
       limits: { maxConcurrentSubagents: 1 },
     },
     async run(ctx) {
@@ -147,6 +148,7 @@ export function defineDraftWorkflow(journal) {
         if (kickoff.binding.reportClock && journal.read(startedKey) === undefined) journal.claim(startedKey, Date.now());
       } catch { /* Reporting must not block delivery. */ }
       const { config, configFingerprint, selections, modelNames } = kickoff.binding.profile;
+      const concurrent = batch?.concurrency > 1;
       const runItem = (item, ordinal) => {
         let usage;
         return runFactory({
@@ -154,6 +156,7 @@ export function defineDraftWorkflow(journal) {
           config, select: (phase) => selections[phase], journal, signal: ctx.signal,
           progress: (entry) => logProgress(ctx, item, entry, usage, modelNames),
           async dispatch(phase, attempt, mode) {
+            if (!concurrent) ctx.phase(phase.title);
             logProgress(ctx, item, { phase, attempt, mode, status: 'started' }, undefined, modelNames);
             const result = await ctx.agent(describeWorker(phase, attempt, mode, instructions, journal), {
               label: `${attempt.attemptId}:${mode}`, schema: replySchema,
@@ -165,6 +168,7 @@ export function defineDraftWorkflow(journal) {
         });
       };
       const work = () => batch ? runBatch(batch, runItem, ctx.signal) : runItem(scope);
+      if (concurrent) ctx.phase(parallelPhase);
       let result = await work();
       const inputEnabled = kickoff.binding.humanInput === true;
       const holds = (outcome, status) => (batch ? outcome.items : [{ ...outcome, issue: scope.issue }])

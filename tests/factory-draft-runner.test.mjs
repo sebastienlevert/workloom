@@ -80,6 +80,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   const getRunDetail = async (runId) => ({ runId, agents: projectUsage(agents) });
   let ctx, native, limits, starts = 0;
   const nativeRuns = new Map();
+  const nativePhases = [];
   async function settle() {
     try {
       native = { runId: ctx.runId, status: 'completed', result: await workflow.run(ctx) };
@@ -94,12 +95,16 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     workflow: {
       start: async (definition, options) => {
         assert.equal(definition, workflow);
+        assert.equal(options.logPhaseNames, false);
         starts++;
         limits = options.limits;
         if (failAdmission === true || failAdmission?.(starts)) throw new Error('SDK admission reply lost');
         ctx = {
           args: options.args, runId: starts === 1 ? 'native-run' : `native-run-${starts}`,
-          phase() { assert.fail('Bare native phase titles duplicate the contextual status line'); },
+          phase(title) {
+            assert(workflow.meta.phases.some((phase) => phase.title === title));
+            nativePhases.push(title);
+          },
           log(line) { logs.push(line); },
           session: { ...human, workflow: { getRunDetail }, log: async (message) => { finishReports.push(message); } },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
@@ -136,7 +141,11 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       },
       getRun: async (id) => { assert(nativeRuns.has(id)); return nativeRuns.get(id); },
       getRunDetail,
-      resume: async (id) => { assert.equal(id, native.runId); return settle(); },
+      resume: async (id, options) => {
+        assert.equal(id, native.runId);
+        assert.equal(options.logPhaseNames, false);
+        return settle();
+      },
     },
   };
   let controller;
@@ -148,7 +157,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
     setMode: (next) => { mode = next; },
-    calls, logs, finishReports, questions, publications, workflow: () => workflow,
+    calls, logs, nativePhases, finishReports, questions, publications, workflow: () => workflow,
     get starts() { return starts; }, get limits() { return limits; } };
 }
 
@@ -178,6 +187,7 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.doesNotMatch(triageLog, /\b(?:start|end) \d{4}-/);
   assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
     ['triage', 'plan', 'critique', 'implement', 'review', 'proof', 'assess']);
+  assert.deepEqual(h.nativePhases, ['Triage', 'Plan', 'Plan critique', 'Implement', 'Review', 'Prove', 'Verify draft']);
   assert(h.calls[3].prompt.includes('registered Workloom implement skill'));
   assert.match(h.calls[3].prompt, /Owning skill from the installed Workloom package:\n---\r?\nname: implement/);
   assert.equal(h.calls[3].attempt.inputs.critique.planFingerprint, planHash);
@@ -226,6 +236,7 @@ test('parent restart after draft creation recovers read-only without dispatching
   h.setMode('interactive');
   const resumed = await h.invoke({ action: 'resume', ...select });
   assert.equal(resumed.result.status, 'verified-draft');
+  assert.deepEqual(h.nativePhases.slice(2, 4), ['Implement', 'Implement']);
   assert.match(resumed.result.report, /\| Implement \(recovery\) \| Passed \| .+ \| 500ms \| 0\.7 \|/);
   assert.match(resumed.result.report, /\| \*\*Total\*\* \| .+ \| 4\.2 \| — \|$/);
   assert.deepEqual(resumed.timeline.find(({ phase }) => phase === 'Implement').usage.map(({ attempt }) => attempt),
@@ -552,6 +563,7 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
     try {
       await third;
       assert.equal(max, 2);
+      assert.deepEqual(h.nativePhases, ['Run parallel batch']);
       assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'triage').map(({ attempt }) => attempt.scope.issue), [7, 8, 9]);
       assert(!h.calls.some(({ attempt }) => attempt.scope.issue === 7 && attempt.phase !== 'triage'));
     } finally { release(); }
