@@ -38,7 +38,7 @@ Do not create a policy file or rewrite existing instructions to apply this guide
 | Assess or publish a finished change | `pr`: reuse existing evidence and the same task PR; readiness alone grants no ready/merge authority. |
 | Demonstrate delivery when required | `prove`: exercise acceptance and publish verified revision-bound evidence; green CI or a screenshot alone is not proof. |
 | Coordinate post-implementation delivery | `ship`: default gated merge with original conditional consent; explicit draft/ready modes preserve non-merge delivery, without duplicate pipelines or watchers. |
-| Deliver several issues | `factory`: sequential by default or `--parallel --max-agents N` with one executor/worktree per issue; only the parent releases verified endpoint/cleanup slots, and shared-branch merges use an exclusive turn. |
+| Deliver several issues | `factory`: one coordinator/worktree per issue and fresh sequential phase workers from its editable config.json; `--max-agents N` remains the feature cap with a bounded coordinator-plus-worker total. Only the parent releases verified endpoint/cleanup slots; shared-branch merges use an exclusive turn. |
 | Approve or merge | `approve`, `merge`: enforce the actual policy/native gates and exact candidate under explicit authority. |
 
 ## Required development discipline

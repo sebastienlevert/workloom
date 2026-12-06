@@ -3,8 +3,9 @@ name: factory
 description: >
   Coordinate a finite ordered list or bounded --auto triaged backlog sequentially
   by default, or in explicit parallel mode with --max-agents N,
-  with one end-to-end executor per feature: Flight Deck sessions when its plugin
-  is available, regular subagents otherwise. --auto selects fresh eligible issues
+  with one feature coordinator and fresh configurable phase agents per feature:
+  Flight Deck coordinator sessions when its plugin is available, regular subagents
+  otherwise. Model/effort profiles live in config.json. --auto selects fresh eligible issues
   within the execution cap, default at most five admissions. Default manual mode is one
   issue and draft delivery; --ship
   delegates the post-implementation lifecycle to Ship with gated merge by default,
@@ -19,7 +20,8 @@ description: >
 
 Factory owns **issue scope, order, endpoint, limits and recovery**, not another
 implementation/review/merge framework. The parent orchestrates; one child
-executor per issue runs the existing owning skills through the selected endpoint.
+executor per issue coordinates fresh phase workers through the selected endpoint.
+The feature executor is the persistent coordinator, not a second source writer.
 Do not implement features in the parent, copy owner procedures, launch another
 CLI, or fan out an unbounded fleet. An invocation with a verified executor binding follows
 the [executor contract](references/executor-contract.md), not another batch.
@@ -83,17 +85,23 @@ draft/ready mode. Explicit non-merge endpoints remain non-merging and are passed
 unchanged to Ship; the child must not apply its own default instead.
 **`--auto` implies `--ship --merge`**
 only when actually invoked as the execution mode; reject `--auto` with an
-explicit issue list or draft/ready mode. Default to **at most five correction
-cycles per issue**; honor explicit finite limits and retain consumed cycles on
+explicit issue list or draft/ready mode. Use the **configured correction-cycle
+maximum** from `config.json` for each new issue; honor explicit finite limits and retain consumed cycles on
 resume and across a Ship handoff.
 One cycle is a coherent correction batch followed by its affected verification;
 count unsuccessful batches too, and share the remaining count with every owner.
 The initial implementation and review-only passes do not consume correction
 cycles. Scoped review-driven improvements and their re-reviews are expected work:
-continue through cycles three to five when needed, but stop as soon as the
+continue within the recorded maximum when needed, but stop as soon as the
 selected endpoint is satisfied. Do not spend the remaining budget on unrelated
 polish. Ship's separate safeguard for consecutive unsuccessful attempts at the
 same root cause still applies; it does not cap productive review-driven fixes.
+
+Follow [quality-first corrections](references/correction-contract.md): use
+current evidence, consolidate related findings, establish the cause before
+editing, make one complete causal batch and reuse validation with unchanged
+inputs. The budget resolver keeps the configured default separate from an
+existing run's recorded maximum; neither owner handoffs nor file edits reset it.
 
 ### Execution mode and agent limit
 
@@ -119,11 +127,32 @@ agent cap, owner route and executor backend without writes, child creation, issu
 or schedules. A request to implement these Factory options is not an invocation
 of their merge authority.
 
-An actual Factory start authorizes one scoped child executor per admitted
-issue within the explicit execution mode/cap, including two-way coordination
-and the selected owner chain. It does not authorize unbounded fan-out,
-extra executors per lifecycle phase, permission
-answers, or an unrelated worker. Editing this skill is not a Factory start.
+An actual new Factory start authorizes one scoped child coordinator per admitted
+issue and its sequential phase workers under the
+[phase contract](references/phase-contract.md), including bounded model/effort
+routing and two-way coordination. It does not authorize unbounded fan-out,
+additional feature executors, permission answers or an unrelated worker.
+Editing this skill is not a Factory start.
+
+### Configurable phase agents
+
+Read the bundled [config.json](config.json) using
+[phase-config.mjs](scripts/phase-config.mjs), resolve all configured model/effort
+pairs against current advertised capabilities, and pin its version/fingerprint
+and selections before launch. The profile is the single editable source of
+routing, not another authority or global settings file.
+Keep the same feature coordinator across fresh planning, implementation, review,
+proof and delivery workers. Source-writing resolve/address work uses the
+implementation profile; routine bookkeeping stays with the coordinator.
+
+Preserve `--max-agents` as the occupied-feature cap. Reserve a coordinator and
+one phase-worker allowance per feature: at most N coordinators plus N workers,
+or 2N Factory-created children. Report that total bound, intersect native limits
+and reserve worker headroom before admission. Workers cannot delegate further.
+Only one phase attempt per feature may be active, waiting or cleanup-unknown.
+Use the phase contract's readiness/start, single-writer, evidence and cleanup
+guards; neither a new worker nor higher effort resets correction/usage budgets.
+Legacy no-profile runs retain direct execution; resume does not silently migrate.
 
 An actual Factory merge-selecting start, including default `--ship`, supplies
 conditional consent only for the PR
@@ -156,8 +185,11 @@ Choose from the host's current capabilities, not environment guesses:
 Plugin presence alone does not prove native availability. Use Flight Deck's
 configured transport and exact returned workspace/session IDs, current fences
 and original operation receipts. Follow its `session` contract; do not copy a
-controller implementation here. Use the saved/default profile and host model
-defaults, not a fixed model cast. Ordinary interactive sessions are the default;
+controller implementation here. Use the pinned coordinator model/effort through
+supported authorized native selection, not a duplicated fixed model cast or
+silent host-default substitution. Verify nested phase-worker capability before
+launch; an unsupported model/effort or nesting route holds the item.
+Ordinary interactive sessions are the default;
 temporary lifecycle or autopilot require explicit user intent. Creating a
 session does not establish native parentage or a task/callback binding.
 
@@ -185,7 +217,9 @@ second executor for the same worktree, switch backends, or replay unknown work.
 
 ## Communicate without taking over execution
 
-Keep the same executor for all phases and same-issue follow-ups:
+Keep the same feature coordinator for all phases and same-issue follow-ups.
+It dispatches fresh bounded phase workers under the pinned profile, never a
+second feature session for the same worktree:
 
 - Regular subagents use the host's completion and messaging tools: in Copilot,
   native notifications and `read_agent` for the known ID, then `write_agent`
@@ -230,7 +264,8 @@ An occupied slot includes reserved/starting, active, context-needed, waiting,
 blocked and cleanup-unknown executors, including CI and merge-queue waits.
 Idle turns and terminal claims do not release slots. Use the same cap for Flight
 Deck sessions and regular subagents; retain one executor/worktree/plan/PR per
-issue. Do not launch additional child agents or sessions to bypass the cap.
+issue. The reserved phase allowance is part of the total child-agent bound;
+do not launch additional coordinators or workers to bypass either cap.
 
 Only the parent admits work or updates reservations. Reconcile existing slots
 before each admission; an unknown in-flight admission cannot be replayed.
@@ -260,8 +295,8 @@ Parallel implementation does not authorize competing merge submissions.
 For merge endpoints, the parent grants one exclusive merge turn at a time,
 bound to the exact admitted issue, executor ID/generation, PR and turn ID.
 Choose among eligible closure requests in admission order; a request not yet
-ready holds no turn. The same executor runs Ship and merge; the parent never
-merges on its behalf.
+ready holds no turn. The same coordinator runs Ship; its started delivery worker runs merge under
+that coordinator's turn. The parent never merges on its behalf.
 
 After receiving the turn, refresh the actual target and incorporate it through
 resolve before submission, with current affected review/tests/proof and normal
@@ -276,7 +311,7 @@ timestamp cannot release a turn; reconcile native state rather than replaying.
 
 An actual `/factory owner/repo --auto` start authorizes a finite **maximum of
 five newly admitted issues**, overridable by a positive finite integer
-`--limit N`. This limit is separate from the five correction cycles **per issue**.
+`--limit N`. This limit is separate from the configured correction cycles **per issue**.
 Reject zero, negative, fractional, unlimited and contradictory options before
 writes. Preserve both counters on resume; a failed admission does not refund its
 slot. Stop early when no eligible work remains or a required gate blocks progress.
@@ -338,9 +373,11 @@ ownership and stop on competing implementation rather than claiming a lock.
 
 ## Per-issue owner chain
 
-The executor runs this entire chain in its own session, including implementation,
+The feature coordinator owns this entire chain and dispatches its actual
+owning-skill actions to fresh bounded phase workers, including implementation,
 functional/e2e verification, review/repair and optional guarded merge. Use the
-host's actual owning skill invocations, reusing already-loaded skills.
+host's owning skills in each worker; do not assume coordinator-loaded skills
+are inherited or implement a second pipeline.
 Automatic selection/admission belongs to the parent; the executor verifies the
 selected issue's readiness but never selects or admits another issue.
 If a required owner is unavailable, stop the affected phase; do not substitute
@@ -357,6 +394,7 @@ another implementation or pretend a typed checklist executed it.
 | Ship-selected lifecycle | [ship](../ship/SKILL.md) | Reuse that exact PR; own publication verification, resolve, review, watch/repair, proof, eligible approval and mode-bound closure. |
 | Non-Ship review | [review](../review/SKILL.md) | Current-head advisory findings and evidence limits. |
 | Non-Ship feedback/repair | [triage](../triage/SKILL.md), feedback mode; [address](../address/SKILL.md) | Scoped corrections on the same PR, validation and verified replies/resolutions. |
+| Non-Ship proof | [prove](../prove/SKILL.md) | A fresh proof worker reuses valid checks and publishes current acceptance evidence before final delivery. |
 | Non-Ship final readiness | [pr](../pr/SKILL.md), assessment/ready mode | Draft or authorized ready endpoint, without republishing. |
 
 Within the same executor, for a Ship-selected item,
@@ -365,6 +403,8 @@ Do not run a separate Factory review/repair/readiness pipeline first. Ship invok
 its component owners and reuses current evidence; Factory does not duplicate its
 proof, approval, merge mechanics or watchers. Forward the same remaining
 correction budget, not a fresh allowance. A stricter component limit still wins.
+Ship sequencing/checkpoint stays in the coordinator; its due component actions
+run through the same phase workers. Do not start a separate Ship coordinator.
 
 Implement owns the published plan-comment gate for each selected issue.
 Do not create a separate planning issue, duplicate the owned comment or reuse
@@ -387,6 +427,7 @@ artifact directory, outside source worktrees:
 | Task usage | Original batch/feature task IDs and starts, native source/scope/boundaries or baselines, exact executor generations, last applied usage receipts/watermarks, as-of/coverage and separate batch/per-feature elapsed. No unrelated-session or inclusive-parent/child double counting. |
 | Cursor/state | Separate next admission position and completed-prefix cursor; batch active/paused/blocked/stopped/completed, admission-pause reason and admitted-item set; each item's actual state/result. Sequential has one occupied slot; parallel stays within its cap. |
 | Executor binding | Per-item backend/capability evidence, parent session, immutable item ordinal/slot, executor generation, exact agent/session and native fences when applicable; original launch/start receipts, last-applied report IDs and continuation route. No guessed native ancestry or callback binding. |
+| Phase routing | Pinned config version/fingerprint and supported model/effort pairs; coordinator identity, reserved phase allowance, active worker/attempt/generation/start, candidate/handoff fingerprint, result/usage/repair and quiescence receipts. Total child-agent bound includes both coordinators and workers. |
 | Per-item ownership | Canonical work issue and plan-comment ID/permalink/author/fingerprint, refreshed base, worktree/branch, canonical PR/head/base, executor-owned item record, distinct Ship run ID/state path when used, check/review/proof/merge/closure receipts and blockers. |
 | Automatic selection | Finite admission maximum/consumed count, current admission ordinal and immutable triage receipt/fingerprint, source observation, admitted/completed exclusions and next-selection pending state. Future issues remain unselected, not a frozen pending list. |
 | Recovery/cleanup | Uncertain operations requiring readback, owned jobs/queue intent and verified child cleanup; later items remain pending. No credentials or raw transcripts. |
@@ -434,6 +475,8 @@ this same per-item chain:
    and untouched pending item; never skip failures or treat waiting as success.
 
 Resume reconciles every admitted item, executor, slot and Ship run before new work.
+Also reconcile its pinned phase profile and any active/unknown worker before
+launch or release; an edited config never changes a resumed selection silently.
 Match session, repository, actor, manual list or automatic scope/source/selection
 binding, options and remaining authority; malformed,
 missing or mismatched state blocks writes. A child already merged is reconciled
@@ -471,7 +514,7 @@ loop, daemon, recurring batch scheduler or duplicate Ship watcher.
 
 | Endpoint | Required before completing this item and releasing its slot |
 |---|---|
-| Draft, no Ship | Implement's validated pushed PR, current Factory review/repair and pr assessment complete; preserve existing PR state, do not demote a ready PR or claim it merged. |
+| Draft, no Ship | Implement's validated pushed PR, current Factory review/repair/proof and pr assessment complete; preserve existing PR state, do not demote a ready PR or claim it merged. |
 | Ready, no Ship | The same evidence plus verified `pr` ready result. |
 | Draft/ready with Ship | Current Ship target/review/validation/proof and selected state, no unresolved blocker; child has returned inactive caller handoff and verified owned-job/queue cleanup. An intentional draft endpoint is not a missing-ready blocker. |
 | Merge (always Ship) | **Actual verified MERGED state and merge commit**, with current policy/validation/review/proof gates satisfied; record actual source/tracking issue closure or an explicit non-default-base limitation. Child cleanup is verified. |
@@ -514,7 +557,8 @@ Do not invent an ordered list of future issues that have not been selected.
 - Ship-selected work bypasses the duplicate Factory review pipeline and shares the remaining repair budget.
 - Parent handoff/resume follows verified child results and cleanup, not component timers or untrusted content.
 - Existing owners perform implementation, review, proof, approval and guarded merge; no copied merge commands.
-- One executor owns the feature's full lifecycle; the parent only coordinates and verifies advancement.
+- One feature coordinator owns the lifecycle through fresh profile-selected phase workers; the parent only admits and verifies advancement.
+- Config/capability validation precedes launch; one phase worker per feature, total child capacity and quiescence prevent nested fan-out or competing writers.
 - Available Flight Deck uses native sessions; absent plugin uses regular subagents, never silent fallback from a native hold.
 - Correlated two-way messages, readiness/start receipts and exact executor recovery prevent duplicate workers.
 - Parent and executor identities stay distinct; idle turns and unverified cleanup cannot complete an item.

@@ -1,10 +1,13 @@
 # Factory executor contract
 
-You execute **one selected feature end to end** for a Factory orchestrator.
+You coordinate **one selected feature end to end** for a Factory orchestrator.
 This is a single-item delegation, not another Factory batch. Do not dispatch
 another feature executor, advance the parent cursor, or select a later issue.
-Keep the same executor through implementation, verification, review/repair,
-publication and the selected Ship/optional merge endpoint.
+Keep the same feature coordinator through fresh phase workers for planning,
+implementation, verification, review/repair and the selected delivery endpoint.
+Follow the [phase contract](phase-contract.md); the coordinator does not author
+the feature or create another coordinator/CLI per phase. Legacy no-profile
+executors retain their original direct behavior.
 
 ## Readiness and start
 
@@ -20,6 +23,8 @@ Endpoint <draft/ready/merge>; Ship arguments <normalized arguments or none>.
 Worktree <absolute path>; branch <name>; refreshed base <ref and revision>.
 Correction maximum/consumed/remaining <counts>; constraints <relevant constraints>.
 Task usage <feature binding/reference, original start, native scope/boundary or baseline and coverage>.
+Phase profile <version/fingerprint, resolved coordinator and phase model/effort pairs>.
+Capacity <feature cap, total child bound, reserved coordinator/phase allowances>.
 Load Factory's executor contract and required owners. Report ready with your
 identity and binding; make no item writes until the parent's bound start.
 Merge consent is inherited only for the parent's verified merge endpoint.
@@ -53,30 +58,36 @@ Verify your immutable item ordinal/slot in the parent's admitted-item set.
 Parallel mode does not require you to be the sole current item; another item's
 completion or cursor movement does not revoke your valid binding. A released,
 missing or superseded slot blocks writes until a verified renewed same-item start.
-Keep all phases in this executor; do not add agents/sessions to bypass the cap.
+Keep lifecycle state in this coordinator; phase workers use only its reserved
+allowance and cannot add further agents/sessions to bypass the total bound.
 
 For automatic mode, also retain and verify the parent's current admission ordinal,
 immutable triage receipt/fingerprint and frozen scope/source. A ranking change
 does not replace this admitted issue or grant another admission; only the parent
 selects subsequent work under the execution-mode capacity and endpoint gates.
 
-## Execute in this session
+## Coordinate the phase chain
 
 1. Use the prepared task worktree, not the inherited parent working directory.
    Verify/refresh its actual base under
    [Implement](../../implement/SKILL.md)'s isolation rules; preserve unrelated
    work and do not create a second task worktree.
-2. Run the [Factory owner chain](../SKILL.md#per-issue-owner-chain).
-   Implement posts/verifies the full-plan comment on the selected original issue
-   through plan-issue before source edits, performs the scoped implementation and focused then
-   functional/e2e verification, completes applicable final validation, and pushes
-   one draft PR. Recover the same plan/worktree/PR on a same-item follow-up.
+2. Dispatch the [Factory owner chain](../SKILL.md#per-issue-owner-chain) using
+   the phase contract's fresh, bound workers. A planning worker publishes the
+   full-plan comment on the selected original issue. The implementation worker
+   invokes plan-issue to recover/verify that exact receipt before source edits,
+   performs scoped implementation and focused then functional/e2e verification,
+   completes required validation, and pushes one draft PR.
+   Recover the same plan/worktree/PR and consumed budget on follow-up.
 3. Continue in this executor after implement returns; its first draft is not
    the whole Factory endpoint. Without Ship, finish the current review/repair
    and pr assessment/authorized ready route. With Ship, invoke
    [Ship](../../ship/SKILL.md#factory-caller-contract) immediately for the same
    exact PR, preserving the original orchestrator binding and this execution
-   identity. Do not create another agent/session for post-implementation work.
+   identity. Do not create another feature coordinator/session for
+   post-implementation work. Ship retains sequencing and its checkpoint here,
+   dispatching due component work through fresh phase workers. Without Ship,
+   also dispatch proof before final readiness; do not bypass the verified endpoint.
 4. Use only the original selected endpoint's effects. Draft adds no ready or
    merge authority; ready adds no merge; inherited conditional Factory merge consent still
    requires Ship's actual evidence, native/policy gates and guarded merge/queue.
@@ -91,10 +102,17 @@ selects subsequent work under the execution-mode capacity and endpoint gates.
    already authorized work, not another issue. Parent records are read-only to
    the executor; keep item/Ship evidence in your own session artifact directory.
    These are coordination guards, not cross-process locks or tool permissions.
+   Verify the active phase worker/start and candidate before its actions.
+   Only you apply verified phase results to item/Ship state; workers return
+   bounded receipts and cannot mutate that ledger or the parent cursor.
 6. Share the correction budget across all owners. Retain consumed cycles in
    your item record and milestone reports; respect the stricter current parent
    remainder, accounting for your unreported consumption. Do not reset counts
    after implement, Ship, a message, resume or a changed candidate.
+   Follow [quality-first corrections](correction-contract.md) before dispatching
+   source-writing repairs: consolidate related current findings, require causal
+   evidence, correct the full cause in one batch and reuse unaffected checks.
+   More allowed cycles do not justify blind retries or bypass a stalled cause.
 
 ## Two-way coordination
 
@@ -105,7 +123,9 @@ measured elapsed/AIC, native units, source/as-of and partial/stale/unavailable c
 in existing milestone, periodic and terminal reports. Do not reset accounting on
 resume or a new owner, invent missing counts, add another worker/timer, or edit
 the parent's rollup. The parent deduplicates exactly bound executor snapshots;
-usage is not completion evidence or another correction budget.
+usage is not completion evidence or another correction budget. Apply phase
+usage by exact worker/attempt/profile/model/effort, without adding inclusive
+coordinator totals to those workers again.
 
 Send concise **ready**, **progress**, **context-needed**, **blocked**,
 **waiting**, or **terminal** reports. Bind each to batch/item ordinal/slot/generation and

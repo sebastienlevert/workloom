@@ -231,11 +231,26 @@ tracked by issue59, not permission to launch or merge work.
 **Evidence:** [Parallel execution work issue](https://github.com/sebastienlevert/workloom/issues/59), [closure plan](https://github.com/sebastienlevert/workloom/issues/59#issuecomment-7438094142).
 
 ### Feature executor
-**Definition:** The single child agent or session owning one admitted feature through implementation, verification and its selected delivery endpoint.
-**Relationships:** Executes one item of a [Factory batch](#factory-batch), preserves its [plan comment](#plan-comment), and runs the same feature's [Ship run](#ship-run) when selected.
+**Definition:** The single child agent or session retaining lifecycle ownership for one admitted feature. In phase mode it is the feature coordinator, dispatching bounded workers rather than authoring the feature itself.
+**Aliases:** Feature coordinator, in phase-coordinated runs; legacy direct executor remains a historical execution mode.
+**Relationships:** Coordinates one item of a [Factory batch](#factory-batch), preserves its [plan comment](#plan-comment), dispatches [phase workers](#phase-worker), and owns the same feature's [Ship run](#ship-run) when selected.
 **Distinctions:** The orchestrator alone selects work and advances the parent cursor; an idle worker or terminal claim is not verified completion.
 **Status:** Documented.
 **Evidence:** [Executor contract](https://github.com/sebastienlevert/workloom/blob/34b537e87e2b77c45d83e0c21c6fdc46075865ef/skills/factory/references/executor-contract.md).
+
+### Phase worker
+**Definition:** A fresh child agent executing one explicitly started, candidate-bound delivery phase for a persistent feature coordinator.
+**Relationships:** Belongs to a [feature executor](#feature-executor), uses a [phase profile](#phase-profile), returns [verification evidence](#verification-evidence) and preserves [authority](#authority).
+**Distinctions:** It cannot select another issue, advance the parent cursor, take over the Ship scheduler or delegate further. A fresh model is not an independent GitHub approval.
+**Status:** Proposed.
+**Evidence:** [Phase-agent work issue](https://github.com/sebastienlevert/workloom/issues/68).
+
+### Phase profile
+**Definition:** The versioned, fingerprinted model/default-effort/escalation mapping and correction-budget default from Factory's bundled config.json, with execution settings resolved against advertised host capabilities.
+**Relationships:** Selects execution settings for [phase workers](#phase-worker) and their [feature executor](#feature-executor), reported by [task usage](#task-usage-report).
+**Distinctions:** Defaults are not permission or merge consent; a changed file never resets or enlarges an active run's recorded budget or pinned selection.
+**Status:** Proposed.
+**Evidence:** [Phase-agent work issue](https://github.com/sebastienlevert/workloom/issues/68), [implementation plan](https://github.com/sebastienlevert/workloom/issues/68#issuecomment-7444138938).
 
 ### Automatic admission
 **Definition:** The parent's recorded selection of one current eligible issue within a frozen repository/source scope and finite admission limit.

@@ -123,6 +123,15 @@ per-feature elapsed separately; AIC rollups need complete compatible sources.
 Missing metering does not release a slot, cancel work, reset a correction budget
 or justify another executor.
 
+For phase-coordinated Factory runs, retain the original feature start and the
+pinned profile alongside each coordinator/worker/attempt generation. Record
+the phase's actual model/effort, phase elapsed, native AIC/as-of/coverage and
+consumed repairs through existing reports. Keep phase elapsed distinct from
+feature/batch elapsed. Model or effort changes do not reset the task counter.
+Apply each retired/current attempt once with verified disjoint attribution;
+an inclusive coordinator total already containing workers is not added again.
+Partial or unknown phase meters remain labelled, not guessed complete totals.
+
 ## Privacy and authority
 
 Usage is observational metadata, not proof of completed work, permission,

@@ -34,6 +34,11 @@ Record these fields and persist after every meaningful transition:
 | Merge | Candidate head/base, risk/confidence verdict and gate evidence, permitted method, owned native queue entry/admission/withdrawal status or verified merge SHA/URL. |
 | Delta probe | Successful snapshot timestamp, head/target and integration-comment/CI/feedback/review/proof/queue fingerprints, resolve/review/repair/proof/approval/opted-in merge dirty flags and last reported blocker fingerprint. |
 
+For phase-coordinated Factory runs, also record the pinned profile and
+coordinator/worker identities, active phase/attempt/generation/start, candidate
+and handoff fingerprints, worker result/usage/repair and quiescence receipts.
+Only the coordinator writes this Ship ledger or owns its checkpoint.
+
 No local state proves GitHub state or independent review. Recover uncertain
 publication/creation from the remote/native scheduler before retrying. If the
 record is missing, malformed, belongs to another session/run/target, or its
@@ -66,8 +71,10 @@ child may allow its scoped work to finish, never another issue. A mismatched
 or revoked binding blocks writes; use only the authorized stop/queue-cleanup
 path rather than reconstructing authority.
 For delegated Factory work, also match the recorded executor identity/generation
-and start binding. This watch's session is the executor, not the original
-orchestrator; component checkpoints stay in this same execution session.
+and start binding. This watch's session is the coordinator, not the original
+orchestrator; its checkpoint stays in this same execution session.
+In verified phase mode, component work uses a distinct started worker under
+the pinned profile, never another scheduler or replacement coordinator.
 An unreadable parent binding or superseded executor blocks new writes, not a
 reason to launch a replacement. Return results through the executor without
 editing the parent cursor. Legacy same-session bindings remain same-session.
@@ -93,6 +100,18 @@ session after reconciling that result; review/watch/approval/merge ticks never
 start another issue or implement outside their exact PR. An inactive child may
 return its recorded terminal receipt locally without new GitHub actions.
 
+## Bound phase-worker entry
+
+An explicitly started Factory phase worker is not a scheduled Ship tick.
+Before owner work, follow the
+[phase contract](../../factory/references/phase-contract.md): verify the active
+parent/coordinator, exact item, original consent, pinned profile and this
+worker/attempt/start/candidate against the read-only Ship binding. Inactive,
+stale, foreign or unknown starts return without GitHub work. The worker returns
+bounded owner receipts; it cannot update this ledger, create/cancel/rearm the
+coordinator's schedule, grant a merge turn or dispatch another component.
+Native permission and actual owner-specific gates remain unchanged.
+
 ## Every tick, in this order
 
 1. Read the run record and applicable skill/contract. Check exact run/session,
@@ -111,6 +130,9 @@ return its recorded terminal receipt locally without new GitHub actions.
    A still-starting run returns pending without child jobs or GitHub writes;
    it must not cancel the orchestrator's in-progress creation. A component-level
    approval/repair blocker does not make the whole active run inactive.
+   In phase mode, an unfinished/unknown worker prevents another owner dispatch
+   or candidate mutation. Reconcile its known native identity/result and owned
+   cleanup first; do not treat a late tick as a second phase start.
 2. Verify `gh` identity and canonical PR with needed fields: state, draft,
    author, head repository/ref/SHA, actual base ref/SHA and URL. Refresh recorded
    head/base refs. A closed/merged PR ends the run. A changed account, head
@@ -309,8 +331,12 @@ Policy blob changes
 still pause policy-gated approval/PR merge for owner renewal; they grant no
 broader authority to resolve.
 
-Watching makes one scoped batch per tick, never a nested polling loop. After
-the caller's remaining correction budget is exhausted, pause repair even when
+Watching makes one scoped batch per tick, never a nested polling loop.
+For Factory-bound repairs, first follow the correction preflight in
+[quality-first corrections](../../factory/references/correction-contract.md).
+Then dispatch only a causally justified coherent fix and reuse unchanged checks.
+The configured total maximum does not replace the independent stalled-cause guard.
+After the caller's remaining correction budget is exhausted, pause repair even when
 this component would otherwise permit more attempts; never reset that shared
 counter on handoff or resume. Independently, after
 **three consecutive unsuccessful repair attempts for the same root cause**,

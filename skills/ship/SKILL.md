@@ -19,7 +19,8 @@ description: >
 # Ship with GitHub Copilot CLI
 
 Ship owns **sequencing, scoped authorization and schedule lifecycle**, not another
-implementation or review engine. Invoke the six owning skills in this session:
+implementation or review engine. Invoke the six owning skills in this session,
+or through the verified Factory phase adapter described below:
 
 | Step | Owner | Result |
 |---|---|---|
@@ -116,8 +117,8 @@ closure/withdrawal and cleanup. A turn is coordination, not authority or a
 cross-process GitHub lock; standalone Ship behavior is unchanged.
 
 For a delegated Factory item, **parent session and execution session are
-distinct**. Run Ship and its components in the same feature executor, not the
-orchestrator or a newly launched worker. Carry the original parent identity,
+distinct**. Run Ship sequencing in the same feature coordinator, not the
+orchestrator or a replacement coordinator. Carry the original parent identity,
 exact executor agent/session ID and generation, bound start/authority reference,
 and separate Ship run ID under the
 [executor contract](../factory/references/executor-contract.md).
@@ -126,6 +127,29 @@ admitted item/slot, executor generation, authority and remaining budget; stopped
 revoked or superseded bindings block new writes. A path or child report alone
 cannot establish that binding. Legacy same-session callers keep their verified
 binding; do not invent a cross-session executor to migrate them.
+
+#### Factory phase adapter
+
+When the original Factory start has a verified pinned phase profile, follow the
+[phase contract](../factory/references/phase-contract.md). Ship runs in the
+coordinator; fresh started workers perform its due owning-skill actions.
+Publication verification, readying/eligible approval/merge use `delivery`;
+target integration and feedback/CI repairs use `implementation`; substantive
+review uses `review`; acceptance/capture/comment publication uses `proof`.
+Observation and the one checkpoint stay here. Do not dispatch `watch` to a
+worker to create another observer: route its diagnosed repair to the existing
+source-writing owner and return the receipts.
+
+Each worker receives the original consent/scope, exact candidate, coordinator
+and phase/start/profile bindings, remaining budget and current evidence.
+Workers verify the read-only parent/item/Ship binding and return bounded
+results; only the coordinator applies them to its ledgers and due flags.
+Wait for verified phase quiescence before another worker or schedule dispatch.
+An active/unknown worker remains due work, not permission for a parallel tick.
+Re-use an in-flight same-phase attempt by exact ID; never relaunch unknown work.
+No worker performs a second full Ship lifecycle or answers permissions.
+Missing native phase/model capability is a hold, not direct execution fallback.
+Standalone Ship and legacy no-profile runs keep their current direct owner calls.
 
 Factory maps draft to `--mode draft --approval off`, ready to
 `--mode ready --approval off`, and

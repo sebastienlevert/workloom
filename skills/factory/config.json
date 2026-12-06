@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "limits": {
+    "correctionCycles": 10
+  },
+  "phases": {
+    "coordinator": {
+      "model": "gpt-6.2-sol",
+      "reasoningEffort": "low"
+    },
+    "planning": {
+      "model": "gpt-6.2-astra",
+      "reasoningEffort": "high",
+      "escalationEffort": "xhigh"
+    },
+    "implementation": {
+      "model": "gpt-6.2-sol",
+      "reasoningEffort": "high"
+    },
+    "review": {
+      "model": "gpt-6.1-terra",
+      "reasoningEffort": "high",
+      "escalationEffort": "xhigh"
+    },
+    "proof": {
+      "model": "gpt-6-luna",
+      "reasoningEffort": "medium",
+      "escalationEffort": "high"
+    },
+    "delivery": {
+      "model": "gpt-6.2-sol",
+      "reasoningEffort": "low"
+    }
+  }
+}
