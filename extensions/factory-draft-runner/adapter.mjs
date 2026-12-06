@@ -62,9 +62,16 @@ export async function pinProfile(modelApi, config = readFactoryConfig(fileURLToP
   const policy = await modelApi.getSelectionPolicy();
   assert(policy.ready === true && Array.isArray(list) && Array.isArray(policy.models), 'Model catalog not ready');
   const models = policy.models.filter((model) => model.needsEnablement === false &&
-    list.some((entry) => entry.id === model.modelId)).map(({ modelId: id, reasoningEfforts }) => ({ id, reasoningEfforts }));
+    list.some((entry) => entry?.id === model.modelId)).map(({ modelId: id, reasoningEfforts }) => ({ id, reasoningEfforts }));
   const resolved = resolveFactoryProfile(config, { models });
-  return { config, configFingerprint: resolved.configFingerprint, selections: resolved.phases };
+  return { config, configFingerprint: resolved.configFingerprint, selections: resolved.phases,
+    modelNames: Object.fromEntries(list.flatMap((entry) => {
+      const { id, name, displayName } = entry ?? {};
+      const label = [displayName, name].find((value) => typeof value === 'string' &&
+        value.trim() && value.length <= 120 && !/[\x00-\x1f]/.test(value) && value.trim() !== id);
+      return typeof id === 'string' && list.filter((entry) => entry?.id === id).length === 1 &&
+        label ? [[id, label.trim()]] : [];
+    })) };
 }
 
 function describeWorker(phase, attempt, mode, instructions, journal) {
@@ -134,15 +141,15 @@ export function defineDraftWorkflow(journal) {
       if (!journal.claim(nativeKey, run)) {
         assert(digest(journal.read(nativeKey)) === digest(run), 'A different native run owns this kickoff');
       }
-      const { config, configFingerprint, selections } = kickoff.binding.profile;
+      const { config, configFingerprint, selections, modelNames } = kickoff.binding.profile;
       const runItem = (item, ordinal) => {
         let usage;
         return runFactory({
           binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId, scope: item, configFingerprint, feedback },
           config, select: (phase) => selections[phase], journal, signal: ctx.signal,
-          progress: (entry) => logProgress(ctx, item, entry, usage),
+          progress: (entry) => logProgress(ctx, item, entry, usage, modelNames),
           async dispatch(phase, attempt, mode) {
-            logProgress(ctx, item, { phase, attempt, mode, status: 'started' });
+            logProgress(ctx, item, { phase, attempt, mode, status: 'started' }, undefined, modelNames);
             const result = await ctx.agent(describeWorker(phase, attempt, mode, instructions, journal), {
               label: `${attempt.attemptId}:${mode}`, schema: replySchema,
               model: attempt.selection.model, reasoningEffort: attempt.selection.reasoningEffort,
@@ -179,7 +186,7 @@ export function defineDraftWorkflow(journal) {
             scope: item, configFingerprint, feedback }, config, select: (phase) => selections[phase], journal }),
         }));
         const usage = await readUsage(ctx.session?.workflow, ctx.runId);
-        const report = formatFinish(items, usage);
+        const report = formatFinish(items, usage, modelNames);
         try { await ctx.session.log(report); }
         catch { try { ctx.log(report); } catch { /* Return the report with the outcome. */ } }
         return { report, ...result };

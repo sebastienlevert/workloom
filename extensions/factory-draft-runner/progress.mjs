@@ -113,14 +113,22 @@ function formatCredits(step) {
     : `${step.aiCredits} AI Credits${step.coverage === 'so-far' ? ' so far' : ''}`;
 }
 
-function formatModel(model, effort, step) {
-  const requested = `${model} / ${effort}`;
+const thinking = { none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium',
+  high: 'High', xhigh: 'Extra high', max: 'Maximum' };
+const modelName = (id, names) => id == null ? 'unreported'
+  : names && Object.hasOwn(names, id) ? names[id] : 'display name unavailable';
+const thinkingName = (id) => Object.hasOwn(thinking, id) ? thinking[id] : 'unreported';
+const capitalize = (status) => status[0].toUpperCase() + status.slice(1);
+
+function formatModel(model, effort, step, names) {
+  const requested = `${modelName(model, names)} / ${thinkingName(effort)}`;
   if (!step) return `Model / thinking requested: ${requested}`;
-  const actual = `${step.model.resolved ?? 'unreported'} / ${step.reasoningEffort.resolved ?? 'unreported'}`;
-  return `Model / thinking used: ${actual}${actual === requested ? '' : ` (requested: ${requested})`}`;
+  const actual = `${modelName(step.model.resolved, names)} / ${thinkingName(step.reasoningEffort.resolved)}`;
+  const matches = step.model.resolved === model && step.reasoningEffort.resolved === effort;
+  return `Model / thinking used: ${actual}${matches ? '' : ` (requested: ${requested})`}`;
 }
 
-export function logProgress(ctx, scope, entry, usage) {
+export function logProgress(ctx, scope, entry, usage, modelNames) {
   const item = describeProgress(entry, scope, undefined, usage);
   const links = item.links?.filter(({ url }) => url !== item.pr?.url)
     .map(({ label, url }) => `${label}: ${url}`).join(' | ');
@@ -129,11 +137,11 @@ export function logProgress(ctx, scope, entry, usage) {
   const step = item.usage?.find((record) => record.attempt === entry.mode);
   const model = entry.attempt
     ? ` ${formatModel(entry.attempt.selection.model, entry.attempt.selection.reasoningEffort,
-      item.status === 'started' ? undefined : step ?? { model: {}, reasoningEffort: {} })}.` : '';
+      item.status === 'started' ? undefined : step ?? { model: {}, reasoningEffort: {} }, modelNames)}.` : '';
   const measurement = step ? ` Usage${step.attempt === 'reconcile' ? ' (recovery)' : ''}: ${formatCredits(step)}.` : '';
   // A visibility failure must not change execution or receipt handling.
   try {
-    ctx.log(`${logStamp()} Issue #${item.issue.number} ${item.issue.url} | ${pr} | ${item.phase}: ${item.status}. ${item.detail}${reason}${model}${measurement}${links ? ` ${links}` : ''}`);
+    ctx.log(`${logStamp()} Issue #${item.issue.number} ${item.issue.url} | ${pr} | ${item.phase}: ${capitalize(item.status)}. ${item.detail}${reason}${model}${measurement}${links ? ` ${links}` : ''}`);
   } catch { /* The native run and local journal remain authoritative. */ }
 }
 
@@ -145,7 +153,7 @@ const outcomeLabel = {
   interrupted: 'Interrupted; awaiting reconciliation',
 };
 
-export function formatFinish(items, labels) {
+export function formatFinish(items, labels, modelNames) {
   const counts = new Map();
   const details = items.map(({ scope, result, timeline }) => {
     const label = outcomeLabel[result.status] ?? 'Outcome unavailable';
@@ -167,8 +175,8 @@ export function formatFinish(items, labels) {
         const usage = stepUsage(entry, labels);
         return usage.length ? usage.map((step) => {
           const recovery = step.attempt === 'reconcile' ? ' (recovery)' : '';
-          return `- ${entry.phase.title}${recovery}: start ${displayTime(step.startedAt)} | end ${displayTime(step.endedAt)} | ${formatCredits(step)} | ${formatModel(step.model.requested, step.reasoningEffort.requested, step)}`;
-        }) : [`- ${entry.phase.title}: ${entry.status === 'skipped' ? 'skipped' : 'not started'}`];
+          return `- ${entry.phase.title}${recovery}: start ${displayTime(step.startedAt)} | end ${displayTime(step.endedAt)} | ${formatCredits(step)} | ${formatModel(step.model.requested, step.reasoningEffort.requested, step, modelNames)}`;
+        }) : [`- ${entry.phase.title}: ${entry.status === 'skipped' ? 'Skipped' : 'Not started'}`];
       }),
     ];
     return outcome.join('\n');

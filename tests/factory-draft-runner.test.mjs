@@ -62,7 +62,9 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
         [reasoningEffort, escalationEffort].filter(Boolean)),
   }));
   const model = {
-    list: async () => ({ list: models.map(({ modelId: id }) => ({ id })) }),
+    list: async () => ({ list: models.map(({ modelId: id }) => ({
+      id, name: ({ 'gpt-6.2-astra': 'GPT-6.2 Astra', 'gpt-6.2-sol': 'GPT-6.2 Sol' })[id],
+    })) }),
     getSelectionPolicy: async () => ({ ready: true, models }),
   };
   const profile = await pinProfile(model, config);
@@ -163,11 +165,11 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   const triageUsage = `start ${triageTime} | end ${triageTime} | 0 AI Credits`;
   assert(outcome.result.report.includes(`Triage: ${triageUsage}`));
   assert.match(outcome.result.report, /Implement: start .* \| end .* \| 0\.7 AI Credits/);
-  const triageLog = h.logs.find((line) => line.includes('Triage: passed'));
+  const triageLog = h.logs.find((line) => line.includes('Triage: Passed'));
   assert.match(triageLog, /Usage: 0 AI Credits\./);
-  assert.match(triageLog, /Model \/ thinking used: gpt-6\.2-astra \/ high/);
-  assert.match(h.logs.find((line) => line.includes('Triage: started')),
-    /Model \/ thinking requested: gpt-6\.2-astra \/ high/);
+  assert.match(triageLog, /Model \/ thinking used: GPT-6\.2 Astra \/ High/);
+  assert.match(h.logs.find((line) => line.includes('Triage: Started')),
+    /Model \/ thinking requested: GPT-6\.2 Astra \/ High/);
   assert.doesNotMatch(triageLog, /\b(?:start|end) \d{4}-/);
   assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
     ['triage', 'plan', 'critique', 'implement', 'review', 'proof', 'assess']);
@@ -187,11 +189,11 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
     /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\] Issue #7 https:\/\/github\.com\/test-owner\/project\/issues\/7 \| /.test(line)));
   assert.match(outcome.result.report, /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\] Factory summary:/);
   assert.match(report.asOf, /[+-]\d\d:\d\d$/);
-  assert.match(h.logs.find((line) => line.includes('Plan: started')), /PR not yet published/);
-  assert.match(h.logs.find((line) => line.includes('Review: started')),
-    /PR #12 \(bbbbbbb\) https:\/\/github\.com\/test-owner\/project\/pull\/12 \| Review: started.*Review the exact draft candidate/);
-  assert.match(h.logs.find((line) => line.includes('Verify draft: started')),
-    /Issue #7.*PR #12.*Verify draft: started.*Independently verify the draft state/);
+  assert.match(h.logs.find((line) => line.includes('Plan: Started')), /PR not yet published/);
+  assert.match(h.logs.find((line) => line.includes('Review: Started')),
+    /PR #12 \(bbbbbbb\) https:\/\/github\.com\/test-owner\/project\/pull\/12 \| Review: Started.*Review the exact draft candidate/);
+  assert.match(h.logs.find((line) => line.includes('Verify draft: Started')),
+    /Issue #7.*PR #12.*Verify draft: Started.*Independently verify the draft state/);
   assert.equal(report.timeline.find(({ phase }) => phase === 'Review').pr.head, target.head);
   await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
 });
@@ -362,7 +364,7 @@ test('a substantive review blocker stops autonomously before proof or endpoint a
   assert.match(envelope.result.report, /Outcome: On hold \(review\)\nWhy: Required correction[\s\S]*PR #12/);
   assert.equal(h.calls.at(-1).attempt.phase, 'review');
   assert.equal((await h.invoke({ action: 'status', ...select })).current.reason, 'Required correction');
-  assert.match(h.logs.at(-1), /PR #12.*Review: blocked.*No later phase was dispatched.*Reason: Required correction/);
+  assert.match(h.logs.at(-1), /PR #12.*Review: Blocked.*No later phase was dispatched.*Reason: Required correction/);
 });
 
 test('read-only status shows a dispatched phase and verified links before that phase settles', async (t) => {
@@ -431,7 +433,7 @@ test('explicit merge selection runs quality and independent closure gates withou
   assert.equal(shipping.attempt.inputs['merge-check'].proofCommentId, 19);
   assert.match(shipping.prompt, /Existing Merge owner from the same package/);
   assert.match(shipping.prompt, /# Deterministic draft runner[\s\S]*# Deterministic merge endpoint/);
-  assert.match(h.logs.at(-1), /Issue #7.*PR #12.*Verify merged outcome: passed.*Verified merge commit/);
+  assert.match(h.logs.at(-1), /Issue #7.*PR #12.*Verify merged outcome: Passed.*Verified merge commit/);
   assert.equal(h.starts, 1);
 });
 
@@ -535,8 +537,8 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
     assert.match(result.report, /Implemented: A description was not recorded/);
     assert.match(result.report, /Plan: start .* \| end .* \| AI Credits unavailable/);
     assert.match(result.report, /Implement: start unavailable \| end unavailable \| AI Credits unavailable/);
-    assert.match(result.report, /Model \/ thinking used: unreported \/ unreported \(requested: gpt-6\.2-sol \/ high\)/);
-    assert.match(result.report, /Plan critique: skipped/);
+    assert.match(result.report, /Model \/ thinking used: unreported \/ unreported \(requested: GPT-6\.2 Sol \/ High\)/);
+    assert.match(result.report, /Plan critique: Skipped/);
     assert.doesNotMatch(result.report, /oversized/);
   });
 

@@ -175,6 +175,8 @@ Live updates start with a whole-second local log timestamp such as
 `[2026-12-06T14:45:51]` and report AI Credits without repeating worker times.
 Worker launches show the requested model and reasoning effort; outcomes show
 what the runtime actually used, or say when it wasn't reported.
+Live phase statuses are capitalized and use catalog model names and readable
+thinking labels. Structured status retains the original IDs and values.
 Structured status retains precision and the local offset for machines. Missing
 measurements are marked unavailable, not zero.
 New runs can [reconcile a rejected receipt read-only or route an actionable
