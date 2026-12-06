@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
+import { readSkillInventory } from './skill-inventory.mjs';
 
 const schema = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -11,36 +12,6 @@ function readJson(root, path) {
   const file = join(root, path);
   assert(lstatSync(file).isFile(), `${path} must be a regular file`);
   return JSON.parse(readFileSync(file, 'utf8'));
-}
-
-function skillName(root, directory) {
-  const path = join(root, 'skills', directory, 'SKILL.md');
-  const text = readFileSync(path, 'utf8');
-  const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-  assert(match, `${directory}: missing SKILL.md frontmatter`);
-  const lines = match[1].split(/\r?\n/);
-  const name = match[1].match(/^name:\s*(['"]?)([a-z0-9]+(?:-[a-z0-9]+)*)\1\s*$/m);
-  assert(name, `${directory}: missing or invalid skill name`);
-  assert.equal(name[2], directory, `${directory}: skill name must match directory`);
-  const index = lines.findIndex((line) => /^description:/.test(line));
-  assert(index >= 0, `${directory}: missing description`);
-  let description = lines[index].replace(/^description:\s*/, '').trim();
-  if (/^[>|][+-]?$/.test(description)) {
-    description = '';
-    for (const line of lines.slice(index + 1)) {
-      if (line && !/^\s/.test(line)) break;
-      description += ` ${line.trim()}`;
-    }
-  }
-  assert(description.replace(/['"]/g, '').trim(), `${directory}: empty description`);
-  if (directory === 'init') {
-    assert.match(match[1], /^user-invocable:\s*true\s*$/m, 'init must retain user invocation');
-    assert.match(match[1], /^disable-model-invocation:\s*false\s*$/m, 'init must support explicit natural-language discovery');
-    assert.match(text, /ordinary repository work never\s+authorizes initialization\./i, 'init must retain the explicit initialization-intent boundary');
-    const policy = readFileSync(join(root, 'skills', directory, 'agents', 'openai.yaml'), 'utf8');
-    assert.match(policy, /^policy:\r?\n  allow_implicit_invocation: true\s*$/m, 'init must support Codex natural-language discovery');
-  }
-  return name[2];
 }
 
 export function validateMarketplace(root = defaultRoot) {
@@ -97,20 +68,22 @@ export function validateMarketplace(root = defaultRoot) {
   assert.equal(codex.plugins[0].category, 'Productivity');
   assert.deepEqual(readJson(root, 'agency.json').engines, ['copilot', 'claude', 'codex']);
 
-  const skills = readdirSync(join(root, 'skills'), { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => skillName(root, entry.name))
-    .sort();
-  assert(skills.length > 0, 'toolkit must contain skills');
-  assert.equal(new Set(skills).size, skills.length, 'skill names must be unique');
+  const inventory = readSkillInventory(root);
   const readme = readFileSync(join(root, 'README.md'), 'utf8');
-  for (const name of skills) {
+  for (const { name, frontmatter, body } of inventory) {
+    if (name === 'init') {
+      assert.match(frontmatter, /^user-invocable:\s*true\s*$/m, 'init must retain user invocation');
+      assert.match(frontmatter, /^disable-model-invocation:\s*false\s*$/m, 'init must support explicit natural-language discovery');
+      assert.match(body, /ordinary repository work never\s+authorizes initialization\./i, 'init must retain the explicit initialization-intent boundary');
+      const policy = readFileSync(join(root, 'skills', name, 'agents', 'openai.yaml'), 'utf8');
+      assert.match(policy, /^policy:\r?\n  allow_implicit_invocation: true\s*$/m, 'init must support Codex natural-language discovery');
+    }
     assert(
       readme.includes(`skills/${name}/SKILL.md`),
       `README must link to the ${name} skill`
     );
   }
-  return { name: manifest.name, version: manifest.version, skills };
+  return { name: manifest.name, version: manifest.version, skills: inventory.map(({ name }) => name) };
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

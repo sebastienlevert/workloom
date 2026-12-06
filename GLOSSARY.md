@@ -27,7 +27,7 @@ tracked by issue59, not permission to launch or merge work.
 **Definition:** A reusable, discoverable instruction entry that owns a focused task.
 **Scope:** Workloom's bundled skills, not a native host command with a coincidentally similar name.
 **Relationships:** Invoked by a [workflow](#workflow); may act as an [owner skill](#owner-skill).
-**Code mappings:** `SKILL.md` frontmatter `name`, checked against its directory by `skillName`.
+**Code mappings:** `SKILL.md` frontmatter `name`, checked against its directory by `readSkillInventory`.
 **Status:** Documented.
 **Evidence:** [Catalog](https://github.com/sebastienlevert/workloom/blob/b892dac2f2a5cb54a4305b2b14bc1eb7e04719c0/README.md), [discovery validator](https://github.com/sebastienlevert/workloom/blob/b892dac2f2a5cb54a4305b2b14bc1eb7e04719c0/scripts/validate-marketplace.mjs).
 
