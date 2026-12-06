@@ -24,18 +24,23 @@ export function pendingInput(journal, runId) {
 }
 
 async function ask(session, message, choices) {
-  if (session?.capabilities?.ui?.elicitation !== true) return 'unavailable';
+  if (session?.capabilities?.ui?.elicitation !== true) return { decision: 'unavailable' };
   try {
     const answer = await session.ui.elicitation({
       message,
       requestedSchema: { type: 'object', required: ['decision'], properties: {
         decision: { type: 'string', title: 'What would you like to do?',
           oneOf: choices.map(([value, title]) => ({ const: value, title })) },
+        comment: { type: 'string', title: 'Follow-up for this Copilot CLI session (optional)', maxLength: 4000 },
       } },
     });
     const decision = answer.content?.decision;
-    return answer.action === 'accept' && choices.some(([value]) => value === decision) ? decision : 'cancelled';
-  } catch { return 'unavailable'; }
+    if (answer.action !== 'accept') return { decision: 'cancelled' };
+    const selected = choices.some(([value]) => value === decision);
+    const comment = [answer.content?.comment, selected ? undefined : decision]
+      .filter((text) => typeof text === 'string' && text.trim()).map((text) => text.trim()).join('\n');
+    return { decision: selected ? decision : 'hold', comment };
+  } catch { return { decision: 'unavailable' }; }
 }
 
 export async function executionModeHold(session) {
@@ -61,10 +66,27 @@ export async function escalateHold({ session, journal, runId, items, signal }) {
   const action = interrupted
     ? 'Check the existing result read-only now, or leave the run paused. Factory will never repeat a write whose outcome is unknown.'
     : 'Keep the run on hold while you resolve the prerequisite. This form cannot clear the blocker, retry the phase, or grant approval.';
-  const decision = await ask(session, `Factory input required\n\n${details}\n\n${action}`,
+  const { decision, comment } = await ask(session, `Factory input required\n\n${details}\n\n${action}\n` +
+    'An optional comment is queued as a follow-up in this Copilot CLI session; it does not retry the held phase.',
     interrupted ? [['reconcile', 'Check the existing result (read-only)'], ['hold', 'Leave paused']]
       : [['hold', 'Keep on hold']]);
   journal.claim(`${key}:settled`, { version: 1 });
   signal?.throwIfAborted();
+  if (comment) {
+    let delivery = 'unavailable';
+    if (comment.length <= 4000 && typeof session.send === 'function') {
+      const issues = items.map(({ scope, phase }) => `${scope.repository}#${scope.issue} (${phase})`).join(', ');
+      try {
+        const messageId = await session.send({ mode: 'enqueue',
+          prompt: `Factory hold follow-up for ${issues}, run ${runId}. Verify the settled state before acting. ` +
+            `Do not replay uncertain writes or infer approval from the hold form.\n\nUser comment:\n${comment}` });
+        delivery = typeof messageId === 'string' && messageId ? 'queued' : 'unknown';
+      } catch { delivery = 'unknown'; }
+    }
+    try { await session.log(delivery === 'queued'
+      ? 'Factory queued your hold comment as a CLI follow-up.'
+      : `Factory could not confirm CLI follow-up delivery (${delivery}). It will not resend automatically.`); }
+    catch { /* Reporting must not change the hold decision. */ }
+  }
   return decision;
 }

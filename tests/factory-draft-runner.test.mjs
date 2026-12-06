@@ -50,7 +50,7 @@ function passed(attempt, risky) {
 }
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
-  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint } = {}) {
+  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal = openJournal(path);
@@ -106,7 +106,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             nativePhases.push(title);
           },
           log(line) { logs.push(line); },
-          session: { ...human, workflow: { getRunDetail }, log: async (message) => { finishReports.push(message); } },
+          session: { ...human, workflow: { getRunDetail }, send: sendFollowUp,
+            log: async (message) => { finishReports.push(message); } },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
             if (opts.label.endsWith(':checkpoint-recovery')) return recoverCheckpoint(prompt);
@@ -585,6 +586,42 @@ test('native input can request read-only recovery without replaying an unknown w
   assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'implement').map(({ mode }) => mode),
     ['execute', 'reconcile']);
   assert.equal(h.publications.size, 1);
+});
+
+test('hold follow-up is enqueued once on the original session without changing the held result', async (t) => {
+  for (const [action, content, expected, lost] of [
+    ['accept', { decision: 'hold', comment: 'Check the existing review.' }, 'Check the existing review.', false],
+    ['accept', { decision: 'Inspect the existing PR.' }, 'Inspect the existing PR.', true],
+    ['cancel', { decision: 'hold', comment: 'Do not send this.' }, null, false],
+  ]) {
+    const sent = [];
+    const h = await harness(t, {
+      answer(form) {
+        assert.equal(form.requestedSchema.properties.comment.type, 'string');
+        return { action, content };
+      },
+      sendFollowUp(options) {
+        sent.push(options);
+        if (lost) throw new Error('Admission reply unavailable');
+        return 'message-id';
+      },
+      respond: ({ attempt }) => ({ attemptId: attempt.attemptId, binding: attempt.binding,
+        status: 'blocked', reason: 'Required prerequisite' }),
+    });
+    await h.invoke({ action: 'start', scope });
+    const first = await h.settle();
+    assert.equal(first.result.status, 'blocked');
+    await h.settle();
+    assert.equal(h.calls.length, 1);
+    assert.equal(sent.length, expected ? 1 : 0);
+    if (expected) {
+      assert.equal(sent[0].mode, 'enqueue');
+      assert.match(sent[0].prompt, /test-owner\/project#7 \(triage\), run native-run/);
+      assert(sent[0].prompt.endsWith(expected));
+      assert(!first.result.report.includes(expected));
+      assert.match(h.finishReports[0], lost ? /could not confirm.*unknown/ : /queued your hold comment/);
+    }
+  }
 });
 
 test('stale proof triggers one read-only check, then holds without exact evidence', async (t) => {
