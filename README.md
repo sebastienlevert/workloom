@@ -281,3 +281,22 @@ All twelve themes keep a wide, left-aligned reading frame, native linked
 subsections and light/dark switching. Finished papers have no persona/theme
 dropdowns, collapsibles or footer. The shared runtime handles saved copies,
 embedded-preview anchors and responsive diagrams without external assets.
+
+## Local validation
+
+From the repository root, use Node.js 22 or later and keep Python available
+for Node tests that invoke it. Before opening a PR:
+
+| Command | What it does |
+|---|---|
+| `npm ci` | Installs dependencies from the lockfile. This is setup, not a check. |
+| `npm run validate` | Checks marketplace manifests, skill discovery, and README catalog links. |
+| `npm test` | Runs the Node test suite. |
+| `git diff --check` | Checks the unstaged patch for whitespace errors. Use `git diff --cached --check` after staging. |
+
+The [Validate marketplace workflow](.github/workflows/validate-marketplace.yml)
+also runs checks outside that local sequence. Its Linux packaging job installs
+Chromium and runs `npm run test:paper:browser` with `PAPER_BROWSER=chromium`.
+Its Windows video job installs Python dependencies, checks the toolchain, and
+runs `npm run test:video`. Those checks do not run as part of the default local
+sequence above.
