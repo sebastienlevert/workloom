@@ -698,6 +698,12 @@ test('explicit merge selection runs quality and independent closure gates withou
   assert.match(shipping.prompt, /Do not use aggregate check-suite state/);
   assert.match(shipping.prompt, /not the working tree, PR head, or issue text/);
   assert.match(shipping.prompt, /Existing Merge owner from the same package/);
+  for (const { prompt } of [h.calls.at(-3), shipping]) {
+    assert.match(prompt, /do not infer an atomic base requirement/);
+    assert.match(prompt, /stronger enforcement or a queue\s+is required, use that native mechanism or hold/);
+  }
+  assert.match(shipping.prompt, /Recheck after any ready transition/);
+  assert.match(shipping.prompt, /Unknown policy or\s+rules are not evidence/);
   assert.match(shipping.prompt, /# Deterministic draft runner[\s\S]*# Deterministic merge endpoint/);
   assert.match(h.logs.at(-1), /Issue #7.*PR #12.*Verify merged outcome: Passed.*Verified merge commit/);
   assert.equal(h.starts, 1);

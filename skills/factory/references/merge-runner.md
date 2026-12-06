@@ -31,6 +31,12 @@ Ship must not create a scheduled watch or another agent for this runner. A new
 head/base or a required source repair pauses this endpoint rather than expanding
 the authorized candidate or entering a separate repair loop.
 
+For both readiness and Ship, do not infer an atomic base requirement from
+an exact-base preflight or the absence of branch protection. When verified
+policy and effective rules permit direct merge, use the Merge owner's fresh
+preflight and expected-head submission. When stronger enforcement or a queue
+is required, use that native mechanism or hold with the exact requirement.
+
 Only the final read-only verification can complete the run: GitHub must show
 the exact PR merged with the reported commit, and the original issue must be
 closed by that PR. If the merge response is lost or native queue admission is
