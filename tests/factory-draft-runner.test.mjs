@@ -49,7 +49,8 @@ function passed(attempt, risky) {
     receipt: { baseSha: scope.baseSha, ...receipts[attempt.phase] } };
 }
 
-async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents } = {}) {
+async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
+  mode = 'autopilot', answer, supportsInput = true } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal = openJournal(path);
@@ -66,6 +67,13 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   };
   const profile = await pinProfile(model, config);
   const calls = [], logs = [], finishReports = [], publications = new Map();
+  const questions = [];
+  const human = { capabilities: { ui: { elicitation: supportsInput } }, ui: {
+    async elicitation(form) {
+      questions.push(form);
+      return answer ? answer(form) : { action: 'accept', content: { decision: 'hold' } };
+    },
+  } };
   const agents = [];
   const getRunDetail = async (runId) => ({ runId, agents: projectUsage(agents) });
   let ctx, native, limits, starts = 0;
@@ -78,7 +86,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     return native;
   }
   const session = {
-    sessionId: invoker.sessionId, rpc: { model },
+    ...human, sessionId: invoker.sessionId, rpc: { model, mode: { get: async () => mode } },
     workflow: {
       start: async (definition, options) => {
         assert.equal(definition, workflow);
@@ -87,7 +95,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
         if (failAdmission) throw new Error('SDK admission reply lost');
         ctx = {
           args: options.args, runId: 'native-run', phase() {}, log(line) { logs.push(line); },
-          session: { workflow: { getRunDetail }, log: async (message) => { finishReports.push(message); } },
+          session: { ...human, workflow: { getRunDetail }, log: async (message) => { finishReports.push(message); } },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
             const attempt = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound input (data): '))
@@ -131,7 +139,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   };
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
-    calls, logs, finishReports, publications, workflow: () => workflow, get starts() { return starts; }, get limits() { return limits; } };
+    calls, logs, finishReports, questions, publications, workflow: () => workflow,
+    get starts() { return starts; }, get limits() { return limits; } };
 }
 
 test('one kickoff runs all skills in order, critiques risk and independently verifies a draft', async (t) => {
@@ -205,6 +214,76 @@ test('parent restart after draft creation recovers read-only without dispatching
   ]);
   assert.equal(h.publications.size, 1);
   assert.equal(h.starts, 1);
+  assert.equal(h.questions.length, 0);
+});
+
+test('interactive kickoff waits for native input before admitting workers', async (t) => {
+  let answerForm, entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const waiting = new Promise((resolve) => { answerForm = resolve; });
+  const h = await harness(t, { mode: 'interactive', answer(form) { entered(form); return waiting; } });
+  const start = h.invoke({ action: 'start', scope: mergeScope });
+  try {
+    const form = await started;
+    assert.match(form.message, /input required.*test-owner\/project#7 through guarded merge/i);
+    assert.equal(h.starts, 0);
+    assert.equal((await h.invoke({ action: 'start', scope: mergeScope })).status, 'input-required');
+  } finally { answerForm({ action: 'accept', content: { decision: 'start' } }); }
+  assert.equal((await start).nativeStatus, 'running');
+  assert.equal(h.starts, 1);
+});
+
+test('cancelled, unavailable, and Plan-mode kickoff cannot admit a run', async (t) => {
+  for (const [settings, expected] of [
+    [{ mode: 'interactive', answer: () => ({ action: 'cancel' }) }, 'cancelled'],
+    [{ mode: 'interactive', supportsInput: false }, 'input-required'],
+    [{ mode: 'plan' }, 'blocked'],
+  ]) {
+    const h = await harness(t, settings);
+    assert.equal((await h.invoke({ action: 'start', scope })).status, expected);
+    assert.equal(h.starts, 0);
+  }
+});
+
+test('native input can request read-only recovery without replaying an unknown write', async (t) => {
+  const h = await harness(t, {
+    answer: () => ({ action: 'accept', content: { decision: 'reconcile' } }),
+    respond({ attempt, mode, result, publications }) {
+      if (attempt.phase !== 'implement') return result;
+      if (mode === 'execute') { publications.set(attempt.attemptId, result); return null; }
+      return publications.get(attempt.attemptId);
+    },
+  });
+
+  test('a blocker waits in the original session and reports input required until answered', async (t) => {
+    let arrived, answer;
+    const entered = new Promise((resolve) => { arrived = resolve; });
+    const waiting = new Promise((resolve) => { answer = resolve; });
+    const h = await harness(t, {
+      answer(form) { arrived(form); return waiting; },
+      respond: ({ attempt, result }) => attempt.phase === 'triage'
+        ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Dependency must merge first' }
+        : result,
+    });
+    await h.invoke({ action: 'start', scope });
+    const run = h.settle();
+    try {
+      const form = await entered;
+      assert.match(form.message, /Triage: Dependency must merge first/);
+      assert.equal((await h.invoke({ action: 'status', ...select })).attention, 'input-required');
+      assert.equal(h.calls.length, 1);
+    } finally { answer({ action: 'accept', content: { decision: 'hold' } }); }
+    assert.equal((await run).result.status, 'blocked');
+    assert.equal((await h.invoke({ action: 'status', ...select })).attention, undefined);
+    assert.equal(h.calls.length, 1);
+  });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  assert.equal(h.questions.length, 1);
+  assert.match(h.questions[0].message, /test-owner\/project#7.*Implement:[\s\S]*read-only/);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'implement').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  assert.equal(h.publications.size, 1);
 });
 
 test('stale proof triggers one read-only check, then holds without exact evidence', async (t) => {
@@ -264,6 +343,10 @@ test('a substantive review blocker stops autonomously before proof or endpoint a
   const envelope = await h.settle();
   assert.equal(envelope.result.status, 'blocked');
   assert.equal(envelope.result.phase, 'review');
+  assert.equal(h.questions.length, 1);
+  assert.match(h.questions[0].message, /Review: Required correction[\s\S]*Next:/);
+  assert.deepEqual(h.questions[0].requestedSchema.properties.decision.oneOf,
+    [{ const: 'hold', title: 'Keep on hold' }]);
   assert.match(envelope.result.report, /Outcome: On hold \(review\)\nWhy: Required correction[\s\S]*PR #12/);
   assert.equal(h.calls.at(-1).attempt.phase, 'review');
   assert.equal((await h.invoke({ action: 'status', ...select })).current.reason, 'Required correction');

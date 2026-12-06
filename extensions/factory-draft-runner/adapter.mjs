@@ -6,6 +6,7 @@ import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, runFactory, readTimeline } from './runner.mjs';
 import { describeProgress, formatFinish, localTimestamp, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
+import { confirmKickoff, escalateHold, pendingInput } from './human-input.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
 const configPath = new URL('../../skills/factory/config.json', import.meta.url);
@@ -154,11 +155,23 @@ export function defineDraftWorkflow(journal) {
       };
       const work = () => batch ? runBatch(batch, runItem, ctx.signal) : runItem(scope);
       let result = await work();
+      const inputEnabled = kickoff.binding.humanInput === true;
+      const holds = (outcome, status) => (batch ? outcome.items : [{ ...outcome, issue: scope.issue }])
+        .filter((item) => item.status === status)
+        .map((item) => ({ ...item, scope: scope ?? batch.issues.find(({ issue }) => issue === item.issue) }));
       if (result.status === 'interrupted') {
-        // Only an explicit resume crosses this checkpoint. The journal still owns write safety.
         const interrupted = batch ? result.items.find((item) => item.status === 'interrupted') : result;
-        await ctx.pause(`recover-v1:${interrupted.issue ?? scope?.issue}:${interrupted.phase}`);
+        const decision = inputEnabled ? await escalateHold({ session: ctx.session, journal, runId: ctx.runId,
+          items: holds(result, 'interrupted'), signal: ctx.signal }) : 'hold';
+        if (decision !== 'reconcile') {
+          await ctx.pause(`recover-v1:${interrupted.issue ?? scope?.issue}:${interrupted.phase}`);
+        }
         result = await work();
+      }
+      if (inputEnabled && result.status === 'blocked') {
+        const decision = await escalateHold({ session: ctx.session, journal, runId: ctx.runId,
+          items: holds(result, 'blocked'), signal: ctx.signal });
+        if (decision === 'unavailable') result = { ...result, inputRequired: true };
       }
       try {
         const items = (batch?.issues ?? [scope]).map((item, ordinal) => ({
@@ -200,7 +213,8 @@ function itemView(native, scope, profile, journal, usage, feedback, runId = nati
 async function statusView(native, kickoff, journal, workflow) {
   const { scope, profile, batch, feedback } = kickoff.binding;
   const usage = await readUsage(workflow, native.runId);
-  const summary = { asOf: localTimestamp(Date.now()), ...compact(native) };
+  const summary = { asOf: localTimestamp(Date.now()), ...compact(native),
+    ...(native.status === 'running' && pendingInput(journal, native.runId) ? { attention: 'input-required' } : {}) };
   if (!batch) return { ...summary, ...itemView(native, scope, profile, journal, usage, feedback) };
   return { ...summary, mode: batch.mode, concurrency: batch.concurrency,
     items: batch.issues.map((item, ordinal) => itemView(
@@ -208,6 +222,7 @@ async function statusView(native, kickoff, journal, workflow) {
 }
 
 export function createController({ session, journal, workflow, resolveProfile = () => pinProfile(session.rpc?.model) }) {
+  const awaitingStart = new Set();
   return async (args, invocation) => {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
     assert(['start', 'status', 'resume'].includes(args?.action), 'Unknown runner action');
@@ -248,9 +263,16 @@ export function createController({ session, journal, workflow, resolveProfile = 
       assert(batch.issues.every((item) => journal.read(issueKey(item)) === undefined),
         'An issue is already reserved by a runner');
     }
+    if (awaitingStart.has(key)) return { status: 'input-required', reason: 'A start decision is already open in this session.' };
+    awaitingStart.add(key);
+    try {
+      const hold = await confirmKickoff(session, batch?.issues ?? [scope]);
+      if (hold) return hold;
+      invocation.signal?.throwIfAborted();
+    } finally { awaitingStart.delete(key); }
     const profile = await resolveProfile();
     invocation.signal?.throwIfAborted();
-    const binding = { ...(batch ? { batch } : { scope }), profile, feedback: true,
+    const binding = { ...(batch ? { batch } : { scope }), profile, feedback: true, humanInput: true,
       owners: digest(loadOwners(scope?.endpoint ?? 'draft', true)) };
     const kickoff = { version: 1, fingerprint: digest(binding), binding };
     assert(journal.claim(key, kickoff), 'Kickoff already reserved; read the original run instead');
