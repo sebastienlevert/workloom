@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import {
   readFactoryConfig, resolveCorrectionBudget, resolveFactoryProfile, selectFactoryPhase, validateFactoryConfig,
 } from '../skills/factory/scripts/phase-config.mjs';
+import { evaluateFactoryProcess } from '../skills/factory/scripts/process-gates.mjs';
+import { prepareFactoryContinuation } from '../skills/factory/scripts/continuation.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const configPath = join(root, 'skills', 'factory', 'config.json');
@@ -34,9 +36,49 @@ test('editing only the model profile changes selection and preserves canonical f
   assert.notEqual(after.configFingerprint, before.configFingerprint);
   const reordered = {
     phases: Object.fromEntries(Object.entries(edited.phases).reverse()),
+    continuation: { flightDeck: Object.fromEntries(
+      Object.entries(edited.continuation.flightDeck).reverse()) },
     limits: edited.limits, process: edited.process, version: 1,
   };
   assert.equal(resolveFactoryProfile(reordered, native).configFingerprint, after.configFingerprint);
+});
+
+test('the shared profile drives both gates while independent legacy markers and budgets survive', () => {
+  const profile = config();
+  const facts = { stage: 'plan', planFingerprint: 'a'.repeat(64), plannerId: 'planner',
+    riskSignals: ['lifecycle'] };
+  const continuation = { backend: 'flight-deck', schedulerAvailable: true,
+    binding: { batchId: 'batch', parentSessionId: 'parent', parentGeneration: 'epoch',
+      checkpointId: 'checkpoint' },
+    stateReference: 'session-artifact:batch.json', now: '2026-12-06T12:00:00Z' };
+  assert.equal(evaluateFactoryProcess(profile, facts).action, 'critique');
+  assert.equal(prepareFactoryContinuation(profile, continuation).action, 'arm');
+  assert.equal(resolveCorrectionBudget(profile, { maximum: 5, consumed: 4 }).remaining, 1);
+  const legacyProcess = structuredClone(profile);
+  delete legacyProcess.process;
+  assert.equal(evaluateFactoryProcess(legacyProcess, facts).action, 'legacy');
+  assert.equal(prepareFactoryContinuation(legacyProcess, continuation).action, 'arm');
+  const legacyContinuation = structuredClone(profile);
+  delete legacyContinuation.continuation;
+  assert.equal(evaluateFactoryProcess(legacyContinuation, facts).action, 'critique');
+  assert.throws(() => prepareFactoryContinuation(legacyContinuation, continuation), /Legacy profiles/);
+});
+
+test('continuation policy changes fingerprints without promoting legacy or recorded limits', () => {
+  const original = config(), native = capabilities(original);
+  const edited = structuredClone(original);
+  edited.continuation.flightDeck.maximumChecks += 1;
+  assert.notEqual(resolveFactoryProfile(original, native).configFingerprint,
+    resolveFactoryProfile(edited, native).configFingerprint);
+  const legacy = structuredClone(original);
+  delete legacy.continuation;
+  assert.equal(validateFactoryConfig(legacy).continuation, undefined);
+  for (const [field, value] of [['intervalSeconds', 59], ['intervalSeconds', 1.5],
+    ['maximumChecks', 0], ['maximumChecks', Number.MAX_SAFE_INTEGER]]) {
+    const invalid = structuredClone(original);
+    invalid.continuation.flightDeck[field] = value;
+    assert.throws(() => validateFactoryConfig(invalid), /Continuation/);
+  }
 });
 
 test('phase selection uses supported configured effort and refuses missing models or silent escalation', () => {

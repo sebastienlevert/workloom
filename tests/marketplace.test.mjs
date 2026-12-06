@@ -239,8 +239,8 @@ test('Factory preserves sequential completion and cleanup gates while retaining 
 
 test('Factory selects native sessions or regular subagents without duplicating or silently replacing workers', () => {
   const factory = readFileSync(join(root, 'skills', 'factory', 'SKILL.md'), 'utf8');
-  assert.match(factory, /Flight Deck plugin available in this host[\s\S]*flight_deck_status[\s\S]*ordinary session in the prepared worktree/);
-  assert.match(factory, /No Flight Deck plugin available in this host[\s\S]*full-capability subagent tool/);
+  assert.match(factory, /Flight Deck explicitly selected or verified in use[\s\S]*flight_deck_status[\s\S]*ordinary session in the prepared worktree/);
+  assert.match(factory, /Flight Deck not selected or verified in use, even if its plugin is installed[\s\S]*full-capability subagent tool/);
   assert.match(factory, /fresh agent for each independent issue, not a recycled worker pool/);
   assert.match(factory, /Plugin presence alone does not prove native availability/);
   assert.match(factory, /Do not silently fall back to a regular subagent or another CLI/);

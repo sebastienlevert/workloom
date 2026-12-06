@@ -74,8 +74,10 @@ owner; a local/chat or legacy issue-body plan does not replace its receipt.
 default, or `--parallel --max-agents N` within an explicit positive cap. Starting,
 waiting and unknown cleanup occupy slots; only verified endpoints/cleanup release
 them. Merge submission uses one parent-granted turn with refreshed target/gates.
-Use the Flight Deck plugin's native sessions when available, regular host
-subagents otherwise. Fresh sequential phase workers inside that coordinator run
+Use Flight Deck native sessions only when selected or verified in use, with one
+bounded original-parent continuation checkpoint armed before launch. Otherwise
+use regular host subagents and native completion notifications, without another
+schedule, even if the plugin is installed. Fresh sequential phase workers inside that coordinator run
 planning, implementation, review, proof and delivery under Factory's bundled
 config.json model/effort profile. Preserve the feature cap and the explicit
 coordinator-plus-worker total bound, native capability checks and single-writer

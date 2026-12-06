@@ -7,6 +7,12 @@
     "planCritiqueSignals": ["concurrency", "lifecycle", "process-boundary"],
     "replanAfterRelatedCorrections": 2
   },
+  "continuation": {
+    "flightDeck": {
+      "intervalSeconds": 120,
+      "maximumChecks": 240
+    }
+  },
   "phases": {
     "coordinator": {
       "model": "gpt-6.2-sol",

@@ -22,7 +22,7 @@ and writing with **GitHub Copilot CLI**, **Claude Code**, and **Codex**.
 | [test-plan](skills/test-plan/SKILL.md) | Plan focused, risk-based verification. |
 | [implement](skills/implement/SKILL.md) | Verify a full-plan comment on the work issue first, then deliver validated code and a draft PR. |
 | [prototype](skills/prototype/SKILL.md) | Test one product assumption with a clearly labeled interactive slice. |
-| [factory](skills/factory/SKILL.md) | Coordinate sequential or explicitly capped parallel feature executors for ordered lists or bounded `--auto`; use Flight Deck sessions when available, regular subagents otherwise. |
+| [factory](skills/factory/SKILL.md) | Coordinate sequential or explicitly capped parallel feature executors; use Flight Deck when selected/in use with one bounded parent checkpoint, regular subagents and native notifications otherwise. |
 | [pr](skills/pr/SKILL.md) | Assess readiness or publish with Conventional Commit subjects/titles and real closing issues. |
 | [review](skills/review/SKILL.md) | Review code, contracts, and follow-up fixes. |
 | [prove](skills/prove/SKILL.md) | Demonstrate acceptance with real experience evidence and PR-hosted proof. |
@@ -125,19 +125,24 @@ with refreshed target and normal Ship/policy/native gates.
 Factory stays the orchestrator; **one fresh feature coordinator per issue**
 retains the lifecycle while separate phase agents perform planning,
 implementation, review, proof and delivery. It uses one Flight Deck coordinator
-session per worktree when available, otherwise a host coordinator subagent;
+session per worktree when selected or verified in use, otherwise a host coordinator subagent;
 phase workers run inside it, not in competing CLI sessions. Parent and coordinator exchange
 scoped progress, context requests, replies and terminal evidence. Their IDs and
 budgets survive resume; uncertain launch/cleanup or an unusable advertised
 Flight Deck route never triggers a silent fallback or duplicate worker.
 The parent alone verifies completion and advances the batch. Without supported
 parent continuation, the batch pauses for resume rather than promising unattended
-progress. Child sessions are not automatically closed. The parent periodically
+progress. Flight Deck runs arm [one bounded parent checkpoint](skills/factory/references/continuation-contract.md)
+before child launch; its default two-minute checks stop at 240 checks/eight hours,
+completion, stop or stable blockers. These are periodic reconciliation signals,
+not real-time callbacks or endpoint proof. Regular subagent runs use native
+completion notifications and no extra schedule, even with an unused Flight Deck
+plugin installed. Child sessions are not automatically closed. The parent periodically
 summarizes all occupied executor slots for the developer, choosing suitable
 timing and delivery without a fixed mechanism or cadence.
 
 The editable [Factory config](skills/factory/config.json) is the single source
-of model, reasoning-effort and correction-budget defaults. The
+of model, reasoning-effort, correction-budget and Flight Deck continuation defaults. The
 [read-only selector](skills/factory/scripts/phase-config.mjs) validates/fingerprints
 the profile and refuses unsupported advertised model/effort combinations.
 See the [phase contract](skills/factory/references/phase-contract.md) for selection,

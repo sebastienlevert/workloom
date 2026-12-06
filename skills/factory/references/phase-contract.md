@@ -97,10 +97,16 @@ sequential initially; distinct admitted features may overlap within their caps.
 
 With Flight Deck, keep one ordinary native coordinator session per worktree and
 use advertised phase subagents inside it, not another Flight Deck/Copilot session
-for each phase. Without that plugin, use the feature coordinator subagent's
+for each phase. When Flight Deck is not selected or verified in use, use the feature coordinator subagent's
 advertised nested-agent capability. Verify nested depth, capacity and model
 support before launch. Unavailable capabilities hold the item, without replacing
 the configured feature backend or inventing native task/callback ancestry.
+
+Only the original Factory parent owns the Flight Deck
+[continuation checkpoint](continuation-contract.md). Native phase subagent
+notifications return to their coordinator; no phase worker creates a Factory
+schedule. Regular-subagent feature coordinators also use native notifications,
+even when an unused Flight Deck plugin is installed.
 
 Retain the coordinator's generation and immutable admitted-item binding. Before
 each worker launch, reserve a unique phase attempt/generation and fingerprint a

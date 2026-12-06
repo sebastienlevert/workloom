@@ -151,6 +151,13 @@ task callback only if one exists; ordinary session creation or prompt wording
 does not register it. Callback admission is not owner receipt, and unsupported
 context-response APIs must not be invented.
 
+The original parent owns the [Flight Deck continuation checkpoint](continuation-contract.md).
+Report meaningful context/attention/terminal transitions promptly with the same
+binding, so its next bounded read can reconcile them. Do not create, rearm or
+cancel the parent's schedule. Phase workers remain native subagents; your Ship
+checkpoint stays separately owned here. A parent wake is not new authority or
+proof that your feature completed.
+
 A context request explains what is missing, why it affects the feature, and
 what decision/evidence would unblock it. Pause the affected work until the
 parent replies. Preserve answered context and recheck scope/binding on reply.
