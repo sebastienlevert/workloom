@@ -4,17 +4,17 @@ import { fileURLToPath } from 'node:url';
 import { readFactoryConfig, resolveFactoryProfile } from '../../skills/factory/scripts/phase-config.mjs';
 import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, runFactory, readTimeline } from './runner.mjs';
-import { describeProgress, logProgress } from './progress.mjs';
+import { describeProgress, formatFinish, logProgress } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
 const configPath = new URL('../../skills/factory/config.json', import.meta.url);
 const owners = [...new Set(phases.filter((phase) => phase.skill !== 'ship').map((phase) => phase.skill))];
 const fields = {
-  triage: 'ready: boolean',
+  triage: 'ready: boolean, optional title: the exact issue title (one line, at most 180 characters)',
   plan: 'commentId: integer, url: string, fingerprint: string, riskSignals: string[]',
   critique: 'planFingerprint: string, source: string, accepted: boolean',
-  implement: 'pr: integer, url: string, head: string, planFingerprint: string, branch: string, draft: boolean, validation: string',
+  implement: 'pr: integer, url: string, head: string, planFingerprint: string, branch: string, draft: boolean, validation: string, optional summary: what was implemented and why it helps, one or two plain-text sentences on one line, at most 500 characters',
   review: 'pr: integer, head: string, source: string, clean: boolean',
   proof: 'pr: integer, head: string, commentId: integer, url: string, result: "proven"',
   assess: 'pr: integer, head: string, closingIssue: integer, draft: boolean, planFingerprint: string, proofCommentId: integer, verified: boolean',
@@ -129,12 +129,24 @@ export function defineDraftWorkflow(journal) {
         },
       });
       const work = () => batch ? runBatch(batch, runItem, ctx.signal) : runItem(scope);
-      const result = await work();
-      if (result.status !== 'interrupted') return result;
-      // Only an explicit resume crosses this checkpoint. The journal still owns write safety.
-      const interrupted = batch ? result.items.find((item) => item.status === 'interrupted') : result;
-      await ctx.pause(`recover-v1:${interrupted.issue ?? scope?.issue}:${interrupted.phase}`);
-      return work();
+      let result = await work();
+      if (result.status === 'interrupted') {
+        // Only an explicit resume crosses this checkpoint. The journal still owns write safety.
+        const interrupted = batch ? result.items.find((item) => item.status === 'interrupted') : result;
+        await ctx.pause(`recover-v1:${interrupted.issue ?? scope?.issue}:${interrupted.phase}`);
+        result = await work();
+      }
+      try {
+        const items = (batch?.issues ?? [scope]).map((item, ordinal) => ({
+          scope: item, result: batch ? result.items[ordinal] : result,
+          timeline: readTimeline({ binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId,
+            scope: item, configFingerprint }, config, select: (phase) => selections[phase], journal }),
+        }));
+        const report = formatFinish(items);
+        try { await ctx.session.log(report); }
+        catch { try { ctx.log(report); } catch { /* Return the report with the outcome. */ } }
+        return { report, ...result };
+      } catch { return result; } // Reporting must not change a verified workflow outcome.
     },
   };
 }

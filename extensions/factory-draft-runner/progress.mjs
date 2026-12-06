@@ -68,3 +68,34 @@ export function logProgress(ctx, scope, entry) {
     ctx.log(`Issue #${item.issue.number} ${item.issue.url} | ${pr} | ${item.phase}: ${item.status}. ${item.detail}${reason}${model}${links ? ` ${links}` : ''}`);
   } catch { /* The native run and local journal remain authoritative. */ }
 }
+
+const outcomeLabel = {
+  'verified-draft': 'Verified draft PR',
+  'verified-merge': 'Merged and issue closure verified',
+  blocked: 'On hold',
+  pending: 'Not started',
+  interrupted: 'Interrupted; awaiting reconciliation',
+};
+
+export function formatFinish(items) {
+  const counts = new Map();
+  const details = items.map(({ scope, result, timeline }) => {
+    const label = outcomeLabel[result.status] ?? 'Outcome unavailable';
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+    const issue = `https://github.com/${scope.repository}/issues/${scope.issue}`;
+    const title = timeline.find(({ phase }) => phase.id === 'triage')?.receipt?.title;
+    const implementation = timeline.find(({ phase }) => phase.id === 'implement')?.receipt;
+    const outcome = [
+      `Issue #${scope.issue}${title ? `: ${title}` : ''} — ${issue}`,
+      `Outcome: ${label}${result.phase ? ` (${result.phase})` : ''}`,
+      ...(result.reason ? [`Why: ${result.reason}`] : []),
+      ...(implementation ? [`Implemented: ${implementation.summary ?? 'A description was not recorded in the implementation receipt.'}`,
+        `PR #${implementation.pr}: ${implementation.url}`] : ['PR: No verified PR receipt']),
+      ...(result.mergeUrl ? [`Merge commit: ${result.mergeUrl}`] : []),
+    ];
+    return outcome.join('\n');
+  });
+  const summary = items.length === 1 ? [...counts.keys()][0]
+    : [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`).join('; ');
+  return [`Factory summary: ${summary}`, ...details].join('\n\n');
+}

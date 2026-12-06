@@ -165,6 +165,9 @@ explains the phase's purpose or outcome, and links to the verified plan, draft
 PR, and proof as they arrive. Use the same `--runner`
 invocation with `--status` for an ordered recap, including skipped or blocked
 phases and any attempt still awaiting evidence.
+At finish, Factory posts a plain-language summary in the session: outcome,
+issue title and link, what changed, and the verified PR link. Batches include
+one entry per issue and distinguish holds and items that did not start.
 
 The editable [Factory config](skills/factory/config.json) is the single source
 of model, reasoning-effort, correction-budget and Flight Deck continuation defaults. The

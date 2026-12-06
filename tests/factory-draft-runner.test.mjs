@@ -24,12 +24,13 @@ function passed(attempt, risky) {
   const pr = scope.issue + 5;
   const candidate = { ...target, pr };
   const receipts = {
-    triage: { ready: true },
+    triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices` },
     plan: { commentId: 9, url: `https://github.com/${scope.repository}/issues/${scope.issue}#issuecomment-9`,
       fingerprint: planHash, riskSignals: risky ? ['lifecycle'] : [] },
     critique: { planFingerprint: planHash, accepted: true, source: 'observed plan review' },
     implement: { ...candidate, planFingerprint: planHash, branch: scope.branch, draft: true,
-      url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'bound check receipt' },
+      url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'bound check receipt',
+      summary: 'Added a README table to help readers choose the right workflow.' },
     review: { ...candidate, clean: true, source: 'observed diff review' },
     proof: { ...candidate, commentId: 19, url: `https://github.com/${scope.repository}/pull/${pr}#issuecomment-19`, result: 'proven' },
     assess: { ...candidate, draft: true, planFingerprint: planHash, proofCommentId: 19, closingIssue: scope.issue, verified: true },
@@ -58,7 +59,7 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
     getSelectionPolicy: async () => ({ ready: true, models }),
   };
   const profile = await pinProfile(model, config);
-  const calls = [], logs = [], publications = new Map();
+  const calls = [], logs = [], finishReports = [], publications = new Map();
   let ctx, native, limits, starts = 0;
   async function settle() {
     try {
@@ -78,6 +79,7 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
         if (failAdmission) throw new Error('SDK admission reply lost');
         ctx = {
           args: options.args, runId: 'native-run', phase() {}, log(line) { logs.push(line); },
+          session: { log: async (message) => { finishReports.push(message); } },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
             const attempt = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound input (data): '))
@@ -109,7 +111,7 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
   };
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
-    calls, logs, publications, workflow: () => workflow, get starts() { return starts; }, get limits() { return limits; } };
+    calls, logs, finishReports, publications, workflow: () => workflow, get starts() { return starts; }, get limits() { return limits; } };
 }
 
 test('one kickoff runs all skills in order, critiques risk and independently verifies a draft', async (t) => {
@@ -119,6 +121,11 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.equal(h.starts, 1);
   const outcome = await h.settle();
   assert.equal(outcome.result.status, 'verified-draft');
+  assert.deepEqual(h.finishReports, [outcome.result.report]);
+  assert.match(outcome.result.report, /Factory summary: Verified draft PR/);
+  assert.match(outcome.result.report, /Issue #7: Clarify issue 7 workflow choices/);
+  assert.match(outcome.result.report, /Implemented: Added a README table/);
+  assert.match(outcome.result.report, /PR #12: https:\/\/github\.com\/test-owner\/project\/pull\/12/);
   assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
     ['triage', 'plan', 'critique', 'implement', 'review', 'proof', 'assess']);
   assert(h.calls[3].prompt.includes('registered Workloom implement skill'));
@@ -195,7 +202,9 @@ test('a substantive review blocker stops autonomously before proof or endpoint a
     : result });
   await h.invoke({ action: 'start', scope });
   const envelope = await h.settle();
-  assert.deepEqual(envelope.result, { status: 'blocked', phase: 'review', reason: 'Required correction' });
+  assert.equal(envelope.result.status, 'blocked');
+  assert.equal(envelope.result.phase, 'review');
+  assert.match(envelope.result.report, /Outcome: On hold \(review\)\nWhy: Required correction[\s\S]*PR #12/);
   assert.equal(h.calls.at(-1).attempt.phase, 'review');
   assert.equal((await h.invoke({ action: 'status', ...select })).current.reason, 'Required correction');
   assert.match(h.logs.at(-1), /PR #12.*Review: blocked.*No later phase was dispatched.*Reason: Required correction/);
@@ -331,7 +340,24 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
     await assert.rejects(h.invoke({ action: 'start', scope: batchScopes[1] }), /Original batch kickoff binding differs/);
     const result = (await h.settle()).result;
     assert.deepEqual(result.items.map(({ status }) => status), ['blocked', 'verified-draft', 'pending']);
+    assert.match(result.report, /Factory summary: 1 on hold; 1 verified draft pr; 1 not started/i);
+    assert.match(result.report, /Issue #9 [^\n]+\nOutcome: Not started\nPR: No verified PR receipt/);
     assert.equal(h.starts, 1);
+  });
+
+  test('older or malformed descriptive fields do not block delivery or invent a summary', async (t) => {
+    const h = await harness(t, {
+      respond({ attempt, result }) {
+        if (attempt.phase === 'triage') delete result.receipt.title;
+        if (attempt.phase === 'implement') result.receipt.summary = 'oversized'.repeat(100);
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result.status, 'verified-draft');
+    assert.match(result.report, /Implemented: A description was not recorded/);
+    assert.doesNotMatch(result.report, /oversized/);
   });
 
   test('batch restart reconciles one lost writer and preserves the original order and run', async (t) => {

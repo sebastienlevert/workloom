@@ -74,14 +74,14 @@ function validateReceipt(attempt, result) {
   const exact = (keys) => keysAre(r, ['baseSha', ...keys]);
   const current = () => r.pr === inputs.implement.pr && r.head === inputs.implement.head;
   const checks = {
-    triage: () => exact(['ready']) && r.ready === true,
+    triage: () => exact(['ready', 'title']) && r.ready === true,
     plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals']) &&
       commentLink(scope, `issues/${scope.issue}`, r) && fingerprint(r.fingerprint) && Array.isArray(r.riskSignals) &&
       r.riskSignals.length <= 3 && r.riskSignals.every((value) => ['concurrency', 'lifecycle', 'process-boundary'].includes(value)) &&
       new Set(r.riskSignals).size === r.riskSignals.length,
     critique: () => exact(['planFingerprint', 'source', 'accepted']) &&
       r.planFingerprint === inputs.plan.fingerprint && bounded(r.source, 512) && r.accepted === true,
-    implement: () => exact(['pr', 'url', 'head', 'planFingerprint', 'branch', 'draft', 'validation']) &&
+    implement: () => exact(['pr', 'url', 'head', 'planFingerprint', 'branch', 'draft', 'validation', 'summary']) &&
       positive(r.pr) && r.url === `https://github.com/${scope.repository}/pull/${r.pr}` &&
       sha(r.head) && r.planFingerprint === inputs.plan.fingerprint && r.branch === scope.branch &&
       r.draft === true && bounded(r.validation, 512),
@@ -100,6 +100,14 @@ function validateReceipt(attempt, result) {
       r.closedIssue === scope.issue && r.issueClosed === true,
   };
   assert(checks[phase](), `Incomplete or mismatched ${phase} receipt`);
+  if (phase === 'triage' && !bounded(r.title, 180)) {
+    const { title, ...receipt } = r;
+    return { status: 'passed', receipt };
+  }
+  if (phase === 'implement' && !bounded(r.summary, 500)) {
+    const { summary, ...receipt } = r;
+    return { status: 'passed', receipt };
+  }
   return { status: 'passed', receipt: r };
 }
 
