@@ -4,13 +4,14 @@
   "tools": [
     {
       "name": "workloom_factory_draft_runner",
-      "description": "Start, inspect or resume a Workloom run. Retry one terminal pre-write Triage hold. Guarded merge and retry are single-issue only.",
+      "description": "Start, inspect or resume a Workloom run, retry a pre-write hold, or export/adopt a settled single-issue proof checkpoint.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
         "required": ["action"],
         "properties": {
-          "action": { "type": "string", "enum": ["start", "status", "resume", "retry"] },
+          "action": { "type": "string", "enum": ["start", "status", "resume", "retry", "checkpoint", "continue"] },
+          "checkpoint": { "type": "object" },
           "repository": { "type": "string" },
           "issue": { "type": "integer", "minimum": 1 },
           "scopes": { "type": "array", "minItems": 2, "maxItems": 16, "items": { "type": "object" } },

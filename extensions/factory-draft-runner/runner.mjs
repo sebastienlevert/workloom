@@ -152,6 +152,27 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof }, phase, inp
   return attempt;
 }
 
+export function seedCheckpoint({ binding, config, select, journal, receipts, checkpoint }) {
+  const inputs = {};
+  const seeds = [];
+  for (const phase of phases.slice(0, 4)) {
+    if (phase.id === 'critique' && planGate(binding.runId, config, inputs).action === 'proceed') continue;
+    const attempt = makeAttempt(binding, phase, inputs, select);
+    const result = { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt: receipts[phase.id] };
+    inputs[phase.id] = validateReceipt(attempt, result).receipt;
+    seeds.push([attempt, result]);
+  }
+  assert(inputs.plan.commentId === checkpoint.plan && inputs.plan.fingerprint === checkpoint.planHash &&
+    inputs.implement.pr === checkpoint.pr &&
+    inputs.implement.head === checkpoint.head, 'Recovery receipts do not match the checkpoint candidate');
+  for (const [attempt, result] of seeds) {
+    for (const [suffix, value] of [['intent', attempt.binding], ['result', result]]) {
+      const key = `${attempt.attemptId}:${suffix}`;
+      if (!journal.claim(key, value)) assert(digest(journal.read(key)) === digest(value), 'Recovered phase already differs');
+    }
+  }
+}
+
 export async function runFactory({ binding, config, select, journal, dispatch, signal, progress = () => {} }) {
   const { runId, scope } = binding;
   const inputs = {};

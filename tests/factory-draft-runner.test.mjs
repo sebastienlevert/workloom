@@ -50,7 +50,7 @@ function passed(attempt, risky) {
 }
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
-  mode = 'autopilot', answer, supportsInput = true } = {}) {
+  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal = openJournal(path);
@@ -109,6 +109,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
           session: { ...human, workflow: { getRunDetail }, log: async (message) => { finishReports.push(message); } },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
+            if (opts.label.endsWith(':checkpoint-recovery')) return recoverCheckpoint(prompt);
             const attempt = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound input (data): '))
               .slice('Bound input (data): '.length));
             const mode = opts.label.split(':').at(-1);
@@ -297,6 +298,36 @@ test('merge-dependent acceptance needs matching pre-merge proof and exact post-m
       assert.equal(dispatchedShip, ['site pending', 'foreign merge'].includes(scenario) ? 1 : 0);
       if (dispatchedShip) assert.match(result.report, /merge; final acceptance is not verified/);
     }
+  }
+});
+
+test('a second session can checkpoint a settled draft and continue without replaying implementation', async (t) => {
+  const origin = await harness(t, { respond({ attempt, result }) {
+    return attempt.phase === 'proof'
+      ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Deployment needs merge' }
+      : result;
+  } });
+  await origin.invoke({ action: 'start', scope: mergeScope });
+  assert.equal((await origin.settle()).result.phase, 'proof');
+  const checkpoint = await origin.invoke({ action: 'checkpoint', ...select });
+  assert.equal(checkpoint.pr, 12);
+  assert.equal(checkpoint.nanoAiu, 2_800_000_000);
+  assert(!JSON.stringify(checkpoint).includes(scope.worktree));
+  const local = { ...mergeScope, actor: 'other-maintainer', authorityRef: 'handoff', worktree: 'F:\\different\\checkout' };
+  for (const verified of [false, true]) {
+    const other = await harness(t, { recoverCheckpoint(prompt) {
+      assert.match(prompt, /atomically create/);
+      const receipts = Object.fromEntries(['triage', 'plan', 'implement'].map((phase) =>
+        [phase, passed({ phase, scope: local, inputs: {} }, false).receipt]));
+      return { claim: { ref: 'refs/tags/workloom-factory/issue-7', sha: verified ? target.head : 'f'.repeat(40) }, receipts };
+    } });
+    const admitted = await other.invoke({ action: 'continue', scope: local, checkpoint });
+    assert.equal(admitted.continuedFrom, checkpoint.runId);
+    const { result } = await other.settle();
+    assert.equal(result.status, verified ? 'verified-merge' : 'blocked');
+    assert.equal(other.calls[0]?.attempt.phase, verified ? 'review' : undefined);
+    assert(!other.calls.some(({ attempt }) => ['triage', 'plan', 'implement'].includes(attempt.phase)));
+    await assert.rejects(other.invoke({ action: 'continue', scope: local, checkpoint }), /already owns/);
   }
 });
 
