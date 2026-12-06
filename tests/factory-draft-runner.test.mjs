@@ -157,9 +157,10 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.equal(outcome.result.status, 'verified-draft');
   assert.deepEqual(h.finishReports, [outcome.result.report]);
   assert.match(outcome.result.report, /Factory summary: Verified draft PR/);
-  assert.match(outcome.result.report, /Issue #7: Clarify issue 7 workflow choices/);
+  assert(outcome.result.report.includes('[Issue #7](https://github.com/test-owner/project/issues/7): Clarify issue 7 workflow choices'));
   assert.match(outcome.result.report, /Implemented: Added a README table/);
-  assert.match(outcome.result.report, /PR #12: https:\/\/github\.com\/test-owner\/project\/pull\/12/);
+  assert(outcome.result.report.includes('[PR #12](https://github.com/test-owner/project/pull/12)'));
+  assert(outcome.result.report.includes('[Proof](https://github.com/test-owner/project/pull/12#issuecomment-19)'));
   const triageStart = Date.UTC(2026, 11, 6, 18, 0, 1);
   const triageTime = localTimestamp(triageStart).slice(0, 19);
   const triageUsage = `start ${triageTime} | end ${triageTime} | 0 AI Credits`;
@@ -183,15 +184,15 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.equal(report.current, null);
   assert.deepEqual(report.timeline.flatMap(({ links }) => links?.map(({ label }) => label) ?? []),
     ['Plan comment', 'Draft PR', 'Proof comment', 'Verified draft']);
-  assert(h.logs.some((line) => line.includes('Plan comment: https://github.com/test-owner/project/issues/7#issuecomment-9')));
+  assert(h.logs.some((line) => line.includes('[Plan comment](https://github.com/test-owner/project/issues/7#issuecomment-9)')));
   assert(h.logs.some((line) => line.includes('Review and proof are still required.')));
   assert(h.logs.every((line) =>
-    /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\] Issue #7 https:\/\/github\.com\/test-owner\/project\/issues\/7 \| /.test(line)));
+    /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\] \[Issue #7\]\(https:\/\/github\.com\/test-owner\/project\/issues\/7\) \| /.test(line)));
   assert.match(outcome.result.report, /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\] Factory summary:/);
   assert.match(report.asOf, /[+-]\d\d:\d\d$/);
   assert.match(h.logs.find((line) => line.includes('Plan: Started')), /PR not yet published/);
   assert.match(h.logs.find((line) => line.includes('Review: Started')),
-    /PR #12 \(bbbbbbb\) https:\/\/github\.com\/test-owner\/project\/pull\/12 \| Review: Started.*Review the exact draft candidate/);
+    /\[PR #12\]\(https:\/\/github\.com\/test-owner\/project\/pull\/12\) \(`bbbbbbb`\) \| Review: Started.*Review the exact draft candidate/);
   assert.match(h.logs.find((line) => line.includes('Verify draft: Started')),
     /Issue #7.*PR #12.*Verify draft: Started.*Independently verify the draft state/);
   assert.equal(report.timeline.find(({ phase }) => phase === 'Review').pr.head, target.head);
@@ -516,7 +517,7 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
     const result = (await h.settle()).result;
     assert.deepEqual(result.items.map(({ status }) => status), ['blocked', 'verified-draft', 'pending']);
     assert.match(result.report, /Factory summary: 1 on hold; 1 verified draft pr; 1 not started/i);
-    assert.match(result.report, /Issue #9 [^\n]+\nOutcome: Not started\nPR: No verified PR receipt/);
+    assert.match(result.report, /\[Issue #9\]\([^\n]+\nOutcome: Not started\nPR: No verified PR receipt/);
     assert.equal(h.starts, 1);
   });
 

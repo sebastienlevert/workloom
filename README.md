@@ -160,7 +160,8 @@ issues, sequential by default or with an explicit `--parallel --max-agents N`.
 Explicit [`--runner --merge`](skills/factory/references/merge-runner.md) adds
 an independent readiness check, existing guarded Ship gates, and final merge
 verification. It works in Autopilot without turning that mode into merge consent.
-Each workflow update names the issue and the PR (or says none is published),
+Each workflow update links the issue and the PR with short Markdown labels
+(or says no PR is published),
 explains the phase's purpose or outcome, and links to the verified plan, draft
 PR, and proof as they arrive. Use the same `--runner`
 invocation with `--status` for an ordered recap, including skipped or blocked

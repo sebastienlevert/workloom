@@ -107,6 +107,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
 
 const displayTime = (value) => value?.slice(0, 19) ?? 'unavailable';
 const logStamp = () => `[${displayTime(localTimestamp(Date.now()))}]`;
+const link = (label, url) => `[${label}](${url})`;
 
 function formatCredits(step) {
   return step.aiCredits === null ? 'AI Credits unavailable'
@@ -131,8 +132,9 @@ function formatModel(model, effort, step, names) {
 export function logProgress(ctx, scope, entry, usage, modelNames) {
   const item = describeProgress(entry, scope, undefined, usage);
   const links = item.links?.filter(({ url }) => url !== item.pr?.url)
-    .map(({ label, url }) => `${label}: ${url}`).join(' | ');
-  const pr = item.pr ? `PR #${item.pr.number} (${item.pr.head.slice(0, 7)}) ${item.pr.url}` : 'PR not yet published';
+    .map(({ label, url }) => link(label, url)).join(' | ');
+  const issue = link(`Issue #${item.issue.number}`, item.issue.url);
+  const pr = item.pr ? `${link(`PR #${item.pr.number}`, item.pr.url)} (\`${item.pr.head.slice(0, 7)}\`)` : 'PR not yet published';
   const reason = item.reason ? ` Reason: ${item.reason}` : '';
   const step = item.usage?.find((record) => record.attempt === entry.mode);
   const model = entry.attempt
@@ -141,7 +143,7 @@ export function logProgress(ctx, scope, entry, usage, modelNames) {
   const measurement = step ? ` Usage${step.attempt === 'reconcile' ? ' (recovery)' : ''}: ${formatCredits(step)}.` : '';
   // A visibility failure must not change execution or receipt handling.
   try {
-    ctx.log(`${logStamp()} Issue #${item.issue.number} ${item.issue.url} | ${pr} | ${item.phase}: ${capitalize(item.status)}. ${item.detail}${reason}${model}${measurement}${links ? ` ${links}` : ''}`);
+    ctx.log(`${logStamp()} ${issue} | ${pr} | ${item.phase}: ${capitalize(item.status)}. ${item.detail}${reason}${model}${measurement}${links ? ` ${links}` : ''}`);
   } catch { /* The native run and local journal remain authoritative. */ }
 }
 
@@ -158,18 +160,26 @@ export function formatFinish(items, labels, modelNames) {
   const details = items.map(({ scope, result, timeline }) => {
     const label = outcomeLabel[result.status] ?? 'Outcome unavailable';
     counts.set(label, (counts.get(label) ?? 0) + 1);
-    const issue = `https://github.com/${scope.repository}/issues/${scope.issue}`;
+    const issue = link(`Issue #${scope.issue}`, `https://github.com/${scope.repository}/issues/${scope.issue}`);
     const title = timeline.find(({ phase }) => phase.id === 'triage')?.receipt?.title;
+    const plan = timeline.find(({ phase }) => phase.id === 'plan')?.receipt;
     const implementation = timeline.find(({ phase }) => phase.id === 'implement')?.receipt;
     const correction = timeline.find(({ phase }) => phase.id === 'correct')?.receipt;
+    const proof = timeline.find(({ phase }) => phase.id === 'proof')?.receipt;
+    const links = [
+      implementation && link(`PR #${implementation.pr}`, implementation.url),
+      plan && link('Plan', plan.url),
+      proof && link('Proof', proof.url),
+      result.mergeUrl && link('Merge commit', result.mergeUrl),
+    ].filter(Boolean);
     const outcome = [
-      `Issue #${scope.issue}${title ? `: ${title}` : ''} — ${issue}`,
+      `${issue}${title ? `: ${title}` : ''}`,
       `Outcome: ${label}${result.phase ? ` (${result.phase})` : ''}`,
       ...(result.reason ? [`Why: ${result.reason}`] : []),
-      ...(implementation ? [`Implemented: ${implementation.summary ?? 'A description was not recorded in the implementation receipt.'}`,
-        `PR #${implementation.pr}: ${implementation.url}`] : ['PR: No verified PR receipt']),
+      ...(implementation ? [`Implemented: ${implementation.summary ?? 'A description was not recorded in the implementation receipt.'}`]
+        : ['PR: No verified PR receipt']),
       ...(correction?.summary ? [`Corrected after review: ${correction.summary}`] : []),
-      ...(result.mergeUrl ? [`Merge commit: ${result.mergeUrl}`] : []),
+      ...(links.length ? [`Links: ${links.join(' | ')}`] : []),
       'Step usage (runner host local time; native worker timestamps and reported credits):',
       ...timeline.flatMap((entry) => {
         const usage = stepUsage(entry, labels);
