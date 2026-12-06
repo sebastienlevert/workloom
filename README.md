@@ -105,7 +105,8 @@ legacy `--mode merge` is equivalent. Actual `--ship` also defaults to Ship merge
 Use `--ship --mode draft` or `--ship --mode ready` for an explicit non-merge
 endpoint, or no Ship flags for Factory's existing draft workflow.
 Default selection remains one issue; an explicit list is finite and ordered.
-The default budget is five correction cycles per issue, including review-driven
+The default correction budget comes from `limits.correctionCycles` in
+[Factory config](skills/factory/config.json), including review-driven
 fixes; stop earlier when complete and preserve consumed counts across Ship/resume.
 Sequential is the default; `--sequential` selects it explicitly. Each item reaches
 its selected endpoint before the next starts. A pending/blocked child pauses that
@@ -136,7 +137,7 @@ summarizes all occupied executor slots for the developer, choosing suitable
 timing and delivery without a fixed mechanism or cadence.
 
 The editable [Factory config](skills/factory/config.json) is the single source
-of model and reasoning-effort profiles. The
+of model, reasoning-effort and correction-budget defaults. The
 [read-only selector](skills/factory/scripts/phase-config.mjs) validates/fingerprints
 the profile and refuses unsupported advertised model/effort combinations.
 See the [phase contract](skills/factory/references/phase-contract.md) for selection,
@@ -150,6 +151,12 @@ One worker owns a feature phase at a time; verified quiescence precedes handoff.
 Every phase retains the original plan/PR, consent, repair budget and usage start.
 Reports include actual phase model/effort, elapsed/AIC and coverage; new models
 do not justify rerunning valid tests or replace native approval/merge gates.
+
+[Quality-first corrections](skills/factory/references/correction-contract.md)
+consolidate related findings, require evidence for the cause before editing,
+fix it in one batch and reuse unchanged validation. The larger configured total
+does not weaken Ship's separate three-failed-attempt stall guard. Existing runs
+retain their recorded caps; automatic issue admission has its own unchanged limit.
 
 `/triage owner/repo --next 5` answers "what should I work on next?" without writes,
 using current priorities and readiness and explaining blocked higher priorities.

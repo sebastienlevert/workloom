@@ -331,8 +331,12 @@ Policy blob changes
 still pause policy-gated approval/PR merge for owner renewal; they grant no
 broader authority to resolve.
 
-Watching makes one scoped batch per tick, never a nested polling loop. After
-the caller's remaining correction budget is exhausted, pause repair even when
+Watching makes one scoped batch per tick, never a nested polling loop.
+For Factory-bound repairs, first follow the correction preflight in
+[quality-first corrections](../../factory/references/correction-contract.md).
+Then dispatch only a causally justified coherent fix and reuse unchanged checks.
+The configured total maximum does not replace the independent stalled-cause guard.
+After the caller's remaining correction budget is exhausted, pause repair even when
 this component would otherwise permit more attempts; never reset that shared
 counter on handoff or resume. Independently, after
 **three consecutive unsuccessful repair attempts for the same root cause**,

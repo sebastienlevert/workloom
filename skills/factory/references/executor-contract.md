@@ -109,6 +109,10 @@ selects subsequent work under the execution-mode capacity and endpoint gates.
    your item record and milestone reports; respect the stricter current parent
    remainder, accounting for your unreported consumption. Do not reset counts
    after implement, Ship, a message, resume or a changed candidate.
+   Follow [quality-first corrections](correction-contract.md) before dispatching
+   source-writing repairs: consolidate related current findings, require causal
+   evidence, correct the full cause in one batch and reuse unaffected checks.
+   More allowed cycles do not justify blind retries or bypass a stalled cause.
 
 ## Two-way coordination
 

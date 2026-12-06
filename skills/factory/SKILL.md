@@ -85,17 +85,23 @@ draft/ready mode. Explicit non-merge endpoints remain non-merging and are passed
 unchanged to Ship; the child must not apply its own default instead.
 **`--auto` implies `--ship --merge`**
 only when actually invoked as the execution mode; reject `--auto` with an
-explicit issue list or draft/ready mode. Default to **at most five correction
-cycles per issue**; honor explicit finite limits and retain consumed cycles on
+explicit issue list or draft/ready mode. Use the **configured correction-cycle
+maximum** from `config.json` for each new issue; honor explicit finite limits and retain consumed cycles on
 resume and across a Ship handoff.
 One cycle is a coherent correction batch followed by its affected verification;
 count unsuccessful batches too, and share the remaining count with every owner.
 The initial implementation and review-only passes do not consume correction
 cycles. Scoped review-driven improvements and their re-reviews are expected work:
-continue through cycles three to five when needed, but stop as soon as the
+continue within the recorded maximum when needed, but stop as soon as the
 selected endpoint is satisfied. Do not spend the remaining budget on unrelated
 polish. Ship's separate safeguard for consecutive unsuccessful attempts at the
 same root cause still applies; it does not cap productive review-driven fixes.
+
+Follow [quality-first corrections](references/correction-contract.md): use
+current evidence, consolidate related findings, establish the cause before
+editing, make one complete causal batch and reuse validation with unchanged
+inputs. The budget resolver keeps the configured default separate from an
+existing run's recorded maximum; neither owner handoffs nor file edits reset it.
 
 ### Execution mode and agent limit
 
@@ -305,7 +311,7 @@ timestamp cannot release a turn; reconcile native state rather than replaying.
 
 An actual `/factory owner/repo --auto` start authorizes a finite **maximum of
 five newly admitted issues**, overridable by a positive finite integer
-`--limit N`. This limit is separate from the five correction cycles **per issue**.
+`--limit N`. This limit is separate from the configured correction cycles **per issue**.
 Reject zero, negative, fractional, unlimited and contradictory options before
 writes. Preserve both counters on resume; a failed admission does not refund its
 slot. Stop early when no eligible work remains or a required gate blocks progress.

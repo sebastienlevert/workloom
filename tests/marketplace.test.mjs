@@ -227,11 +227,11 @@ test('Factory preserves sequential completion and cleanup gates while retaining 
   assert.match(factory, /child already merged[\s\S]*not implemented again/);
   assert.match(factory, /malformed,[\s\S]*missing or mismatched state blocks writes/);
   assert.match(factory, /remaining\s+correction budget, not a fresh allowance/);
-  assert.match(factory, /at most five correction\s+cycles per issue/);
+  assert.match(factory, /configured correction-cycle[\s\S]*maximum[\s\S]*config\.json/);
   assert.doesNotMatch(factory, /at most two correction/);
   assert.match(factory, /honor explicit finite limits[\s\S]*retain consumed cycles[\s\S]*resume and across a Ship handoff/);
   assert.match(factory, /initial implementation and review-only passes do not consume correction\s+cycles/);
-  assert.match(factory, /review-driven improvements[\s\S]*cycles three to five[\s\S]*stop as soon as the\s+selected endpoint is satisfied/);
+  assert.match(factory, /review-driven improvements[\s\S]*within the recorded maximum[\s\S]*stop as soon as the\s+selected endpoint is satisfied/);
   assert.match(factory, /separate safeguard[\s\S]*same root cause still applies/);
   assert.match(factory, /continuation is unavailable[\s\S]*paused batch[\s\S]*awaiting resume/);
   assert.match(factory, /\[PR issue closure\]\(\.\.\/pr\/SKILL\.md#issue-closure\)/);

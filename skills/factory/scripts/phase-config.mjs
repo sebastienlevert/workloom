@@ -17,8 +17,13 @@ function keys(value, allowed, label) {
 }
 
 export function validateFactoryConfig(config) {
-  keys(config, ['version', 'phases'], 'Factory config');
+  keys(config, ['version', 'limits', 'phases'], 'Factory config');
   assert.equal(config.version, 1, 'Unsupported Factory config version');
+  if (config.limits !== undefined) {
+    keys(config.limits, ['correctionCycles'], 'Factory limits');
+    assert(Number.isSafeInteger(config.limits.correctionCycles) && config.limits.correctionCycles > 0,
+      'Correction cycles must be a positive safe integer');
+  }
   keys(config.phases, phases, 'Factory phases');
   const normalized = {};
   for (const phase of phases) {
@@ -37,7 +42,30 @@ export function validateFactoryConfig(config) {
       ...(entry.escalationEffort !== undefined ? { escalationEffort: entry.escalationEffort } : {}),
     };
   }
-  return { version: 1, phases: normalized };
+  return {
+    version: 1,
+    ...(config.limits !== undefined ? { limits: { correctionCycles: config.limits.correctionCycles } } : {}),
+    phases: normalized,
+  };
+}
+
+export function resolveCorrectionBudget(config, state = {}) {
+  const normalized = validateFactoryConfig(config);
+  keys(state, ['maximum', 'consumed'], 'Correction budget');
+  const { maximum, consumed } = state;
+  const fresh = Object.keys(state).length === 0;
+  assert(fresh || (maximum !== undefined && consumed !== undefined),
+    'Recorded corrections require both maximum and consumed');
+  const selected = fresh ? normalized.limits?.correctionCycles : maximum;
+  const used = fresh ? 0 : consumed;
+  assert(Number.isSafeInteger(selected) && selected > 0,
+    'A positive correction maximum is required; provide the recorded maximum for legacy profiles');
+  assert(Number.isSafeInteger(used) && used >= 0,
+    'Consumed corrections must be a nonnegative safe integer');
+  return {
+    maximum: selected, consumed: used, remaining: Math.max(0, selected - used),
+    exhausted: used >= selected,
+  };
 }
 
 export function readFactoryConfig(path = defaultPath) {
@@ -82,16 +110,23 @@ export function selectFactoryPhase(config, phase, { capabilities, escalate = fal
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   try {
     const [path = defaultPath, capabilitiesPath, phase, escalation, ...extra] = process.argv.slice(2);
-    assert(!extra.length && (!escalation || escalation === '--escalate') &&
-      (!escalation || phase), 'Usage: phase-config.mjs [config [capabilities [phase [--escalate]]]]');
-    const config = readFactoryConfig(path);
-    const capabilities = capabilitiesPath ? JSON.parse(readFileSync(capabilitiesPath, 'utf8')) : undefined;
-    const result = phase
-      ? selectFactoryPhase(config, phase, { capabilities, escalate: escalation === '--escalate' })
-      : capabilities
-        ? resolveFactoryProfile(config, capabilities)
-        : { ...config, configFingerprint: fingerprint(config), capabilitiesChecked: false };
-    console.log(JSON.stringify(result));
+    if (capabilitiesPath === '--budget') {
+      assert(phase && !escalation && !extra.length,
+        'Usage: phase-config.mjs <config> --budget <bounded-budget.json>');
+      const state = JSON.parse(readFileSync(phase, 'utf8'));
+      console.log(JSON.stringify({ kind: 'correction-budget', ...resolveCorrectionBudget(readFactoryConfig(path), state) }));
+    } else {
+      assert(!extra.length && (!escalation || escalation === '--escalate') &&
+        (!escalation || phase), 'Usage: phase-config.mjs [config [capabilities [phase [--escalate]]]]');
+      const config = readFactoryConfig(path);
+      const capabilities = capabilitiesPath ? JSON.parse(readFileSync(capabilitiesPath, 'utf8')) : undefined;
+      const result = phase
+        ? selectFactoryPhase(config, phase, { capabilities, escalate: escalation === '--escalate' })
+        : capabilities
+          ? resolveFactoryProfile(config, capabilities)
+          : { ...config, configFingerprint: fingerprint(config), capabilitiesChecked: false };
+      console.log(JSON.stringify(result));
+    }
   } catch (error) {
     console.error(JSON.stringify({ status: 'blocked', error: error.message }));
     process.exitCode = 1;

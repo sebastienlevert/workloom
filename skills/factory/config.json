@@ -1,5 +1,8 @@
 {
   "version": 1,
+  "limits": {
+    "correctionCycles": 10
+  },
   "phases": {
     "coordinator": {
       "model": "gpt-6.2-sol",

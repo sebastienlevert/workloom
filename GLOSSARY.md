@@ -246,9 +246,9 @@ tracked by issue59, not permission to launch or merge work.
 **Evidence:** [Phase-agent work issue](https://github.com/sebastienlevert/workloom/issues/68).
 
 ### Phase profile
-**Definition:** The versioned, fingerprinted model/default-effort/escalation mapping from Factory's bundled config.json, resolved against advertised host capabilities.
+**Definition:** The versioned, fingerprinted model/default-effort/escalation mapping and correction-budget default from Factory's bundled config.json, with execution settings resolved against advertised host capabilities.
 **Relationships:** Selects execution settings for [phase workers](#phase-worker) and their [feature executor](#feature-executor), reported by [task usage](#task-usage-report).
-**Distinctions:** Routing data is not permission, merge consent or a new budget; a changed file does not update an active run's pinned selection.
+**Distinctions:** Defaults are not permission or merge consent; a changed file never resets or enlarges an active run's recorded budget or pinned selection.
 **Status:** Proposed.
 **Evidence:** [Phase-agent work issue](https://github.com/sebastienlevert/workloom/issues/68), [implementation plan](https://github.com/sebastienlevert/workloom/issues/68#issuecomment-7444138938).
 

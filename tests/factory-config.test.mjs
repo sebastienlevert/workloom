@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  readFactoryConfig, resolveFactoryProfile, selectFactoryPhase, validateFactoryConfig,
+  readFactoryConfig, resolveCorrectionBudget, resolveFactoryProfile, selectFactoryPhase, validateFactoryConfig,
 } from '../skills/factory/scripts/phase-config.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -32,7 +32,10 @@ test('editing only the model profile changes selection and preserves canonical f
   assert.equal(after.model, original.phases.implementation.model);
   assert.notEqual(after.model, before.model);
   assert.notEqual(after.configFingerprint, before.configFingerprint);
-  const reordered = { phases: Object.fromEntries(Object.entries(edited.phases).reverse()), version: 1 };
+  const reordered = {
+    phases: Object.fromEntries(Object.entries(edited.phases).reverse()),
+    limits: edited.limits, version: 1,
+  };
   assert.equal(resolveFactoryProfile(reordered, native).configFingerprint, after.configFingerprint);
 });
 
@@ -66,6 +69,36 @@ test('malformed profiles cannot omit phases, downgrade effort or inject authorit
   invalid((value) => { value.phases.review.reasoningEffort = 'guess'; }, /invalid reasoning effort/);
   invalid((value) => { value.phases.delivery.merge = true; }, /unknown fields/);
   invalid((value) => { value.phases.coordinator.model = 'auto'; }, /explicit model ID/);
+  for (const maximum of [0, -1, 1.5, null, Number.MAX_SAFE_INTEGER + 1]) {
+    invalid((value) => { value.limits.correctionCycles = maximum; }, /positive safe integer/);
+  }
+});
+
+test('correction budgets allow productive work beyond the old cap without promoting recorded limits', () => {
+  const profile = config();
+  const initial = resolveCorrectionBudget(profile);
+  const budget = resolveCorrectionBudget(profile, { maximum: initial.maximum, consumed: 7 });
+  assert.equal(budget.exhausted, false);
+  assert.equal(budget.remaining, 3);
+  const edited = structuredClone(profile);
+  edited.limits.correctionCycles = 12;
+  assert.equal(resolveCorrectionBudget(edited).maximum, 12);
+  const resumed = resolveCorrectionBudget(edited, { maximum: 5, consumed: 5 });
+  assert.deepEqual(resumed, { maximum: 5, consumed: 5, remaining: 0, exhausted: true });
+  assert.equal(resolveCorrectionBudget(profile, { maximum: 5, consumed: 8 }).remaining, 0);
+  const legacy = structuredClone(profile);
+  delete legacy.limits;
+  assert.equal(resolveCorrectionBudget(legacy, { maximum: 5, consumed: 2 }).remaining, 3);
+  assert.throws(() => resolveCorrectionBudget(legacy), /recorded maximum/);
+  assert.throws(() => resolveCorrectionBudget(profile, { maximum: null, consumed: 0 }), /positive correction maximum/);
+  assert.throws(() => resolveCorrectionBudget(profile, { maximum: initial.maximum, consumed: -1 }), /nonnegative safe integer/);
+});
+
+test('incomplete recorded correction budgets cannot reset consumption or grow the cap', () => {
+  const profile = config();
+  assert.throws(() => resolveCorrectionBudget(profile, { maximum: 5 }), /both maximum and consumed/);
+  assert.throws(() => resolveCorrectionBudget(profile, { consumed: 4 }), /both maximum and consumed/);
+  assert.throws(() => resolveCorrectionBudget(profile, { consumed: 0 }), /both maximum and consumed/);
 });
 
 test('the read-only CLI distinguishes inspection from supported launch selection', (t) => {
@@ -86,6 +119,39 @@ test('the read-only CLI distinguishes inspection from supported launch selection
   assert.equal(blocked.status, 1);
   assert.equal(JSON.parse(blocked.stderr).status, 'blocked');
   assert.equal(blocked.stdout, '');
+});
+
+test('the budget CLI uses configured defaults only when no recorded maximum is supplied', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'workloom-budget-cli-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, 'budget.json');
+  const run = (state) => {
+    writeFileSync(path, JSON.stringify(state));
+    return spawnSync(process.execPath, [script, configPath, '--budget', path], { encoding: 'utf8' });
+  };
+  const initial = run({});
+  assert.equal(initial.status, 0, initial.stderr);
+  const productive = run({ maximum: JSON.parse(initial.stdout).maximum, consumed: 7 });
+  assert.equal(productive.status, 0, productive.stderr);
+  assert.equal(JSON.parse(productive.stdout).remaining, 3);
+  const exhausted = run({ maximum: 5, consumed: 5 });
+  assert.equal(exhausted.status, 0, exhausted.stderr);
+  assert.equal(JSON.parse(exhausted.stdout).exhausted, true);
+  const invalid = run({ consumed: 0, merge: true });
+  assert.equal(invalid.status, 1);
+  assert.equal(JSON.parse(invalid.stderr).status, 'blocked');
+});
+
+test('correction preflight consolidates causal fixes without weakening the independent stall guard', () => {
+  const contract = read('skills/factory/references/correction-contract.md');
+  assert.match(contract, /group symptoms by stable root cause/);
+  assert.match(contract, /observed trigger, expected[\s\S]*invariant, causal evidence/);
+  assert.match(contract, /Fix the cause in one batch/);
+  assert.match(contract, /reuse valid unchanged checks/);
+  assert.match(contract, /diagnose after the second unsuccessful same-cause/);
+  assert.match(contract, /only actual resolution of its failed[\s\S]*invariant clears/);
+  assert.match(read('skills/ship/references/watch-contract.md'), /three consecutive unsuccessful repair attempts for the same root cause/);
+  assert.match(read('skills/factory/SKILL.md'), /five newly admitted issues/);
 });
 
 test('phase owners share one coordinator and preserve started-worker, budget and scheduler guards', () => {

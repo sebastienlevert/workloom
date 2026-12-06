@@ -45,6 +45,11 @@ validated capabilities and a newly recorded binding, retaining consumed budgets
 and original scope/consent. No-profile legacy runs stay on their original direct
 executor path until an explicit, quiescent migration.
 
+The same file also holds `limits.correctionCycles`. New admissions select that
+default; active/caller-bound work retains its recorded maximum and consumption.
+Follow the [correction contract](correction-contract.md) before source-writing
+repairs. Configuration changes do not enlarge an existing repair allowance.
+
 ## Phase ownership
 
 | Profile key | Bounded owning-skill work |
