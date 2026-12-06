@@ -58,7 +58,10 @@ function stepUsage({ attempt, mode, status }, labels) {
     const endedAt = end && (!startedAt || agent.completedAt >= agent.startedAt) ? end : null;
     const nanoAiu = Number.isSafeInteger(agent?.consumedNanoAiu) && agent.consumedNanoAiu >= 0
       ? agent.consumedNanoAiu : null;
+    const observed = (value) => typeof value === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(value) ? value : null;
     return { attempt: kind, startedAt, endedAt, nanoAiu,
+      model: { requested: attempt.selection.model, resolved: observed(agent?.model?.resolved) },
+      reasoningEffort: { requested: attempt.selection.reasoningEffort, resolved: observed(agent?.reasoningEffort?.resolved) },
       aiCredits: nanoAiu === null ? null : nanoAiu / 1_000_000_000,
       coverage: nanoAiu === null ? 'unavailable' : endedAt ? 'reported' : 'so-far' };
   });
@@ -110,14 +113,23 @@ function formatCredits(step) {
     : `${step.aiCredits} AI Credits${step.coverage === 'so-far' ? ' so far' : ''}`;
 }
 
+function formatModel(model, effort, step) {
+  const requested = `${model} / ${effort}`;
+  if (!step) return `Model / thinking requested: ${requested}`;
+  const actual = `${step.model.resolved ?? 'unreported'} / ${step.reasoningEffort.resolved ?? 'unreported'}`;
+  return `Model / thinking used: ${actual}${actual === requested ? '' : ` (requested: ${requested})`}`;
+}
+
 export function logProgress(ctx, scope, entry, usage) {
   const item = describeProgress(entry, scope, undefined, usage);
   const links = item.links?.filter(({ url }) => url !== item.pr?.url)
     .map(({ label, url }) => `${label}: ${url}`).join(' | ');
   const pr = item.pr ? `PR #${item.pr.number} (${item.pr.head.slice(0, 7)}) ${item.pr.url}` : 'PR not yet published';
-  const model = item.status === 'started' ? ` Requested: ${item.requestedModel} / ${item.requestedEffort}.` : '';
   const reason = item.reason ? ` Reason: ${item.reason}` : '';
   const step = item.usage?.find((record) => record.attempt === entry.mode);
+  const model = entry.attempt
+    ? ` ${formatModel(entry.attempt.selection.model, entry.attempt.selection.reasoningEffort,
+      item.status === 'started' ? undefined : step ?? { model: {}, reasoningEffort: {} })}.` : '';
   const measurement = step ? ` Usage${step.attempt === 'reconcile' ? ' (recovery)' : ''}: ${formatCredits(step)}.` : '';
   // A visibility failure must not change execution or receipt handling.
   try {
@@ -155,7 +167,7 @@ export function formatFinish(items, labels) {
         const usage = stepUsage(entry, labels);
         return usage.length ? usage.map((step) => {
           const recovery = step.attempt === 'reconcile' ? ' (recovery)' : '';
-          return `- ${entry.phase.title}${recovery}: start ${displayTime(step.startedAt)} | end ${displayTime(step.endedAt)} | ${formatCredits(step)}`;
+          return `- ${entry.phase.title}${recovery}: start ${displayTime(step.startedAt)} | end ${displayTime(step.endedAt)} | ${formatCredits(step)} | ${formatModel(step.model.requested, step.reasoningEffort.requested, step)}`;
         }) : [`- ${entry.phase.title}: ${entry.status === 'skipped' ? 'skipped' : 'not started'}`];
       }),
     ];

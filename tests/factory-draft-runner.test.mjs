@@ -119,6 +119,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             const result = passed(attempt, risky);
             const observation = { label: opts.label, runId: ctx.runId,
               startedAt: Date.UTC(2026, 11, 6, 18, 0, calls.length),
+              model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort },
               consumedNanoAiu: attempt.phase === 'triage' ? 0 : attempt.scope.issue * 100_000_000 };
             agents.push(observation);
             try { return respond ? await respond({ attempt, mode, prompt, result, publications }) : result; }
@@ -164,6 +165,9 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.match(outcome.result.report, /Implement: start .* \| end .* \| 0\.7 AI Credits/);
   const triageLog = h.logs.find((line) => line.includes('Triage: passed'));
   assert.match(triageLog, /Usage: 0 AI Credits\./);
+  assert.match(triageLog, /Model \/ thinking used: gpt-6\.2-astra \/ high/);
+  assert.match(h.logs.find((line) => line.includes('Triage: started')),
+    /Model \/ thinking requested: gpt-6\.2-astra \/ high/);
   assert.doesNotMatch(triageLog, /\b(?:start|end) \d{4}-/);
   assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
     ['triage', 'plan', 'critique', 'implement', 'review', 'proof', 'assess']);
@@ -380,6 +384,8 @@ test('read-only status shows a dispatched phase and verified links before that p
     assert.equal(status.current.status, 'awaiting-evidence');
     assert.equal(status.current.pr, null);
     assert.deepEqual(status.current.usage[0], { attempt: 'execute', startedAt: localTimestamp(Date.UTC(2026, 11, 6, 18, 0, 3)),
+      model: { requested: 'gpt-6.2-sol', resolved: 'gpt-6.2-sol' },
+      reasoningEffort: { requested: 'high', resolved: 'high' },
       endedAt: null, nanoAiu: 700_000_000, aiCredits: 0.7, coverage: 'so-far' });
     assert.equal(status.timeline[1].links[0].url, 'https://github.com/test-owner/project/issues/7#issuecomment-9');
     assert.equal(status.timeline[2].status, 'skipped');
@@ -529,6 +535,7 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
     assert.match(result.report, /Implemented: A description was not recorded/);
     assert.match(result.report, /Plan: start .* \| end .* \| AI Credits unavailable/);
     assert.match(result.report, /Implement: start unavailable \| end unavailable \| AI Credits unavailable/);
+    assert.match(result.report, /Model \/ thinking used: unreported \/ unreported \(requested: gpt-6\.2-sol \/ high\)/);
     assert.match(result.report, /Plan critique: skipped/);
     assert.doesNotMatch(result.report, /oversized/);
   });
