@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import {
   readFactoryConfig, resolveCorrectionBudget, resolveFactoryProfile, selectFactoryPhase, validateFactoryConfig,
 } from '../skills/factory/scripts/phase-config.mjs';
+import { evaluateFactoryProcess } from '../skills/factory/scripts/process-gates.mjs';
+import { prepareFactoryContinuation } from '../skills/factory/scripts/continuation.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const configPath = join(root, 'skills', 'factory', 'config.json');
@@ -36,9 +38,30 @@ test('editing only the model profile changes selection and preserves canonical f
     phases: Object.fromEntries(Object.entries(edited.phases).reverse()),
     continuation: { flightDeck: Object.fromEntries(
       Object.entries(edited.continuation.flightDeck).reverse()) },
-    limits: edited.limits, version: 1,
+    limits: edited.limits, process: edited.process, version: 1,
   };
   assert.equal(resolveFactoryProfile(reordered, native).configFingerprint, after.configFingerprint);
+});
+
+test('the shared profile drives both gates while independent legacy markers and budgets survive', () => {
+  const profile = config();
+  const facts = { stage: 'plan', planFingerprint: 'a'.repeat(64), plannerId: 'planner',
+    riskSignals: ['lifecycle'] };
+  const continuation = { backend: 'flight-deck', schedulerAvailable: true,
+    binding: { batchId: 'batch', parentSessionId: 'parent', parentGeneration: 'epoch',
+      checkpointId: 'checkpoint' },
+    stateReference: 'session-artifact:batch.json', now: '2026-12-06T12:00:00Z' };
+  assert.equal(evaluateFactoryProcess(profile, facts).action, 'critique');
+  assert.equal(prepareFactoryContinuation(profile, continuation).action, 'arm');
+  assert.equal(resolveCorrectionBudget(profile, { maximum: 5, consumed: 4 }).remaining, 1);
+  const legacyProcess = structuredClone(profile);
+  delete legacyProcess.process;
+  assert.equal(evaluateFactoryProcess(legacyProcess, facts).action, 'legacy');
+  assert.equal(prepareFactoryContinuation(legacyProcess, continuation).action, 'arm');
+  const legacyContinuation = structuredClone(profile);
+  delete legacyContinuation.continuation;
+  assert.equal(evaluateFactoryProcess(legacyContinuation, facts).action, 'critique');
+  assert.throws(() => prepareFactoryContinuation(legacyContinuation, continuation), /Legacy profiles/);
 });
 
 test('continuation policy changes fingerprints without promoting legacy or recorded limits', () => {
@@ -91,6 +114,10 @@ test('malformed profiles cannot omit phases, downgrade effort or inject authorit
   for (const maximum of [0, -1, 1.5, null, Number.MAX_SAFE_INTEGER + 1]) {
     invalid((value) => { value.limits.correctionCycles = maximum; }, /positive safe integer/);
   }
+  invalid((value) => { value.process.replanAfterRelatedCorrections = 0; }, /positive safe integer/);
+  invalid((value) => { value.process.planCritiqueSignals = ['unknown']; }, /known and unique/);
+  invalid((value) => { value.process.planCritiqueSignals = ['lifecycle', 'lifecycle']; }, /known and unique/);
+  invalid((value) => { value.process.merge = true; }, /unknown fields/);
 });
 
 test('correction budgets allow productive work beyond the old cap without promoting recorded limits', () => {

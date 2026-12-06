@@ -3,6 +3,10 @@
   "limits": {
     "correctionCycles": 10
   },
+  "process": {
+    "planCritiqueSignals": ["concurrency", "lifecycle", "process-boundary"],
+    "replanAfterRelatedCorrections": 2
+  },
   "continuation": {
     "flightDeck": {
       "intervalSeconds": 120,

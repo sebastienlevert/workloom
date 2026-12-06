@@ -38,6 +38,8 @@ For phase-coordinated Factory runs, also record the pinned profile and
 coordinator/worker identities, active phase/attempt/generation/start, candidate
 and handoff fingerprints, worker result/usage/repair and quiescence receipts.
 Only the coordinator writes this Ship ledger or owns its checkpoint.
+Retain its pinned process policy, current plan/critic receipt and stable
+invariant-group counts/watermarks too. Worker reports cannot reset these fields.
 
 No local state proves GitHub state or independent review. Recover uncertain
 publication/creation from the remote/native scheduler before retrying. If the
@@ -334,6 +336,11 @@ broader authority to resolve.
 Watching makes one scoped batch per tick, never a nested polling loop.
 For Factory-bound repairs, first follow the correction preflight in
 [quality-first corrections](../../factory/references/correction-contract.md).
+For pinned process policy, evaluate
+[convergence](../../factory/references/process-contract.md) across related
+unresolved groups, not just consecutive failures of the same test. A replan
+returns to the existing coordinator/planning/critic route before source edits;
+it neither starts a second Ship run nor replenishes the budget.
 Then dispatch only a causally justified coherent fix and reuse unchanged checks.
 The configured total maximum does not replace the independent stalled-cause guard.
 After the caller's remaining correction budget is exhausted, pause repair even when

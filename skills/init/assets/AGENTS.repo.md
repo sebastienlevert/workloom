@@ -43,6 +43,13 @@ Do not create a policy file or rewrite existing instructions to apply this guide
 
 ## Required development discipline
 
+Factory process policy adds risk-triggered original-plan critique and stable
+invariant-group convergence checks. Keep current plan/critic/replan receipts
+and counters with the coordinator; replan related failures before another
+patch without a new budget or merge-consent question. Use early lightweight
+delivery preflight and affected-consumer evidence, not a universal extra
+reviewer/test pipeline.
+
 1. **Plan before code.** Preserve the source issue's outcome and obtain
    plan-issue's verified plan-comment receipt before edits. Update that same comment
    before material scope/acceptance changes; a local note is not the gate.

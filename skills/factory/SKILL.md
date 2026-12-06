@@ -155,6 +155,28 @@ Use the phase contract's readiness/start, single-writer, evidence and cleanup
 guards; neither a new worker nor higher effort resets correction/usage budgets.
 Legacy no-profile runs retain direct execution; resume does not silently migrate.
 
+### Risk-adaptive process gates
+
+Pin the configured `process` policy with the phase profile. Follow the
+[process contract](references/process-contract.md) and use its
+[read-only decision helper](scripts/process-gates.mjs) before source work.
+For configured risk signals, planning maps accepted invariants to all affected
+producers/consumers, critical event-order counterexamples and existing checks;
+a distinct reviewer critiques that exact full plan before implementation.
+Simple work skips this extra pass; missing risk metadata is not simple work.
+
+Count coherent corrections by stable unresolved invariant group as well as the
+total budget. At the configured related-correction threshold, pause that item's
+source edits and reassess the whole affected path, even if individual tests pass.
+Only a verified current plan/critic/group receipt advances its replan watermark;
+neither replanning nor model changes reset budget, failure streak or consent.
+Keep early metadata/governance/validation-protocol/dependency preflight lightweight,
+integrate delivered prerequisites at safe checkpoints and run early affected
+consumer coverage, not a full baseline or full suite after every patch.
+Report which invariant remains unresolved, with repair/delivery activity and usage.
+Missing policy on a legacy run preserves its recorded flow; a new invocation
+cannot use that absence or a `legacy` helper result as permission to skip gates.
+
 An actual Factory merge-selecting start, including default `--ship`, supplies
 conditional consent only for the PR
 that completes each authorized issue. Bind the original user request, canonical
@@ -403,6 +425,7 @@ another implementation or pretend a typed checklist executed it.
 | Root cause, only when unclear | [investigate](../investigate/SKILL.md) | Evidence and bounded correction plan. |
 | Contracts/decisions, only when warranted | [new-spec](../new-spec/SKILL.md), [new-adr](../new-adr/SKILL.md) | Necessary project-native contract, without invented approval. |
 | Verification plan | [test-plan](../test-plan/SKILL.md) | Reuse implement's integrated planning, not a second plan. |
+| Risk-triggered plan critique | Existing `review` profile and capable read-only critique operation | Challenge the original issue's invariant/coverage model before code; current accepted receipt, not a GitHub approval or new planning issue. |
 | Implementation and first draft | [implement](../implement/SKILL.md) | Verified full-plan comment on the selected issue through [plan-issue](../plan-issue/SKILL.md), validated push, task worktree and canonical draft PR. |
 | Ship-selected lifecycle | [ship](../ship/SKILL.md) | Reuse that exact PR; own publication verification, resolve, review, watch/repair, proof, eligible approval and mode-bound closure. |
 | Non-Ship review | [review](../review/SKILL.md) | Current-head advisory findings and evidence limits. |
@@ -442,6 +465,7 @@ artifact directory, outside source worktrees:
 | Executor binding | Per-item backend/capability evidence, parent session, immutable item ordinal/slot, executor generation, exact agent/session and native fences when applicable; original launch/start receipts, last-applied report IDs and continuation route. No guessed native ancestry or callback binding. |
 | Flight Deck continuation, only for that backend | One original-parent checkpoint ID/generation and native schedule receipt; pinned interval/check maximum, consumed checks, absolute expiry, next eligibility, active/settled pass and cancellation/unknown receipts. Regular subagents retain native notifications instead. |
 | Phase routing | Pinned config version/fingerprint and supported model/effort pairs; coordinator identity, reserved phase allowance, active worker/attempt/generation/start, candidate/handoff fingerprint, result/usage/repair and quiescence receipts. Total child-agent bound includes both coordinators and workers. |
+| Convergence | Pinned process policy/risk signals, current full-plan fingerprint and distinct critic receipt; stable invariant groups, total corrections, unresolved findings and verified group replan watermarks. No counter resets or implicit legacy migration. |
 | Per-item ownership | Canonical work issue and plan-comment ID/permalink/author/fingerprint, refreshed base, worktree/branch, canonical PR/head/base, executor-owned item record, distinct Ship run ID/state path when used, check/review/proof/merge/closure receipts and blockers. |
 | Automatic selection | Finite admission maximum/consumed count, current admission ordinal and immutable triage receipt/fingerprint, source observation, admitted/completed exclusions and next-selection pending state. Future issues remain unselected, not a frozen pending list. |
 | Recovery/cleanup | Uncertain operations requiring readback, owned jobs/queue intent and verified child cleanup; later items remain pending. No credentials or raw transcripts. |

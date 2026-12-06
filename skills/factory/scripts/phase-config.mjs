@@ -10,6 +10,7 @@ export const phases = Object.freeze([
 const efforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const defaultPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'config.json');
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const processSignals = Object.freeze(['concurrency', 'lifecycle', 'process-boundary']);
 
 function keys(value, allowed, label) {
   assert(object(value), `${label} must be an object`);
@@ -17,12 +18,20 @@ function keys(value, allowed, label) {
 }
 
 export function validateFactoryConfig(config) {
-  keys(config, ['version', 'limits', 'continuation', 'phases'], 'Factory config');
+  keys(config, ['version', 'limits', 'process', 'continuation', 'phases'], 'Factory config');
   assert.equal(config.version, 1, 'Unsupported Factory config version');
   if (config.limits !== undefined) {
     keys(config.limits, ['correctionCycles'], 'Factory limits');
     assert(Number.isSafeInteger(config.limits.correctionCycles) && config.limits.correctionCycles > 0,
       'Correction cycles must be a positive safe integer');
+  }
+  if (config.process !== undefined) {
+    keys(config.process, ['planCritiqueSignals', 'replanAfterRelatedCorrections'], 'Factory process');
+    const signals = config.process.planCritiqueSignals;
+    assert(Array.isArray(signals) && signals.every((signal) => processSignals.includes(signal)) &&
+      new Set(signals).size === signals.length, 'Plan critique signals must be known and unique');
+    assert(Number.isSafeInteger(config.process.replanAfterRelatedCorrections) &&
+      config.process.replanAfterRelatedCorrections > 0, 'Replan threshold must be a positive safe integer');
   }
   if (config.continuation !== undefined) {
     keys(config.continuation, ['flightDeck'], 'Factory continuation');
@@ -56,6 +65,10 @@ export function validateFactoryConfig(config) {
   return {
     version: 1,
     ...(config.limits !== undefined ? { limits: { correctionCycles: config.limits.correctionCycles } } : {}),
+    ...(config.process !== undefined ? { process: {
+      planCritiqueSignals: [...config.process.planCritiqueSignals].sort(),
+      replanAfterRelatedCorrections: config.process.replanAfterRelatedCorrections,
+    } } : {}),
     ...(config.continuation !== undefined
       ? { continuation: { flightDeck: {
         intervalSeconds: config.continuation.flightDeck.intervalSeconds,

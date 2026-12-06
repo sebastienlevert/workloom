@@ -66,6 +66,13 @@ do not relabel retries as investigation to avoid the cap.
 
 ## Separate productive work from a stalled cause
 
+The [process contract](process-contract.md) adds a separate related-invariant
+convergence gate. Individually passing tests do not prevent replanning when new
+neighbouring findings continue in the same unresolved invariant group.
+Record one increment per touched group/source batch, then evaluate its pinned
+threshold and verified replan watermark before another implementation attempt.
+Do not relabel findings, reset counts or treat a new model as a new allowance.
+
 Ship's existing three-consecutive-unsuccessful-repairs guard for the same root
 cause remains independent of the total correction maximum. Keep the cause key
 stable across model/phase/commit changes; only actual resolution of its failed

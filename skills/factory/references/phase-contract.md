@@ -72,6 +72,13 @@ plan-issue to recover/verify that exact receipt before edits; it does not publis
 a second planning comment. Contract/ADR prerequisites retain their existing
 owners and separate acceptance; their creation alone does not unblock the item.
 
+For a pinned process policy, the `review` profile also performs the bounded
+read-only plan critique from the [process contract](process-contract.md), not
+`post` or a premature PR review. Planning and critic attempts remain sequential.
+Verify the exact plan/source and distinct worker identities; renew the same full
+comment if the critique changes it. Reuse valid plan critique, not repeated
+review calls or another pipeline merely because the phase changed.
+
 ## Bound launch, handoff and cleanup
 
 The parent still admits only feature coordinators. Each occupied feature slot
@@ -149,6 +156,12 @@ worker and affected review/proof to their own phases. Reuse valid unchanged
 checks; a new model, phase or effort alone does not invalidate evidence.
 Delivery returns target movement or missing/stale proof to the coordinator,
 rather than integrating, repairing or inventing proof in a cheap delivery turn.
+Before another corrective source batch, apply the process helper to the
+recorded budget, current plan/critic and complete invariant groups. A `replan`
+decision returns to planning and the whole related coverage model without
+resetting counters; source work resumes only after verified current receipts.
+Classify source/test compatibility, metadata, dependency and waiting work in
+existing reports, and name the unresolved invariant rather than only test counts.
 
 Ship stays in the coordinator and owns its one checkpoint. Invoke its actual
 component owners through these workers, with the same existing due-phase order,

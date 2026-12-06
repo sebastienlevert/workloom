@@ -68,6 +68,18 @@ and exhaustive finite models. A plan/evidence hash is not an executed result.
 
 ## Boundaries
 
+For a Factory-bound process policy, supply the
+[invariant/coverage packet](../factory/references/process-contract.md) in the
+same original-issue plan. Map each relevant transition to all materially affected
+producers/serializers/consumers and shared surfaces, with critical negative event
+orders and existing tests/input references. Select early affected-consumer
+coverage and one cheap real-entry-point check that could refute the design;
+nearby-file passes alone do not prove cross-layer compatibility.
+Preflight actual metadata/governance, validation protocol and delivery
+dependencies without a full baseline. The coordinator owns the risk-triggered
+critic and replanning; this owner does not create a reviewer cast or execute
+tests in standalone mode. Simple work keeps the small integrated plan above.
+
 Standalone invocation only returns a plan. It does not execute tests, edit files,
 install tools, post comments, approve a PR, or change its state. Within an
 authorized implementation, `implement` owns edits and execution.

@@ -260,6 +260,20 @@ tracked by issue59, not permission to launch or merge work.
 **Status:** Proposed.
 **Evidence:** [Phase-agent work issue](https://github.com/sebastienlevert/workloom/issues/68), [implementation plan](https://github.com/sebastienlevert/workloom/issues/68#issuecomment-7444138938).
 
+### Invariant group
+**Definition:** A stable acceptance/state guarantee connecting related findings across coherent correction batches, including those whose individual tests pass.
+**Relationships:** Belongs to a [feature executor](#feature-executor), connects [acceptance criteria](#acceptance-criterion) to [verification evidence](#verification-evidence), and may require a [convergence replan](#convergence-replan).
+**Distinctions:** Not a test name, commit or isolated root-cause label. Counts persist; resolved groups keep history without forcing more source work.
+**Status:** Proposed.
+**Evidence:** [Convergence work issue](https://github.com/sebastienlevert/workloom/issues/70).
+
+### Convergence replan
+**Definition:** A bounded whole-path reassessment when unresolved invariant-group corrections reach the pinned process threshold, followed by verified current plan/critic and group-watermark receipts.
+**Relationships:** Uses an [invariant group](#invariant-group), updates the same [plan comment](#plan-comment) and is coordinated through existing [phase workers](#phase-worker).
+**Distinctions:** Replanning does not reset budgets, grant permissions, supply merge approval or replace native ownership. Structural decision metadata is not observation proof.
+**Status:** Proposed.
+**Evidence:** [Convergence work issue](https://github.com/sebastienlevert/workloom/issues/70), [implementation plan](https://github.com/sebastienlevert/workloom/issues/70#issuecomment-7457403859).
+
 ### Automatic admission
 **Definition:** The parent's recorded selection of one current eligible issue within a frozen repository/source scope and finite admission limit.
 **Relationships:** Adds one [source issue](#source-issue) to a [Factory batch](#factory-batch), binding its [feature executor](#feature-executor) to an immutable triage receipt.
