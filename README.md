@@ -65,6 +65,18 @@ reuse it in questions, artifacts and handoffs. Missing terms do not grant writes
 authorized updates stay in the task's existing plan/worktree/PR.
 Workloom's own [GLOSSARY.md](GLOSSARY.md) demonstrates the connected format.
 
+Example handoff (illustrative):
+
+- [Source issue](GLOSSARY.md#source-issue): Add a link in the setup guide so
+  readers can jump straight to the Configuration heading.
+- [Plan comment](GLOSSARY.md#plan-comment) on that issue: Add the link to the
+  setup guide, then click it in the rendered guide to check where it lands.
+- [Verification evidence](GLOSSARY.md#verification-evidence): On example revision
+  `a1b2c3d`, I clicked the link in the rendered guide. It landed on Configuration.
+
+That result shows what passed on the tested revision. It does not grant
+permission to expand scope or merge.
+
 `/clarify adr <decision>`, `/clarify epic <outcome>`, or
 `/clarify issue <problem>` asks small, dependency-aware question rounds, challenges
 vague answers, and confirms a brief before drafting. It researches facts rather
