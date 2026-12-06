@@ -7,6 +7,7 @@ let journal, handle;
 const workflow = defineWorkflow(defineDraftWorkflow({
   read: (...args) => journal.read(...args),
   claim: (...args) => journal.claim(...args),
+  pathFor: (...args) => journal.pathFor(...args),
 }));
 const session = await joinSession({
   workflows: [workflow],

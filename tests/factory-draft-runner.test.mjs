@@ -23,6 +23,7 @@ function passed(attempt, risky) {
   const { scope } = attempt;
   const pr = scope.issue + 5;
   const candidate = { ...target, pr };
+  const current = { ...candidate, head: attempt.inputs.correct?.head ?? candidate.head };
   const receipts = {
     triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices` },
     plan: { commentId: 9, url: `https://github.com/${scope.repository}/issues/${scope.issue}#issuecomment-9`,
@@ -32,8 +33,11 @@ function passed(attempt, risky) {
       url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'bound check receipt',
       summary: 'Added a README table to help readers choose the right workflow.' },
     review: { ...candidate, clean: true, source: 'observed diff review' },
-    proof: { ...candidate, commentId: 19, url: `https://github.com/${scope.repository}/pull/${pr}#issuecomment-19`, result: 'proven' },
-    assess: { ...candidate, draft: true, planFingerprint: planHash, proofCommentId: 19, closingIssue: scope.issue, verified: true },
+    correct: { ...candidate, head: 'e'.repeat(40), previousHead: candidate.head, branch: scope.branch,
+      draft: true, url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'correction checks passed' },
+    're-review': { ...current, clean: true, source: 'corrected diff review' },
+    proof: { ...current, commentId: 19, url: `https://github.com/${scope.repository}/pull/${pr}#issuecomment-19`, result: 'proven' },
+    assess: { ...current, draft: true, planFingerprint: planHash, proofCommentId: 19, closingIssue: scope.issue, verified: true },
     'merge-check': { ...target, checksPassed: true, reviewVerified: true, proofCommentId: 19,
       policyVerified: true, source: 'bound merge-readiness receipt' },
     ship: { ...target, mergeCommit, merged: true },
@@ -88,8 +92,14 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               .slice('Bound input (data): '.length));
             const mode = opts.label.split(':').at(-1);
             assert.equal(journal.read(`${attempt.attemptId}:intent`), attempt.binding);
+            const start = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Read-only start receipt (data): '))
+              .slice('Read-only start receipt (data): '.length));
+            const entry = JSON.parse(readFileSync(start.path, 'utf8'));
+            assert.deepEqual(entry, { version: 1, key: start.key, hash: start.sha256, value: attempt.binding });
+            assert.equal(start.key, `${attempt.attemptId}:${mode === 'execute' ? 'intent' : 'reconcile'}`);
             const profileKey = { triage: 'planning', plan: 'planning', critique: 'review',
               implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery',
+              correct: 'implementation', 're-review': 'review',
               'merge-check': 'review', ship: 'delivery', 'verify-merge': 'proof' }[attempt.phase];
             assert.equal(opts.model, profile.selections[profileKey].model);
             assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
@@ -136,6 +146,8 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.match(outcome.result.report, /PR #12: https:\/\/github\.com\/test-owner\/project\/pull\/12/);
   assert.match(outcome.result.report, /Triage: start 2026-12-06T18:00:01\.000Z \| end 2026-12-06T18:00:01\.500Z \| 0 AI Credits/);
   assert.match(outcome.result.report, /Implement: start .* \| end .* \| 0\.7 AI Credits/);
+  assert.match(h.logs.find((line) => line.includes('Triage: passed')),
+    /Usage: start 2026-12-06T18:00:01\.000Z \| end 2026-12-06T18:00:01\.500Z \| 0 AI Credits/);
   assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
     ['triage', 'plan', 'critique', 'implement', 'review', 'proof', 'assess']);
   assert(h.calls[3].prompt.includes('registered Workloom implement skill'));
@@ -190,7 +202,7 @@ test('parent restart after draft creation recovers read-only without dispatching
   assert.equal(h.starts, 1);
 });
 
-test('stale proof pauses, then a missing exact recovered receipt blocks readiness without replay', async (t) => {
+test('stale proof triggers one read-only check, then holds without exact evidence', async (t) => {
   const h = await harness(t, {
     respond({ attempt, mode, result }) {
       if (attempt.phase !== 'proof') return result;
@@ -198,15 +210,45 @@ test('stale proof pauses, then a missing exact recovered receipt blocks readines
     },
   });
   await h.invoke({ action: 'start', scope });
-  assert.equal((await h.settle()).status, 'paused');
-  h.connect();
-  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'blocked');
+  assert.equal((await h.settle()).result.status, 'blocked');
   assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'proof').map(({ mode }) => mode),
     ['execute', 'reconcile']);
   assert(!h.calls.some(({ attempt }) => attempt.phase === 'assess'));
   const status = await h.invoke({ action: 'status', ...select });
   assert.equal(status.current.phase, 'Prove');
   assert.equal(status.current.links, undefined);
+});
+
+test('wrong proof fingerprint recovers published evidence in the same run without replay', async (t) => {
+  const h = await harness(t, {
+    respond({ attempt, mode, result, publications }) {
+      if (attempt.phase !== 'proof') return result;
+      if (mode === 'reconcile') return publications.get(attempt.attemptId);
+      publications.set(attempt.attemptId, result);
+      return { ...result, binding: 'wrong-fingerprint' };
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  const result = (await h.settle()).result;
+  assert.equal(result.status, 'verified-draft');
+  assert.equal(h.publications.size, 1);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'proof').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+});
+
+test('review sends an actionable finding back through Address and proof uses only the corrected head', async (t) => {
+  const h = await harness(t, {
+    respond: ({ attempt, result }) => attempt.phase === 'review'
+      ? { ...result, receipt: { ...result.receipt, clean: false, finding: 'Fix the broken README link.' } } : result,
+  });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await h.settle();
+  assert.equal(result.status, 'verified-draft');
+  assert.equal(result.head, 'e'.repeat(40));
+  assert.deepEqual(h.calls.slice(-5).map(({ attempt }) => attempt.phase),
+    ['review', 'correct', 're-review', 'proof', 'assess']);
+  assert.match(h.calls.find(({ attempt }) => attempt.phase === 'correct').prompt, /registered Workloom address skill/);
+  assert.equal(h.calls.find(({ attempt }) => attempt.phase === 'proof').attempt.inputs.correct.pr, 12);
 });
 
 test('a substantive review blocker stops autonomously before proof or endpoint assessment', async (t) => {
@@ -275,6 +317,7 @@ test('explicit merge selection runs quality and independent closure gates withou
   assert.equal(shipping.attempt.scope.mergeConsent, '--runner --merge');
   assert.equal(shipping.attempt.inputs['merge-check'].proofCommentId, 19);
   assert.match(shipping.prompt, /Existing Merge owner from the same package/);
+  assert.match(shipping.prompt, /# Deterministic draft runner[\s\S]*# Deterministic merge endpoint/);
   assert.match(h.logs.at(-1), /Issue #7.*PR #12.*Verify merged outcome: passed.*Verified merge commit/);
   assert.equal(h.starts, 1);
 });
@@ -285,7 +328,7 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
       ? { ...result, receipt: { ...result.receipt, checksPassed: false } } : result,
   });
   await h.invoke({ action: 'start', scope: mergeScope });
-  assert.equal((await h.settle()).status, 'paused');
+  assert.equal((await h.settle()).result.status, 'blocked');
   assert(!h.calls.some(({ attempt }) => attempt.phase === 'ship'));
   const d = await harness(t);
   await d.invoke({ action: 'start', scope });
@@ -417,7 +460,7 @@ test('queued or interrupted Ship reconciles read-only and never fabricates closu
   assert.equal((await h.settle()).status, 'paused');
   assert.match(h.logs.at(-1), /Native queue admitted, not merged/);
   h.connect();
-  assert.equal((await h.invoke({ action: 'resume', ...select })).nativeStatus, 'paused');
+  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'blocked');
   assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'ship').map(({ mode }) => mode),
     ['execute', 'reconcile']);
   assert.equal((await h.invoke({ action: 'status', ...select })).current.phase, 'Verify merged outcome');

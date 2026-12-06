@@ -15,6 +15,7 @@ export function openJournal(workspacePath) {
   }
   const file = (key) => join(directory, `${digest(key)}.json`);
   return {
+    pathFor: file,
     read(key) {
       const path = file(key);
       const stat = lstatSync(path, { throwIfNoEntry: false });

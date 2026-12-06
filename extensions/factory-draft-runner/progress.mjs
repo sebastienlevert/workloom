@@ -9,6 +9,10 @@ const narrative = {
     'The implementation worker validated the candidate and published a draft. Review and proof are still required.'],
   review: ['Review the exact draft candidate before investing in proof or accepting delivery.',
     'The review found no actionable findings on the bound candidate.'],
+  correct: ['Fix the in-scope finding on the existing draft and validate the new head.',
+    'The correction was validated and pushed to the same draft. Its new head needs fresh review and proof.'],
+  're-review': ['Check that the correction resolves the finding without introducing regressions.',
+    'The corrected candidate passed review. Proof can now run at the new head.'],
   proof: ['Verify the requested outcome and publish evidence on the same draft.',
     'The proof worker published and verified delivery evidence for the bound candidate.'],
   assess: ['Independently verify the draft state, issue linkage, and current review and proof.',
@@ -56,9 +60,10 @@ function stepUsage({ attempt, mode, status }, labels) {
 export function describeProgress({ phase, attempt, candidate, status, receipt, reason, mode }, scope, nativeStatus, labels) {
   const { id, title } = phase;
   const [purpose, passed] = narrative[id];
-  const draft = id === 'implement' && status === 'passed' ? receipt : attempt?.inputs.implement ?? candidate;
+  const draft = ['implement', 'correct'].includes(id) && status === 'passed'
+    ? receipt : attempt?.inputs.correct ?? attempt?.inputs.implement ?? candidate;
   const links = [];
-  if (receipt?.url) links.push({ label: ({ plan: 'Plan comment', implement: 'Draft PR', proof: 'Proof comment' })[id], url: receipt.url });
+  if (receipt?.url) links.push({ label: ({ plan: 'Plan comment', implement: 'Draft PR', correct: 'Corrected draft', proof: 'Proof comment' })[id], url: receipt.url });
   if (id === 'assess' && receipt) links.push({ label: 'Verified draft', url: attempt.inputs.implement.url });
   if (id === 'verify-merge' && receipt) links.push({ label: 'Verified merge commit',
     url: `https://github.com/${scope.repository}/commit/${receipt.mergeCommit}` });
@@ -66,7 +71,8 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
     started: mode === 'reconcile'
       ? 'The previous dispatch has no verified result. Check existing evidence read-only; do not repeat the write.'
       : purpose,
-    passed: `${mode === 'reconcile' ? 'Recovered existing evidence without replaying the work. ' : ''}${passed}${
+    passed: `${mode === 'reconcile' ? 'Recovered existing evidence without replaying the work. ' : ''}${
+      id === 'review' && receipt?.clean === false ? 'Review identified an actionable finding. Correction is required before proof.' : passed}${
       id === 'assess' ? (scope.endpoint === 'merge' ? ' Next: merge-readiness checks.' : ' The runner stops at draft.') : ''}`,
     blocked: 'This step is on hold. No later phase was dispatched.',
     interrupted: 'No verified result. Pausing for read-only reconciliation; no write was replayed.',
@@ -80,7 +86,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
   return {
     issue: { number: scope.issue, url: `https://github.com/${scope.repository}/issues/${scope.issue}` },
     pr: draft ? { number: draft.pr, url: draft.url, head: draft.head } : null,
-    phase: title, status, detail, ...(reason ? { reason } : {}),
+    phase: title, status, detail, ...(reason || receipt?.finding ? { reason: reason ?? receipt.finding } : {}),
     ...(links.length ? { links } : {}),
     ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)
       ? { requestedModel: attempt.selection.model, requestedEffort: attempt.selection.reasoningEffort } : {}),
@@ -89,16 +95,24 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
   };
 }
 
-export function logProgress(ctx, scope, entry) {
-  const item = describeProgress(entry, scope);
+function formatUsage(step) {
+  const credits = step.aiCredits === null ? 'AI Credits unavailable'
+    : `${step.aiCredits} AI Credits${step.coverage === 'so-far' ? ' so far' : ''}`;
+  return `start ${step.startedAt ?? 'unavailable'} | end ${step.endedAt ?? 'unavailable'} | ${credits}`;
+}
+
+export function logProgress(ctx, scope, entry, usage) {
+  const item = describeProgress(entry, scope, undefined, usage);
   const links = item.links?.filter(({ url }) => url !== item.pr?.url)
     .map(({ label, url }) => `${label}: ${url}`).join(' | ');
   const pr = item.pr ? `PR #${item.pr.number} (${item.pr.head.slice(0, 7)}) ${item.pr.url}` : 'PR not yet published';
   const model = item.status === 'started' ? ` Requested: ${item.requestedModel} / ${item.requestedEffort}.` : '';
   const reason = item.reason ? ` Reason: ${item.reason}` : '';
+  const step = item.usage?.find((record) => record.attempt === entry.mode);
+  const measurement = step ? ` Usage${step.attempt === 'reconcile' ? ' (recovery)' : ''}: ${formatUsage(step)}.` : '';
   // A visibility failure must not change execution or receipt handling.
   try {
-    ctx.log(`Issue #${item.issue.number} ${item.issue.url} | ${pr} | ${item.phase}: ${item.status}. ${item.detail}${reason}${model}${links ? ` ${links}` : ''}`);
+    ctx.log(`Issue #${item.issue.number} ${item.issue.url} | ${pr} | ${item.phase}: ${item.status}. ${item.detail}${reason}${model}${measurement}${links ? ` ${links}` : ''}`);
   } catch { /* The native run and local journal remain authoritative. */ }
 }
 
@@ -118,21 +132,21 @@ export function formatFinish(items, labels) {
     const issue = `https://github.com/${scope.repository}/issues/${scope.issue}`;
     const title = timeline.find(({ phase }) => phase.id === 'triage')?.receipt?.title;
     const implementation = timeline.find(({ phase }) => phase.id === 'implement')?.receipt;
+    const correction = timeline.find(({ phase }) => phase.id === 'correct')?.receipt;
     const outcome = [
       `Issue #${scope.issue}${title ? `: ${title}` : ''} — ${issue}`,
       `Outcome: ${label}${result.phase ? ` (${result.phase})` : ''}`,
       ...(result.reason ? [`Why: ${result.reason}`] : []),
       ...(implementation ? [`Implemented: ${implementation.summary ?? 'A description was not recorded in the implementation receipt.'}`,
         `PR #${implementation.pr}: ${implementation.url}`] : ['PR: No verified PR receipt']),
+      ...(correction?.summary ? [`Corrected after review: ${correction.summary}`] : []),
       ...(result.mergeUrl ? [`Merge commit: ${result.mergeUrl}`] : []),
       'Step usage (UTC; native worker timestamps and reported credits):',
       ...timeline.flatMap((entry) => {
         const usage = stepUsage(entry, labels);
         return usage.length ? usage.map((step) => {
           const recovery = step.attempt === 'reconcile' ? ' (recovery)' : '';
-          const credits = step.aiCredits === null ? 'AI Credits unavailable'
-            : `${step.aiCredits} AI Credits${step.coverage === 'so-far' ? ' so far' : ''}`;
-          return `- ${entry.phase.title}${recovery}: start ${step.startedAt ?? 'unavailable'} | end ${step.endedAt ?? 'unavailable'} | ${credits}`;
+          return `- ${entry.phase.title}${recovery}: ${formatUsage(step)}`;
         }) : [`- ${entry.phase.title}: ${entry.status === 'skipped' ? 'skipped' : 'not started'}`];
       }),
     ];

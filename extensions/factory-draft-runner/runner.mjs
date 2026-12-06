@@ -39,6 +39,10 @@ export const phases = [
     work: 'Use the exact prepared branch/worktree destination, verified original plan and any accepted critique. Create or recover only this worktree, implement, validate, push and publish one draft. Return its canonical number, head and complete validation receipt reference; return blocked if a prerequisite changed. Do not repair via another attempt.' },
   { id: 'review', title: 'Review', profile: 'review', skill: 'review',
     work: 'Review the bound draft and required checks at the exact head/base. Advisory only; pass only when no actionable findings remain. Return the stable review evidence reference.' },
+  { id: 'correct', title: 'Correct the draft', profile: 'implementation', skill: 'address',
+    work: 'Address exactly the attached Review finding in one correction batch. Verify the existing plan covers it, preserve the same PR, draft state, branch and base, validate and push normally. No reply to a nonexistent thread, no unrelated changes, no new attempt.' },
+  { id: 're-review', title: 'Re-review the corrected draft', profile: 'review', skill: 'review',
+    work: 'Review the corrected candidate and verify the finding no longer applies and the fix introduced no consequential regressions. Return blocked if more work is needed; do not edit.' },
   { id: 'proof', title: 'Prove', profile: 'proof', skill: 'prove',
     work: 'Run Prove on the exact candidate and verify its published delivery proof with the existing checker. Proof marker uses attemptId. Return the canonical verified proof comment and result proven. No source changes.' },
   { id: 'assess', title: 'Verify draft', profile: 'delivery', skill: 'pr',
@@ -53,6 +57,10 @@ export const phases = [
 
 const finalDraftPhase = phases.findIndex(({ id }) => id === 'assess');
 const phasesFor = (scope) => scope.endpoint === 'merge' ? phases : phases.slice(0, finalDraftPhase + 1);
+const repairPhase = (id) => id === 'correct' || id === 're-review';
+const candidate = (inputs) => inputs.correct ?? inputs.implement;
+const repairAllowed = (binding, config, inputs) =>
+  binding.feedback === true && config.limits?.correctionCycles > 0 && inputs.review?.clean === false;
 
 const commentLink = (scope, path, receipt) =>
   positive(receipt.commentId) &&
@@ -72,7 +80,7 @@ function validateReceipt(attempt, result) {
   assert(r && typeof r === 'object' && !Array.isArray(r) && r.baseSha === scope.baseSha,
     'Receipt is stale, incomplete or has a different base');
   const exact = (keys) => keysAre(r, ['baseSha', ...keys]);
-  const current = () => r.pr === inputs.implement.pr && r.head === inputs.implement.head;
+  const current = () => r.pr === candidate(inputs).pr && r.head === candidate(inputs).head;
   const checks = {
     triage: () => exact(['ready', 'title']) && r.ready === true,
     plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals']) &&
@@ -85,7 +93,14 @@ function validateReceipt(attempt, result) {
       positive(r.pr) && r.url === `https://github.com/${scope.repository}/pull/${r.pr}` &&
       sha(r.head) && r.planFingerprint === inputs.plan.fingerprint && r.branch === scope.branch &&
       r.draft === true && bounded(r.validation, 512),
-    review: () => exact(['pr', 'head', 'source', 'clean']) && current() && r.clean === true && bounded(r.source, 512),
+    review: () => exact(['pr', 'head', 'source', 'clean', 'finding']) && current() && bounded(r.source, 512) &&
+      (r.clean === true && r.finding === undefined || r.clean === false && bounded(r.finding, 1024)),
+    correct: () => exact(['pr', 'url', 'head', 'previousHead', 'branch', 'draft', 'validation', 'summary']) &&
+      r.pr === inputs.implement.pr && r.url === inputs.implement.url &&
+      sha(r.head) && r.head !== inputs.implement.head && r.previousHead === inputs.implement.head &&
+      r.branch === scope.branch && r.draft === true && bounded(r.validation, 512) &&
+      (r.summary === undefined || bounded(r.summary, 500)),
+    're-review': () => exact(['pr', 'head', 'source', 'clean']) && current() && r.clean === true && bounded(r.source, 512),
     proof: () => exact(['pr', 'head', 'commentId', 'url', 'result']) && current() &&
       commentLink(scope, `pull/${r.pr}`, r) && r.result === 'proven',
     assess: () => exact(['pr', 'head', 'closingIssue', 'draft', 'planFingerprint', 'proofCommentId', 'verified']) &&
@@ -132,6 +147,10 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
   const inputs = {};
   for (const phase of phasesFor(scope)) {
     signal?.throwIfAborted();
+    if (repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
+    if (phase.id === 'proof' && inputs.review?.clean === false && !inputs['re-review']) {
+      return { status: 'blocked', phase: 'review', reason: 'The finding requires correction before proof' };
+    }
     if (['critique', 'implement'].includes(phase.id)) {
       const gate = planGate(runId, config, inputs);
       if (phase.id === 'critique' && gate.action === 'proceed') continue;
@@ -148,8 +167,8 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     let result = cached;
     if (cached === undefined) {
       const isNew = journal.claim(`${key}:intent`, attempt.binding);
-      const mode = isNew ? 'execute' : 'reconcile';
-      const hold = (reason, status = isNew ? 'interrupted' : 'blocked') => {
+      let mode = isNew ? 'execute' : 'reconcile';
+      const hold = (reason, status = mode === 'execute' ? 'interrupted' : 'blocked') => {
         progress({ phase, attempt, mode, status, reason });
         return { status, phase: phase.id, reason };
       };
@@ -161,8 +180,18 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
       if (!isNew && !journal.claim(reconcileKey, attempt.binding)) {
         return hold('Previous reconciliation is unresolved; no write replay');
       }
-      const response = await dispatch(phase, attempt, mode);
+      let response = await dispatch(phase, attempt, mode);
       signal?.throwIfAborted();
+      if (binding.feedback === true && mode === 'execute' && response != null && phase.id !== 'ship') {
+        let valid;
+        try { valid = validateReceipt(attempt, response); } catch { /* Only a new read can recover this. */ }
+        if (!valid || valid.status === 'unknown') {
+          assert(journal.claim(reconcileKey, attempt.binding), 'Reconciliation already reserved');
+          mode = 'reconcile';
+          response = await dispatch(phase, attempt, mode);
+          signal?.throwIfAborted();
+        }
+      }
       try {
         if (response == null) return hold('No verified outcome; original dispatch remains reserved');
         const checked = validateReceipt(attempt, response);
@@ -196,8 +225,12 @@ export function readTimeline({ binding, config, select, journal }) {
   const timeline = [];
   let pastFrontier = false;
   for (const phase of phasesFor(binding.scope)) {
+    if (repairPhase(phase.id)) {
+      if (binding.feedback !== true) continue;
+      if (!pastFrontier && !repairAllowed(binding, config, inputs)) continue;
+    }
     if (pastFrontier) {
-      timeline.push({ phase, status: 'pending', candidate: inputs.implement });
+      timeline.push({ phase, status: 'pending', candidate: candidate(inputs) });
       continue;
     }
     if (phase.id === 'critique' && planGate(binding.runId, config, inputs).action === 'proceed') {
