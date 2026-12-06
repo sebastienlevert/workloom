@@ -122,6 +122,13 @@ Recover the planning worker's exact original-issue comment through plan-issue
 before editing; do not post another plan or create another worktree.
 Return the validated draft and consumed repairs/usage to the coordinator, which
 continues the selected lifecycle. Do not launch Ship or another worker here.
+When a process policy is bound, require the coordinator's current
+[plan/convergence decision](../factory/references/process-contract.md), risk/
+invariant packet and matched critique/replan receipts before source actions.
+`proceed` is structural correlation only; native bindings, the original
+full-plan comment and real acceptance evidence still require verification.
+Return `critique`/`replan`/`stop`/`blocked` or unknown legacy state to the
+coordinator; do not diagnose by repeatedly editing source or reset its counters.
 Without a phase binding, retain the legacy/direct entry below.
 
 An actual Factory start authorizes its bound single-item delegation. In that

@@ -81,6 +81,10 @@ config.json model/effort profile. Preserve the feature cap and the explicit
 coordinator-plus-worker total bound, native capability checks and single-writer
 handoffs. The coordinator retains Ship sequencing, consent, budgets and usage;
 legacy or resumed runs do not silently adopt an edited profile.
+For pinned process policy, risky plans require a distinct invariant/coverage
+critique before source work; related unresolved corrections trigger verified
+whole-path replanning without resetting budget/consent. Keep delivery preflight
+lightweight, consumer coverage input-bound and existing native gates intact.
 Only the parent advances the cursor after verified completion and
 cleanup. Recover exact executor IDs on resume; never launch duplicate workers
 or silently fall back from an advertised native hold.
