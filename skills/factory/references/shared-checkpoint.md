@@ -1,6 +1,6 @@
 # Shared Factory checkpoint
 
-This is a one-use handoff for a settled single-issue run held at Prove with an
+This is an account-owned handoff for a settled single-issue run held at Prove with an
 unchanged draft, before Ship. It is not native session resume. Do not use it
 for batches, changed candidates, unknown effects, or to adopt active work.
 
@@ -26,19 +26,21 @@ means unavailable.
 Use `--runner --continue` for draft or `--runner --continue --merge` for
 guarded merge. This is a new invocation under the current verified actor.
 Read the exact issue and paginated comments, validate the unique checkpoint,
-verify the maintainer author, and recheck the linked draft, original plan,
+verify the signed-in account matches both the checkpoint and original plan
+authors and still has write access, and recheck the linked draft, original plan,
 authoritative acceptance, and current target. Prepare or reuse a clean isolated
 worktree of the existing PR branch at its recorded head using ordinary grants.
 Do not create a second feature branch or write over local changes.
 
 Call `continue` with the normal single-issue scope (fresh authority reference,
 local worktree, current actor and explicitly selected endpoint) and the parsed
-`checkpoint` object. The recovery worker independently verifies the remote
-evidence and acquires the one-use `refs/tags/workloom-factory/issue-<number>`
-claim at the checkpoint head via atomic create. A comment is never a lock.
-Existing, unverified or unknown claims block; never replace, delete or expire
-a claim automatically. A claim intentionally persists after the continuation
-and does not permit another takeover or resume from a different session.
+`checkpoint` object. The recovery worker independently verifies the account
+and remote evidence without creating a ref or changing GitHub state. The
+session journal reserves one continuation locally. The comment identifies the
+owner but is not a lock across sessions: do not run two continuations for the
+same issue. Unknown prior effects or active work still block continuation.
+A terminal legacy claim failure may be superseded only before any recovery
+receipt or delivery phase was recorded; preserve the original run.
 
 The continuation reuses verified planning and implementation, re-reviews the
 existing candidate, and proceeds to Proof and the selected delivery gates.

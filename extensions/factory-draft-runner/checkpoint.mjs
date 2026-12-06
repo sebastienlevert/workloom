@@ -24,5 +24,3 @@ export function checkpointBody(checkpoint) {
     `[Verified plan](${root}/issues/${checkpoint.issue}#issuecomment-${checkpoint.plan})\n\n` +
     `<!-- ${marker}\n${JSON.stringify(checkpoint)}\n-->`;
 }
-
-export const checkpointClaim = ({ issue }) => `refs/tags/workloom-factory/issue-${issue}`;

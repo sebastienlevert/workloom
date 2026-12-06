@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createController, defineDraftWorkflow, pinProfile } from '../extensions/factory-draft-runner/adapter.mjs';
-import { openJournal } from '../extensions/factory-draft-runner/journal.mjs';
+import { digest, openJournal } from '../extensions/factory-draft-runner/journal.mjs';
 import { localTimestamp } from '../extensions/factory-draft-runner/progress.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 
@@ -158,6 +158,14 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
     setMode: (next) => { mode = next; },
+    recordLegacyContinuation(binding, result, status = 'completed') {
+      const key = `kickoff:${binding.scope.repository}#${binding.scope.issue}:continue`;
+      const fingerprint = digest(binding);
+      const runId = 'legacy-continuation';
+      journal.claim(key, { version: 1, fingerprint, binding });
+      journal.claim(`${key}:native`, { fingerprint, runId });
+      nativeRuns.set(runId, { runId, status, result });
+    },
     calls, logs, nativePhases, finishReports, questions, publications, workflow: () => workflow,
     get starts() { return starts; }, get limits() { return limits; } };
 }
@@ -313,13 +321,14 @@ test('a second session can checkpoint a settled draft and continue without repla
   assert.equal(checkpoint.pr, 12);
   assert.equal(checkpoint.nanoAiu, 2_800_000_000);
   assert(!JSON.stringify(checkpoint).includes(scope.worktree));
-  const local = { ...mergeScope, actor: 'other-maintainer', authorityRef: 'handoff', worktree: 'F:\\different\\checkout' };
+  const local = { ...mergeScope, authorityRef: 'handoff', worktree: 'F:\\different\\checkout' };
   for (const verified of [false, true]) {
     const other = await harness(t, { recoverCheckpoint(prompt) {
-      assert.match(prompt, /atomically create/);
+      assert.match(prompt, /only read-only gh and git commands/);
+      assert.match(prompt, /checkpoint comment author, and the original plan comment author/);
       const receipts = Object.fromEntries(['triage', 'plan', 'implement'].map((phase) =>
         [phase, passed({ phase, scope: local, inputs: {} }, false).receipt]));
-      return { claim: { ref: 'refs/tags/workloom-factory/issue-7', sha: verified ? target.head : 'f'.repeat(40) }, receipts };
+      return { owner: verified ? 'MAINTAINER' : 'other-maintainer', receipts };
     } });
     const admitted = await other.invoke({ action: 'continue', scope: local, checkpoint });
     assert.equal(admitted.continuedFrom, checkpoint.runId);
@@ -329,6 +338,17 @@ test('a second session can checkpoint a settled draft and continue without repla
     assert(!other.calls.some(({ attempt }) => ['triage', 'plan', 'implement'].includes(attempt.phase)));
     await assert.rejects(other.invoke({ action: 'continue', scope: local, checkpoint }), /already owns/);
   }
+  const legacy = await harness(t);
+  const previous = { scope: { ...local, authorityRef: 'old-handoff' }, checkpoint };
+  const blocked = { status: 'blocked', phase: 'checkpoint' };
+  legacy.recordLegacyContinuation(previous, blocked);
+  legacy.connect();
+  assert.equal((await legacy.invoke({ action: 'status', ...select })).runId, 'legacy-continuation');
+  assert.equal((await legacy.invoke({ action: 'continue', scope: local, checkpoint })).nativeStatus, 'running');
+  const active = await harness(t);
+  active.recordLegacyContinuation(previous, blocked, 'running');
+  await assert.rejects(active.invoke({ action: 'continue', scope: local, checkpoint }), /did not settle/);
+  assert.equal(active.starts, 0);
 });
 
 test('Plan and unknown modes cannot admit a run', async (t) => {
