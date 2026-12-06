@@ -158,6 +158,19 @@ fix it in one batch and reuse unchanged validation. The larger configured total
 does not weaken Ship's separate three-failed-attempt stall guard. Existing runs
 retain their recorded caps; automatic issue admission has its own unchanged limit.
 
+[Risk-adaptive process gates](skills/factory/references/process-contract.md)
+extend that baseline. `process` in the same config selects plan-critique risk
+signals and the related-invariant replan threshold. Risky plans map state/event
+invariants to producers, consumers and critical counterexamples before a separate
+plan critique; simple changes do not acquire a mandatory extra review.
+Repeated related corrections can trigger whole-path replanning even if their
+individual tests pass. Verified plan/critic/group receipts advance watermarks
+without resetting budgets or silently updating active/legacy policy.
+The [read-only helper](skills/factory/scripts/process-gates.mjs) checks bounded
+metadata correlation, not observation truth or native permission.
+Early lightweight delivery/dependency preflight and affected-consumer coverage
+avoid postponing those gaps to the final gate; the required full suite remains.
+
 `/triage owner/repo --next 5` answers "what should I work on next?" without writes,
 using current priorities and readiness and explaining blocked higher priorities.
 `/triage owner/repo --publish` saves one reprioritization to the configured

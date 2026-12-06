@@ -34,7 +34,7 @@ test('editing only the model profile changes selection and preserves canonical f
   assert.notEqual(after.configFingerprint, before.configFingerprint);
   const reordered = {
     phases: Object.fromEntries(Object.entries(edited.phases).reverse()),
-    limits: edited.limits, version: 1,
+    limits: edited.limits, process: edited.process, version: 1,
   };
   assert.equal(resolveFactoryProfile(reordered, native).configFingerprint, after.configFingerprint);
 });
@@ -72,6 +72,10 @@ test('malformed profiles cannot omit phases, downgrade effort or inject authorit
   for (const maximum of [0, -1, 1.5, null, Number.MAX_SAFE_INTEGER + 1]) {
     invalid((value) => { value.limits.correctionCycles = maximum; }, /positive safe integer/);
   }
+  invalid((value) => { value.process.replanAfterRelatedCorrections = 0; }, /positive safe integer/);
+  invalid((value) => { value.process.planCritiqueSignals = ['unknown']; }, /known and unique/);
+  invalid((value) => { value.process.planCritiqueSignals = ['lifecycle', 'lifecycle']; }, /known and unique/);
+  invalid((value) => { value.process.merge = true; }, /unknown fields/);
 });
 
 test('correction budgets allow productive work beyond the old cap without promoting recorded limits', () => {

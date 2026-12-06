@@ -79,6 +79,11 @@ selects subsequent work under the execution-mode capacity and endpoint gates.
    performs scoped implementation and focused then functional/e2e verification,
    completes required validation, and pushes one draft PR.
    Recover the same plan/worktree/PR and consumed budget on follow-up.
+   Before implementation for configured risks, follow the
+   [process gates](process-contract.md): planning supplies the invariant/coverage
+   packet and early delivery preflight, a separate critic reviews the exact plan,
+   and any changed full comment is verified before source edits. Do not create
+   another planning issue or overlap the critic with a source writer.
 3. Continue in this executor after implement returns; its first draft is not
    the whole Factory endpoint. Without Ship, finish the current review/repair
    and pr assessment/authorized ready route. With Ship, invoke
@@ -113,6 +118,10 @@ selects subsequent work under the execution-mode capacity and endpoint gates.
    source-writing repairs: consolidate related current findings, require causal
    evidence, correct the full cause in one batch and reuse unaffected checks.
    More allowed cycles do not justify blind retries or bypass a stalled cause.
+   Track unresolved invariant groups and their total corrections even after
+   individually passing tests. Replan at the pinned related-correction threshold;
+   verify current plan/critique/group receipts before advancing its watermark.
+   Keep every consumed cycle and the original budget/consent through that handoff.
 
 ## Two-way coordination
 
