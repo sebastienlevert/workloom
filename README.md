@@ -39,6 +39,14 @@ and writing with **GitHub Copilot CLI**, **Claude Code**, and **Codex**.
 | [video](skills/video/SKILL.md) | Edit and re-edit from immutable original recordings, with lossless motion caches, one high-quality final encode, tracked highlights, reading holds and optional CC speaker scripts. |
 | [research-brief](skills/research-brief/SKILL.md) | Produce source-grounded research for a decision. |
 
+Use [Review](skills/review/SKILL.md) to find defects and regressions in a change.
+Its findings are advisory by default; a clean review is neither proof nor approval.
+Use [Prove](skills/prove/SKILL.md) to demonstrate the requested outcome with observed
+evidence and publish and verify a PR comment for the tested revision. For example,
+for an export fix, Review checks whether the change could drop the last row.
+Prove exports a known two-row sample, checks that both rows appear, and records
+the result in the verified PR comment.
+
 Workloom uses one shared [writing guide](WRITING.md). Technical content combines
 STE-informed clarity with IETF-style requirement levels for skills, issues,
 ADRs, plans, specs and other technical records. Replies, papers and research
