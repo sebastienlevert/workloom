@@ -43,7 +43,7 @@ function passed(attempt, risky) {
     receipt: { baseSha: scope.baseSha, ...receipts[attempt.phase] } };
 }
 
-async function harness(t, { risky = false, respond, failAdmission } = {}) {
+async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal = openJournal(path);
@@ -60,6 +60,8 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
   };
   const profile = await pinProfile(model, config);
   const calls = [], logs = [], finishReports = [], publications = new Map();
+  const agents = [];
+  const getRunDetail = async (runId) => ({ runId, agents: projectUsage(agents) });
   let ctx, native, limits, starts = 0;
   async function settle() {
     try {
@@ -79,7 +81,7 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
         if (failAdmission) throw new Error('SDK admission reply lost');
         ctx = {
           args: options.args, runId: 'native-run', phase() {}, log(line) { logs.push(line); },
-          session: { log: async (message) => { finishReports.push(message); } },
+          session: { workflow: { getRunDetail }, log: async (message) => { finishReports.push(message); } },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
             const attempt = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound input (data): '))
@@ -93,13 +95,19 @@ async function harness(t, { risky = false, respond, failAdmission } = {}) {
             assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
             calls.push({ attempt, mode, prompt });
             const result = passed(attempt, risky);
-            return respond ? respond({ attempt, mode, prompt, result, publications }) : result;
+            const observation = { label: opts.label, runId: ctx.runId,
+              startedAt: Date.UTC(2026, 11, 6, 18, 0, calls.length),
+              consumedNanoAiu: attempt.phase === 'triage' ? 0 : attempt.scope.issue * 100_000_000 };
+            agents.push(observation);
+            try { return respond ? await respond({ attempt, mode, prompt, result, publications }) : result; }
+            finally { observation.completedAt = observation.startedAt + 500; }
           },
         };
         native = { runId: ctx.runId, status: 'running' };
         return native;
       },
       getRun: async (id) => { assert.equal(id, native.runId); return native; },
+      getRunDetail,
       resume: async (id) => { assert.equal(id, native.runId); return settle(); },
     },
   };
@@ -126,6 +134,8 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.match(outcome.result.report, /Issue #7: Clarify issue 7 workflow choices/);
   assert.match(outcome.result.report, /Implemented: Added a README table/);
   assert.match(outcome.result.report, /PR #12: https:\/\/github\.com\/test-owner\/project\/pull\/12/);
+  assert.match(outcome.result.report, /Triage: start 2026-12-06T18:00:01\.000Z \| end 2026-12-06T18:00:01\.500Z \| 0 AI Credits/);
+  assert.match(outcome.result.report, /Implement: start .* \| end .* \| 0\.7 AI Credits/);
   assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
     ['triage', 'plan', 'critique', 'implement', 'review', 'proof', 'assess']);
   assert(h.calls[3].prompt.includes('registered Workloom implement skill'));
@@ -166,6 +176,9 @@ test('parent restart after draft creation recovers read-only without dispatching
   h.connect();
   const resumed = await h.invoke({ action: 'resume', ...select });
   assert.equal(resumed.result.status, 'verified-draft');
+  assert.match(resumed.result.report, /Implement \(recovery\): start .* \| end .* \| 0\.7 AI Credits/);
+  assert.deepEqual(resumed.timeline.find(({ phase }) => phase === 'Implement').usage.map(({ attempt }) => attempt),
+    ['execute', 'reconcile']);
   assert.match(resumed.timeline.find((event) => event.phase === 'Implement').detail, /Recovered existing evidence/);
   assert(h.logs.some((line) => line.includes('previous dispatch has no verified result')));
   assert(h.logs.some((line) => line.includes('No recorded plan risk triggered')));
@@ -228,6 +241,8 @@ test('read-only status shows a dispatched phase and verified links before that p
     assert.equal(status.current.phase, 'Implement');
     assert.equal(status.current.status, 'awaiting-evidence');
     assert.equal(status.current.pr, null);
+    assert.deepEqual(status.current.usage[0], { attempt: 'execute', startedAt: '2026-12-06T18:00:03.000Z',
+      endedAt: null, nanoAiu: 700_000_000, aiCredits: 0.7, coverage: 'so-far' });
     assert.equal(status.timeline[1].links[0].url, 'https://github.com/test-owner/project/issues/7#issuecomment-9');
     assert.equal(status.timeline[2].status, 'skipped');
     assert.equal(h.calls.length, 3);
@@ -292,6 +307,8 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
     const status = await h.invoke({ action: 'status', repository: scope.repository, issue: 8 });
     assert.deepEqual(status.result.items.map(({ issue }) => issue), [7, 8, 9]);
     assert.equal(status.items[1].timeline.find(({ phase }) => phase === 'Review').pr.number, 13);
+    assert.deepEqual(status.items.map((item) =>
+      item.timeline.find(({ phase }) => phase === 'Review').usage[0].aiCredits), [0.7, 0.8, 0.9]);
     assert.deepEqual((await h.invoke({ action: 'start', scopes: batchScopes })).result, execution.result);
     assert.equal(h.starts, 1);
   });
@@ -345,8 +362,11 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
     assert.equal(h.starts, 1);
   });
 
-  test('older or malformed descriptive fields do not block delivery or invent a summary', async (t) => {
+  test('older or ambiguous observations never invent a charge or stop delivery', async (t) => {
     const h = await harness(t, {
+      projectUsage: (agents) => agents.flatMap((agent) => agent.label.includes(':implement:')
+        ? [agent, { ...agent, consumedNanoAiu: 1 }] : agent.label.includes(':plan:')
+          ? [{ ...agent, consumedNanoAiu: undefined }, { ...agent, runId: 'foreign-run' }] : [agent]),
       respond({ attempt, result }) {
         if (attempt.phase === 'triage') delete result.receipt.title;
         if (attempt.phase === 'implement') result.receipt.summary = 'oversized'.repeat(100);
@@ -357,6 +377,9 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
     const { result } = await h.settle();
     assert.equal(result.status, 'verified-draft');
     assert.match(result.report, /Implemented: A description was not recorded/);
+    assert.match(result.report, /Plan: start .* \| end .* \| AI Credits unavailable/);
+    assert.match(result.report, /Implement: start unavailable \| end unavailable \| AI Credits unavailable/);
+    assert.match(result.report, /Plan critique: skipped/);
     assert.doesNotMatch(result.report, /oversized/);
   });
 

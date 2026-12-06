@@ -168,6 +168,9 @@ phases and any attempt still awaiting evidence.
 At finish, Factory posts a plain-language summary in the session: outcome,
 issue title and link, what changed, and the verified PR link. Batches include
 one entry per issue and distinguish holds and items that did not start.
+The finish report and `--status` show native worker start/end times (UTC) and
+reported AI Credits for each step, with recovery attempts listed separately.
+Missing measurements are marked unavailable, not zero.
 
 The editable [Factory config](skills/factory/config.json) is the single source
 of model, reasoning-effort, correction-budget and Flight Deck continuation defaults. The

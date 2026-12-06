@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { readFactoryConfig, resolveFactoryProfile } from '../../skills/factory/scripts/phase-config.mjs';
 import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, runFactory, readTimeline } from './runner.mjs';
-import { describeProgress, formatFinish, logProgress } from './progress.mjs';
+import { describeProgress, formatFinish, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
@@ -142,7 +142,8 @@ export function defineDraftWorkflow(journal) {
           timeline: readTimeline({ binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId,
             scope: item, configFingerprint }, config, select: (phase) => selections[phase], journal }),
         }));
-        const report = formatFinish(items);
+        const usage = await readUsage(ctx.session?.workflow, ctx.runId);
+        const report = formatFinish(items, usage);
         try { await ctx.session.log(report); }
         catch { try { ctx.log(report); } catch { /* Return the report with the outcome. */ } }
         return { report, ...result };
@@ -155,7 +156,7 @@ const compact = (native) => ({ runId: native.runId, nativeStatus: native.status,
   ...(native.status === 'completed' ? { result: native.result } : {}),
   ...(native.failure?.type ? { nativeFailure: native.failure.type } : {}) });
 
-function itemView(native, scope, profile, journal, runId = native.runId) {
+function itemView(native, scope, profile, journal, usage, runId = native.runId) {
   const issue = `https://github.com/${scope.repository}/issues/${scope.issue}`;
   const summary = { issue, endpoint: scope.endpoint };
   let timeline;
@@ -163,7 +164,7 @@ function itemView(native, scope, profile, journal, runId = native.runId) {
     timeline = readTimeline({
       binding: { runId, scope, configFingerprint: profile.configFingerprint },
       config: profile.config, select: (phase) => profile.selections[phase], journal,
-    }).map((entry) => describeProgress(entry, scope, native.status));
+    }).map((entry) => describeProgress(entry, scope, native.status, usage));
   } catch {
     // A concurrent journal write can be incomplete at the instant of a read.
     return { ...summary, timelineStatus: 'unavailable; could not verify current journal receipts' };
@@ -172,11 +173,13 @@ function itemView(native, scope, profile, journal, runId = native.runId) {
   return { ...summary, timeline, current: current ?? null };
 }
 
-function statusView(native, kickoff, journal) {
+async function statusView(native, kickoff, journal, workflow) {
   const { scope, profile, batch } = kickoff.binding;
-  if (!batch) return { ...compact(native), ...itemView(native, scope, profile, journal) };
+  const usage = await readUsage(workflow, native.runId);
+  if (!batch) return { ...compact(native), ...itemView(native, scope, profile, journal, usage) };
   return { ...compact(native), mode: batch.mode, concurrency: batch.concurrency,
-    items: batch.issues.map((item, ordinal) => itemView(native, item, profile, journal, batchItemId(native.runId, ordinal))) };
+    items: batch.issues.map((item, ordinal) => itemView(
+      native, item, profile, journal, usage, batchItemId(native.runId, ordinal))) };
 }
 
 export function createController({ session, journal, workflow, resolveProfile = () => pinProfile(session.rpc?.model) }) {
@@ -209,9 +212,10 @@ export function createController({ session, journal, workflow, resolveProfile = 
       if (!run) return { status: 'admission-unknown', reason: 'Original native run ID unavailable; do not start again' };
       assert(run.fingerprint === existing.fingerprint, 'Native run does not match the kickoff intent');
       const native = await session.workflow.getRun(run.runId);
-      if (args.action !== 'resume') return statusView(native, existing, journal);
+      if (args.action !== 'resume') return statusView(native, existing, journal, session.workflow);
       assert(['paused', 'halted', 'error'].includes(native.status), 'Run is not settled and resumable');
-      return statusView(await session.workflow.resume(run.runId, { notifyOnComplete: true }), existing, journal);
+      return statusView(await session.workflow.resume(run.runId, { notifyOnComplete: true }),
+        existing, journal, session.workflow);
     }
     assert(reservation === undefined, 'Original batch reservation is incomplete; do not launch again');
     if (args.action !== 'start') return { status: 'not-found' };
@@ -240,6 +244,6 @@ export function createController({ session, journal, workflow, resolveProfile = 
     if (!journal.claim(`${key}:native`, run)) {
       assert(digest(journal.read(`${key}:native`)) === digest(run), 'Native admission receipt differs');
     }
-    return statusView(admitted, kickoff, journal);
+    return statusView(admitted, kickoff, journal, session.workflow);
   };
 }

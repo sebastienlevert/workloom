@@ -21,7 +21,39 @@ const narrative = {
     'The merged PR and original issue closure were independently verified.'],
 };
 
-export function describeProgress({ phase, attempt, candidate, status, receipt, reason, mode }, scope, nativeStatus) {
+const timestamp = (value) => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15
+  ? new Date(value).toISOString() : null;
+
+export async function readUsage(workflow, runId) {
+  const labels = new Map();
+  try {
+    const detail = await workflow.getRunDetail(runId);
+    if (detail.runId !== runId || !Array.isArray(detail.agents)) return labels;
+    for (const agent of detail.agents) {
+      if (agent.runId !== runId || typeof agent.label !== 'string') continue;
+      // Ambiguous attribution must not be reported as a measured charge.
+      labels.set(agent.label, labels.has(agent.label) ? null : agent);
+    }
+  } catch { /* Older or unavailable runtimes have no attributable observations. */ }
+  return labels;
+}
+
+function stepUsage({ attempt, mode, status }, labels) {
+  if (!attempt || ['skipped', 'pending'].includes(status)) return [];
+  return (mode === 'reconcile' ? ['execute', 'reconcile'] : ['execute']).map((kind) => {
+    const agent = labels.get(`${attempt.attemptId}:${kind}`);
+    const startedAt = timestamp(agent?.startedAt);
+    const end = timestamp(agent?.completedAt);
+    const endedAt = end && (!startedAt || end >= startedAt) ? end : null;
+    const nanoAiu = Number.isSafeInteger(agent?.consumedNanoAiu) && agent.consumedNanoAiu >= 0
+      ? agent.consumedNanoAiu : null;
+    return { attempt: kind, startedAt, endedAt, nanoAiu,
+      aiCredits: nanoAiu === null ? null : nanoAiu / 1_000_000_000,
+      coverage: nanoAiu === null ? 'unavailable' : endedAt ? 'reported' : 'so-far' };
+  });
+}
+
+export function describeProgress({ phase, attempt, candidate, status, receipt, reason, mode }, scope, nativeStatus, labels) {
   const { id, title } = phase;
   const [purpose, passed] = narrative[id];
   const draft = id === 'implement' && status === 'passed' ? receipt : attempt?.inputs.implement ?? candidate;
@@ -53,6 +85,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
     ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)
       ? { requestedModel: attempt.selection.model, requestedEffort: attempt.selection.reasoningEffort } : {}),
     ...(status === 'awaiting-evidence' && nativeStatus ? { nativeStatus } : {}),
+    ...(labels ? { usage: stepUsage({ attempt, mode, status }, labels) } : {}),
   };
 }
 
@@ -77,7 +110,7 @@ const outcomeLabel = {
   interrupted: 'Interrupted; awaiting reconciliation',
 };
 
-export function formatFinish(items) {
+export function formatFinish(items, labels) {
   const counts = new Map();
   const details = items.map(({ scope, result, timeline }) => {
     const label = outcomeLabel[result.status] ?? 'Outcome unavailable';
@@ -92,6 +125,16 @@ export function formatFinish(items) {
       ...(implementation ? [`Implemented: ${implementation.summary ?? 'A description was not recorded in the implementation receipt.'}`,
         `PR #${implementation.pr}: ${implementation.url}`] : ['PR: No verified PR receipt']),
       ...(result.mergeUrl ? [`Merge commit: ${result.mergeUrl}`] : []),
+      'Step usage (UTC; native worker timestamps and reported credits):',
+      ...timeline.flatMap((entry) => {
+        const usage = stepUsage(entry, labels);
+        return usage.length ? usage.map((step) => {
+          const recovery = step.attempt === 'reconcile' ? ' (recovery)' : '';
+          const credits = step.aiCredits === null ? 'AI Credits unavailable'
+            : `${step.aiCredits} AI Credits${step.coverage === 'so-far' ? ' so far' : ''}`;
+          return `- ${entry.phase.title}${recovery}: start ${step.startedAt ?? 'unavailable'} | end ${step.endedAt ?? 'unavailable'} | ${credits}`;
+        }) : [`- ${entry.phase.title}: ${entry.status === 'skipped' ? 'skipped' : 'not started'}`];
+      }),
     ];
     return outcome.join('\n');
   });
