@@ -189,6 +189,7 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.match(outcome.result.report, /\| Correct the draft \| Skipped \|/);
   assert.match(outcome.result.report, /\| \*\*Total\*\* \| .+ \| \d+(?:ms|s) \| 4\.2 \| — \| — \|$/);
   const triageLog = h.logs.find((line) => line.includes('Triage: Passed'));
+  assert.match(h.logs[0], /Issue #7.*Factory: Starting\. Endpoint: draft\. Next: Triage/);
   assert.match(triageLog, /Usage: 0 AI Credits\./);
   assert.match(triageLog, /Model \/ thinking used: GPT-6\.2 Astra \/ High/);
   assert.match(h.logs.find((line) => line.includes('Triage: Started')),
@@ -248,6 +249,7 @@ test('parent restart after draft creation recovers read-only without dispatching
   const resumed = await h.invoke({ action: 'resume', ...select });
   assert.equal(resumed.result.status, 'verified-draft');
   assert.deepEqual(h.nativePhases.slice(2, 4), ['Implement', 'Implement']);
+  assert(h.logs.some((line) => /Factory: Resuming\. Endpoint: draft\. Next: Implement/.test(line)));
   assert.match(resumed.result.report, /\| Implement \(recovery\) \| Passed \| .+ \| 500ms \| 0\.7 \|/);
   assert.match(resumed.result.report, /\| \*\*Total\*\* \| .+ \| 4\.2 \| — \| — \|$/);
   assert.deepEqual(resumed.timeline.find(({ phase }) => phase === 'Implement').usage.map(({ attempt }) => attempt),
@@ -334,7 +336,10 @@ test('a second session can checkpoint a settled draft and continue without repla
     } });
     const admitted = await other.invoke({ action: 'continue', scope: local, checkpoint });
     assert.equal(admitted.continuedFrom, checkpoint.runId);
+    assert.equal(admitted.current.phase, 'Recover shared checkpoint');
+    assert.equal(admitted.current.pr.number, 12);
     const { result } = await other.settle();
+    assert.match(other.logs[0], /PR #12.*Factory: Continuing\. Endpoint: merge\. Current: Recover shared checkpoint; next: Review/);
     assert.equal(result.status, verified ? 'verified-merge' : 'blocked');
     assert.equal(other.calls[0]?.attempt.phase, verified ? 'review' : undefined);
     assert(!other.calls.some(({ attempt }) => ['triage', 'plan', 'implement'].includes(attempt.phase)));

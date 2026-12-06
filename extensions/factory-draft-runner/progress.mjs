@@ -109,6 +109,15 @@ const displayTime = (value) => value?.slice(0, 19) ?? 'unavailable';
 const logStamp = () => `[${displayTime(localTimestamp(Date.now()))}]`;
 const link = (label, url) => `[${label}](${url})`;
 
+export function logEntry(ctx, scope, action, phase, pr) {
+  try {
+    const root = `https://github.com/${scope.repository}`;
+    const issue = link(`Issue #${scope.issue}`, `${root}/issues/${scope.issue}`);
+    const candidate = pr ? link(`PR #${pr}`, `${root}/pull/${pr}`) : 'PR not yet published';
+    ctx.log(`${logStamp()} ${issue} | ${candidate} | Factory: ${action}. Endpoint: ${scope.endpoint}. ${phase}.`);
+  } catch { /* Entry visibility must not change execution. */ }
+}
+
 function formatCredits(step) {
   return step.aiCredits === null ? 'AI Credits unavailable'
     : `${step.aiCredits} AI Credits${step.coverage === 'so-far' ? ' so far' : ''}`;

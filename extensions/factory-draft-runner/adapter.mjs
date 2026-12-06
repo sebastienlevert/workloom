@@ -5,7 +5,7 @@ import { readFactoryConfig, resolveFactoryProfile } from '../../skills/factory/s
 import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, phasesFor, runFactory, readTimeline, seedCheckpoint } from './runner.mjs';
 import { bindCheckpoint } from './checkpoint.mjs';
-import { describeProgress, formatFinish, formatStatus, localTimestamp, logProgress, readUsage } from './progress.mjs';
+import { describeProgress, formatFinish, formatStatus, localTimestamp, logEntry, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
 
@@ -159,11 +159,36 @@ export function defineDraftWorkflow(journal) {
         assert(digest(journal.read(nativeKey)) === digest(run), 'A different native run owns this kickoff');
       }
       const startedKey = `${ctx.runId}:report-start`;
+      const entryKey = `${ctx.runId}:entered`;
+      let resumed = false;
+      let announce = true;
       try {
         if (kickoff.binding.reportClock && journal.read(startedKey) === undefined) journal.claim(startedKey, Date.now());
       } catch { /* Reporting must not block delivery. */ }
+      try { resumed = !journal.claim(entryKey, true); } catch { announce = false; }
       const { config, configFingerprint, selections, modelNames } = kickoff.binding.profile;
       const { checkpoint, localReceipts, readinessRetry } = kickoff.binding;
+      if (announce) {
+        const action = resumed ? 'Resuming' : checkpoint ? 'Continuing' : kickoff.binding.retryOf ? 'Retrying' : 'Starting';
+        for (const [ordinal, item] of (batch?.issues ?? [scope]).entries()) {
+          let phase = 'Next: Triage';
+          let pr = checkpoint?.pr;
+          try {
+            if (checkpoint && journal.read(`${ctx.runId}:checkpoint-recovery:result`) === undefined) {
+              phase = `Current: ${recoveryPhase}; next: ${readinessRetry ? 'Check merge readiness' : 'Review'}`;
+            } else if (resumed) {
+              const timeline = readTimeline({
+                binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId, scope: item, configFingerprint, feedback, splitProof },
+                config, select: (key) => selections[key], journal,
+              });
+              const next = timeline.find((entry) => !['passed', 'skipped'].includes(entry.status));
+              phase = next ? `Next: ${next.phase.title}` : 'Checking saved outcome';
+              pr = timeline.findLast(({ receipt }) => receipt?.pr)?.receipt.pr ?? pr;
+            }
+          } catch { phase = 'Checking saved status'; }
+          logEntry(ctx, item, action, phase, pr);
+        }
+      }
       if (checkpoint) {
         assert(kickoff.binding.ownerContinuation === true, 'Legacy claim-based continuation cannot execute');
         const recoveryKey = `${ctx.runId}:checkpoint-recovery`;
@@ -303,7 +328,20 @@ async function statusView(native, kickoff, journal, workflow) {
     ...(retryOf ? { retryOf } : {}),
     ...(kickoff.binding.checkpoint ? { continuedFrom: kickoff.binding.checkpoint.runId } : {}),
     ...(native.status === 'running' && pendingInput(journal, native.runId) ? { attention: 'input-required' } : {}) };
-  if (!batch) return { ...summary, ...itemView(native, scope, profile, journal, usage, feedback, splitProof) };
+  if (!batch) {
+    const item = itemView(native, scope, profile, journal, usage, feedback, splitProof);
+    const checkpoint = kickoff.binding.checkpoint;
+    if (checkpoint && (native.result?.phase === 'checkpoint' || native.status === 'running' &&
+      journal.read(`${native.runId}:checkpoint-recovery:result`) === undefined)) {
+      const blocked = native.result?.phase === 'checkpoint';
+      const recovery = { phase: recoveryPhase, status: blocked ? 'blocked' : 'awaiting-evidence',
+        nativeStatus: native.status, usage: [], detail: `Revalidate the saved draft${kickoff.binding.readinessRetry ? ' and proof before merge readiness' : ' before Review'}.`,
+        pr: { number: checkpoint.pr, head: checkpoint.head, url: `https://github.com/${scope.repository}/pull/${checkpoint.pr}` },
+        ...(blocked ? { reason: native.result.reason } : {}) };
+      return { ...summary, ...item, current: recovery, timeline: [recovery, ...(item.timeline ?? [])] };
+    }
+    return { ...summary, ...item };
+  }
   return { ...summary, mode: batch.mode, concurrency: batch.concurrency,
     items: batch.issues.map((item, ordinal) => itemView(
       native, item, profile, journal, usage, feedback, splitProof, batchItemId(native.runId, ordinal))) };
