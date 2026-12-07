@@ -661,8 +661,8 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.equal(outcome.result.status, 'verified-draft');
   assert.deepEqual(h.finishReports, [outcome.result.report]);
   assert.match(outcome.result.report, /Factory summary: Verified draft PR/);
-  assert(outcome.result.report.includes('[Issue #7](https://github.com/test-owner/project/issues/7): Clarify issue 7 workflow choices'));
-  const implemented = 'Published a draft on bbbbbbb. Candidate validated; review and proof still required. Reported: Added a README table to help readers choose the right workflow.';
+  assert(outcome.result.report.includes('[Issue #7](https://github.com/test-owner/project/issues/7)'));
+  const implemented = 'Published a draft on bbbbbbb. Candidate validated; review and proof still required.';
   assert(outcome.result.report.includes(implemented));
   assert(h.logs.some((line) => line.includes(implemented)));
   assert(outcome.result.report.includes('[PR #12](https://github.com/test-owner/project/pull/12)'));
@@ -1396,7 +1396,7 @@ test('native input can request read-only recovery without replaying an unknown w
     const run = h.settle();
     try {
       const form = await entered;
-      assert.match(form.message, /Triage: Dependency must merge first/);
+      assert.match(form.message, /Triage: No safe blocker detail is available/);
       assert.equal((await h.invoke({ action: 'status', ...select })).attention, 'input-required');
       assert.equal(h.calls.length, 1);
     } finally { answer({ action: 'accept', content: { decision: 'hold' } }); }
@@ -1507,23 +1507,27 @@ test('a substantive review blocker stops autonomously before proof or endpoint a
   assert.equal(envelope.result.status, 'blocked');
   assert.equal(envelope.result.phase, 'review');
   assert.equal(h.questions.length, 1);
-  assert.match(h.questions[0].message, /Review: Required correction[\s\S]*Next:/);
+  assert.match(h.questions[0].message, /Review: No safe blocker detail is available[\s\S]*Next:/);
   assert.deepEqual(h.questions[0].requestedSchema.properties.decision.oneOf,
     [{ const: 'hold', title: 'Keep on hold' }]);
-  assert.match(envelope.result.report, /Outcome: On hold \(review\)[\s\S]*PR #12[\s\S]*Review \| Blocked \| On hold\. Required correction/);
-  assert.equal(envelope.result.report.match(/Required correction/g).length, 1);
+  assert.match(envelope.result.report, /Outcome: On hold \(review\)[\s\S]*PR #12[\s\S]*Review \| Blocked \| On hold\. No safe blocker detail is available/);
+  assert.equal(envelope.result.report.match(/No safe blocker detail is available/g).length, 1);
   assert.equal(h.calls.at(-1).attempt.phase, 'review');
-  assert.equal((await h.invoke({ action: 'status', ...select })).current.reason, 'Required correction');
-  assert.match(h.logs.at(-1), /PR #12.*Review: Blocked\. On hold\. Required correction/);
+  assert.equal((await h.invoke({ action: 'status', ...select })).current.reason, 'No safe blocker detail is available.');
+  assert.match(h.logs.at(-1), /PR #12.*Review: Blocked\. On hold\. No safe blocker detail is available/);
 });
 
-test('developer output escapes literal prose and omits unsafe receipt and native hold text without changing saved evidence', async (t) => {
-  const title = 'Unsupported C:\\Users\\private-file-sentinel';
-  const summary = 'Documented | [choices] and <strong> markup.';
-  const hold = 'token=fixture-credential-sentinel https://example.test/forged';
+test('developer reports omit worker receipt prose even when secrets look like ordinary sentences', async (t) => {
+  const title = 'The temporary passcode is kiwititle.';
+  const summary = 'The password is kiwifeat.';
+  const finding = 'The shared login uses kiwifind.';
+  const correction = 'Please sign in with kiwifix.';
+  const hold = 'The recovery phrase is kiwihold.';
   const h = await harness(t, { respond({ attempt, result }) {
     if (attempt.phase === 'triage') result.receipt.title = title;
     if (attempt.phase === 'implement') result.receipt.summary = summary;
+    if (attempt.phase === 'review') Object.assign(result.receipt, { clean: false, finding });
+    if (attempt.phase === 'correct') result.receipt.summary = correction;
     if (attempt.phase === 'proof') {
       return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: hold };
     }
@@ -1531,17 +1535,26 @@ test('developer output escapes literal prose and omits unsafe receipt and native
   } });
   await h.invoke({ action: 'start', scope });
   const { result } = await h.settle();
+  const current = await h.invoke({ action: 'status', ...select });
   h.reviseNative('native-run', (original) => ({ ...original, result: {
-    ...original.result, reason: `${hold}\r\n| forged row |`, report: 'legacy private-file-sentinel',
+    ...original.result, reason: `${hold}\r\n| forged row | https://example.test/forged`,
+    report: 'legacy C:\\Users\\private-file-sentinel',
   } }));
   const status = await h.invoke({ action: 'status', ...select });
-  const outputs = [h.logs.join('\n'), result.report, status.report, JSON.stringify(status), h.questions[0].message];
-  for (const output of outputs) assert.doesNotMatch(output, /private-file-sentinel|fixture-credential-sentinel|forged row|https:\/\/example\.test/);
+  const outputs = [h.logs.join('\n'), result.report, JSON.stringify(current), JSON.stringify(status), h.questions[0].message];
+  for (const output of outputs) {
+    assert.doesNotMatch(output, /kiwi(?:title|feat|find|fix|hold)|private-file-sentinel|forged row|https:\/\/example\.test/);
+  }
   for (const output of outputs.slice(0, 2)) {
-    assert(output.includes('Reported: Documented &#124; &#91;choices&#93; and &lt;strong&gt; markup.'));
+    assert.match(output, /Published a draft on bbbbbbb\. Candidate validated/);
+    assert.match(output, /Review found a defect on bbbbbbb; correction is required/);
+    assert.match(output, /Updated the same draft \(bbbbbbb → eeeeeee\)/);
     assert.match(output, /No safe blocker detail is available/);
   }
   assert.equal(result.reason, hold);
+  assert.equal(h.read('native-run:implement:result').receipt.summary, summary);
+  assert.equal(h.read('native-run:review:result').receipt.finding, finding);
+  assert.equal(h.read('native-run:correct:result').receipt.summary, correction);
   assert.equal(h.read('native-run:proof:result').reason, hold);
   assert.equal(status.result.reason, 'No safe blocker detail is available.');
   assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'proof').length, 1);
@@ -1987,8 +2000,9 @@ test('only required panel findings trigger correction and all lenses review its 
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, actionable ? 1 : 0);
     assert.equal(h.lenses.filter(({ subject }) => subject.candidate.head === 'e'.repeat(40)).length, actionable ? 3 : 0);
     if (actionable) {
-      assert.equal(result.report.split(panelFinding.trigger).length - 1, 1);
-      assert.equal(h.logs.filter((line) => line.includes(panelFinding.trigger)).length, 1);
+      assert(!result.report.includes(panelFinding.trigger));
+      assert(!h.logs.some((line) => line.includes(panelFinding.trigger)));
+      assert.match(result.report, /\[Panel review\]\(https:\/\/github\.com\/test-owner\/project\/pull\/12#pullrequestreview-\d+\)/);
       assert.match(result.report, /Review \(architecture lens\) \| Passed \| Review found a defect on bbbbbbb/);
       assert.match(result.report, /Review \(security lens\) \| Passed \| See the phase outcome above\. \| 500ms \| 0\.2/);
       assert.match(result.report, /Updated the same draft \(bbbbbbb → eeeeeee\)/);
@@ -2171,7 +2185,7 @@ test('validation, re-review and proof defects each repair the same candidate and
   assert.equal(result.head, prior);
   assert.match(result.report, /Published a draft on bbbbbbb\. Repository gate pending/);
   assert.match(result.report, /The repository gate found a defect on bbbbbbb; correction is required/);
-  assert.match(result.report, /Repository gate pending\. Reported: Bound the saved evidence/);
+  assert.match(result.report, /Updated the same draft \(bbbbbbb → eeeeeee\)\. Repository gate pending/);
   assert.match(result.report, /The exact candidate on eeeeeee passed the repository gate/);
   assert.doesNotMatch(result.report, /Verified corrected terminal receipt|Exact candidate fixture comparison/);
   assert.equal(h.calls.find(({ attempt }) => attempt.phase === 'assess').attempt.inputs.proof.head, prior);
@@ -2200,6 +2214,10 @@ test('feedback cannot bypass the same-cause guard, shared budget, or external bl
     assert.equal(result.status, 'blocked');
     assert.match(result.reason, variant === 'same cause' ? /no verified atomic update guard/
       : variant === 'budget' ? /shared correction budget/ : /Approval/);
+    if (variant === 'same cause') {
+      assert.match(result.report, /Replan required\. The published plan has no verified atomic update guard/);
+      assert.doesNotMatch(result.report, /same-invariant/);
+    }
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, variant === 'same cause' ? 2 : 0);
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'plan').length, 1);
     assert(!h.calls.some(({ attempt }) => ['assess', 'ship'].includes(attempt.phase)));
@@ -2595,7 +2613,8 @@ test('queued or interrupted Ship reconciles read-only and never fabricates closu
   });
   await h.invoke({ action: 'start', scope: mergeScope });
   assert.equal((await h.settle()).status, 'paused');
-  assert.match(h.logs.at(-1), /Native queue admitted, not merged/);
+  assert.match(h.logs.at(-1), /Interrupted\. No verified outcome; reconcile read-only/);
+  assert.doesNotMatch(h.logs.at(-1), /Native queue admitted/);
   h.connect();
   assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'blocked');
   assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'ship').map(({ mode }) => mode),

@@ -100,7 +100,7 @@ const clip = (value) => {
   return characters.length > proseLimit ? `${characters.slice(0, proseLimit - 1).join('').trimEnd()}…` : value;
 };
 
-function safeProse(value) {
+function postMergeProse(value) {
   if (typeof value !== 'string' || value.length > 1024 ||
     /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\/\\]/u.test(value) ||
     /^\s*(?:\{|\[\s*["{\[]|(?:trace|debug|info|warn|error|fatal)\s*[:\[]|\$\s|\d{4}-\d{2}-\d{2}[T ])/i.test(value) ||
@@ -110,18 +110,27 @@ function safeProse(value) {
 }
 
 const unavailableReason = 'No safe blocker detail is available.';
-const privatePhase = (id) => ['draft-plan', 'draft-critique', 'critique'].includes(id);
+// Match fixed controller messages only; worker prose is not display evidence.
+const displayableHoldReasons = new Set([
+  'The private critique retry is already reserved or its predecessor evidence changed.',
+  'The private critique result lacks its verified handoff receipt.',
+  'Plan feedback did not converge or the shared correction budget is exhausted.',
+  'Candidate feedback did not converge or the shared correction budget is exhausted.',
+  'The finding requires correction before proof',
+  'No current recovered-plan verification before a new Implement dispatch.',
+  'Merge readiness did not pass in this activation; no Ship dispatch.',
+  'An existing dispatch reserved the attempt; no duplicate worker was started.',
+  'Previous reconciliation is unresolved; no write replay',
+  'No verified outcome; original dispatch remains reserved',
+  'Worker returned invalid or stale evidence; no write replay',
+]);
 function holdReason(id, reason) {
-  if (privatePhase(id) && ![
-    'The private critique retry is already reserved or its predecessor evidence changed.',
-    'The private critique result lacks its verified handoff receipt.',
-    'Plan feedback did not converge or the shared correction budget is exhausted.',
-    'An existing dispatch reserved the attempt; no duplicate worker was started.',
-    'Previous reconciliation is unresolved; no write replay',
-    'No verified outcome; original dispatch remains reserved',
-    'Worker returned invalid or stale evidence; no write replay',
-  ].includes(reason)) return;
-  return safeProse(reason);
+  if (displayableHoldReasons.has(reason)) return reason;
+  if (['validate', 'revalidate', 'review', 're-review', 'proof'].includes(id) &&
+    typeof reason === 'string' &&
+    /^Replan required for [a-z0-9-]+\. The published plan has no verified atomic update guard; no further source write was started\.$/.test(reason)) {
+    return 'Replan required. The published plan has no verified atomic update guard; no further source write was started.';
+  }
 }
 
 export const displayHoldReason = (id, reason) => escapeProse(clip(holdReason(id, reason) ?? unavailableReason));
@@ -130,7 +139,7 @@ const shortRevision = (value) => typeof value === 'string' && /^(?:[a-f0-9]{40}|
   ? value.slice(0, 7) : null;
 
 function evidenceText(value) {
-  if (!safeProse(value) || !/^[\p{L}\p{M}\p{N} .,()'-]+$/u.test(value) ||
+  if (!postMergeProse(value) || !/^[\p{L}\p{M}\p{N} .,()'-]+$/u.test(value) ||
     /\b(?:passwords?|passphrases?|secrets?|tokens?|credentials?|authorization|(?:api|access|private)[ -]?keys?)\b/i.test(value)) return null;
   return value;
 }
@@ -176,15 +185,11 @@ function selectOutcome(entry, scope, nativeStatus, draft) {
       const revision = previous && head ? ` (${previous} → ${head})` : at;
       detail = id === 'correct' ? `Updated the same draft${revision}.` : `Published a draft${revision}.`;
       detail += receipt.validationState === 'pending' ? ' Repository gate pending.' : ' Candidate validated; review and proof still required.';
-      const summary = safeProse(receipt.summary);
-      if (summary) detail += ` Reported: ${summary}`;
     } else if (['validate', 'revalidate', 'review', 're-review', 'proof'].includes(id) &&
       (receipt?.feedback || receipt?.clean === false)) {
       const source = ['validate', 'revalidate'].includes(id) ? 'The repository gate'
         : id === 'proof' ? 'Proof' : 'Review';
-      const finding = typeof receipt.finding === 'string' ? receipt.finding.split(/\.\s+Evidence:\s/i, 1)[0] : undefined;
-      note = safeProse(receipt.feedback?.observation ?? finding);
-      detail = `${source} found a defect${at}; correction is required.${note ? ` ${note}` : ''}`;
+      detail = `${source} found a defect${at}; correction is required.`;
     } else if (['validate', 'revalidate'].includes(id) && receipt?.exitCode === 0) {
       detail = `The exact candidate${at} passed the repository gate.`;
     } else if (['review', 're-review'].includes(id) && receipt?.clean === true) {
@@ -207,7 +212,7 @@ function selectOutcome(entry, scope, nativeStatus, draft) {
   } else if (status === 'blocked' || status === 'interrupted') {
     note = holdReason(id, reason);
     const state = status === 'blocked' ? 'On hold.' : 'No verified outcome; reconcile read-only.';
-    detail = `${state} ${id === 'ship' && note ? 'Worker reported: ' : ''}${note ?? unavailableReason}`;
+    detail = `${state} ${note ?? unavailableReason}`;
   } else if (id === 'draft-critique' && phase.privateRetry && ['started', 'awaiting-evidence'].includes(status)) {
     detail = 'Retry the same private plan revision after an unusable handoff.';
   } else {
@@ -226,7 +231,7 @@ function selectOutcome(entry, scope, nativeStatus, draft) {
     detail = Object.hasOwn(pending, status) ? pending[status] : 'No verified outcome is available for this entry.';
   }
   return {
-    detail: escapeProse(clip(`${prefix}${detail}`, proseLimit)),
+    detail: escapeProse(clip(`${prefix}${detail}`)),
     ...(note ? { reason: escapeProse(clip(note)) } : reason ? { reason: unavailableReason } : {}),
   };
 }
@@ -403,17 +408,17 @@ export function formatFinish(items, labels, modelNames, startedAt) {
     const label = outcomeLabel[result.status] ?? 'Outcome unavailable';
     counts.set(label, (counts.get(label) ?? 0) + 1);
     const issue = link(`Issue #${scope.issue}`, `${githubRoot(scope)}/issues/${scope.issue}`);
-    const title = safeProse(timeline.find(({ phase, status }) => phase.id === 'triage' && status === 'passed')?.receipt?.title);
     const plan = timeline.find(({ phase, status }) => phase.id === 'plan' && status === 'passed')?.receipt;
     const evidence = timeline.map((entry) => describeProgress(entry, scope, undefined, labels));
     const pr = evidence.findLast((item) => item.pr)?.pr;
-    const phase = safeProse(result.phase);
+    const phase = Object.hasOwn(narrative, result.phase) || ['checkpoint', 'promotion'].includes(result.phase)
+      ? result.phase : null;
     const displayedHold = displayHoldReason(result.phase, result.reason);
     const holdInRow = timeline.some((entry) => entry.phase.id === result.phase && entry.status === result.status &&
       entry.reason === result.reason);
     const outcome = [
-      `${issue}${title ? `: ${escapeProse(clip(title))}` : ''}`,
-      `Outcome: ${label}${phase ? ` (${escapeProse(clip(phase))})` : ''}`,
+      issue,
+      `Outcome: ${label}${phase ? ` (${phase})` : ''}`,
       ...(result.status !== 'verified-merge' && timeline.some(({ phase, status }) => phase.id === 'ship' && status === 'passed')
         ? ['Ship recorded a merge; final acceptance is not verified.'] : []),
       ...(plan?.postMergeChecks ? [`Post-merge checks: ${result.status === 'verified-merge' ? 'Verified' : 'Not yet verified'} (${plan.postMergeChecks.length}).`] : []),
