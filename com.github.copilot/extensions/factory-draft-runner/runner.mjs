@@ -9,6 +9,8 @@ import { handoffFailure, privateRetryKey, verifyPrivateOutcome } from './private
 import { checkedPhaseEntry, checkPhaseReply, PhaseStartError, phaseResultFailure, phaseStart, phaseStartFailure,
   phaseStartKey, rememberProducer, usesPhaseStart, verifyPhaseStart } from './phase-start.mjs';
 
+export const dispatchCapabilityHold = Symbol('dispatch capability hold');
+
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const fingerprint = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const bounded = (value, max = 160) => typeof value === 'string' && value.trim().length > 0 &&
@@ -283,6 +285,10 @@ function planGate({ runId, critiqueRecovery, implementRecovery }, config, inputs
 
 const skipCritique = (binding, config, inputs) =>
   !binding.critiqueRecovery && planGate(binding, config, inputs).action === 'proceed';
+
+export const selectPinnedPhase = (profile, phase) => profile.profileSource
+  ? { ...profile.selections[phase], phase, profileSource: profile.profileSource }
+  : profile.selections[phase];
 
 function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol,
   panelProtocol, privateCritiqueProtocol, privateRecovery, checkpointAcceptanceSha256, phaseStartProtocol, implementRecovery },
@@ -598,7 +604,7 @@ export function privatePredecessor(journal, scope, runId, kickoffFingerprint) {
   const timeline = readTimeline({
     binding: { runId, scope: originalScope, configFingerprint: profile.configFingerprint, feedback, splitProof,
       validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol },
-    config: profile.config, select: (phase) => profile.selections[phase], journal,
+    config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal,
   });
   const hold = timeline.at(-1);
   const history = timeline.slice(0, -1);
@@ -644,7 +650,7 @@ export function implementPredecessor(journal, scope, runId, kickoffFingerprint) 
   const timeline = readTimeline({
     binding: { runId, scope: originalScope, configFingerprint: profile.configFingerprint, feedback, splitProof,
       validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol },
-    config: profile.config, select: (phase) => profile.selections[phase], journal,
+    config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal,
   });
   const frontier = timeline.findIndex(({ phase }) => phase.id === 'implement');
   const hold = timeline[frontier];
@@ -680,7 +686,7 @@ export function readImplementRecovery(journal, scope, recovery) {
   return predecessor;
 }
 
-export async function runFactory({ binding, config, select, journal, dispatch, signal, progress = () => {},
+export async function runFactory({ binding, config, select, journal, checkDispatch, dispatch, signal, progress = () => {},
   history = [], promotion }) {
   const { runId, scope, critiqueRecovery } = binding;
   const inputs = historyInputs(history, promotion);
@@ -717,6 +723,7 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     }
     const key = attempt.attemptId;
     const packetBound = usesPhaseStart(attempt);
+    const panel = binding.panelProtocol && ['review', 're-review'].includes(phase.id);
     let cached, existing;
     try {
       cached = journal.read(`${key}:result`);
@@ -726,9 +733,6 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
       if (!packetBound) throw error;
       return { status: 'blocked', phase: phase.id, reason: phaseStartFailure };
     }
-    if (!reservePrivateRetry(binding, journal, phase, privateState, existing)) {
-      return { status: 'blocked', phase: phase.id, reason: 'The private critique retry is already reserved or its predecessor evidence changed.' };
-    }
     if (phase.id === 'implement' && critiqueRecovery && existing === undefined && cached === undefined &&
       (!inputs.critique?.accepted || !verifiedBeforeDispatch)) {
       return { status: 'blocked', phase: phase.id, reason: 'No current recovered-plan verification before a new Implement dispatch.' };
@@ -736,13 +740,27 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     if (promotion && phase.id === 'ship' && !checkedReadiness && existing === undefined) {
       return { status: 'blocked', phase: phase.id, reason: 'Merge readiness did not pass in this activation; no Ship dispatch.' };
     }
+    const pauseForCapability = (reason, mode) => {
+      progress({ phase, attempt, mode, status: 'capability-hold', reason });
+      return { status: 'capability-hold', phase: phase.id, reason };
+    };
+    if (cached === undefined && checkDispatch && !(panel && existing !== undefined)) {
+      const mode = existing === undefined ? 'execute' : 'reconcile';
+      const reason = await checkDispatch(attempt, mode);
+      signal?.throwIfAborted();
+      if (reason) return pauseForCapability(reason, mode);
+    }
+    if (!reservePrivateRetry(binding, journal, phase, privateState, existing)) {
+      return { status: 'blocked', phase: phase.id, reason: 'The private critique retry is already reserved or its predecessor evidence changed.' };
+    }
     let result = cached;
     let mode = 'execute';
     if (cached === undefined) {
       const isNew = journal.claim(`${key}:intent`, attempt.binding);
-      mode = isNew ? 'execute' : 'reconcile';
-      const hold = (reason, status = mode === 'execute' ? 'interrupted' : 'blocked') => {
-        progress({ phase, attempt, mode, status, reason });
+      // A panel recovers its read-only workers one lens at a time from their own journal entries.
+      mode = isNew || panel ? 'execute' : 'reconcile';
+      const hold = (reason, status = mode === 'execute' ? 'interrupted' : 'blocked', submission) => {
+        progress({ phase, attempt, mode, status, reason, ...(submission ? { submission } : {}) });
         return { status, phase: phase.id, reason };
       };
       // Never let a second caller mistake an in-progress write for an absent operation.
@@ -750,7 +768,7 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
         return hold('An existing dispatch reserved the attempt; no duplicate worker was started.', 'interrupted');
       }
       const reconcileKey = `${key}:reconcile`;
-      if (!isNew && !journal.claim(reconcileKey, attempt.binding)) {
+      if (!isNew && !panel && !journal.claim(reconcileKey, attempt.binding)) {
         return hold('Previous reconciliation is unresolved; no write replay');
       }
       let packet;
@@ -778,10 +796,16 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
       let response = await invoke();
       signal?.throwIfAborted();
       if (packetBound && response?.startFailure) return hold(phaseStartFailure, 'blocked');
-      if (binding.feedback === true && mode === 'execute' && response != null && phase.id !== 'ship') {
+      if (panel && response?.[dispatchCapabilityHold]) return pauseForCapability(response[dispatchCapabilityHold], mode);
+      if (binding.feedback === true && !panel && mode === 'execute' && response != null && phase.id !== 'ship') {
         let valid;
         try { valid = validateReceipt(attempt, response); } catch { /* Only a new read can recover this. */ }
         if (!valid || valid.status === 'unknown') {
+          if (checkDispatch) {
+            const reason = await checkDispatch(attempt, 'reconcile');
+            signal?.throwIfAborted();
+            if (reason) return pauseForCapability(reason, 'reconcile');
+          }
           assert(journal.claim(reconcileKey, attempt.binding), 'Reconciliation already reserved');
           mode = 'reconcile';
           response = await invoke();
@@ -801,6 +825,7 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
             const { pr, head, baseSha, state, source } = submission;
             journal.claim(`${key}:submission`, { binding: attempt.binding, receipt: { pr, head, baseSha, state, source },
               ...(packetBound ? { phaseStartFingerprint: packet.fingerprint } : {}) });
+            return hold(checked.reason, undefined, { state });
           }
           return hold(checked.reason);
         }
@@ -910,7 +935,9 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       else if (looping) break;
       else pastFrontier = true;
     } else {
-      timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode });
+      const submission = intent && promotion && phase.id === 'ship' ? readSubmission(journal, key) : undefined;
+      timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode,
+        ...(submission ? { submission: { state: submission.state } } : {}) });
       if (looping) break;
       pastFrontier = true;
     }

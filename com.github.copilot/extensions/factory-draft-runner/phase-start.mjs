@@ -12,6 +12,8 @@ const phaseHolds = {
   'candidate-changed': 'phase-candidate-changed: Reconcile the reserved checkout, branch and draft without writing.',
   'gate-blocked': 'phase-gate-blocked: Resolve the applicable policy, validation or review requirement before advancement.',
 };
+const ownerHold = 'phase-owner-hold: The owning skill could not establish a required live prerequisite.';
+export const phaseDiagnostics = [phaseStartFailure, phaseResultFailure, ownerHold, ...Object.values(phaseHolds)];
 export const phaseHoldKinds = Object.keys(phaseHolds);
 export class PhaseStartError extends Error {}
 export const usesPhaseStart = (attempt) => attempt.phaseStartProtocol === 1 && !attempt.privateCritiqueProtocol &&
@@ -85,8 +87,7 @@ export function checkPhaseReply(attempt, packet, response) {
       result.status === 'unknown';
     if (!shipSubmission && result.receipt !== undefined || typeof result.reason !== 'string') return;
     // Publish stable diagnostics rather than raw replies that can contain private inputs.
-    result.reason = phaseHolds[disposition] ?? (result.status === 'unknown' ? phaseResultFailure :
-      'phase-owner-hold: The owning skill could not establish a required live prerequisite.');
+    result.reason = phaseHolds[disposition] ?? (result.status === 'unknown' ? phaseResultFailure : ownerHold);
   }
   return result;
 }
