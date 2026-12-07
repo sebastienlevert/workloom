@@ -171,7 +171,7 @@ export function verifyPrivateOutcome(journal, attempt, result) {
     planFingerprint: handoff.planFingerprint };
 }
 
-async function exactAgentEvents(session, agentId) {
+export async function exactAgentEvents(session, agentId) {
   const read = (query) => session.rpc.eventLog.read(query);
   const events = [];
   let cursor;
@@ -188,7 +188,7 @@ async function exactAgentEvents(session, agentId) {
   throw new Error('The exact reviewer evidence exceeded the bounded native read.');
 }
 
-function reviewerActivity(events, agentId) {
+export function reviewerActivity(events, agentId) {
   assert(events.every(({ id }) => hasEventId(id)) && new Set(events.map(({ id }) => id)).size === events.length);
   const activity = events.filter(({ type }) =>
     !['assistant.usage', 'assistant.reasoning_delta', 'assistant.streaming_delta'].includes(type));

@@ -1,5 +1,6 @@
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { phaseDiagnostics } from './phase-start.mjs';
+import { recoveryExhausted, recoveryHold, recoveryPending } from './worker-recovery.mjs';
 
 const narrative = {
   triage: ['Check the exact issue, ownership, and checkout prerequisites before planning.',
@@ -116,6 +117,7 @@ const unavailableReason = 'No safe blocker detail is available.';
 // Match fixed controller messages only; worker prose is not display evidence.
 const displayableHoldReasons = new Set([
   ...phaseDiagnostics,
+  recoveryExhausted, recoveryHold, recoveryPending,
   'The private critique retry is already reserved or its predecessor evidence changed.',
   'The private critique result lacks its verified handoff receipt.',
   'Plan feedback did not converge or the shared correction budget is exhausted.',
@@ -285,9 +287,12 @@ export function describeProgress(entry, scope, nativeStatus, labels) {
     if (id === 'verify-merge' && shortRevision(receipt?.mergeCommit))
       add('Verified merge commit', `${root}/commit/${receipt.mergeCommit}`);
   }
+  const outcome = selectOutcome(entry, scope, nativeStatus, draft);
+  const correction = recoveryDetail(entry.recovery, status);
   return {
     issue: { number: scope.issue, url: `${root}/issues/${scope.issue}` },
-    pr: draft, phase: title, status, ...selectOutcome(entry, scope, nativeStatus, draft),
+    pr: draft, phase: title, status, ...outcome,
+    ...(correction ? { detail: clip(`${escapeProse(correction)} ${status === 'retrying' ? '' : outcome.detail}`.trim()) } : {}),
     ...(attempt?.baseMovement ? { baseSha: attempt.scope.baseSha } : {}),
     ...(links.length ? { links } : {}),
     ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)
@@ -295,6 +300,29 @@ export function describeProgress(entry, scope, nativeStatus, labels) {
     ...(status === 'awaiting-evidence' && nativeStatus ? { nativeStatus } : {}),
     ...(labels ? { usage: historical ? [] : stepUsage({ attempt, mode, status }, labels) } : {}),
   };
+}
+
+const recoveryDetails = {
+  'missing-reply': 'No structured reply',
+  'missing-correlation': 'Missing reply identity',
+  'invalid-status': 'Invalid reply status',
+  'invalid-shape': 'Invalid reply fields',
+  'invalid-receipt': 'Incomplete phase evidence',
+  'false-start-veto': 'Worker rejected a controller-verified start',
+};
+const recoveryActions = {
+  'recover-reply': 'reuse verified evidence from the same native call',
+  reread: 'repeat only the affected read-only check',
+  'recheck-publication': 'independently check the existing publication',
+  'verify-no-effect': 'check current publication and live gates read-only',
+  redispatch: 'allow one corrected publication after verified no-effect evidence',
+  'observe-effect': 'observe the existing publication without another write',
+};
+function recoveryDetail(recovery, status) {
+  if (!recovery || !Object.hasOwn(recoveryDetails, recovery.discrepancy) ||
+    !Object.hasOwn(recoveryActions, recovery.action)) return;
+  const state = status === 'passed' ? 'Verified action' : status === 'blocked' ? 'Attempted action' : 'Recovery action';
+  return `${recoveryDetails[recovery.discrepancy]}. ${state}: ${recoveryActions[recovery.action]}.`;
 }
 
 const displayTime = (value) => value?.slice(0, 19) ?? 'unavailable';
