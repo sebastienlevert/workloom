@@ -78,7 +78,10 @@ journal read and matching blocked reply. Prior review output or unexplained
 activity blocks recovery. Missing or inconclusive native evidence holds. Use the
 [bounded feedback loop](references/feedback-loop.md) for fresh runs: correctable
 plan critique returns to private planning; evidenced candidate defects return
-to the same PR owner. Then use the
+to the same PR owner. A verified same-target fast-forward during private
+planning uses the [private base movement contract](references/draft-runner.md#private-base-movement-v1).
+It does not reset the budget or authorize a new plan comment. Use explicit
+`--retry` only for the eligible settled private drift holds described there. Then use the
 [batch runner](references/batch-runner.md) for multiple explicit issues in
 order, sequentially or with `--parallel --max-agents N`. For `--checkpoint`
 or `--continue`, follow the [shared checkpoint contract](references/shared-checkpoint.md).

@@ -4,7 +4,7 @@
   "tools": [
     {
       "name": "workloom_factory_runner",
-      "description": "Start, inspect or resume a Workloom run, retry an eligible settled Triage or Plan Critique hold, export/adopt a proof checkpoint, or promote a verified single-issue draft under fresh explicit merge authority.",
+      "description": "Start, inspect or resume a Workloom run, retry an eligible settled Triage, Plan Critique or private base-drift hold, export/adopt a proof checkpoint, or promote a verified single-issue draft under fresh explicit merge authority.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -13,6 +13,16 @@
           "action": { "type": "string", "enum": ["start", "status", "resume", "retry", "checkpoint", "continue", "promote"] },
           "checkpoint": { "type": "object" },
           "retryEvidence": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["issueBodySha256", "issueCreatedAt", "issueLastEditedAt"],
+            "properties": {
+              "issueBodySha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+              "issueCreatedAt": { "type": "string" },
+              "issueLastEditedAt": { "type": ["string", "null"] }
+            }
+          },
+          "movementEvidence": {
             "type": "object",
             "additionalProperties": false,
             "required": ["issueBodySha256", "issueCreatedAt", "issueLastEditedAt"],

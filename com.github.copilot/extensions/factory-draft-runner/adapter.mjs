@@ -13,7 +13,8 @@ import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
   readPromotion, revalidatePromotion } from './promotion.mjs';
-import { dispatchPrivateCritique, handoffFailure, verifyLegacyPrivateFailure } from './private-critique.mjs';
+import { dispatchPrivateCritique, handoffFailure, verifyLegacyPrivateFailure, verifySettledBaseMovement } from './private-critique.mjs';
+import { baseMovementVersion, baseRevalidation, scopeAtBase } from './private-base.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
 const parallelPhase = 'Run parallel batch';
@@ -22,6 +23,7 @@ const configPath = new URL('../../../skills/factory/config.json', import.meta.ur
 const owners = [...new Set(phases.filter(({ skill }) => !['ship', 'address', 'candidate-validation', 'post'].includes(skill)).map(({ skill }) => skill))];
 const fields = {
   triage: 'ready: boolean, optional title: the exact issue title (one line, at most 180 characters)',
+  'revalidate-base': 'observedSha: exact current tip, mergeBaseSha: independently observed merge base, triage: fresh complete Triage receipt at observedSha, source: bounded evidence reference',
   'draft-plan': 'body: complete plan markdown (up to 24,000 UTF-8 bytes), fingerprint: SHA-256 of its exact bytes, riskSignals: string[]',
   'draft-critique': 'planFingerprint: string, source: string, accepted: boolean',
   plan: 'commentId: integer, url: string, fingerprint: string, riskSignals: string[]',
@@ -45,6 +47,7 @@ const fields = {
   'verify-merge': 'pr: integer, head: string, mergeCommit: string, merged: boolean, closedIssue: integer, issueClosed: boolean',
 };
 const recovery = {
+  'draft-plan': 'Recover only the complete private draft already produced by the exact reserved attempt. Verify its original bytes and provenance; do not author a replacement.',
   plan: 'Read all relevant comments on the original issue; match the exact attempt marker, author and full-body hash.',
   implement: 'Verify the expected worktree/branch, original plan link, exact pushed head, canonical draft, closing issue and complete validation of that head. A partial push or missing draft is unknown; never finish publication in recovery.',
   correct: 'Verify that the original draft branch contains the actual scoped correction after previousHead and the new head passed validation. Do not edit, push, or reopen discussion.',
@@ -68,8 +71,10 @@ const batchKey = (batch) => `batch:${issueKey(batch.issues[0])}`;
 const hostGuidanceMarker = /\r?\n<!-- workloom:github-target:v1 -->/;
 const runnerDiscovery = 'Use the tool named in the [Factory skill](../SKILL.md) and call `start`:';
 const legacyRunnerDiscovery = 'Discover the packaged `workloom_factory_draft_runner` tool and call `start`:';
+const movementOverlay = /\r?\n<!-- workloom:base-movement:v1 -->/;
+const ownerVersion = (text, movement) => movement ? text : text.split(movementOverlay)[0];
 
-function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validationProtocol, panelProtocol) {
+function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validationProtocol, panelProtocol, baseMovement) {
   const mergeOwners = endpoint === 'merge' ? ['merge-runner', 'ship', 'merge'] : [];
   return Object.fromEntries([...owners, 'draft-runner', ...mergeOwners, ...(endpoint === 'ready' ? ['ready-runner'] : []),
     ...(splitProof ? ['split-proof'] : []), ...(panelProtocol ? ['post', 'review-panel'] : []),
@@ -81,7 +86,8 @@ function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validati
     const file = lstatSync(path);
     assert(file.isFile() && file.size <= (owner === 'ship' ? 49152 : 32768),
       `Bundled ${owner} instructions unavailable`);
-    return [owner, readFileSync(path, 'utf8')];
+    const text = readFileSync(path, 'utf8');
+    return [owner, owner === 'draft-runner' ? ownerVersion(text, baseMovement) : text];
   }));
 }
 
@@ -162,10 +168,11 @@ async function collectPanel(ctx, journal, attempt, instructions) {
   } };
 }
 
-function ownerInstructions(endpoint, feedback, splitProof, checks, validation, feedbackProtocol, panelProtocol, privateCritiqueProtocol) {
-  const instructions = loadOwners(endpoint, feedback, splitProof, checks, validation, panelProtocol);
-  if (feedbackProtocol) instructions['feedback-loop'] = readFileSync(
-    new URL('../../../skills/factory/references/feedback-loop.md', import.meta.url), 'utf8');
+function ownerInstructions(endpoint, feedback, splitProof, checks, validation, feedbackProtocol, panelProtocol, privateCritiqueProtocol,
+  baseMovement) {
+  const instructions = loadOwners(endpoint, feedback, splitProof, checks, validation, panelProtocol, baseMovement);
+  if (feedbackProtocol) instructions['feedback-loop'] = ownerVersion(readFileSync(
+    new URL('../../../skills/factory/references/feedback-loop.md', import.meta.url), 'utf8'), baseMovement);
   if (privateCritiqueProtocol) {
     const path = new URL('../../../skills/factory/references/private-critique-v1.md', import.meta.url);
     const file = lstatSync(path);
@@ -177,9 +184,9 @@ function ownerInstructions(endpoint, feedback, splitProof, checks, validation, f
 
 function workflowBinding({ binding }, runId, scope = binding.scope) {
   const { profile, feedback, splitProof, validationProtocol, panelProtocol, feedbackProtocol, critiqueRecovery,
-    privateCritiqueProtocol, privateRecovery } = binding;
+    privateCritiqueProtocol, privateRecovery, baseMovement, movementRecovery } = binding;
   return { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol,
-    panelProtocol, feedbackProtocol, critiqueRecovery, privateCritiqueProtocol, privateRecovery,
+    panelProtocol, feedbackProtocol, critiqueRecovery, privateCritiqueProtocol, privateRecovery, baseMovement, movementRecovery,
     checkpointAcceptanceSha256: checkpointAcceptance(binding.checkpoint, binding.localReceipts, { required: false }) };
 }
 
@@ -243,12 +250,13 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff) {
   }[phase.id] ?? '');
   const recoveredWork = recoveredPlanWork(attempt, mode);
   const privateRecovery = attempt.privateRecovery;
+  const { baseMovement, planMarker } = attempt;
   const readOnlyPlan = attempt.critiqueRecovery && ['plan', 'verify-recovered-plan'].includes(phase.id);
   const loopWork = attempt.feedbackProtocol && ({
-    'draft-plan': `${phase.work} Exact publication marker: <!-- workloom:plan:${privateRecovery ? `${privateRecovery.runId}:plan` :
-      attempt.attemptId.replace(/:draft-plan(?:-\d+)?$/, ':plan')} -->`,
-    plan: `Publish only the accepted exact body in inputs.draft-plan using ${privateRecovery
-      ? 'its original plan marker, not this successor attempt ID' : 'the stable attempt ID'}, and verify readback. Do not revise or PATCH a live comment. A different existing body, multiple matching markers, or uncertain effects require a hold.`,
+    'draft-plan': `${phase.work} Exact publication marker: <!-- workloom:plan:${planMarker ?? (privateRecovery ? `${privateRecovery.runId}:plan` :
+      attempt.attemptId.replace(/:draft-plan(?:-\d+)?$/, ':plan'))} -->`,
+    plan: `Publish only the accepted exact body in inputs.draft-plan using ${planMarker ? `the stable marker <!-- workloom:plan:${planMarker} -->`
+      : privateRecovery ? 'its original plan marker, not this successor attempt ID' : 'the stable attempt ID'}, and verify readback. Do not revise or PATCH a live comment. A different existing body, multiple matching markers, or uncertain effects require a hold.`,
     implement: `${phase.work} Re-read the exact original plan comment and compare its complete body hash to the accepted draft before any writes.`,
     correct: 'Address only inputs.correction.feedback from the bound phase. Verify the existing accepted plan covers it. Bind previousHead to inputs.correction.candidate. Preserve the same PR, draft state, branch and base, validate and push normally. No unrelated edits, reply to a nonexistent thread, or further dispatch.',
     review: 'Review the current exact draft read-only. Return clean: true with optional advisory feedback, or clean: false with structured actionable feedback for Address. Do not post or edit. Hold for an external gate or material decision.',
@@ -307,6 +315,25 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff) {
           ? 'Verify again immediately before publication. Publish only the fresh accepted exact bytes with the original marker; reconcile without writing if the original marker is already present.'
           : 'The exact bound plan comment is now expected; verify it and its original marker before any implementation effect.',
     ] : []),
+    ...(baseMovement && phase.id === 'triage' ? [
+      'Return privateBase {acceptance, dependencies, access, destination, policy}, all exact SHA-256 fingerprints. Follow the pinned private base movement contract for their construction. Incomplete evidence blocks readiness.',
+    ] : []),
+    ...(baseMovement && phase.id === 'revalidate-base' ? [
+      'Use the Triage owner, with no writes including Git ref updates. Verify the currently live bound ref equals inputs.movement.observation.observedSha and the exact old commit is its merge base. Recheck the live ref after reading the other evidence. Recheck original provider/issue/base branch, original authority/actor, permissions, dependency readiness, native rules and trusted policies, the original marker across paginated comments and all competing destinations. Do not rely on the proposing worker’s claims. Return a fresh complete Triage receipt at the observed SHA, with inline/separate validation, pinned delivery selection and panel policy when applicable, and privateBase fingerprints. Cite a bounded source; hold precisely on missing, conflicting or changed evidence.',
+      ...(attempt.inputs.movement?.legacy ? ['Revalidate the original acceptance hash and native creation/last edit, and corroborate original versus current policy and dependency readiness independently from bounded historical evidence. The legacy native read establishes the observed tip, not unchanged acceptance, permissions or policy. Hold if original requirements cannot be corroborated.'] : []),
+    ] : []),
+    ...(baseMovement && ['draft-plan', 'draft-critique', 'plan'].includes(phase.id) && mode === 'execute' ? [
+      'Read the current SHA of the exact bound base ref from the original provider before evaluation, and check again immediately before POST for publication. If the bound ref differs and you positively verified no write was attempted and no plan marker, competing effect or destination exists, return blocked with receipt {version:1, disposition:"base-moved", baseSha, observedSha, noWriteAttempted:true, source}. Otherwise hold normally; if POST was attempted or its outcome is ambiguous return unknown and reconcile the original marker read-only. Never signal movement in reconciliation.',
+      ...(phase.id === 'draft-plan' && attempt.inputs.privatePlanning?.transition ? [
+        'If this attempt is the transition’s nextAttempt, re-evaluate the full prior private plan, outstanding findings and their ordered history against the verified base delta. Keep the stable marker. Preserve unchanged text when appropriate; acceptance on the previous base does not carry forward.',
+      ] : []),
+      ...(phase.id === 'draft-critique' && attempt.inputs.privatePlanning?.transition ? [
+        'Independently review the current plan revision and exact reviewed bytes on this base, even for identical plan text or no recorded risk signals.',
+      ] : []),
+    ] : []),
+    ...(baseMovement && phase.id === 'implement' && mode === 'execute' ? [
+      `Re-read the exact live plan with marker <!-- workloom:plan:${planMarker} --> and hash it. Verify the bound target ref before the first effect and again immediately before the first source write. Published-plan base drift is a hold, never a private transition or permission to update the plan or adopt another candidate.`,
+    ] : []),
     'Return only structured JSON. Echo attemptId and binding exactly. Use status passed with a verified receipt, blocked with reason for a concrete hold, or unknown with reason for ambiguous side effects.',
     `For passed, receipt fields are exactly baseSha: string and ${outputFields}${phase.id === 'plan' && readOnlyPlan ||
       phase.id === 'draft-critique' && privateRecovery ? ', acceptanceSha256: string (live issue-body SHA-256)' : ''}${proofFields}${validationFields}${verifyDeliveryPolicy ? ', deliveryPolicy: exact independently verified scope.deliveryPolicy' : ''}${verifyPanelPolicy ? ', panelPolicy: normalized trusted-base panel observation' : ''}${repairRoute ? ', finding: string only when clean is false' : ''}${loopFields}. Do not return raw logs, prompts or credentials.`,
@@ -339,7 +366,7 @@ export function defineDraftWorkflow(journal) {
     meta: {
       name: workflowName,
       description: 'Run Workloom draft delivery for exact issues, or ready-only delivery or guarded merge for one issue.',
-      phases: [...phases, ...feedbackPhases].map(({ title }) => ({ title })).concat(
+      phases: [...phases, ...feedbackPhases, baseRevalidation].map(({ title }) => ({ title })).concat(
         { title: parallelPhase }, { title: recoveryPhase }, { title: promotionPhase }),
       limits: { maxConcurrentSubagents: 1 },
     },
@@ -374,7 +401,8 @@ export function defineDraftWorkflow(journal) {
       }
       const feedback = kickoff.binding.feedback === true;
       const splitProof = kickoff.binding.splitProof === true;
-      const { validationProtocol, panelProtocol, feedbackProtocol, privateCritiqueProtocol, privateRecovery } = kickoff.binding;
+      const { validationProtocol, panelProtocol, feedbackProtocol, privateCritiqueProtocol, privateRecovery,
+        baseMovement, movementRecovery } = kickoff.binding;
       assert(panelProtocol === undefined || panelProtocol === 1, 'Incompatible review panel protocol');
       assert(privateCritiqueProtocol === undefined || privateCritiqueProtocol === 1 && feedbackProtocol === 1 &&
         !kickoff.binding.checkpoint && !kickoff.binding.critiqueRecovery && !kickoff.binding.promotion,
@@ -384,9 +412,13 @@ export function defineDraftWorkflow(journal) {
       'Private critique recovery does not match its reserved successor');
       assert(feedbackProtocol === undefined || feedbackProtocol === 1 && !kickoff.binding.promotion &&
         !kickoff.binding.checkpoint && !kickoff.binding.critiqueRecovery, 'Unknown or incompatible feedback protocol');
+      assert(baseMovement === undefined || baseMovement === baseMovementVersion && feedbackProtocol === 1 && !privateRecovery,
+        'Unknown or incompatible private base movement protocol');
+      assert(!movementRecovery || movementRecovery.version === baseMovement && movementRecovery.runId === kickoff.binding.retryOf && scope && !batch,
+        'Base movement recovery does not match its reserved successor');
       const instructions = pinnedOwnerInstructions(
         ownerInstructions(scope?.endpoint ?? 'draft', feedback, splitProof, kickoff.binding.requiredChecksOnly,
-          validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol),
+          validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, baseMovement),
         kickoff.binding.owners, !(scope ?? batch?.issues[0])?.host);
       const run = { runId: ctx.runId, fingerprint: kickoff.fingerprint };
       const nativeKey = `${key}:native`;
@@ -405,6 +437,18 @@ export function defineDraftWorkflow(journal) {
       const { checkpoint, localReceipts, readinessRetry, shipRetryOf, promotion, critiqueRecovery } = kickoff.binding;
       let history = promotion ? readPromotion(journal, promotion) : undefined;
       let promotionEvidence;
+      if (movementRecovery) {
+        try {
+          const native = await ctx.session.workflow.getRun(movementRecovery.runId);
+          const prior = await bindMovementRetry(ctx.session, native, journal.read(issueKey(scope)), journal,
+            scopeAtBase({ ...scope, authorityRef: movementRecovery.retryAuthorityRef }, movementRecovery.observation.observedSha),
+            movementRecovery.legacy);
+          assert(digest(prior.recovery) === digest(movementRecovery));
+          history = prior.history;
+        } catch {
+          return { status: 'blocked', phase: 'revalidate-base', reason: 'The original settled base-drift evidence no longer matches the reserved successor.' };
+        }
+      }
       if (privateRecovery) {
         try {
           const native = await ctx.session.workflow.getRun(privateRecovery.runId);
@@ -617,32 +661,35 @@ const deliveryEvidence = (promotion, receipt) => ({
 
 function itemView(native, scope, profile, journal, usage, feedback, splitProof, validationProtocol, runId = native.runId,
   history, promotion, critiqueRecovery, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery,
-  checkpointAcceptanceSha256) {
+  checkpointAcceptanceSha256, baseMovement, movementRecovery) {
   const issue = `${githubRoot(scope)}/issues/${scope.issue}`;
   const summary = { issue, endpoint: scope.endpoint, ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) };
   let timeline;
+  const frontier = {};
   try {
     timeline = readTimeline({
       binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol,
-        critiqueRecovery, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery, checkpointAcceptanceSha256 },
-      config: profile.config, select: (phase) => profile.selections[phase], journal, history, promotion,
+        critiqueRecovery, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery, checkpointAcceptanceSha256,
+        baseMovement, movementRecovery },
+      config: profile.config, select: (phase) => profile.selections[phase], journal, history, promotion, frontier,
     }).map((entry) => describeProgress(entry, scope, native.status, usage));
   } catch {
     // A concurrent journal write can be incomplete at the instant of a read.
     return { ...summary, timelineStatus: 'unavailable; could not verify current journal receipts' };
   }
   const current = timeline.find((item) => !['passed', 'skipped', 'retrying'].includes(item.status));
-  return { ...summary, timeline, current: current ?? null };
+  return { ...summary, ...(baseMovement ? { baseSha: frontier.base } : {}), timeline, current: current ?? null };
 }
 
 async function statusView(native, kickoff, journal, workflow) {
   const { scope, profile, batch, feedback, retryOf, splitProof, validationProtocol, promotion, critiqueRecovery,
-    feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery } = kickoff.binding;
+    feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery, baseMovement, movementRecovery } = kickoff.binding;
   const usage = await readUsage(workflow, native.runId);
   const summary = { asOf: localTimestamp(Date.now()), ...compact(native),
     ...(retryOf ? { retryOf } : {}),
     ...(critiqueRecovery ? { retryKind: 'critique' } : {}),
     ...(privateRecovery ? { retryKind: 'private-critique' } : {}),
+    ...(movementRecovery ? { retryKind: 'private-base-movement' } : {}),
     ...(promotion ? { promotedFrom: promotion.runId } : {}),
     ...(kickoff.binding.checkpoint ? { continuedFrom: kickoff.binding.checkpoint.runId } : {}),
     ...(native.status === 'running' && pendingInput(journal, native.runId) ? { attention: 'input-required' } : {}) };
@@ -673,12 +720,14 @@ async function statusView(native, kickoff, journal, workflow) {
         ...(submission ? { submission } : {}) };
     }
     let privateHistory;
-    try { privateHistory = privateRecovery && readPrivateRecovery(journal, scope, privateRecovery).history; }
-    catch { return { ...summary, timelineStatus: 'unavailable; could not verify the private critique predecessor' }; }
+    try {
+      privateHistory = privateRecovery ? readPrivateRecovery(journal, scope, privateRecovery).history :
+        movementRecovery ? movementPredecessor(journal, scope, movementRecovery).history : undefined;
+    } catch { return { ...summary, timelineStatus: 'unavailable; could not verify the private planning predecessor' }; }
     const { checkpoint, localReceipts } = kickoff.binding;
     const item = itemView(native, scope, profile, journal, usage, feedback, splitProof, validationProtocol, native.runId,
       privateHistory, undefined, critiqueRecovery, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery,
-      checkpointAcceptance(checkpoint, localReceipts, { required: false }));
+      checkpointAcceptance(checkpoint, localReceipts, { required: false }), baseMovement, movementRecovery);
     if (checkpoint && (native.result?.phase === 'checkpoint' || native.status === 'running' &&
       journal.read(`${native.runId}:checkpoint-recovery:result`) === undefined)) {
       const blocked = native.result?.phase === 'checkpoint';
@@ -693,7 +742,8 @@ async function statusView(native, kickoff, journal, workflow) {
   return { ...summary, mode: batch.mode, concurrency: batch.concurrency,
     items: batch.issues.map((item, ordinal) => itemView(
       native, item, profile, journal, usage, feedback, splitProof, validationProtocol, batchItemId(native.runId, ordinal),
-      undefined, undefined, undefined, feedbackProtocol, panelProtocol, privateCritiqueProtocol)) };
+      undefined, undefined, undefined, feedbackProtocol, panelProtocol, privateCritiqueProtocol, undefined,
+      undefined, baseMovement)) };
 }
 
 const singleKey = (scope, retry, continuation, ownerContinuation, recoveryRetry, readinessRetry, shipRetry) =>
@@ -725,11 +775,11 @@ function latestShipAttempt(scope, journal, firstKey) {
 
 const checkpointPlanRunId = (binding) => binding.critiqueRecovery?.runId ?? binding.privateRecovery?.runId;
 
-function checkpointTimeline(native, kickoff, journal) {
+function checkpointTimeline(native, kickoff, journal, frontier) {
   const { scope, profile, privateRecovery } = kickoff.binding;
   return readTimeline({
     binding: workflowBinding(kickoff, native.runId),
-    config: profile.config, select: (phase) => profile.selections[phase], journal,
+    config: profile.config, select: (phase) => profile.selections[phase], journal, frontier,
     ...(privateRecovery ? { history: readPrivateRecovery(journal, scope, privateRecovery).history } : {}),
   });
 }
@@ -799,8 +849,95 @@ async function bindLegacyPrivateRetry(session, native, kickoff, journal, scope, 
     revision: timeline.filter(({ phase }) => phase.id === 'draft-plan').length, issueBodySha256, issueCreatedAt, issueLastEditedAt };
 }
 
+function movementFrontier(journal, kickoff, runId) {
+  const { binding } = kickoff;
+  const { scope } = binding;
+  const native = journal.read(`${issueKey(scope)}:native`);
+  assert(kickoff.version === 1 && digest(binding) === kickoff.fingerprint && native?.fingerprint === kickoff.fingerprint &&
+    native.runId === runId && /^[a-zA-Z0-9_-]{1,160}$/.test(runId) && binding.feedbackProtocol === 1 && !binding.batch &&
+    !binding.retryOf && !binding.checkpoint && !binding.promotion && !pendingInput(journal, runId),
+  'Base movement recovery requires the original admitted private-planning run and no pending input.');
+  const frontier = {};
+  const timeline = checkpointTimeline({ runId }, kickoff, journal, frontier);
+  const hold = timeline.at(-1);
+  const revalidation = hold?.phase.id === 'revalidate-base' ? hold : undefined;
+  const trigger = revalidation ? timeline.at(-2) : hold;
+  const typed = trigger?.receipt?.disposition === 'base-moved';
+  assert(hold?.status === 'blocked' && hold.mode === 'execute' && frontier.base === trigger?.attempt?.scope.baseSha &&
+    ['draft-plan', 'draft-critique'].includes(trigger?.phase.id) && trigger.mode === 'execute' &&
+    (revalidation ? typed && trigger.status === 'retrying' && revalidation.attempt?.inputs.movement.predecessor.binding === trigger.attempt.binding
+      : !binding.baseMovement && !typed), 'No settled pre-publication Draft Plan or Critique base-drift frontier.');
+  const history = timeline.slice(0, -1);
+  assert(history[0]?.phase.id === 'triage' && history.every(({ phase, status }) =>
+    (phase.id === 'triage' || ['draft-plan', 'draft-critique', 'revalidate-base'].includes(phase.id)) &&
+    ['passed', 'retrying'].includes(status)), 'A publication attempt or unexplained prior work already exists.');
+  const expected = new Set([`${runId}:entered`, `${runId}:report-start`, `${runId}:human-input:blocked`,
+    `${runId}:human-input:blocked:settled`, `${runId}:human-input:reconcile`, `${runId}:human-input:reconcile:settled`]);
+  for (const { attempt, mode } of timeline) {
+    for (const suffix of ['intent', 'result', 'handoff', 'handoff-result', ...(mode === 'reconcile' ? ['reconcile'] : [])]) {
+      expected.add(`${attempt.attemptId}:${suffix}`);
+    }
+  }
+  if (journal.read(`${runId}:private-critique-retry-v1`)) expected.add(`${runId}:private-critique-retry-v1`);
+  assert(journal.keysWithPrefix(`${runId}:`).every((key) => expected.has(key) ||
+    binding.baseMovement && key.startsWith(`${runId}:base-transition:`)), 'A later or unexplained journal record exists.');
+  const maximum = binding.profile.config.limits.correctionCycles;
+  assert(frontier.movements < maximum && (frontier.charge || frontier.consumed < maximum),
+    'Base movement or shared correction budget is exhausted; recovery cannot refund it.');
+  return { hold, trigger, revalidation, history, frontier, timeline, typed,
+    draft: history.findLast(({ phase, status }) => phase.id === 'draft-plan' && status === 'passed')?.receipt };
+}
+
+function movementPredecessor(journal, scope, recovery) {
+  const kickoff = journal.read(issueKey(scope));
+  const prior = movementFrontier(journal, kickoff, recovery.runId);
+  assert(kickoff.fingerprint === recovery.kickoffFingerprint && digest(kickoff.binding.scope) === digest(scope) &&
+    digest(prior.timeline) === recovery.timelineFingerprint && digest(prior.frontier) === digest(recovery.frontier) &&
+    prior.trigger.attempt.binding === recovery.predecessor.binding && digest(prior.draft ?? null) === digest(recovery.draft ?? null) &&
+    digest(prior.trigger.attempt.inputs.triage) === digest(recovery.triage),
+  'Original base-drift frontier changed.');
+  return prior;
+}
+
+async function bindMovementRetry(session, native, kickoff, journal, requested, evidence) {
+  const { runId, result } = native;
+  const { binding } = kickoff;
+  const { scope } = binding;
+  const prior = movementFrontier(journal, kickoff, runId);
+  const { hold, trigger, revalidation, typed, timeline, frontier, draft } = prior;
+  assert(native.status === 'completed' && result?.status === 'blocked' && result.inputRequired !== true &&
+    result.phase === hold.phase.id && result.reason === hold.reason &&
+    scope.authorityRef !== requested.authorityRef &&
+    digest(scopeAtBase(requested, scope.baseSha, scope.deliveryPolicy)) === digest({ ...scope, authorityRef: requested.authorityRef }),
+  'The settled native hold, original scope or explicit retry authority does not match.');
+  pinnedOwnerInstructions(ownerInstructions(scope.endpoint, binding.feedback, binding.splitProof, binding.requiredChecksOnly,
+    binding.validationProtocol, binding.feedbackProtocol, binding.panelProtocol, binding.privateCritiqueProtocol,
+    binding.baseMovement), binding.owners, !scope.host);
+  const observed = await verifySettledBaseMovement(session, journal, native, trigger, typed && revalidation);
+  assert(observed.observedSha === requested.baseSha, 'The requested revision is not the independently corroborated target advance.');
+  let legacy;
+  if (!typed) {
+    const { issueBodySha256, issueCreatedAt, issueLastEditedAt } = evidence ?? {};
+    const timestamp = (value) => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value)
+      ? Date.parse(value) : NaN;
+    const created = timestamp(issueCreatedAt);
+    const edited = issueLastEditedAt === null ? created : timestamp(issueLastEditedAt);
+    assert(/^[a-f0-9]{64}$/.test(issueBodySha256) && Number.isSafeInteger(observed.startedAt) &&
+      created <= edited && edited < observed.startedAt, 'Original issue acceptance is not corroborated by native timestamps and full body hash.');
+    legacy = { issueBodySha256, issueCreatedAt, issueLastEditedAt };
+  }
+  const predecessor = { attemptId: trigger.attempt.attemptId, binding: trigger.attempt.binding, phase: trigger.phase.id };
+  const observation = typed ? trigger.receipt : { version: baseMovementVersion, disposition: 'base-moved',
+    baseSha: trigger.attempt.scope.baseSha, observedSha: observed.observedSha, noWriteAttempted: true,
+    source: `Native target ref read ${observed.readEventId}` };
+  return { history: prior.history, recovery: { version: baseMovementVersion, runId, kickoffFingerprint: kickoff.fingerprint,
+    timelineFingerprint: digest(timeline), nativeEvidenceFingerprint: digest(observed), retryAuthorityRef: requested.authorityRef,
+    predecessor, observation, frontier, triage: trigger.attempt.inputs.triage,
+    ...(legacy ? { legacy } : {}), ...(draft ? { draft } : {}) } };
+}
+
 export function createController({ session, journal, workflow, resolveProfile = () => pinProfile(session.rpc?.model),
-  feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = 1 }) {
+  feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = 1, baseMovement = baseMovementVersion }) {
   return async (args, invocation) => {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
     assert(['start', 'status', 'resume', 'retry', 'checkpoint', 'continue', 'promote'].includes(args?.action), 'Unknown runner action');
@@ -808,7 +945,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
     const retry = args.action === 'retry';
     const continuation = args.action === 'continue';
     const promote = args.action === 'promote';
-    assert(retry || args.retryEvidence === undefined, 'Private critique evidence requires explicit retry');
+    assert(retry || args.retryEvidence === undefined && args.movementEvidence === undefined, 'Private planning evidence requires explicit retry');
     assert(continuation || args.checkpoint === undefined, 'Checkpoint requires explicit continuation');
     if (continuation) assert(args.scopes === undefined && args.repository === undefined && args.issue === undefined,
       'Continuation requires one fresh bound issue scope');
@@ -819,7 +956,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
     const batch = start && args.scopes !== undefined ? bindBatch(args) : undefined;
     assert(batch ? args.scope === undefined : args.mode === undefined && args.maxAgents === undefined,
       'Choose one issue scope or one explicitly configured batch');
-    const scope = (start || retry || continuation || promote) && !batch ? bindScope(args.scope) : undefined;
+    let scope = (start || retry || continuation || promote) && !batch ? bindScope(args.scope) : undefined;
     if (continuation) assert(scope.endpoint !== 'ready' && !scope.deliveryPolicy,
       'Shared proof checkpoints support their original draft or merge binding, not new endpoint selection');
     const checkpoint = continuation ? bindCheckpoint(args.checkpoint, scope) : undefined;
@@ -973,7 +1110,10 @@ export function createController({ session, journal, workflow, resolveProfile = 
         const native = await session.workflow.getRun(prior.runId);
         assert(native.runId === prior.runId && native.status === 'completed' &&
           native.result?.status === 'blocked' && native.result.phase === 'proof', 'Local predecessor is not a settled proof hold');
-        const timeline = checkpointTimeline(native, predecessor, journal);
+        const frontier = {};
+        const timeline = checkpointTimeline(native, predecessor, journal, frontier);
+        assert(!predecessor.binding.movementRecovery && frontier.base === predecessor.binding.scope.baseSha,
+          'A moved private-planning chain cannot be adopted as a legacy proof checkpoint');
         const proof = timeline.find(({ phase }) => phase.id === 'proof');
         localReceipts = Object.fromEntries(timeline.filter(({ phase, status }) =>
           status === 'passed' && ['triage', 'plan', 'critique', 'implement', 'validate'].includes(phase.id))
@@ -1006,6 +1146,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
           const { deliveryPolicy: _originalSelection, ...triage } = localReceipts.triage;
           localReceipts.triage = triage;
         }
+        if (predecessor.binding.baseMovement) delete localReceipts.triage.privateBase;
       }
       checkpointAcceptance(checkpoint, localReceipts);
     }
@@ -1019,7 +1160,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
       recoveryRetry || recoveryAdoption ? recoveryRetryKey : continuation || ownerAdoption ? continuationKey :
       legacyAdoption ? legacyKey : replacement ? retryKey : originalKey;
     const existing = continuation ? undefined : adopted || replacement || journal.read(originalKey);
-    let retryOf, critiqueRecovery, privateRecovery, retryFeedbackProtocol, retryPanelProtocol;
+    let retryOf, critiqueRecovery, privateRecovery, recoveryMovement, retryFeedbackProtocol, retryPanelProtocol, retryBaseMovement;
     if (existing) {
       assert(existing.version === 1 && existing.fingerprint === digest(existing.binding), 'Original kickoff is invalid');
       const recordedBatch = existing.binding.batch;
@@ -1045,7 +1186,10 @@ export function createController({ session, journal, workflow, resolveProfile = 
         assert(scope && scope.endpoint !== 'ready' && !existing.binding.panelProtocol && !adopted &&
           native.status === 'completed' && native.result?.status === 'blocked' &&
           native.result.phase === 'proof' && !pendingInput(journal, native.runId), 'No settled pre-merge proof hold');
-        const timeline = checkpointTimeline(native, existing, journal);
+        const frontier = {};
+        const timeline = checkpointTimeline(native, existing, journal, frontier);
+        assert(!existing.binding.movementRecovery && frontier.base === scope.baseSha,
+          'A moved private-planning chain cannot be exported as a legacy proof checkpoint');
         const plan = timeline.find(({ phase }) => phase.id === 'plan')?.receipt;
         const draft = timeline.find(({ phase }) => phase.id === 'implement')?.receipt;
         const proof = timeline.find(({ phase }) => phase.id === 'proof');
@@ -1064,12 +1208,35 @@ export function createController({ session, journal, workflow, resolveProfile = 
             Number.isSafeInteger(credits) ? credits : null }, scope);
       }
       if (retry && !replacement) {
-        const { authorityRef, baseSha, ...original } = existing.binding.scope ?? {};
-        const { authorityRef: newAuthority, baseSha: _newBase, ...requested } = scope;
+        const originalScope = existing.binding.scope;
+        const { authorityRef, baseSha } = originalScope ?? {};
+        const { authorityRef: newAuthority, baseSha: _newBase, ...requested } = scopeAtBase(scope, baseSha);
+        const { authorityRef: _oldAuthority, baseSha: _oldBase, ...original } = originalScope ?? {};
+        const movementRequested = args.movementEvidence !== undefined ||
+          ['draft-plan', 'revalidate-base'].includes(native.result?.phase) ||
+          native.result?.phase === 'draft-critique' && baseSha !== scope.baseSha;
+        if (movementRequested) {
+          if (Boolean(original.deliveryPolicy) !== Boolean(requested.deliveryPolicy) ||
+            original.deliveryPolicy && ['selection', 'defaultEndpoint'].some((key) => original.deliveryPolicy[key] !== requested.deliveryPolicy[key])) {
+            return { status: 'blocked', reason: 'Base movement recovery must preserve the original effective delivery selection.' };
+          }
+          if (original.deliveryPolicy) requested.deliveryPolicy = original.deliveryPolicy;
+        }
         if (digest(original) !== digest(requested) || newAuthority === authorityRef) {
           return { status: 'blocked', reason: 'Retry requires a fresh invocation for the same single-issue scope.' };
         }
-        if (native.result?.phase === 'draft-critique') {
+        if (movementRequested) {
+          try {
+            recoveryMovement = (await bindMovementRetry(session, native, existing, journal, scope, args.movementEvidence)).recovery;
+            scope = originalScope;
+          } catch (error) {
+            return { status: 'blocked', reason: error instanceof assert.AssertionError &&
+              ['Base movement recovery requires', 'No settled pre-publication', 'A publication attempt',
+                'A later or unexplained', 'Base movement or shared', 'The settled native hold',
+                'The requested revision', 'Original issue acceptance'].some((prefix) => error.message.startsWith(prefix))
+              ? error.message : 'Could not corroborate the settled private base drift from exact native reads and the original journal.' };
+          }
+        } else if (native.result?.phase === 'draft-critique') {
           try { privateRecovery = await bindLegacyPrivateRetry(session, native, existing, journal, scope, args.retryEvidence); }
           catch (error) {
             return { status: 'blocked', reason: error instanceof assert.AssertionError &&
@@ -1091,6 +1258,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
         retryOf = native.runId;
         retryFeedbackProtocol = existing.binding.feedbackProtocol;
         retryPanelProtocol = existing.binding.panelProtocol;
+        retryBaseMovement = existing.binding.baseMovement;
         key = retryKey;
       } else {
         if (retry && digest(existing.binding.scope) !== digest(scope)) {
@@ -1126,29 +1294,34 @@ export function createController({ session, journal, workflow, resolveProfile = 
     const hold = await executionModeHold(session);
     if (hold) return hold;
     invocation.signal?.throwIfAborted();
-    const profile = privateRecovery ? existing.binding.profile : await resolveProfile();
+    const profile = privateRecovery || recoveryMovement ? existing.binding.profile : await resolveProfile();
     invocation.signal?.throwIfAborted();
     const splitProof = scope?.endpoint === 'merge';
-    const validationProtocol = privateRecovery ? existing.binding.validationProtocol :
+    const validationProtocol = privateRecovery || recoveryMovement ? existing.binding.validationProtocol :
       checkpoint ? recoveredValidationProtocol ?? (localReceipts ? undefined : 1) : 1;
     const loopProtocol = start ? feedbackProtocol : retryFeedbackProtocol;
     const reviewProtocol = start ? panelProtocol : retryPanelProtocol;
-    const privateProtocol = privateRecovery ? 1 : loopProtocol && (start || retryOf && !critiqueRecovery)
+    const privateProtocol = recoveryMovement ? existing.binding.privateCritiqueProtocol :
+      privateRecovery ? 1 : loopProtocol && (start || retryOf && !critiqueRecovery)
       ? privateCritiqueProtocol : undefined;
+    const movementProtocol = recoveryMovement ? baseMovementVersion :
+      loopProtocol && !privateRecovery && !critiqueRecovery ? (start ? baseMovement : retryBaseMovement) : undefined;
     const binding = { ...(batch ? { batch } : { scope }), profile, feedback: true, humanInput: true, reportClock: true,
       ...(validationProtocol ? { validationProtocol } : {}),
       ...(loopProtocol ? { feedbackProtocol: loopProtocol } : {}),
       ...(reviewProtocol ? { panelProtocol: reviewProtocol } : {}),
       ...(privateProtocol ? { privateCritiqueProtocol: privateProtocol } : {}),
+      ...(movementProtocol ? { baseMovement: movementProtocol } : {}),
       requiredChecksOnly: true,
       ...(splitProof ? { splitProof } : {}),
       ...(checkpoint ? { checkpoint, ownerContinuation: true,
         ...(localReceipts ? { localReceipts } : {}), ...(recoveryRetry ? { recoveryRetry } : {}),
         ...(readinessRetry ? { readinessRetry } : {}), ...(shipRetryOf ? { shipRetryOf } : {}) } : {}),
       owners: digest(ownerInstructions(scope?.endpoint ?? 'draft', true, splitProof, true, validationProtocol, loopProtocol,
-        reviewProtocol, privateProtocol)),
+        reviewProtocol, privateProtocol, movementProtocol)),
       ...(retryOf ? { retryOf } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}),
-      ...(privateRecovery ? { privateRecovery } : {}) };
+      ...(privateRecovery ? { privateRecovery } : {}),
+      ...(recoveryMovement ? { movementRecovery: recoveryMovement } : {}) };
     const kickoff = { version: 1, fingerprint: digest(binding), binding };
     assert((batch?.issues ?? [target]).every((item) => journal.read(promotionKey(item)) === undefined),
       'A promotion already owns an issue in this request');

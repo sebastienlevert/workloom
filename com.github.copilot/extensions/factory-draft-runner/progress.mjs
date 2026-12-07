@@ -9,6 +9,8 @@ const narrative = {
     'The private plan revision was recorded.'],
   'draft-critique': ['Challenge the exact private plan revision independently.',
     'A separate reviewer accepted this exact plan revision.'],
+  'revalidate-base': ['Independently verify the target advance and unchanged planning requirements.',
+    'Triage verified the exact fast-forward and unchanged requirements.'],
   critique: ['The pinned process policy requires a separate plan review for the recorded risks.',
     'A separate reviewer accepted the exact plan and its verification coverage.'],
   'verify-recovered-plan': ['Recheck the recovered plan, issue and destination before Implement.',
@@ -119,7 +121,9 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
         merge: ' Next: merge-readiness checks.', ready: ' Next: ready eligibility.', draft: ' The runner stops at draft.',
       })[scope.endpoint] : ''}`,
     blocked: 'This step is on hold. No later phase was dispatched.',
-    retrying: 'A settled handoff failure permits one fresh critique of the same private revision.',
+    retrying: receipt?.disposition === 'base-moved'
+      ? 'An observed target advance requires independent verification before a new private revision.'
+      : 'A settled handoff failure permits one fresh critique of the same private revision.',
     interrupted: 'No verified result. Pausing for read-only reconciliation; no write was replayed.',
     skipped: 'No recorded plan risk triggered a separate critique under the pinned policy.',
     pending: purpose,
@@ -132,6 +136,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
     issue: { number: scope.issue, url: `${githubRoot(scope)}/issues/${scope.issue}` },
     pr: draft ? { number: draft.pr, url: draft.url, head: draft.head } : null,
     phase: title, status, detail: historical && status === 'passed' ? `Reused predecessor evidence. ${detail}` : detail,
+    ...(attempt?.baseMovement ? { baseSha: attempt.scope.baseSha } : {}),
     ...(reportedReason ? { reason: reportedReason } : {}),
     ...(links.length ? { links } : {}),
     ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)

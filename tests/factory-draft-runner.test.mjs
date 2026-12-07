@@ -10,6 +10,7 @@ import { digest, openJournal } from '../com.github.copilot/extensions/factory-dr
 import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
 import { localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
 import { issueKey } from '../com.github.copilot/extensions/factory-draft-runner/runner.mjs';
+import { scopeAtBase } from '../com.github.copilot/extensions/factory-draft-runner/private-base.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 import { readDeliveryPolicy } from '../skills/factory/scripts/delivery-policy.mjs';
 import { reviewPanelPolicy } from '../skills/factory/scripts/review-panel.mjs';
@@ -30,6 +31,18 @@ const privateFinding = { cause: 'journal-owner', observation: 'The reviewer owns
   source: 'Controller dispatch and native reviewer trace' };
 const privateEvidence = { issueBodySha256: 'a'.repeat(64), issueCreatedAt: '2026-12-05T18:00:00Z', issueLastEditedAt: null };
 const freshPrivateRetry = { action: 'retry', scope: { ...scope, authorityRef: 'user-turn-2' }, retryEvidence: privateEvidence };
+const baseB = '2'.repeat(40);
+const baseC = '3'.repeat(40);
+const baseBaseline = {
+  acceptance: privateEvidence.issueBodySha256, dependencies: 'b'.repeat(64), access: 'c'.repeat(64),
+  destination: 'd'.repeat(64), policy: 'e'.repeat(64),
+};
+
+function baseMoved(attempt, observedSha) {
+  return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked',
+    reason: 'The verified target tip advanced before a write.', receipt: { version: 1, disposition: 'base-moved',
+      baseSha: attempt.scope.baseSha, observedSha, noWriteAttempted: true, source: 'Verified bound ref read' } };
+}
 
 function privateRejection(result) {
   return { ...result, receipt: { ...result.receipt, accepted: false, feedback: privateFinding } };
@@ -46,13 +59,14 @@ function passed(attempt, risky) {
   const candidate = { ...target, baseSha: scope.baseSha, pr };
   const current = { ...candidate, head: attempt.inputs.correct?.head ?? candidate.head };
   const id = attempt.attemptId ?? attempt.phase;
-  const marker = attempt.privateRecovery ? `${attempt.privateRecovery.runId}:plan` : id.replace(/:draft-plan(?:-\d+)?$/, ':plan');
+  const marker = attempt.planMarker ?? (attempt.privateRecovery ? `${attempt.privateRecovery.runId}:plan` : id.replace(/:draft-plan(?:-\d+)?$/, ':plan'));
   const body = `<!-- workloom:plan:${marker} -->\n## Full plan\nRevision ${id}`;
   const draftPlan = attempt.inputs['draft-plan'];
   const receipts = {
     triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices`,
       ...(attempt.validationProtocol ? { validationMode: 'inline' } : {}),
       ...(attempt.panelProtocol ? { panelPolicy: reviewPanelPolicy(scope.baseSha, null) } : {}),
+      ...(attempt.baseMovement ? { privateBase: { ...baseBaseline } } : {}),
       ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) },
     'draft-plan': { body, fingerprint: hashBody(body), riskSignals: risky ? ['lifecycle'] : [] },
     'draft-critique': { planFingerprint: draftPlan?.fingerprint, accepted: true, source: 'observed draft critique',
@@ -92,6 +106,11 @@ function passed(attempt, risky) {
     ship: { ...current, mergeCommit, merged: true },
     'verify-merge': { ...current, mergeCommit, merged: true, closedIssue: 7, issueClosed: true },
   };
+  if (attempt.phase === 'revalidate-base') {
+    const observedSha = attempt.inputs.movement.observation.observedSha;
+    receipts['revalidate-base'] = { observedSha, mergeBaseSha: scope.baseSha, source: 'Independent native provider reads',
+      triage: passed({ ...attempt, phase: 'triage', scope: scopeAtBase(scope, observedSha) }).receipt };
+  }
   return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed',
     receipt: { baseSha: scope.baseSha, ...receipts[attempt.phase],
       ...(['implement', 'correct'].includes(attempt.phase) && attempt.inputs.triage?.validationMode === 'separate'
@@ -101,7 +120,8 @@ function passed(attempt, risky) {
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
   mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
   panel = false, lensResponse, loop = false, correctionLimit, privateCritique = false, legacyReadFailure, rejectHandoff,
-  typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads } = {}) {
+  typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
+  movement = false, legacyDrift } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -511,6 +531,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               assert.equal(start.key, `${attempt.attemptId}:${mode === 'execute' ? 'intent' : 'reconcile'}`);
             }
             const profileKey = { triage: 'planning', plan: 'planning', critique: 'review', 'draft-plan': 'planning', 'draft-critique': 'review',
+              'revalidate-base': 'planning',
               'verify-recovered-plan': 'planning',
               implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery',
               correct: 'implementation', 're-review': 'review',
@@ -543,9 +564,35 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                   { agentId, id: `reply-${agentId}`, type: 'assistant.message', data: { content: JSON.stringify(response) } },
                 ]));
               }
+              if (start && !attempt.baseMovement && ['draft-plan', 'draft-critique'].includes(attempt.phase) &&
+                response?.status === 'blocked' && legacyDrift) {
+                const { agentId } = observation;
+                const read = { toolCallId: 'view-intent', toolName: 'view', readOnly: true, arguments: { path: start.path } };
+                const base = { toolCallId: 'read-base', toolName: 'powershell', readOnly: true, arguments: {
+                  command: `gh api --hostname ${attempt.scope.host ?? 'github.com'} repos/${attempt.scope.repository}/branches/${attempt.scope.base} --jq .commit.sha`,
+                } };
+                agentEvents.push(...legacyEvents([
+                  ...[read, base].flatMap((data) => [
+                    { agentId, id: `request-${data.toolCallId}`, type: 'assistant.message', data: { content: '', toolRequests: [
+                      { toolCallId: data.toolCallId, name: data.toolName, type: 'function', arguments: data.arguments },
+                    ] } },
+                    { agentId, id: `start-${data.toolCallId}`, type: 'tool.execution_start', data },
+                    { agentId, id: `finish-${data.toolCallId}`, type: 'tool.execution_complete', data: {
+                      toolCallId: data.toolCallId, success: true, result: { content: data === base ? legacyDrift : 'Verified intent' },
+                    } },
+                  ]),
+                  { agentId, id: `reply-${agentId}`, type: 'assistant.message', data: { content: JSON.stringify(response) } },
+                ]));
+              }
+              if (!handoff && response?.status === 'blocked' && attempt.baseMovement &&
+                (attempt.phase === 'revalidate-base' || response.receipt?.disposition === 'base-moved')) {
+                const { agentId } = observation;
+                agentEvents.push({ agentId, id: `reply-${agentId}`, type: 'assistant.message',
+                  data: { content: JSON.stringify(response) } });
+              }
               if (!handoff || !response) return response;
               const reply = { handoffFingerprint: rejectHandoff?.(handoff) ?? handoff.fingerprint, ...response };
-              if (response.disposition === 'handoff-unusable') {
+              if (response.disposition === 'handoff-unusable' || response.receipt?.disposition === 'base-moved') {
                 agentEvents.push(...typedEvents({ agentId: observation.agentId, type: 'assistant.message',
                   id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }));
               }
@@ -577,6 +624,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     workflow = defineDraftWorkflow(journal);
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       privateCritiqueProtocol: privateCritique ? 1 : 0,
+      baseMovement: movement ? 1 : 0,
       ...(correctionLimit === undefined ? {} : { resolveProfile: async () => profile }) });
   };
   connect();
@@ -595,6 +643,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     },
     read: (key) => journal.read(key),
     claim: (key, value) => journal.claim(key, value),
+    keys: (prefix) => journal.keysWithPrefix(prefix),
     reviseNative(id, update) { nativeRuns.set(id, update(nativeRuns.get(id))); },
     recordLegacyCritique(item, { phaseRecords = [], nativeStatus = 'completed', nativeResult = {}, plan = {} } = {}) {
       const runId = 'legacy-critique';
@@ -633,6 +682,261 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     calls, logs, nativePhases, finishReports, questions, promotions, publications, workflow: () => workflow,
     get starts() { return starts; }, get limits() { return limits; } };
 }
+
+test('private planning revalidates target movement without discarding the draft or shared charges', async (t) => {
+  for (const identical of [true, false]) {
+    await t.test(identical ? 'identical bytes' : 'revised bytes', async (t) => {
+      const h = await harness(t, { loop: true, movement: true, privateCritique: true, panel: true, risky: true,
+        correctionLimit: 2, respond({ attempt, result, publications }) {
+          const { attemptId, phase, inputs, scope: bound } = attempt;
+          if (attemptId === 'native-run:draft-critique') return privateRejection(result);
+          if (attemptId === 'native-run:draft-critique-2') {
+            return { ...result, receipt: { ...result.receipt, accepted: false, feedback: actionableFinding('second-invariant') } };
+          }
+          if (attemptId === 'native-run:draft-plan-3') return baseMoved(attempt, baseB);
+          if (attemptId === 'native-run:draft-plan-4') {
+            assert.equal(bound.baseSha, baseB);
+            const planning = inputs.privatePlanning;
+            assert.deepEqual(planning.findings.map(({ cause }) => cause), ['journal-owner', 'second-invariant']);
+            assert.equal(planning.charge, 'native-run:draft-plan-3');
+            assert.equal(planning.consumed, 2);
+            assert.equal(planning.transition.carried, true);
+            assert.equal(planning.transition.nextAttempt, attemptId);
+            const previous = inputs['draft-plan'];
+            assert.equal(previous.baseSha, scope.baseSha);
+            const revision = identical ? { body: previous.body, fingerprint: previous.fingerprint } : {};
+            return { ...result, receipt: { ...result.receipt, ...revision, riskSignals: [] } };
+          }
+          if (phase === 'plan') {
+            assert.equal(bound.baseSha, baseB);
+            assert.equal(inputs['draft-critique'].baseSha, baseB);
+            assert.equal(inputs['draft-critique'].planFingerprint, inputs['draft-plan'].fingerprint);
+            assert.equal(inputs.triage.panelPolicy.baseSha, baseB);
+            assert.equal(attempt.planMarker, 'native-run:plan');
+            publications.set(attempt.planMarker, result);
+          }
+          return result;
+        } });
+      await h.invoke({ action: 'start', scope });
+      const { result } = await h.settle();
+      assert.equal(result.status, 'verified-draft');
+      assert.equal(result.base, baseB);
+      const observed = h.calls.find(({ attempt }) => attempt.attemptId === 'native-run:draft-critique-4');
+      assert.equal(observed.handoff.baseSha, baseB);
+      assert.deepEqual(observed.attempt.inputs['draft-plan'].riskSignals, []);
+      assert.equal(h.publications.size, 1);
+      assert.equal(h.keys('native-run:base-transition:').length, 1);
+      assert.equal((await h.invoke({ action: 'status', ...select })).baseSha, baseB);
+      assert.equal(h.read(issueKey(scope)).binding.scope.baseSha, scope.baseSha);
+    });
+  }
+});
+
+test('private movement fences the only publication and preserves a frozen published plan', async (t) => {
+  for (const mode of ['twice', 'exhausted', 'after-post', 'unknown-post']) {
+    await t.test(mode, async (t) => {
+      let published = 0, sourceWrites = 0;
+      const h = await harness(t, { loop: true, movement: true, correctionLimit: mode === 'twice' ? 2 : 1,
+        respond({ attempt, mode: dispatchMode, result }) {
+          const { attemptId, phase, scope: bound, inputs } = attempt;
+          if (attemptId === 'native-run:draft-plan' && !mode.endsWith('post')) return baseMoved(attempt, baseB);
+          if (phase === 'plan' && dispatchMode === 'reconcile') return baseMoved(attempt, baseB);
+          if (phase === 'plan' && bound.baseSha === baseB) return baseMoved(attempt, baseC);
+          if (phase === 'plan') {
+            if (mode === 'unknown-post') {
+              return { attemptId, binding: attempt.binding, status: 'unknown', reason: 'No verified POST reply.' };
+            }
+            published++;
+          }
+          if (phase === 'implement') {
+            if (mode === 'after-post') {
+              assert.match(h.calls.at(-1).prompt, /before the first effect and again immediately before the first source write/);
+              return privateBlock(attempt, 'The target moved after the verified plan POST.');
+            }
+            assert.equal(inputs.plan.baseSha, baseC);
+            sourceWrites++;
+          }
+          return result;
+        } });
+      await h.invoke({ action: 'start', scope });
+      const { result } = await h.settle();
+      assert.equal(result.status, mode === 'twice' ? 'verified-draft' : 'blocked');
+      assert.equal(published, ['twice', 'after-post'].includes(mode) ? 1 : 0);
+      assert.equal(sourceWrites, mode === 'twice' ? 1 : 0);
+      assert.equal(h.keys('native-run:base-transition:').length, mode === 'twice' ? 2 : mode === 'exhausted' ? 1 : 0);
+      if (mode === 'exhausted') assert.match(result.reason, /budget is exhausted/);
+      if (mode === 'unknown-post') assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'plan').map(({ mode }) => mode),
+        ['execute', 'reconcile']);
+    });
+  }
+});
+
+test('independent base checks reject diverged, stale and changed requirements before a writer', async (t) => {
+  const changes = {
+    'not-fast-forward': (r) => { r.mergeBaseSha = baseC; },
+    'stale-observation': (r) => { r.observedSha = baseC; },
+    ...Object.fromEntries(Object.keys(baseBaseline).map((key) => [key, (r) => { r.triage.privateBase[key] = 'f'.repeat(64); }])),
+  };
+  for (const [name, alter] of Object.entries(changes)) {
+    await t.test(name, async (t) => {
+      const h = await harness(t, { loop: true, movement: true, respond({ attempt, result }) {
+        if (attempt.phase === 'draft-plan') return baseMoved(attempt, baseB);
+        if (attempt.phase === 'revalidate-base') alter(result.receipt);
+        return result;
+      } });
+      await h.invoke({ action: 'start', scope });
+      const { result } = await h.settle();
+      assert.equal(result.status, 'blocked');
+      assert.equal(result.phase, 'revalidate-base');
+      assert.match(result.reason, /fast-forward|observed target tip|changed verified private-planning evidence/);
+      assert.equal(h.keys('native-run:base-transition:').length, 0);
+      assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage', 'draft-plan', 'revalidate-base']);
+    });
+  }
+});
+
+test('base transition reservations reconcile exact records and hold on conflicting or truncated records', async (t) => {
+  for (const scenario of ['lost-record-reply', 'reserved-successor', 'competing', 'truncated']) {
+    await t.test(scenario, async (t) => {
+      let savedDraft;
+      const h = await harness(t, { loop: true, movement: true, correctionLimit: 1,
+        afterClaim(key, value, path) {
+          if (key.startsWith('native-run:base-transition:')) {
+            if (scenario === 'lost-record-reply') throw new Error('Transition claim reply lost');
+            if (scenario === 'truncated') writeFileSync(path, '{');
+          }
+        },
+        respond({ attempt, result, mode }) {
+          if (attempt.attemptId === 'native-run:draft-plan') return baseMoved(attempt, baseB);
+          if (attempt.attemptId === 'native-run:draft-plan-2' && scenario === 'reserved-successor') {
+            if (mode === 'reconcile') return savedDraft;
+            savedDraft = result;
+            throw new Error('Native result lost after drafting');
+          }
+          if (attempt.phase === 'revalidate-base' && scenario === 'competing') {
+            const key = `native-run:base-transition:${digest(attempt.inputs.movement.predecessor)}`;
+            h.claim(key, { version: 1, to: baseC });
+          }
+          return result;
+        } });
+      await h.invoke({ action: 'start', scope });
+      let settled = await h.settle();
+      if (scenario === 'reserved-successor') {
+        assert.equal(settled.status, 'halted');
+        const read = await h.invoke({ action: 'status', ...select });
+        assert.equal(read.baseSha, baseB);
+        assert.equal(read.current.status, 'awaiting-evidence');
+        settled = await h.invoke({ action: 'resume', ...select });
+        const resumed = h.calls.filter(({ attempt }) => attempt.attemptId === 'native-run:draft-plan-2');
+        assert.deepEqual(resumed.map(({ mode }) => mode), ['execute', 'reconcile']);
+        assert.equal(resumed[1].attempt.inputs.privatePlanning.consumed, 1);
+      }
+      assert.equal(settled.result.status, ['competing', 'truncated'].includes(scenario) ? 'blocked' : 'verified-draft');
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'plan').length,
+        ['competing', 'truncated'].includes(scenario) ? 0 : 1);
+    });
+  }
+});
+
+test('one explicit retry recovers a native legacy Draft Plan hold without replenishing its charge', async (t) => {
+  for (const scenario of ['eligible', 'unverified-ref', 'later-effect', 'live', 'lost-admission']) {
+    await t.test(scenario, async (t) => {
+      const proposed = scopeAtBase({ ...scope, authorityRef: 'base-retry-consent' }, baseB);
+      const retry = { action: 'retry', scope: proposed, movementEvidence: privateEvidence };
+      const h = await harness(t, { loop: true, risky: true, correctionLimit: 1, legacyDrift: baseB,
+        failAdmission: (number) => scenario === 'lost-admission' && number === 2,
+        legacyEvents: (events) => scenario === 'unverified-ref' ? events.filter(({ id }) => id !== 'finish-read-base') : events,
+        respond({ attempt, result }) {
+          if (attempt.attemptId === 'native-run:draft-critique') return privateRejection(result);
+          if (attempt.attemptId === 'native-run:draft-plan-2') return privateBlock(attempt, 'Base moved before authoring.');
+          if (attempt.phase === 'draft-plan' && attempt.baseMovement) {
+            assert.equal(attempt.planMarker, 'native-run:plan');
+            assert.equal(attempt.scope.authorityRef, scope.authorityRef);
+            assert.equal(attempt.scope.baseSha, baseB);
+            assert.equal(attempt.inputs.privatePlanning.consumed, 1);
+            assert.equal(attempt.inputs.privatePlanning.charge, 'native-run:draft-plan-2');
+            assert.deepEqual(attempt.inputs.privatePlanning.findings, [privateFinding]);
+            assert.equal(attempt.inputs['draft-plan'].baseSha, scope.baseSha);
+          }
+          return result;
+        } });
+      await h.invoke({ action: 'start', scope });
+      assert.equal((await h.settle()).result.status, 'blocked');
+      if (scenario === 'later-effect') h.claim('native-run:implement:intent', 'later');
+      if (scenario === 'live') h.reviseNative('native-run', (run) => ({ ...run, status: 'running' }));
+      if (scenario === 'eligible') {
+        const admitted = await h.invoke(retry);
+        assert.equal(admitted.retryOf, 'native-run');
+        assert.equal(admitted.retryKind, 'private-base-movement');
+        assert.equal((await h.settle()).result.status, 'verified-draft');
+        assert.equal((await h.invoke({ action: 'status', ...select })).baseSha, baseB);
+        await h.invoke(retry);
+        assert.equal(h.starts, 2);
+      } else if (scenario === 'lost-admission') {
+        await assert.rejects(h.invoke(retry), /admission reply lost/);
+        assert.equal((await h.invoke({ action: 'status', ...select })).status, 'admission-unknown');
+        assert.equal((await h.invoke(retry)).status, 'admission-unknown');
+        assert.equal(h.starts, 2);
+      } else {
+        assert.equal((await h.invoke(retry)).status, 'blocked');
+        assert.equal(h.starts, 1);
+      }
+    });
+  }
+});
+
+test('a typed Critique drift hold can recover once, but only with budget and native corroboration', async (t) => {
+  for (const variant of ['eligible', 'changed-policy', 'exhausted']) {
+    await t.test(variant, async (t) => {
+      const h = await harness(t, { loop: true, movement: true, risky: true, privateCritique: true,
+        correctionLimit: variant === 'exhausted' ? 1 : 2,
+        respond({ attempt, result }) {
+          if (attempt.attemptId === 'native-run:draft-critique') return privateRejection(result);
+          if (attempt.attemptId === 'native-run:draft-critique-2') return baseMoved(attempt, baseB);
+          if (attempt.attemptId === 'native-run:revalidate-base') {
+            if (variant === 'eligible') return privateBlock(attempt, 'Original repository rules could not be read.');
+            result.receipt.triage.privateBase.policy = 'f'.repeat(64);
+          }
+          if (attempt.attemptId === 'native-run-2:draft-plan-3') {
+            assert.equal(attempt.inputs.privatePlanning.consumed, 2);
+            assert.equal(attempt.inputs.privatePlanning.transition.carried, false);
+            assert.equal(attempt.inputs.privatePlanning.charge, attempt.attemptId);
+          }
+          return result;
+        } });
+      await h.invoke({ action: 'start', scope });
+      assert.equal((await h.settle()).result.status, 'blocked');
+      const receipt = await h.invoke({ action: 'retry', scope: scopeAtBase({ ...scope, authorityRef: 'fresh-drift-retry' }, baseB) });
+      if (variant === 'eligible') {
+        assert.equal(receipt.retryKind, 'private-base-movement');
+        assert.equal((await h.settle()).result.status, 'verified-draft');
+      } else {
+        assert.equal(receipt.status, 'blocked');
+        assert.equal(h.starts, 1);
+      }
+    });
+  }
+});
+
+test('a base-only charge cannot fund a candidate repair, and old-base critique is never accepted', async (t) => {
+  for (const stale of [false, true]) {
+    await t.test(stale ? 'stale critique' : 'exhausted repair', async (t) => {
+      const h = await harness(t, { loop: true, movement: true, correctionLimit: 1,
+        respond({ attempt, result }) {
+          if (attempt.attemptId === 'native-run:draft-plan') return baseMoved(attempt, baseB);
+          if (stale && attempt.phase === 'draft-critique') result.receipt.baseSha = scope.baseSha;
+          if (attempt.phase === 'review') return { ...result, receipt: { ...result.receipt, clean: false,
+            feedback: actionableFinding('candidate-repair') } };
+          return result;
+        } });
+      await h.invoke({ action: 'start', scope });
+      const settled = await h.settle();
+      assert.equal(settled.result.status, 'blocked');
+      assert.equal(settled.result.phase, stale ? 'draft-critique' : 'review');
+      assert.equal(h.calls.some(({ attempt }) => attempt.phase === 'correct' || (stale && attempt.phase === 'plan')), false);
+    });
+  }
+});
 
 test('private Plan Critique handoff and recovery', async (t) => {
   const { testPrivateCritique } = await harness(t);

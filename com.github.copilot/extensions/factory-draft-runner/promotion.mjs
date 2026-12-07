@@ -10,13 +10,16 @@ export const promotionPhase = 'Revalidate verified draft';
 
 export function promotionHistory(journal, key, runId, kickoff) {
   const { scope, profile, feedback, splitProof, validationProtocol, checkpoint, critiqueRecovery, feedbackProtocol,
-    panelProtocol, privateCritiqueProtocol, privateRecovery } = kickoff.binding;
+    panelProtocol, privateCritiqueProtocol, privateRecovery, baseMovement, movementRecovery } = kickoff.binding;
   assert(scope?.endpoint === 'draft' && !kickoff.binding.batch && !kickoff.binding.promotion &&
     !pendingInput(journal, runId) && (validationProtocol === undefined || validationProtocol === 1),
   'Promotion requires a settled single-issue draft and its original validation protocol');
+  assert(!movementRecovery && (!baseMovement || !journal.keysWithPrefix(`${runId}:base-transition:`).length),
+    'Promotion does not support a moved private-planning chain');
   const timeline = readTimeline({
     binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol,
       critiqueRecovery, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery,
+      baseMovement,
       checkpointAcceptanceSha256: checkpointAcceptance(checkpoint, kickoff.binding.localReceipts) },
     config: profile.config, select: (phase) => profile.selections[phase], journal,
     ...(privateRecovery ? { history: readPrivateRecovery(journal, scope, privateRecovery).history } : {}),

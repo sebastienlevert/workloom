@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { digest } from './journal.mjs';
+import { baseObservation } from './private-base.mjs';
+import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 
 export const handoffFailure = 'The private Plan Critique start handoff was unusable before evaluation.';
 export const privateRetryKey = (runId) => `${runId}:private-critique-retry-v1`;
@@ -24,7 +26,7 @@ function checkedDraft(journal, attempt, draftAttempt) {
   const draft = journal.readEntry(`${key}:result`);
   const plan = attempt.inputs['draft-plan'];
   assert(draft?.value?.status === 'passed' && draft.value.attemptId === key &&
-    draft.value.binding === intent.value && same(draft.value.receipt, plan) &&
+    draft.value.binding === intent.value && same(draft.value.receipt, plan) && plan.baseSha === attempt.scope.baseSha &&
     typeof plan.body === 'string' && hashPlanBody(plan.body) === plan.fingerprint);
   return plan;
 }
@@ -118,7 +120,7 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
     attemptId: response.attemptId, binding: response.binding, handoffFingerprint: response.handoffFingerprint,
     status: checked.status, ...(checked.reason ? { reason: checked.reason } : {}),
     ...(response.disposition ? { disposition: response.disposition } : {}),
-    ...(checked.status === 'passed' ? { receipt: response.receipt } : {}),
+    ...(checked.status === 'passed' || checked.receipt?.disposition === 'base-moved' ? { receipt: response.receipt } : {}),
   }, ...native }), 'Private critique outcome already recorded');
   return checked;
 }
@@ -137,7 +139,14 @@ function normalize(attempt, handoff, response) {
     if (response.receipt?.planFingerprint !== handoff.planFingerprint || response.receipt.baseSha !== handoff.baseSha) return;
     return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt: response.receipt };
   }
-  if (response.status === 'blocked') return block(attempt, 'Private Plan Critique reported a blocker, not a verified handoff failure.');
+  if (response.status === 'blocked') {
+    const movement = baseObservation(attempt, response.receipt);
+    if (movement && typeof response.reason === 'string' && response.reason.trim() &&
+      response.reason.length <= 1024 && !/[\x00-\x1f]/.test(response.reason)) {
+      return { ...block(attempt, response.reason), receipt: movement };
+    }
+    return block(attempt, 'Private Plan Critique reported a blocker, not a verified handoff failure.');
+  }
   if (response.status === 'unknown') return { ...block(attempt, 'The original private critique outcome could not be verified.'), status: 'unknown' };
 }
 
@@ -153,9 +162,9 @@ export function verifyPrivateOutcome(journal, attempt, result) {
     same(handoff.start, checkedEntry(journal, `${key}:intent`, attempt.binding)) &&
     handoff.planFingerprint === attempt.inputs['draft-plan'].fingerprint && handoff.baseSha === attempt.scope.baseSha &&
     saved?.fingerprint === fingerprint &&
-    (result.status === 'passed' || saved.agentId && saved.toolCallId) &&
+    (result.status === 'passed' || baseObservation(attempt, result.receipt) || saved.agentId && saved.toolCallId) &&
     same(normalize(attempt, handoff, saved.response), result), 'The native private critique result does not match its controller-verified handoff.');
-  if (result.status === 'blocked' &&
+  if (result.status === 'blocked' && result.receipt?.disposition === 'handoff-unusable' &&
     (saved.eventHistoryVersion !== fullEventHistoryVersion || !hasEventId(saved.preReviewEventId))) return;
   return { attemptId: key, binding: attempt.binding, handoffFingerprint: fingerprint,
     planFingerprint: handoff.planFingerprint };
@@ -244,4 +253,97 @@ export async function verifyLegacyPrivateFailure(session, journal, native, hold)
     Object.keys(reply).length === 4, 'No exact native pre-review disposition matches the journal.');
   checkedEntry(journal, `${attempt.attemptId}:intent`, attempt.binding);
   return { agentId: agent.agentId, toolCallId: agent.toolCallId, readEventId: failed.id, startedAt: detail.startedAt };
+}
+
+export async function verifySettledBaseMovement(session, journal, native, observed, typed) {
+  const { attempt } = observed;
+  const { scope } = attempt;
+  const label = `${attempt.attemptId}:execute`;
+  const { detail, agent } = await settledCritic(session.workflow, native.runId, label, { completedRun: true });
+  let verifiedBy;
+  if (typed) {
+    const verification = typed.attempt;
+    const { agent: verifier } = await settledCritic(session.workflow, native.runId,
+      `${verification.attemptId}:execute`, { completedRun: true });
+    assert(verifier.startedAt >= agent.completedAt);
+    checkedEntry(journal, `${verification.attemptId}:intent`, verification.binding);
+    const reply = reviewerActivity(await exactAgentEvents(session, verifier.agentId), verifier.agentId).at(-1);
+    assert(reply?.type === 'assistant.message' && typeof reply.data?.content === 'string' &&
+      noTools(reply.data.toolRequests) && noTools(reply.data.serverTools));
+    const response = JSON.parse(reply.data.content);
+    assert(response.attemptId === verification.attemptId && response.binding === verification.binding &&
+      response.status === 'blocked' && response.reason === typed.reason,
+    'The settled verification worker did not corroborate this recoverable hold.');
+    verifiedBy = { agentId: verifier.agentId, toolCallId: verifier.toolCallId, replyEventId: reply.id };
+  }
+  assert(detail.agents.every((other) => other === agent || other.runId === native.runId &&
+    Number.isSafeInteger(other.completedAt) && (other.completedAt <= agent.startedAt || other.agentId === verifiedBy?.agentId)),
+  'The native frontier has later or unexplained workers.');
+  const events = reviewerActivity(await exactAgentEvents(session, agent.agentId), agent.agentId);
+  const final = events.pop();
+  assert(final?.type === 'assistant.message' && typeof final.data?.content === 'string' &&
+    noTools(final.data.toolRequests) && noTools(final.data.serverTools));
+  const reply = JSON.parse(final.data.content);
+  assert(reply.attemptId === attempt.attemptId && reply.binding === attempt.binding &&
+    reply.status === 'blocked', 'The private hold has no matching native terminal reply.');
+  checkedEntry(journal, `${attempt.attemptId}:intent`, attempt.binding);
+  if (typed) {
+    assert(reply.reason === observed.reason && same(baseObservation(attempt, reply.receipt), observed.receipt),
+      'The native base observation does not match the journal.');
+    return { agentId: agent.agentId, toolCallId: agent.toolCallId, replyEventId: final.id,
+      observedSha: observed.receipt.observedSha, startedAt: detail.startedAt, verifiedBy };
+  }
+
+  assert(reply.reason === observed.reason && Object.keys(reply).length === 4,
+    'The legacy native blocker differs from the journal.');
+  const endpoint = `gh api --hostname ${githubHost(scope.host)} repos/${scope.repository}`;
+  const commands = new Set([
+    [`${endpoint}/branches/${scope.base}`, '.commit.sha'],
+    [`${endpoint}/git/ref/heads/${scope.base}`, '.object.sha'],
+  ].flatMap(([ref, filter]) => [ref, `${ref} --jq ${filter}`, `${ref} --jq '${filter}'`]));
+  const observations = [];
+  const requested = new Map(), active = new Map(), completed = new Set();
+  let verifiedStart = false;
+  const path = journal.pathFor(`${attempt.attemptId}:intent`);
+  const skill = attempt.phase === 'draft-plan' ? 'plan-issue' : 'review';
+  for (const event of events) {
+    const { type, data } = event;
+    if (type === 'tool.execution_start') {
+      const request = requested.get(data?.toolCallId);
+      assert(request && request.name === data.toolName && same(request.arguments, data.arguments) && !data.mcpServerName &&
+        (data.readOnly === true || data.toolName === 'skill' && data.arguments?.skill === skill),
+      'Legacy tool activity was not verified read-only.');
+      requested.delete(data.toolCallId);
+      active.set(data.toolCallId, data);
+    } else if (type === 'tool.execution_complete') {
+      const start = active.get(data?.toolCallId);
+      assert(start && data.success === true && !data.error, 'Legacy read failed or was not paired.');
+      active.delete(data.toolCallId);
+      completed.add(data.toolCallId);
+      if (start.toolName === 'view' && start.arguments?.path === path) verifiedStart = true;
+      if (start.toolName !== 'powershell' || !commands.has(start.arguments?.command?.trim())) continue;
+      const output = data.result?.content ?? data.result;
+      assert(typeof output === 'string' && output.length <= 64 * 1024 && verifiedStart);
+      const trimmed = output.trim();
+      const parsed = /^[a-f0-9]{40}$/.test(trimmed) ? undefined : JSON.parse(trimmed);
+      const observedSha = parsed ? parsed.commit?.sha ?? parsed.object?.sha : trimmed;
+      assert(typeof observedSha === 'string' && /^[a-f0-9]{40}$/.test(observedSha));
+      observations.push({ readEventId: event.id, observedSha });
+    } else if (type === 'assistant.message') {
+      assert(data.content === '' && noTools(data.serverTools) && Array.isArray(data.toolRequests) && data.toolRequests.length,
+        'Legacy activity includes an unexplained reply.');
+      for (const request of data.toolRequests) {
+        const key = request.toolCallId;
+        assert(request.type === 'function' && hasEventId(key) && !requested.has(key) && !active.has(key) && !completed.has(key));
+        requested.set(key, request);
+      }
+    } else {
+      assert(type === 'skill.invoked' && data?.name === skill, 'Legacy activity is not fully verified.');
+    }
+  }
+  assert(requested.size === 0 && active.size === 0 && verifiedStart && observations.length > 0 &&
+    observations.every(({ observedSha }) => observedSha === observations[0].observedSha) &&
+    observations[0].observedSha !== scope.baseSha, 'No exact independent native read corroborates legacy base drift.');
+  return { agentId: agent.agentId, toolCallId: agent.toolCallId, replyEventId: final.id,
+    ...observations.at(-1), startedAt: detail.startedAt };
 }
