@@ -194,10 +194,26 @@ export function seedCheckpoint({ binding, config, select, journal, receipts, che
   }
 }
 
-export async function runFactory({ binding, config, select, journal, dispatch, signal, progress = () => {} }) {
+const historyInputs = (history, promotion) => ({
+  ...Object.fromEntries(history.filter(({ status }) => status === 'passed').map(({ phase, receipt }) => [phase.id, receipt])),
+  ...(promotion ? { promotion } : {}),
+});
+
+export function readSubmission(journal, attemptId) {
+  const saved = journal.read(`${attemptId}:submission`);
+  if (saved === undefined) return;
+  assert(fingerprint(saved.binding) && saved.binding === journal.read(`${attemptId}:intent`),
+    'Submission evidence differs from the Ship intent');
+  return saved.receipt;
+}
+
+export async function runFactory({ binding, config, select, journal, dispatch, signal, progress = () => {},
+  history = [], promotion }) {
   const { runId, scope } = binding;
-  const inputs = {};
+  const inputs = historyInputs(history, promotion);
+  let checkedReadiness = false;
   for (const phase of phasesFor(scope, binding.validationProtocol)) {
+    if (promotion && phases.indexOf(phase) <= finalDraftPhase) continue;
     if (validationPhase(phase.id) && inputs.triage?.validationMode !== 'separate') continue;
     signal?.throwIfAborted();
     if (repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
@@ -217,6 +233,9 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     const existing = journal.read(`${key}:intent`);
     if (existing !== undefined) assert(existing === attempt.binding, 'Attempt inputs changed');
     if (cached !== undefined) assert(existing === attempt.binding, 'Result has no original intent');
+    if (promotion && phase.id === 'ship' && !checkedReadiness && existing === undefined) {
+      return { status: 'blocked', phase: phase.id, reason: 'Merge readiness did not pass in this activation; no Ship dispatch.' };
+    }
     let result = cached;
     if (cached === undefined) {
       const isNew = journal.claim(`${key}:intent`, attempt.binding);
@@ -248,12 +267,23 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
       try {
         if (response == null) return hold('No verified outcome; original dispatch remains reserved');
         const checked = validateReceipt(attempt, response);
-        if (checked.status === 'unknown') return hold(checked.reason);
+        if (checked.status === 'unknown') {
+          const submission = response.receipt;
+          if (promotion && phase.id === 'ship' && submission && submission.pr === candidate(inputs).pr &&
+            submission.head === candidate(inputs).head && submission.baseSha === scope.baseSha &&
+            ['submitted', 'queued'].includes(submission.state) && bounded(submission.source, 512) &&
+            readSubmission(journal, key) === undefined) {
+            const { pr, head, baseSha, state, source } = submission;
+            journal.claim(`${key}:submission`, { binding: attempt.binding, receipt: { pr, head, baseSha, state, source } });
+          }
+          return hold(checked.reason);
+        }
         result = { attemptId: attempt.attemptId, binding: attempt.binding, ...checked };
       } catch {
         return hold('Worker returned invalid or stale evidence; no write replay');
       }
       assert(journal.claim(`${key}:result`, result), 'Outcome already recorded; stop concurrent processing');
+      if (phase.id === 'merge-check' && result.status === 'passed') checkedReadiness = true;
       progress({ phase, attempt, ...result, mode });
       if (phase.id === 'plan' && result.status === 'passed' &&
         planGate(runId, config, { plan: result.receipt }).action === 'proceed') {
@@ -274,11 +304,12 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
       ...(inputs['verify-merge'].postMergeEvidence ? { postMergeEvidence: inputs['verify-merge'].postMergeEvidence } : {}) } : {}) };
 }
 
-export function readTimeline({ binding, config, select, journal }) {
-  const inputs = {};
-  const timeline = [];
+export function readTimeline({ binding, config, select, journal, history = [], promotion }) {
+  const inputs = historyInputs(history, promotion);
+  const timeline = history.map((entry) => ({ ...entry, historical: true }));
   let pastFrontier = false;
   for (const phase of phasesFor(binding.scope, binding.validationProtocol)) {
+    if (history.length > 0 && phases.indexOf(phase) <= finalDraftPhase) continue;
     if (validationPhase(phase.id) && !pastFrontier && inputs.triage?.validationMode !== 'separate') continue;
     if (repairPhase(phase.id)) {
       if (binding.feedback !== true) continue;

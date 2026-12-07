@@ -45,10 +45,10 @@ function passed(attempt, risky) {
     're-review': { ...current, clean: true, source: 'corrected diff review' },
     proof: { ...current, commentId: 19, url: `https://github.com/${scope.repository}/pull/${pr}#issuecomment-19`, result: 'proven' },
     assess: { ...current, draft: true, planFingerprint: planHash, proofCommentId: 19, closingIssue: scope.issue, verified: true },
-    'merge-check': { ...candidate, checksPassed: true, reviewVerified: true, proofCommentId: 19,
+    'merge-check': { ...current, checksPassed: true, reviewVerified: true, proofCommentId: 19,
       policyVerified: true, source: 'bound merge-readiness receipt' },
-    ship: { ...candidate, mergeCommit, merged: true },
-    'verify-merge': { ...candidate, mergeCommit, merged: true, closedIssue: 7, issueClosed: true },
+    ship: { ...current, mergeCommit, merged: true },
+    'verify-merge': { ...current, mergeCommit, merged: true, closedIssue: 7, issueClosed: true },
   };
   return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed',
     receipt: { baseSha: scope.baseSha, ...receipts[attempt.phase],
@@ -57,7 +57,7 @@ function passed(attempt, risky) {
 }
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
-  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp } = {}) {
+  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal = openJournal(path);
@@ -75,7 +75,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     getSelectionPolicy: async () => ({ ready: true, models }),
   };
   const profile = await pinProfile(model, config);
-  const calls = [], logs = [], finishReports = [], publications = new Map();
+  const calls = [], logs = [], finishReports = [], promotions = [], publications = new Map();
   const questions = [];
   const human = { capabilities: { ui: { elicitation: supportsInput } }, ui: {
     async elicitation(form) {
@@ -118,6 +118,20 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
             if (opts.label.endsWith(':checkpoint-recovery')) return recoverCheckpoint(prompt);
+            if (opts.label.endsWith(':promotion-recovery-v1')) {
+              const data = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound promotion data: '))
+                .slice('Bound promotion data: '.length));
+              const { scope, promotion, binding, recovery } = data;
+              assert.deepEqual(JSON.parse(readFileSync(recovery.path, 'utf8')),
+                { version: 1, key: recovery.key, hash: recovery.hash, value: binding });
+              assert.equal(opts.model, profile.selections.planning.model);
+              promotions.push({ data, prompt });
+              const receipt = { binding, actor: scope.actor, issue: scope.issue, baseSha: scope.baseSha, branch: scope.branch,
+                pr: promotion.candidate.pr, head: promotion.candidate.head, planCommentId: promotion.plan.commentId,
+                planFingerprint: promotion.plan.fingerprint, proofCommentId: promotion.proof.commentId,
+                proofFingerprint: 'f'.repeat(64), verified: true };
+              return recoverPromotion ? recoverPromotion(receipt) : receipt;
+            }
             const attempt = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound input (data): '))
               .slice('Bound input (data): '.length));
             const mode = opts.label.split(':').at(-1);
@@ -167,6 +181,9 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
     setMode: (next) => { mode = next; },
+    read: (key) => journal.read(key),
+    claim: (key, value) => journal.claim(key, value),
+    reviseNative(id, update) { nativeRuns.set(id, update(nativeRuns.get(id))); },
     recordLegacyContinuation(binding, result, status = 'completed') {
       const key = `kickoff:${binding.scope.repository}#${binding.scope.issue}:continue`;
       const fingerprint = digest(binding);
@@ -175,7 +192,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       journal.claim(`${key}:native`, { fingerprint, runId });
       nativeRuns.set(runId, { runId, status, result });
     },
-    calls, logs, nativePhases, finishReports, questions, publications, workflow: () => workflow,
+    calls, logs, nativePhases, finishReports, questions, promotions, publications, workflow: () => workflow,
     get starts() { return starts; }, get limits() { return limits; } };
 }
 
@@ -853,7 +870,7 @@ test('explicit merge selection runs quality and independent closure gates withou
   assert.equal(h.starts, 1);
 });
 
-test('missing merge quality evidence blocks Ship and a draft kickoff cannot be promoted', async (t) => {
+test('missing merge quality evidence blocks Ship and a new start cannot upgrade a draft kickoff', async (t) => {
   const h = await harness(t, {
     respond: ({ attempt, prompt, result }) => {
       if (attempt.phase !== 'merge-check') return result;
@@ -868,6 +885,184 @@ test('missing merge quality evidence blocks Ship and a draft kickoff cannot be p
   await d.invoke({ action: 'start', scope });
   await assert.rejects(d.invoke({ action: 'start', scope: mergeScope }), /Original kickoff binding differs/);
   assert.equal(d.starts, 1);
+});
+
+const promoteDraft = { action: 'promote', scope: { ...mergeScope, authorityRef: 'user-turn-promote' } };
+const phasesAfterDraft = (h) => h.calls.filter(({ attempt }) => attempt.attemptId.startsWith('native-run-2:'));
+
+test('the promotion action reserves one merge successor without replaying a settled draft', async (t) => {
+  const h = await harness(t, { risky: true });
+  await h.invoke({ action: 'start', scope });
+  const original = (await h.settle()).result;
+  assert.equal(original.status, 'verified-draft');
+  const historic = ['plan', 'critique', 'implement', 'proof', 'assess'].map((phase) => h.read(`native-run:${phase}:result`));
+  const concurrent = await Promise.all([h.invoke(promoteDraft), h.invoke({
+    action: 'promote', scope: { ...promoteDraft.scope, authorityRef: 'second-merge-request' },
+  })]);
+  const admitted = concurrent.find(({ nativeStatus }) => nativeStatus === 'running');
+  assert.equal(admitted.promotedFrom, 'native-run');
+  assert.equal(admitted.current.phase, 'Revalidate verified draft');
+  assert.equal(admitted.mergeState, 'not-submitted');
+  assert.equal(concurrent.filter(({ status }) => status === 'blocked').length, 1);
+  const { result } = await h.settle();
+  assert.equal(result.status, 'verified-merge');
+  for (const key of ['repository', 'issue', 'url', 'head', 'base', 'plan', 'proof']) assert.equal(result[key], original[key]);
+  assert.deepEqual(phasesAfterDraft(h).map(({ attempt }) => attempt.phase), ['merge-check', 'ship', 'verify-merge']);
+  assert.deepEqual(h.promotions.map(({ data }) => [data.promotion.planAttemptId, data.promotion.proofAttemptId]),
+    [['native-run:plan', 'native-run:proof']]);
+  assert.match(h.promotions[0].prompt, /original Prove record.*published body SHA-256/);
+  assert.match(h.promotions[0].prompt, /strictly read-only/);
+  assert.deepEqual(['plan', 'critique', 'implement', 'proof', 'assess'].map((phase) => h.read(`native-run:${phase}:result`)), historic);
+  assert.equal(h.read(`kickoff:${scope.repository}#${scope.issue}`).binding.scope.endpoint, 'draft');
+  h.connect();
+  const status = await h.invoke({ action: 'status', ...select });
+  assert.equal(status.mergeState, 'verified-merged');
+  assert.match(status.report, /Merge and original issue closure verified/);
+  assert.equal((await h.invoke(promoteDraft)).status, 'blocked');
+  assert.equal(h.starts, 2);
+});
+
+test('promotion uses the corrected head and its validation, and preserves both reviews', async (t) => {
+  const h = await harness(t, { respond({ attempt, result }) {
+    if (attempt.phase === 'triage') return { ...result, receipt: { ...result.receipt, ...separateGate } };
+    if (attempt.phase === 'review') return { ...result, receipt: { ...result.receipt, clean: false, finding: 'Fix the candidate' } };
+    if (attempt.inputs.promotion) {
+      assert.equal(attempt.inputs.implement.head, target.head);
+      assert.equal(attempt.inputs.review.head, target.head);
+      assert.equal(attempt.inputs.correct.previousHead, target.head);
+      for (const phase of ['correct', 'revalidate', 're-review', 'proof', 'assess']) {
+        assert.equal(attempt.inputs[phase].head, 'e'.repeat(40));
+      }
+    }
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.head, 'e'.repeat(40));
+  await h.invoke(promoteDraft);
+  const { result } = await h.settle();
+  assert.equal(result.status, 'verified-merge');
+  assert.equal(result.head, 'e'.repeat(40));
+  assert.equal(h.promotions[0].data.promotion.candidate.previousHead, target.head);
+  assert.deepEqual(phasesAfterDraft(h).map(({ attempt }) => attempt.phase), ['merge-check', 'ship', 'verify-merge']);
+});
+
+test('promotion discovers the current single-issue owner and retains the original checkpoint marker', async (t) => {
+  const h = await harness(t, { recoverCheckpoint: () => ({ owner: scope.actor }), respond({ attempt, result }) {
+    if (attempt.attemptId === 'native-run:triage') {
+      return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Waiting for triage' };
+    }
+    if (attempt.attemptId === 'native-run-2:proof') {
+      return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Waiting for proof' };
+    }
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.phase, 'triage');
+  await h.invoke({ action: 'retry', scope: { ...scope, authorityRef: 'triage-retry' } });
+  assert.equal((await h.settle()).result.phase, 'proof');
+  const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
+  await h.invoke({ action: 'continue', scope: { ...scope, authorityRef: 'proof-continuation' }, checkpoint });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  const admitted = await h.invoke(promoteDraft);
+  assert.equal(admitted.promotedFrom, 'native-run-3');
+  assert.equal((await h.settle()).result.status, 'verified-merge');
+  assert.deepEqual(h.promotions.map(({ data }) => [data.promotion.planAttemptId, data.promotion.proofAttemptId]),
+    [['native-run-2:plan', 'native-run-3:proof']]);
+});
+
+test('promotion fails closed on missing authority, ownership, or mismatched historical completion', async (t) => {
+  const h = await harness(t);
+  await h.invoke({ action: 'start', scope });
+  await assert.rejects(h.invoke(promoteDraft), /timeline is incomplete/);
+  const settlements = await h.settle();
+  await assert.rejects(h.invoke({ action: 'promote', scope }), /explicit merge selection/);
+  await assert.rejects(h.invoke({ action: 'promote', scope: { ...promoteDraft.scope, mergeConsent: undefined } }), /explicit endpoint authority/);
+  for (const change of [{ authorityRef: scope.authorityRef }, { actor: 'other-maintainer' },
+    { baseSha: 'f'.repeat(40) }, { branch: 'feat/other' }]) {
+    await assert.rejects(h.invoke({ action: 'promote', scope: { ...promoteDraft.scope, ...change } }), /same draft scope/);
+  }
+  for (const change of [{ head: 'e'.repeat(40) }, { url: 'https://github.com/test-owner/project/pull/33' },
+    { proof: undefined }, { inputRequired: true }]) {
+    h.reviseNative('native-run', () => ({ ...settlements, result: { ...settlements.result, ...change } }));
+    await assert.rejects(h.invoke(promoteDraft), /matching native and durable verified draft completion/);
+  }
+  h.reviseNative('native-run', () => settlements);
+  const input = 'native-run:human-input:blocked';
+  h.claim(input, { version: 1 });
+  await assert.rejects(h.invoke(promoteDraft), /requires a settled single-issue draft/);
+  h.claim(`${input}:settled`, { version: 1 });
+  h.claim('native-run:ship:intent', 'unexplained');
+  await assert.rejects(h.invoke(promoteDraft), /Unexplained predecessor dispatch/);
+  assert.equal(h.starts, 1);
+  const batch = await harness(t);
+  await batch.invoke({ action: 'start', scopes: [scope, { ...scope, issue: 8, branch: 'feat/8', worktree: 'E:\\project\\8' }] });
+  await assert.rejects(batch.invoke(promoteDraft), /No verified single-issue predecessor/);
+});
+
+test('live drift or unavailable published proof holds before any delivery dispatch', async (t) => {
+  for (const change of [{ head: 'e'.repeat(40) }, { pr: 13 }, { branch: 'feat/other' },
+    { baseSha: 'f'.repeat(40) }, { planFingerprint: 'a'.repeat(64) }, { proofCommentId: 28 },
+    { blocker: 'proof' }, { blocker: 'prior-effects' }, { actor: 'other-maintainer' }]) {
+    const h = await harness(t, { recoverPromotion: (receipt) => ({ ...receipt, ...change }) });
+    await h.invoke({ action: 'start', scope });
+    await h.settle();
+    await h.invoke(promoteDraft);
+    assert.equal((await h.settle()).result.phase, 'promotion');
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.equal(status.current.phase, 'Revalidate verified draft');
+    assert.equal(status.mergeState, 'not-submitted');
+    assert.deepEqual(phasesAfterDraft(h), []);
+  }
+});
+
+test('unknown promotion admission, unknown Ship effects, and known queue admission never replay', async (t) => {
+  const lost = await harness(t, { failAdmission: (starts) => starts === 2 });
+  await lost.invoke({ action: 'start', scope });
+  await lost.settle();
+  assert.equal((await lost.invoke(promoteDraft)).status, 'admission-unknown');
+  lost.connect();
+  for (const args of [promoteDraft, { action: 'status', ...select }, { action: 'resume', ...select }]) {
+    assert.equal((await lost.invoke(args)).status, 'admission-unknown');
+  }
+  assert.equal(lost.starts, 2);
+  for (const queued of [false, true]) {
+    const h = await harness(t, { respond({ attempt, mode, result }) {
+      if (attempt.phase === 'ship' && mode === 'execute') {
+        if (!queued) return undefined;
+        return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'unknown', reason: 'Queue admission observed',
+          receipt: { ...target, state: 'queued', source: 'Exact candidate confirmed in native queue' } };
+      }
+      return result;
+    } });
+    await h.invoke({ action: 'start', scope });
+    await h.settle();
+    await h.invoke(promoteDraft);
+    assert.equal((await h.settle()).status, 'paused');
+    h.connect();
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.equal(status.mergeState, queued ? 'queued-unverified' : 'unknown');
+    assert.equal((await h.invoke({ action: 'resume', ...select })).mergeState, 'verified-merged');
+    assert.deepEqual(phasesAfterDraft(h).filter(({ attempt }) => attempt.phase === 'ship').map(({ mode }) => mode),
+      ['execute', 'reconcile']);
+    assert.equal(h.promotions.length, 1);
+  }
+});
+
+test('promotion does not dispatch Ship on stale readiness or report merged before causal closure', async (t) => {
+  for (const [phase, change] of [['merge-check', { checksPassed: false }],
+    ['merge-check', { reviewVerified: false }], ['verify-merge', { closedIssue: 13 }]]) {
+    const h = await harness(t, { respond({ attempt, result }) {
+      if (attempt.phase !== phase) return result;
+      return { ...result, receipt: { ...result.receipt, ...change } };
+    } });
+    await h.invoke({ action: 'start', scope });
+    await h.settle();
+    await h.invoke(promoteDraft);
+    assert.equal((await h.settle()).result.status, 'blocked');
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.equal(status.mergeState, phase === 'merge-check' ? 'not-submitted' : 'merged-unverified');
+    assert.equal(phasesAfterDraft(h).filter(({ attempt }) => attempt.phase === 'ship').length, phase === 'merge-check' ? 0 : 1);
+  }
 });
 
   const batchScopes = [scope, ...[8, 9].map((issue) => ({
@@ -1014,4 +1209,7 @@ test('the shared catalog discovers the opt-in Factory runner and the skill route
   const manifest = JSON.parse(read('../com.github.copilot/extensions/factory-draft-runner/extension.json'));
   assert.match(read('../skills/factory/references/draft-runner.md'), new RegExp(manifest.tools[0].name));
   assert.match(read('../skills/factory/SKILL.md'), /--runner[\s\S]*references\/draft-runner\.md/);
+  assert(manifest.tools[0].parameters.properties.action.enum.includes('promote'));
+  assert.match(read('../skills/factory/SKILL.md'), /--runner --promote --merge/);
+  assert.match(read('../skills/factory/references/merge-runner.md'), /action: "promote"/);
 });

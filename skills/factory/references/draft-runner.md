@@ -86,6 +86,11 @@ Use the native workflow status and result to distinguish a verified draft from
 a blocked, interrupted, or merely admitted run. No runner state grants
 approval, merges a PR, or releases other Factory slots.
 
+An explicit [verified-draft promotion](merge-runner.md#promote-a-verified-draft)
+uses a separately reserved same-session successor under fresh merge authority.
+It preserves this run's draft endpoint and receipts; ordinary resume never
+upgrades delivery.
+
 ## Retry a terminal Triage hold
 
 After resolving the prerequisite, explicitly invoke

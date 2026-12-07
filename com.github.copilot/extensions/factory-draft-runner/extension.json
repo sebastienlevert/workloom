@@ -4,13 +4,13 @@
   "tools": [
     {
       "name": "workloom_factory_draft_runner",
-      "description": "Start, inspect or resume a Workloom run, retry a pre-write hold, or export/adopt a settled single-issue proof checkpoint.",
+      "description": "Start, inspect or resume a Workloom run, retry a pre-write hold, export/adopt a proof checkpoint, or promote a verified single-issue draft under fresh explicit merge authority.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
         "required": ["action"],
         "properties": {
-          "action": { "type": "string", "enum": ["start", "status", "resume", "retry", "checkpoint", "continue"] },
+          "action": { "type": "string", "enum": ["start", "status", "resume", "retry", "checkpoint", "continue", "promote"] },
           "checkpoint": { "type": "object" },
           "repository": { "type": "string" },
           "issue": { "type": "integer", "minimum": 1 },
