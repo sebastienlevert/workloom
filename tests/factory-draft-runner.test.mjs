@@ -661,7 +661,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                 if (reply.disposition === 'start-unusable' || response.status === 'blocked' && attempt.baseMovement &&
                   (attempt.phase === 'revalidate-base' || response.receipt?.disposition === 'base-moved')) {
                   agentEvents.push(...typedEvents({ agentId: observation.agentId, type: 'assistant.message',
-                    id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }));
+                    id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }, { attempt, packet }));
                 }
                 return reply;
               }
@@ -1209,6 +1209,113 @@ test('explicit Implement preflight retry keeps the original plan and has at most
       assert.equal(writes, 2);
       assert.deepEqual(h.calls.filter(({ attempt }) => attempt.attemptId.startsWith('native-run-2:'))
         .map(({ attempt }) => attempt.phase), ['implement', 'review', 'proof', 'assess']);
+    });
+  }
+});
+
+function historicalImplementProbeCommands(attempt, packet) {
+  const { binding, ...unbound } = attempt;
+  const { fingerprint, ...copied } = structuredClone(packet);
+  const evidence = copied.receipts[0].evidence[0];
+  evidence.hash = evidence.hash.slice(0, -3);
+  evidence.hash += 'abc';
+  const firstPacket = JSON.stringify(copied);
+  evidence.hash = evidence.hash.slice(0, -3);
+  const first = [
+    "$ErrorActionPreference='Stop'; @'",
+    "const crypto = require('node:crypto');",
+    "const sha=x=>crypto.createHash('sha256').update(JSON.stringify(x),'utf8').digest('hex');",
+    `const attempt=JSON.parse(\`${JSON.stringify(unbound).replaceAll('\\', '\\\\')}\`);`,
+    `const packet=${firstPacket};`,
+    `packet.receipts[0].evidence[0].hash='${evidence.hash}';`,
+    "const verified=packet.version===1&&attempt.phaseStartProtocol===1&&packet.runId===packet.itemId&&packet.attemptId===`${packet.runId}:${packet.phase}`&&packet.label===`${packet.attemptId}:${packet.mode}`&&packet.attemptId===attempt.attemptId&&packet.phase===attempt.phase&&packet.mode==='execute'&&packet.intentHash===packet.reservationHash&&sha(attempt)===packet.binding&&sha(attempt.inputs)===packet.inputsFingerprint&&sha(packet)==='" + fingerprint + "';",
+    'console.log(JSON.stringify({verified,attempt:sha(attempt),inputs:sha(attempt.inputs),packet:sha(packet)})); if(!verified)process.exitCode=1;',
+    "'@ | node -",
+  ].join('\n');
+  const second = [
+    "@'",
+    "const {createHash}=require('node:crypto');",
+    `const text=\`${JSON.stringify({ ...copied, fingerprint })}\`;`,
+    'const {fingerprint,...start}=JSON.parse(text);',
+    "const computed=createHash('sha256').update(JSON.stringify(start),'utf8').digest('hex');",
+    'console.log(JSON.stringify({verified:computed===fingerprint,computed,receiptLengths:start.receipts.map(r=>r.evidence.map(e=>(e.hash??e.fingerprint).length))}));',
+    "'@ | node -",
+  ].join('\n');
+  return [first, second];
+}
+
+test('settled Triage replacement can continue Implement once after verified legacy hash probes', async (t) => {
+  const ready = { ...scope, endpoint: 'ready', deliveryPolicy: readyPolicy };
+  for (const variant of ['valid', 'extra-shell', 'unmatched-result', 'provider-tool', 'destination-claimed', 'lost-admission']) {
+    await t.test(variant, async (t) => {
+      let planWrites = 0;
+      let implementWrites = 0;
+      const h = await harness(t, { phaseStart: true, loop: true, privateCritique: true, risky: true, movement: true, eventPageSize: 2,
+        failAdmission: (count) => variant === 'lost-admission' && count === 3,
+        typedEvents(final, context) {
+          if (context?.attempt.phase !== 'implement') return [final];
+          const rows = historicalImplementProbeCommands(context.attempt, context.packet).flatMap((command, index) => {
+            if (variant === 'extra-shell' && index === 1) command += '\nWrite-Output changed';
+            const tagged = { ...final, agentId: `${final.agentId}-${index}` };
+            return nativeToolEvents(tagged, 'powershell', { command }, true).slice(0, -1)
+              .map((event) => ({ ...event, agentId: final.agentId }));
+          });
+          if (variant === 'unmatched-result') rows[5].data.toolCallId = 'foreign';
+          if (variant === 'provider-tool') rows[3].data.serverTools = { provider: 'openai-responses', calls: [{}] };
+          const serverTools = { provider: 'openai-responses' };
+          return [...rows, { ...final, id: `empty-${final.id}`, data: { content: '', toolRequests: [], serverTools } },
+            { ...final, data: { ...final.data, toolRequests: [], serverTools } }];
+        },
+        respond({ attempt, result, prompt }) {
+          if (attempt.attemptId === 'native-run:triage') return {
+            attemptId: result.attemptId, binding: result.binding, status: 'blocked', reason: 'Triage prerequisite',
+          };
+          if (attempt.phase === 'plan') planWrites++;
+          if (attempt.phase !== 'implement') return result;
+          if (!attempt.implementRecovery) return falseStart(result);
+          assert.match(prompt, /Controller-checked reply token:/);
+          assert.doesNotMatch(prompt, /Confirm the v1 checked packet/);
+          assert.match(prompt, /workloom:plan:native-run-2:plan/);
+          assert.equal(attempt.inputs.plan.commentId, 9);
+          implementWrites++;
+          return result;
+        },
+      });
+      await h.invoke({ action: 'start', scope: ready });
+      assert.equal((await h.settle()).result.phase, 'triage');
+      const replacement = await h.invoke({ action: 'retry', scope: { ...ready, authorityRef: 'retry-triage' } });
+      assert.equal(replacement.runId, 'native-run-2');
+      assert.equal((await h.settle()).result.phase, 'implement');
+      const plan = h.read('native-run-2:plan:result').receipt;
+      const retry = { action: 'retry', scope: { ...ready, authorityRef: 'recover-implement' },
+        retryEvidence: { ...privateEvidence, implement: {
+          issueUrl: 'https://github.com/test-owner/project/issues/7', issueOpen: true, actor: scope.actor, actorCanWrite: true,
+          baseSha: scope.baseSha, pushRepository: 'https://github.com/test-owner/project',
+          planUrl: plan.url, planFingerprint: plan.fingerprint, planMarker: 'native-run-2:plan',
+          destinationFingerprint: digest([scope.branch, scope.worktree]), localBranchAbsent: true,
+          remoteBranchAbsent: variant !== 'destination-claimed', worktreeAbsent: true, branchPullsAbsent: true, issuePullsAbsent: true,
+        } } };
+      if (variant === 'lost-admission') {
+        await assert.rejects(h.invoke(retry), /admission reply lost/);
+        assert.equal((await h.invoke(retry)).status, 'admission-unknown');
+        assert.equal(h.starts, 3);
+      } else if (variant === 'valid') {
+        const replies = await Promise.all([h.invoke(retry), h.invoke(retry)]);
+        assert(replies.some((reply) => reply.runId === 'native-run-3'));
+        assert.equal((await h.settle()).result.status, 'verified-ready');
+        const status = await h.invoke({ action: 'status', ...select });
+        assert.equal(status.runId, 'native-run-3');
+        assert.equal(status.endpoint, 'ready');
+        assert.equal((await h.invoke({ ...retry, scope: { ...retry.scope, authorityRef: 'third-retry' } })).status, 'blocked');
+        assert.deepEqual(h.calls.filter(({ attempt }) => attempt.attemptId.startsWith('native-run-3:'))
+          .map(({ attempt }) => attempt.phase), ['implement', 'review', 'proof', 'assess', 'ready-check', 'ready', 'verify-ready']);
+        assert.equal(h.starts, 3);
+      } else {
+        assert.equal((await h.invoke(retry)).status, 'blocked');
+        assert.equal(h.starts, 2);
+      }
+      assert.equal(planWrites, 1);
+      assert.equal(implementWrites, variant === 'valid' ? 1 : 0);
     });
   }
 });
