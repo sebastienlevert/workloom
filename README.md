@@ -235,14 +235,15 @@ uses the corrected original plan comment without reposting it and requires a
 fresh critique before Implement. Factory refuses the retry if a later phase
 was dispatched or the original outcome is uncertain.
 
-The editable [Factory config](skills/factory/config.json) is the single source
-of model, reasoning-effort, correction-budget and Flight Deck continuation defaults. The
-[read-only selector](skills/factory/scripts/phase-config.mjs) validates/fingerprints
-the profile and refuses unsupported advertised model/effort combinations.
-See the [phase contract](skills/factory/references/phase-contract.md) for selection,
-handoffs, native capability holds and safe resume. Change the JSON, not duplicated
-model names in skill prose or global settings. New starts pin a profile; active
-or legacy runs do not silently adopt an edited configuration.
+The bundled [Factory config](skills/factory/config.json) supplies phase routing,
+correction-budget and Flight Deck continuation defaults. Teams can override
+routing from the target's exact trusted base, and developers can configure a
+personal fallback for one repository. See the
+[configuration examples](docs/factory-guide.md#configure-phase-routing) and
+[phase contract](skills/factory/references/phase-contract.md). The shared
+resolver validates advertised model/effort pairs and pins the source and
+effective selections before launch. Active or legacy runs do not silently
+adopt edited configuration.
 
 `--max-agents` remains a feature cap: N coordinators reserve at most N sequential
 phase workers, for a total child-agent bound of 2N intersected with host limits.

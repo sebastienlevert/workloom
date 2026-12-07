@@ -11,7 +11,7 @@ const journalAccess = {
   claim: (...args) => journal.claim(...args),
   pathFor: (...args) => journal.pathFor(...args),
 };
-const workflow = defineWorkflow(defineDraftWorkflow(journalAccess));
+const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model));
 const session = await joinSession({
   workflows: [workflow],
   tools: [{

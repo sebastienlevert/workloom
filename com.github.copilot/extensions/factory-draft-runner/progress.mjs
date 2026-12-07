@@ -123,6 +123,7 @@ const displayableHoldReasons = new Set([
   'Previous reconciliation is unresolved; no write replay',
   'No verified outcome; original dispatch remains reserved',
   'Worker returned invalid or stale evidence; no write replay',
+  'Prior draft revalidation did not settle; no delivery was started.',
 ]);
 function holdReason(id, reason) {
   if (displayableHoldReasons.has(reason)) return reason;
@@ -227,7 +228,10 @@ function selectOutcome(entry, scope, nativeStatus, draft) {
       skipped: id === 'critique' ? 'No recorded plan risk triggered a separate critique under the pinned policy.'
         : 'This phase was not dispatched.',
       pending: purpose,
-      'awaiting-evidence': mode === 'reconcile' ? 'Read-only recovery intent recorded; no verified result is recorded yet.'
+      'capability-hold': 'The pinned model/effort is unavailable. Resume this run when the pair returns.',
+      'awaiting-evidence': attempt?.panelProtocol && ['review', 're-review'].includes(id)
+        ? 'Panel intent recorded. Resume uses verified lens receipts and recovers or starts only unfinished lenses.'
+        : mode === 'reconcile' ? 'Read-only recovery intent recorded; no verified result is recorded yet.'
         : ['paused', 'halted', 'error'].includes(nativeStatus)
           ? 'Original intent has no verified outcome. On explicit resume, reconcile the existing effect without replay.'
           : 'Dispatch intent recorded; no verified result is recorded yet.',
