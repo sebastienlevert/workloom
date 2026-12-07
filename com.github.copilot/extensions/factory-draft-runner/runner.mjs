@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { isAbsolute, win32 } from 'node:path';
 import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-gates.mjs';
+import { githubRoot, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { digest } from './journal.mjs';
 
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
@@ -14,6 +15,7 @@ const likelyRef = (value) => bounded(value) && /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.t
   !value.endsWith('.');
 
 export function bindScope(input) {
+  const host = storedGitHubHost(input?.host);
   const { deliveryPolicy: policy, endpoint: requested } = input ?? {};
   const endpoint = requested ?? policy?.defaultEndpoint;
   const selection = policy?.selection ?? (requested === undefined ? 'default' : 'explicit');
@@ -30,17 +32,21 @@ export function bindScope(input) {
     endpoint === 'merge' && requested === 'merge' && input.mergeConsent === '--runner --merge') &&
     (endpoint !== 'ready' || deliveryPolicy) && input.backend === 'subagent' &&
     bounded(input.repository) && /^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(input.repository) &&
-    positive(input.issue) && bounded(input.actor) && /^[a-zA-Z0-9-]+$/.test(input.actor) &&
+    positive(input.issue) && bounded(input.actor) && /^[a-zA-Z0-9_-]+$/.test(input.actor) &&
     bounded(input.authorityRef) && likelyRef(input.base) && sha(input.baseSha) &&
     likelyRef(input.branch) && distinct(input.branch, input.base) &&
     bounded(input.worktree, 1024) && (isAbsolute(input.worktree) || /^[a-zA-Z]:[\\/]/.test(input.worktree) &&
       win32.isAbsolute(input.worktree)), 'One bound GitHub issue, base, isolated checkout and explicit endpoint authority are required');
   const { repository, issue, actor, authorityRef, base, baseSha, branch, worktree, backend } = input;
   return { repository, issue, actor, authorityRef, base, baseSha, branch, worktree, endpoint, backend,
-    ...(endpoint === 'merge' ? { mergeConsent: input.mergeConsent } : {}), ...(deliveryPolicy ? { deliveryPolicy } : {}) };
+    ...(endpoint === 'merge' ? { mergeConsent: input.mergeConsent } : {}), ...(deliveryPolicy ? { deliveryPolicy } : {}),
+    ...(host ? { host } : {}) };
 }
 
-export const issueKey = ({ repository, issue }) => `kickoff:${repository}#${issue}`;
+export const issueKey = ({ host, repository, issue }) => {
+  const stored = storedGitHubHost(host);
+  return `kickoff:${stored ? `host-${digest([stored, repository])}` : repository}#${issue}`;
+};
 export const phases = [
   { id: 'triage', title: 'Triage', profile: 'planning', skill: 'triage',
     work: 'Assess this exact issue for readiness; read GitHub and verify actor/base/acceptance, ownership and checkout prereqs. Do not select another issue or mutate anything.' },
@@ -95,7 +101,7 @@ const repairAllowed = (binding, config, inputs) =>
 
 const commentLink = (scope, path, receipt) =>
   positive(receipt.commentId) &&
-  receipt.url === `https://github.com/${scope.repository}/${path}#issuecomment-${receipt.commentId}`;
+  receipt.url === `${githubRoot(scope)}/${path}#issuecomment-${receipt.commentId}`;
 const keysAre = (value, keys) => Object.keys(value).every((key) => keys.includes(key));
 const postMergeChecks = (value) => Array.isArray(value) && value.length > 0 && value.length <= 5 &&
   value.every((check) => bounded(check, 300)) && new Set(value).size === value.length;
@@ -143,7 +149,7 @@ function validateReceipt(attempt, result) {
       r.commentId === inputs.plan.commentId && r.fingerprint === inputs.plan.fingerprint &&
       r.acceptanceSha256 === inputs.plan.acceptanceSha256,
     implement: () => exact(['pr', 'url', 'head', 'planFingerprint', 'branch', 'draft', 'validation', 'validationState', 'summary']) &&
-      positive(r.pr) && r.url === `https://github.com/${scope.repository}/pull/${r.pr}` &&
+      positive(r.pr) && r.url === `${githubRoot(scope)}/pull/${r.pr}` &&
       sha(r.head) && r.planFingerprint === inputs.plan.fingerprint && r.branch === scope.branch &&
       r.draft === true && bounded(r.validation, 512) && r.validationState === validationState,
     validate: validated,
@@ -392,9 +398,9 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
   const merged = scope.endpoint === 'merge';
   return { status: `verified-${scope.endpoint}`, repository: scope.repository, issue: scope.issue,
     url: inputs.implement.url, head: inputs.assess.head, base: scope.baseSha,
-    plan: inputs.plan.url, proof: inputs.proof.url,
+    plan: inputs.plan.url, proof: inputs.proof.url, ...(scope.host ? { host: scope.host } : {}),
     ...(merged ? { mergeCommit: inputs['verify-merge'].mergeCommit,
-      mergeUrl: `https://github.com/${scope.repository}/commit/${inputs['verify-merge'].mergeCommit}`,
+      mergeUrl: `${githubRoot(scope)}/commit/${inputs['verify-merge'].mergeCommit}`,
       ...(inputs['verify-merge'].postMergeEvidence ? { postMergeEvidence: inputs['verify-merge'].postMergeEvidence } : {}) } : {}) };
 }
 

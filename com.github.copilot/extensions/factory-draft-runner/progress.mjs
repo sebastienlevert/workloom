@@ -1,3 +1,5 @@
+import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
+
 const narrative = {
   triage: ['Check the exact issue, ownership, and checkout prerequisites before planning.',
     'The issue and its prerequisites passed the readiness check.'],
@@ -91,7 +93,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
   if (id === 'assess' && receipt) links.push({ label: 'Verified draft', url: attempt.inputs.implement.url });
   if (id === 'verify-ready' && receipt) links.push({ label: 'Ready PR', url: attempt.inputs.implement.url });
   if (id === 'verify-merge' && receipt) links.push({ label: 'Verified merge commit',
-    url: `https://github.com/${scope.repository}/commit/${receipt.mergeCommit}` });
+    url: `${githubRoot(scope)}/commit/${receipt.mergeCommit}` });
   const detail = {
     started: mode === 'reconcile'
       ? 'The previous dispatch has no verified result. Check existing evidence read-only; do not repeat the write.'
@@ -112,7 +114,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
         : 'Dispatch intent recorded; no verified result is recorded yet.',
   }[status];
   return {
-    issue: { number: scope.issue, url: `https://github.com/${scope.repository}/issues/${scope.issue}` },
+    issue: { number: scope.issue, url: `${githubRoot(scope)}/issues/${scope.issue}` },
     pr: draft ? { number: draft.pr, url: draft.url, head: draft.head } : null,
     phase: title, status, detail: historical && status === 'passed' ? `Reused predecessor evidence. ${detail}` : detail,
     ...(reason || receipt?.finding ? { reason: reason ?? receipt.finding } : {}),
@@ -130,7 +132,7 @@ const link = (label, url) => `[${label}](${url})`;
 
 export function logEntry(ctx, scope, action, phase, pr) {
   try {
-    const root = `https://github.com/${scope.repository}`;
+    const root = githubRoot(scope);
     const issue = link(`Issue #${scope.issue}`, `${root}/issues/${scope.issue}`);
     const candidate = pr ? link(`PR #${pr}`, `${root}/pull/${pr}`) : 'PR not yet published';
     ctx.log(`${logStamp()} ${issue} | ${candidate} | Factory: ${action}. Endpoint: ${scope.endpoint}. ${phase}.`);
@@ -254,7 +256,7 @@ export function formatFinish(items, labels, modelNames, startedAt) {
   const details = items.map(({ scope, result, timeline }) => {
     const label = outcomeLabel[result.status] ?? 'Outcome unavailable';
     counts.set(label, (counts.get(label) ?? 0) + 1);
-    const issue = link(`Issue #${scope.issue}`, `https://github.com/${scope.repository}/issues/${scope.issue}`);
+    const issue = link(`Issue #${scope.issue}`, `${githubRoot(scope)}/issues/${scope.issue}`);
     const title = timeline.find(({ phase }) => phase.id === 'triage')?.receipt?.title;
     const plan = timeline.find(({ phase }) => phase.id === 'plan')?.receipt;
     const implementation = timeline.find(({ phase }) => phase.id === 'implement')?.receipt;

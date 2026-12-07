@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { githubRoot, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
@@ -8,9 +9,13 @@ const fields = ['version', 'repository', 'issue', 'runId', 'plan', 'planHash', '
 const runId = (value) => typeof value === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(value);
 
 export function bindCheckpoint(value, scope) {
-  const shape = value?.version === 2 ? [...fields, 'planRunId'] : fields;
+  const host = storedGitHubHost(scope.host);
+  const bound = value?.version === 3;
+  const revised = value?.version === 2 || bound && value.planRunId !== undefined;
+  const shape = [...fields, ...(revised ? ['planRunId'] : []), ...(bound ? ['host'] : [])];
   assert(value && Object.keys(value).length === shape.length && shape.every((key) => Object.hasOwn(value, key)) &&
-    (value.version === 1 || value.version === 2 && runId(value.planRunId) && value.planRunId !== value.runId) &&
+    (host ? bound && value.host === host : value.version === 1 || value.version === 2) &&
+    (!revised || runId(value.planRunId) && value.planRunId !== value.runId) &&
     value.repository === scope.repository && value.issue === scope.issue && runId(value.runId) &&
     positive(value.plan) && /^[a-f0-9]{64}$/.test(value.planHash) && positive(value.pr) && sha(value.head) &&
     value.base === scope.baseSha && value.branch === scope.branch && value.phase === 'proof' &&
@@ -20,7 +25,7 @@ export function bindCheckpoint(value, scope) {
 }
 
 export function checkpointBody(checkpoint) {
-  const root = `https://github.com/${checkpoint.repository}`;
+  const root = githubRoot(checkpoint);
   return `**Factory checkpoint — held at pre-merge proof**\n\n` +
     `[Draft #${checkpoint.pr}](${root}/pull/${checkpoint.pr}) · ` +
     `[Verified plan](${root}/issues/${checkpoint.issue}#issuecomment-${checkpoint.plan})\n\n` +

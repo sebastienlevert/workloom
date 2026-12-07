@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { digest } from './journal.mjs';
 import { pendingInput } from './human-input.mjs';
 import { issueKey, phases, readTimeline } from './runner.mjs';
@@ -82,6 +83,7 @@ export async function revalidatePromotion(ctx, journal, kickoff, instructions) {
   const { model, reasoningEffort } = profile.selections.planning;
   const response = await ctx.agent([
     'Revalidate this Factory promotion in PR assessment and Prove published-check mode. This worker is strictly read-only. Do not write to GitHub, source, refs, worktrees, evidence records or the journal. Do not ready, approve, merge, create or correct anything. Do not launch an agent.',
+    `The bound GitHub host is ${githubHost(scope.host)}. Use explicit gh api --hostname for every API read; do not query another host.`,
     'Use gh API reads to verify the original signed-in actor, current repository write access, original open issue and materially unchanged acceptance. Check the actual original scope against the exact verified plan and other retained evidence. If the plan has acceptanceSha256, compare it to the complete live issue body. Verify the exact canonical plan comment ID, unique original attempt marker, author and full-body SHA-256.',
     'Verify the exact open same-repository draft, original actor, original branch and effective head, current base ref and SHA, only the intended closing issue, and clean bound checkout. Verify there is no competing ownership, auto-merge, prior readying or unresolved merge/queue effect. Read FACTORY.md from the exact trusted base and verify the historical review and complete validation of the final head under that policy, including any separate gate; do not rerun validation.',
     'Read the exact proof comment by ID and verify author, unique original proof attempt marker, full body and linked evidence. Locate the actual retained original Prove record, use its published body SHA-256 (never reconstruct it from the current comment), and run the bundled published checker read-only on the exact candidate. Require delivery result proven. Inspect acceptance for any deferred or merge-dependent evidence the draft did not cover. Do not invent a validation, approval, proof, or deferred check; hold if the historical evidence cannot satisfy merge acceptance.',

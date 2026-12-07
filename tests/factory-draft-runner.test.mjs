@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createController, defineDraftWorkflow, pinProfile } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
+import { createController, defineDraftWorkflow, pinProfile, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
@@ -25,6 +25,7 @@ const mergeCommit = 'd'.repeat(40);
 
 function passed(attempt, risky) {
   const { scope } = attempt;
+  const root = `https://${scope.host ?? 'github.com'}/${scope.repository}`;
   const pr = scope.issue + 5;
   const candidate = { ...target, baseSha: scope.baseSha, pr };
   const current = { ...candidate, head: attempt.inputs.correct?.head ?? candidate.head };
@@ -32,11 +33,11 @@ function passed(attempt, risky) {
     triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices`,
       ...(attempt.validationProtocol ? { validationMode: 'inline' } : {}),
       ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) },
-    plan: { commentId: 9, url: `https://github.com/${scope.repository}/issues/${scope.issue}#issuecomment-9`,
+    plan: { commentId: 9, url: `${root}/issues/${scope.issue}#issuecomment-9`,
       fingerprint: planHash, riskSignals: risky ? ['lifecycle'] : [] },
     critique: { planFingerprint: planHash, accepted: true, source: 'observed plan review' },
     implement: { ...candidate, planFingerprint: attempt.inputs.plan?.fingerprint ?? planHash, branch: scope.branch, draft: true,
-      url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'bound check receipt',
+      url: `${root}/pull/${pr}`, validation: 'bound check receipt',
       summary: 'Added a README table to help readers choose the right workflow.' },
     validate: { ...current, exitCode: 0, terminalReceipt: 'Verified initial terminal receipt',
       validationPolicySha256: attempt.inputs.triage?.validationPolicySha256 },
@@ -44,9 +45,9 @@ function passed(attempt, risky) {
       validationPolicySha256: attempt.inputs.triage?.validationPolicySha256 },
     review: { ...candidate, clean: true, source: 'observed diff review' },
     correct: { ...candidate, head: 'e'.repeat(40), previousHead: candidate.head, branch: scope.branch,
-      draft: true, url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'correction checks passed' },
+      draft: true, url: `${root}/pull/${pr}`, validation: 'correction checks passed' },
     're-review': { ...current, clean: true, source: 'corrected diff review' },
-    proof: { ...current, commentId: 19, url: `https://github.com/${scope.repository}/pull/${pr}#issuecomment-19`, result: 'proven' },
+    proof: { ...current, commentId: 19, url: `${root}/pull/${pr}#issuecomment-19`, result: 'proven' },
     assess: { ...current, draft: true, planFingerprint: attempt.inputs.plan?.fingerprint ?? planHash,
       proofCommentId: 19, closingIssue: scope.issue, verified: true },
     'ready-check': { ...current, checksPassed: true, reviewVerified: true, proofCommentId: 19,
@@ -196,6 +197,17 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
     setMode: (next) => { mode = next; },
+    async recordPreHostKickoff(owners) {
+      const key = 'kickoff:test-owner/project#7';
+      const binding = { scope, profile, feedback: true, humanInput: true, reportClock: true,
+        validationProtocol: 1, requiredChecksOnly: true, owners };
+      const fingerprint = digest(binding);
+      assert(journal.claim(key, { version: 1, fingerprint, binding }));
+      const run = await session.workflow.start(workflow, {
+        args: { scope, fingerprint }, notifyOnComplete: true, logPhaseNames: false,
+      });
+      assert(journal.claim(`${key}:native`, { runId: run.runId, fingerprint }));
+    },
     read: (key) => journal.read(key),
     claim: (key, value) => journal.claim(key, value),
     reviseNative(id, update) { nativeRuns.set(id, update(nativeRuns.get(id))); },
@@ -1209,6 +1221,107 @@ test('a policy-selected draft keeps promotion and proof checkpoint recovery avai
   const checkpoint = await held.invoke({ action: 'checkpoint', ...select });
   await held.invoke({ action: 'continue', scope: { ...scope, authorityRef: 'fresh-checkpoint-owner' }, checkpoint });
   assert.equal((await held.settle()).result.status, 'verified-draft');
+});
+
+const enterpriseScope = { ...scope, host: 'git.example.test', worktree: 'E:\\enterprise\\7-example' };
+const enterpriseSelect = { ...select, host: enterpriseScope.host };
+
+test('Enterprise activation, status, and guarded delivery are isolated from the identical public issue', async (t) => {
+  const h = await harness(t, { mode: 'interactive', supportsInput: false });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  await h.invoke({ action: 'start', scope: { ...enterpriseScope, endpoint: 'merge', mergeConsent: '--runner --merge' } });
+  const { result } = await h.settle();
+  assert.equal(result.status, 'verified-merge');
+  assert.equal(result.host, enterpriseScope.host);
+  assert.match(result.mergeUrl, /^https:\/\/git\.example\.test\//);
+  h.connect();
+  const publicStatus = await h.invoke({ action: 'status', host: 'GitHub.Com', ...select });
+  const enterpriseStatus = await h.invoke({ action: 'status', ...enterpriseSelect });
+  assert.equal(publicStatus.runId, 'native-run');
+  assert.equal(enterpriseStatus.runId, 'native-run-2');
+  assert.match(enterpriseStatus.timeline.find(({ phase }) => phase === 'Plan').links[0].url, /^https:\/\/git\.example\.test\//);
+  assert(h.calls.filter(({ attempt }) => attempt.scope.host).every(({ prompt }) => prompt.includes('Bound GitHub host: git.example.test')));
+  assert.equal((await h.invoke({ action: 'start', scope: { ...scope, host: 'github.com' } })).runId, 'native-run');
+  assert.equal(h.starts, 2);
+});
+
+test('cross-host evidence and public checkpoints cannot advance Enterprise work', async (t) => {
+  for (const foreign of ['plan', 'implement', 'proof']) {
+    const h = await harness(t, { respond({ attempt, result }) {
+      return attempt.phase === foreign ? { ...result, receipt: {
+        ...result.receipt, url: result.receipt.url.replace('git.example.test', 'github.com'),
+      } } : result;
+    } });
+    await h.invoke({ action: 'start', scope: enterpriseScope });
+    assert.equal((await h.settle()).result.phase, foreign);
+    assert(!h.calls.some(({ attempt }) => attempt.phase === 'assess'));
+  }
+  const h = await harness(t, { respond({ attempt, result }) {
+    return attempt.phase === 'proof'
+      ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Waiting for proof' } : result;
+  } });
+  await h.invoke({ action: 'start', scope: enterpriseScope });
+  assert.equal((await h.settle()).result.phase, 'proof');
+  const checkpoint = await h.invoke({ action: 'checkpoint', ...enterpriseSelect });
+  assert.equal(checkpoint.host, enterpriseScope.host);
+  assert.equal(checkpoint.version, 3);
+  await assert.rejects(h.invoke({ action: 'continue', scope, checkpoint }), /checkpoint/i);
+  const { host: _host, ...publicCheckpoint } = checkpoint;
+  await assert.rejects(h.invoke({ action: 'continue', scope: enterpriseScope,
+    checkpoint: { ...publicCheckpoint, version: 1 } }), /checkpoint/i);
+});
+
+test('batch admission rejects mixed hosts and held Enterprise items retain their exact ordinal', async (t) => {
+  const second = { ...enterpriseScope, issue: 8, branch: 'feat/8-example', worktree: 'E:\\enterprise\\8-example' };
+  for (const interrupted of [false, true]) {
+    const h = await harness(t, { mode: 'interactive', respond({ attempt, result }) {
+      if (attempt.scope.issue !== second.issue || attempt.phase !== 'triage') return result;
+      return interrupted ? undefined : { attemptId: attempt.attemptId, binding: attempt.binding,
+        status: 'blocked', reason: 'Second Enterprise issue prerequisite' };
+    } });
+    await assert.rejects(h.invoke({ action: 'start', scopes: [scope, second] }), /compatible scope/);
+    await h.invoke({ action: 'start', scopes: [enterpriseScope, second] });
+    const native = await h.settle();
+    const status = await h.invoke({ action: 'status', host: enterpriseScope.host, repository: scope.repository, issue: 8 });
+    assert.equal(native.status, interrupted ? 'paused' : 'completed');
+    assert.equal(status.items[1].issue, 'https://git.example.test/test-owner/project/issues/8');
+    assert.equal(h.questions.length, 1);
+    assert.match(JSON.stringify(h.questions[0]), /git\.example\.test\/test-owner\/project\/issues\/8/);
+    assert.equal(h.starts, 1);
+  }
+});
+
+test('a pre-host kickoff resumes against its exact pinned owners, without loosening the digest', async (t) => {
+  const crlf = readFileSync(new URL('../skills/triage/SKILL.md', import.meta.url), 'utf8').includes('\r\n');
+  const owners = crlf ? 'ee079dbce6ecd10da711f7dd539b1b30d26da365ca486c71df84a32c5cf07a9c'
+    : 'a4c341e89ed2d3cc926394787c5fe5ddb85f6561d6c097463af35fd063fdd8cb';
+  const h = await harness(t, { respond({ attempt, mode, result }) {
+    if (attempt.phase === 'triage' && mode === 'execute') return undefined;
+    return result;
+  } });
+  await h.recordPreHostKickoff(owners);
+  assert.equal((await h.settle()).status, 'paused');
+  h.connect();
+  assert.equal((await h.invoke({ action: 'resume', host: 'github.com', ...select })).result.status, 'verified-draft');
+  assert(!h.calls[0].prompt.includes('<!-- workloom:github-target:v1 -->'));
+  const prior = { triage: 'original\n' };
+  assert.throws(() => pinnedOwnerInstructions({
+    triage: 'tampered\n\n<!-- workloom:github-target:v1 -->\nnew instructions',
+  }, digest(prior), true), /Pinned owning skills changed/);
+  assert.throws(() => pinnedOwnerInstructions({
+    triage: 'original\n\n<!-- workloom:github-target:v1 -->\n<!-- workloom:github-target:v1 -->',
+  }, digest(prior), true), /Ambiguous/);
+});
+
+test('an explicit-public batch reuses the historical public reservation and derived run ID', async (t) => {
+  const h = await harness(t);
+  const scopes = [scope, { ...scope, issue: 8, branch: 'feat/8-example', worktree: 'E:\\project\\8-example' }];
+  await h.invoke({ action: 'start', scopes });
+  assert.equal((await h.settle()).result.status, 'verified-drafts');
+  const repeat = await h.invoke({ action: 'start', scopes: scopes.map((item) => ({ ...item, host: 'github.com' })) });
+  assert.equal(repeat.runId, 'native-run');
+  assert.equal(h.starts, 1);
 });
 
 test('the promotion action reserves one merge successor without replaying a settled draft', async (t) => {
