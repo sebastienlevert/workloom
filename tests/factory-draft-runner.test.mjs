@@ -2185,7 +2185,7 @@ test('promotion uses the corrected head and its validation, and preserves both r
 });
 
 test('promotion discovers the current single-issue owner and retains the original checkpoint marker', async (t) => {
-  const h = await harness(t, { recoverCheckpoint: () => ({ owner: scope.actor }), respond({ attempt, result }) {
+  const h = await harness(t, { phaseStart: true, recoverCheckpoint: () => ({ owner: scope.actor }), respond({ attempt, result }) {
     if (attempt.attemptId === 'native-run:triage') {
       return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Waiting for triage' };
     }
@@ -2201,6 +2201,8 @@ test('promotion discovers the current single-issue owner and retains the origina
   const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
   await h.invoke({ action: 'continue', scope: { ...scope, authorityRef: 'proof-continuation' }, checkpoint });
   assert.equal((await h.settle()).result.status, 'verified-draft');
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.attemptId.startsWith('native-run-3:'))
+    .map(({ attempt }) => attempt.phase), ['review', 'proof', 'assess']);
   const admitted = await h.invoke(promoteDraft);
   assert.equal(admitted.promotedFrom, 'native-run-3');
   assert.equal((await h.settle()).result.status, 'verified-merge');

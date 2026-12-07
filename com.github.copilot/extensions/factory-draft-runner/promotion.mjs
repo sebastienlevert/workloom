@@ -18,6 +18,7 @@ export function promotionHistory(journal, key, runId, kickoff) {
   const timeline = readTimeline({
     binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol,
       critiqueRecovery, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery, phaseStartProtocol, implementRecovery,
+      ...(phaseStartProtocol && checkpoint ? { checkpointSeedFingerprint: kickoff.fingerprint } : {}),
       checkpointAcceptanceSha256: checkpointAcceptance(checkpoint, kickoff.binding.localReceipts) },
     config: profile.config, select: (phase) => profile.selections[phase], journal,
     ...(implementRecovery ? { history: readImplementRecovery(journal, scope, implementRecovery).history } :
