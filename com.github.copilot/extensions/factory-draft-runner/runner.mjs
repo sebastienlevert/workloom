@@ -214,16 +214,18 @@ function phaseAttempt(binding, phase, inputs, select, journal, refresh = false) 
   if (!inputs.promotion || phase.id !== 'merge-check') return attempt;
 
   const shipIntent = journal.read(`${binding.runId}:ship:intent`);
-  // Each pre-Ship activation needs a new read. Once Ship is reserved, its exact input
-  // binding selects the saved readiness receipt, including during read-only recovery.
+  // Before Ship, reconcile unfinished readiness before taking a new observation.
+  // Once Ship is reserved, its exact input binding selects the saved receipt.
   for (let number = 1; ; number++) {
     const stored = journal.read(`${attempt.attemptId}:result`);
-    if (stored !== undefined) {
-      assert(journal.read(`${attempt.attemptId}:intent`) === attempt.binding, 'Readiness result has no original intent');
+    if (stored === undefined) {
+      assert(shipIntent === undefined, 'Ship intent does not match journaled merge readiness');
+      return attempt;
     }
-    const checked = stored === undefined ? undefined : validateReceipt(attempt, stored);
-    if (checked?.status === 'blocked' || (number === 1 && checked?.status !== 'passed')) return attempt;
-    if (shipIntent !== undefined && checked?.status === 'passed' && shipIntent ===
+    assert(journal.read(`${attempt.attemptId}:intent`) === attempt.binding, 'Readiness result has no original intent');
+    const checked = validateReceipt(attempt, stored);
+    if (checked.status === 'blocked' || (number === 1 && checked.status !== 'passed')) return attempt;
+    if (shipIntent !== undefined && checked.status === 'passed' && shipIntent ===
       makeAttempt(binding, shipPhase, acceptReceipt({ ...inputs }, attempt, checked.receipt), select).binding) {
       return attempt;
     }

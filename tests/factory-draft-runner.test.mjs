@@ -1116,6 +1116,41 @@ test('promotion refreshes journaled readiness after each interruption before fir
   }
 });
 
+test('promotion reconciles a reserved readiness refresh before dispatching Ship', async (t) => {
+  const refreshId = 'native-run-2:merge-check-refresh-1';
+  for (const ready of [true, false]) {
+    const h = await harness(t, {
+      afterClaim(key) {
+        if (key === 'native-run-2:merge-check:result') throw new Error('Stopped after the original check passed');
+      },
+      respond({ attempt, mode, result }) {
+        if (attempt.attemptId !== refreshId) return result;
+        if (mode === 'execute') return undefined;
+        return ready ? result : { attemptId: refreshId, binding: attempt.binding, status: 'blocked',
+          reason: 'The refreshed checks did not pass' };
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).result.status, 'verified-draft');
+    await h.invoke(promoteDraft);
+    assert.equal((await h.settle()).status, 'halted');
+    h.connect();
+    assert.equal((await h.invoke({ action: 'resume', ...select })).nativeStatus, 'paused');
+    assert(h.read(`${refreshId}:intent`));
+    assert.equal(h.read(`${refreshId}:result`), undefined);
+    assert.equal(h.read('native-run-2:ship:intent'), undefined);
+    h.connect();
+
+    const outcome = await h.invoke({ action: 'resume', ...select });
+    assert.equal(outcome.result.status, ready ? 'verified-merge' : 'blocked');
+    assert.equal(h.read(`${refreshId}:result`)?.status, ready ? 'passed' : 'blocked');
+    assert.deepEqual(phasesAfterDraft(h).map(({ attempt, mode }) => [attempt.attemptId, mode]), [
+      ['native-run-2:merge-check', 'execute'], [refreshId, 'execute'], [refreshId, 'reconcile'],
+      ...(ready ? [['native-run-2:ship', 'execute'], ['native-run-2:verify-merge', 'execute']] : []),
+    ]);
+  }
+});
+
 test('promotion does not dispatch Ship on stale readiness or report merged before causal closure', async (t) => {
   for (const [phase, change] of [['merge-check', { checksPassed: false }],
     ['merge-check', { reviewVerified: false }], ['verify-merge', { closedIssue: 13 }]]) {
