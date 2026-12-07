@@ -10,6 +10,7 @@ import { digest, openJournal } from '../com.github.copilot/extensions/factory-dr
 import { localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 import { readDeliveryPolicy } from '../skills/factory/scripts/delivery-policy.mjs';
+import { reviewPanelPolicy } from '../skills/factory/scripts/review-panel.mjs';
 
 const scope = {
   repository: 'test-owner/project', issue: 7, actor: 'maintainer', authorityRef: 'user-turn-1',
@@ -29,12 +30,18 @@ function passed(attempt, risky) {
   const pr = scope.issue + 5;
   const candidate = { ...target, baseSha: scope.baseSha, pr };
   const current = { ...candidate, head: attempt.inputs.correct?.head ?? candidate.head };
+  const id = attempt.attemptId ?? attempt.phase;
+  const body = `<!-- workloom:plan:${id.replace(/:draft-plan(?:-\d+)?$/, ':plan')} -->\n## Full plan\nRevision ${id}`;
+  const draftPlan = attempt.inputs['draft-plan'];
   const receipts = {
     triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices`,
       ...(attempt.validationProtocol ? { validationMode: 'inline' } : {}),
+      ...(attempt.panelProtocol ? { panelPolicy: reviewPanelPolicy(scope.baseSha, null) } : {}),
       ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) },
+    'draft-plan': { body, fingerprint: hashBody(body), riskSignals: risky ? ['lifecycle'] : [] },
+    'draft-critique': { planFingerprint: draftPlan?.fingerprint, accepted: true, source: 'observed draft critique' },
     plan: { commentId: 9, url: `${root}/issues/${scope.issue}#issuecomment-9`,
-      fingerprint: planHash, riskSignals: risky ? ['lifecycle'] : [] },
+      fingerprint: draftPlan?.fingerprint ?? planHash, riskSignals: draftPlan?.riskSignals ?? (risky ? ['lifecycle'] : []) },
     critique: { planFingerprint: planHash, accepted: true, source: 'observed plan review' },
     implement: { ...candidate, planFingerprint: attempt.inputs.plan?.fingerprint ?? planHash, branch: scope.branch, draft: true,
       url: `${root}/pull/${pr}`, validation: 'bound check receipt',
@@ -44,9 +51,17 @@ function passed(attempt, risky) {
     revalidate: { ...current, exitCode: 0, terminalReceipt: 'Verified corrected terminal receipt',
       validationPolicySha256: attempt.inputs.triage?.validationPolicySha256 },
     review: { ...candidate, clean: true, source: 'observed diff review' },
-    correct: { ...candidate, head: 'e'.repeat(40), previousHead: candidate.head, branch: scope.branch,
+    correct: { ...candidate, head: id.endsWith(':correct') ? 'e'.repeat(40) : hashBody(id).slice(0, 40),
+      previousHead: current.head, branch: scope.branch,
       draft: true, url: `${root}/pull/${pr}`, validation: 'correction checks passed' },
     're-review': { ...current, clean: true, source: 'corrected diff review' },
+    ...Object.fromEntries(['publish-review', 'publish-re-review'].map((phase, index) => {
+      const observed = attempt.inputs[phase === 'publish-review' ? 'review' : 're-review']?.panel;
+      const id = index + 41;
+      return [phase, { ...current, publication: { version: 1, candidate: observed?.candidate, actor: scope.actor,
+        bodySha256: observed?.bodySha256, state: 'COMMENTED', id,
+        url: `${root}/pull/${pr}#pullrequestreview-${id}` } }];
+    })),
     proof: { ...current, commentId: 19, url: `${root}/pull/${pr}#issuecomment-19`, result: 'proven' },
     assess: { ...current, draft: true, planFingerprint: attempt.inputs.plan?.fingerprint ?? planHash,
       proofCommentId: 19, closingIssue: scope.issue, verified: true },
@@ -67,11 +82,13 @@ function passed(attempt, risky) {
 }
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
-  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim } = {}) {
+  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
+  panel = false, lensResponse, loop = false, correctionLimit } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
   const config = readFactoryConfig();
+  if (correctionLimit !== undefined) config.limits.correctionCycles = correctionLimit;
   const models = [...new Set(Object.values(config.phases).map((phase) => phase.model))].map((modelId) => ({
     modelId, needsEnablement: false, reasoningEfforts: Object.values(config.phases)
       .filter((phase) => phase.model === modelId).flatMap(({ reasoningEffort, escalationEffort }) =>
@@ -84,7 +101,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     getSelectionPolicy: async () => ({ ready: true, models }),
   };
   const profile = await pinProfile(model, config);
-  const calls = [], logs = [], finishReports = [], promotions = [], publications = new Map();
+  const calls = [], logs = [], finishReports = [], promotions = [], publications = new Map(), lenses = [];
   const questions = [];
   const human = { capabilities: { ui: { elicitation: supportsInput } }, ui: {
     async elicitation(form) {
@@ -126,6 +143,15 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             log: async (message) => { finishReports.push(message); } },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
+            if (opts.label.includes(':lens:')) {
+              const subject = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound review lens: '))
+                .slice('Bound review lens: '.length));
+              assert.equal(opts.model, profile.selections.review.model);
+              lenses.push({ subject, prompt, label: opts.label });
+              const result = { version: 1, lens: subject.lens.id, binding: subject.binding, candidate: subject.candidate,
+                summary: 'The trace covered restart and state ownership.' };
+              return lensResponse ? lensResponse(subject, result) : result;
+            }
             if (opts.label.endsWith(':checkpoint-recovery')) return recoverCheckpoint(prompt);
             if (opts.label.endsWith(':promotion-recovery-v1')) {
               const data = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound promotion data: '))
@@ -150,10 +176,11 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             const entry = JSON.parse(readFileSync(start.path, 'utf8'));
             assert.deepEqual(entry, { version: 1, key: start.key, hash: start.sha256, value: attempt.binding });
             assert.equal(start.key, `${attempt.attemptId}:${mode === 'execute' ? 'intent' : 'reconcile'}`);
-            const profileKey = { triage: 'planning', plan: 'planning', critique: 'review',
+            const profileKey = { triage: 'planning', plan: 'planning', critique: 'review', 'draft-plan': 'planning', 'draft-critique': 'review',
               'verify-recovered-plan': 'planning',
               implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery',
               correct: 'implementation', 're-review': 'review',
+              'publish-review': 'delivery', 'publish-re-review': 'delivery',
               validate: 'delivery', revalidate: 'delivery',
               'ready-check': 'review', ready: 'delivery', 'verify-ready': 'proof',
               'merge-check': 'review', ship: 'delivery', 'verify-merge': 'proof' }[attempt.phase];
@@ -192,10 +219,11 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       return claimed;
     } } : storage;
     workflow = defineDraftWorkflow(journal);
-    controller = createController({ session, journal, workflow });
+    controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
+      ...(correctionLimit === undefined ? {} : { resolveProfile: async () => profile }) });
   };
   connect();
-  return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
+  return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses,
     setMode: (next) => { mode = next; },
     async recordPreHostKickoff(owners) {
       const key = 'kickoff:test-owner/project#7';
@@ -1227,7 +1255,7 @@ const enterpriseScope = { ...scope, host: 'git.example.test', worktree: 'E:\\ent
 const enterpriseSelect = { ...select, host: enterpriseScope.host };
 
 test('Enterprise activation, status, and guarded delivery are isolated from the identical public issue', async (t) => {
-  const h = await harness(t, { mode: 'interactive', supportsInput: false });
+  const h = await harness(t, { mode: 'interactive', supportsInput: false, panel: true, loop: true });
   await h.invoke({ action: 'start', scope });
   assert.equal((await h.settle()).result.status, 'verified-draft');
   await h.invoke({ action: 'start', scope: { ...enterpriseScope, endpoint: 'merge', mergeConsent: '--runner --merge' } });
@@ -1235,6 +1263,9 @@ test('Enterprise activation, status, and guarded delivery are isolated from the 
   assert.equal(result.status, 'verified-merge');
   assert.equal(result.host, enterpriseScope.host);
   assert.match(result.mergeUrl, /^https:\/\/git\.example\.test\//);
+  const enterpriseReview = h.calls.find(({ attempt }) => attempt.scope.host && attempt.phase === 'merge-check');
+  assert.match(enterpriseReview.attempt.inputs['publish-review'].publication.url, /^https:\/\/git\.example\.test\//);
+  assert.equal(h.lenses.filter(({ subject }) => subject.candidate.host === enterpriseScope.host).length, 3);
   h.connect();
   const publicStatus = await h.invoke({ action: 'status', host: 'GitHub.Com', ...select });
   const enterpriseStatus = await h.invoke({ action: 'status', ...enterpriseSelect });
@@ -1247,8 +1278,13 @@ test('Enterprise activation, status, and guarded delivery are isolated from the 
 });
 
 test('cross-host evidence and public checkpoints cannot advance Enterprise work', async (t) => {
-  for (const foreign of ['plan', 'implement', 'proof']) {
-    const h = await harness(t, { respond({ attempt, result }) {
+  for (const foreign of ['plan', 'implement', 'proof', 'publish-review']) {
+    const h = await harness(t, { panel: foreign === 'publish-review', respond({ attempt, result }) {
+      if (foreign === 'publish-review') {
+        return attempt.phase === foreign ? { ...result, receipt: { ...result.receipt, publication: {
+          ...result.receipt.publication, url: result.receipt.publication.url.replace('git.example.test', 'github.com'),
+        } } } : result;
+      }
       return attempt.phase === foreign ? { ...result, receipt: {
         ...result.receipt, url: result.receipt.url.replace('git.example.test', 'github.com'),
       } } : result;
@@ -1322,6 +1358,83 @@ test('an explicit-public batch reuses the historical public reservation and deri
   const repeat = await h.invoke({ action: 'start', scopes: scopes.map((item) => ({ ...item, host: 'github.com' })) });
   assert.equal(repeat.runId, 'native-run');
   assert.equal(h.starts, 1);
+});
+
+const panelFinding = {
+  invariant: 'Only the current owner can activate a candidate', trigger: 'An old receipt is presented',
+  impact: 'Evidence would bind to the wrong candidate', correction: 'Compare receipt identity before dispatch',
+  evidence: 'Exact journal replay fixture',
+};
+
+test('Factory runs three separate required lenses and publishes one exact COMMENT before proof', async (t) => {
+  const h = await harness(t, { panel: true, respond({ attempt, mode, result }) {
+    if (attempt.phase === 'publish-review' && mode === 'execute') return undefined;
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).status, 'paused');
+  assert.deepEqual(h.lenses.map(({ subject }) => subject.lens.id), ['architecture', 'engineering', 'security']);
+  assert(h.lenses.every(({ subject }) => subject.lens.required && subject.candidate.head === target.head));
+  assert.match(h.lenses[0].subject.lens.scope, /simplest viable alternative.*concurrency.*rollback/);
+  assert.match(h.lenses[2].subject.lens.scope, /defensively/);
+  assert.equal(new Set(h.lenses.map(({ subject }) => subject.binding)).size, 3);
+  h.connect();
+  const status = await h.invoke({ action: 'resume', ...select });
+  assert.equal(status.result.status, 'verified-draft');
+  assert.equal(h.lenses.length, 3);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  const proof = h.calls.find(({ attempt }) => attempt.phase === 'proof').attempt.inputs['publish-review'];
+  assert.equal(proof.publication.state, 'COMMENTED');
+  assert.equal(proof.publication.candidate.head, target.head);
+});
+
+test('only required panel findings trigger correction and all lenses review its validated head', async (t) => {
+  for (const [actionable, loop] of [[false, false], [true, false], [true, true]]) {
+    const h = await harness(t, { panel: true, loop, respond({ attempt, result }) {
+      if (attempt.phase !== 'triage') return result;
+      const text = '```workloom-review-panel\n[{"id":"security","required":false}]\n```\n';
+      return { ...result, receipt: { ...result.receipt, panelPolicy: reviewPanelPolicy(scope.baseSha, Buffer.from(text)) } };
+    }, lensResponse(subject, result) {
+      return subject.candidate.head === target.head && (subject.lens.id === 'security' ||
+        actionable && subject.lens.id === 'architecture') ? { ...result, finding: panelFinding } : result;
+    } });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).result.status, 'verified-draft');
+    const publications = h.calls.filter(({ attempt }) => attempt.phase.startsWith('publish-'));
+    assert.equal(publications.length, actionable ? 2 : 1);
+    const body = publications[0].attempt.inputs.review.panel.body;
+    assert.match(body, actionable ? /Actionable.*architecture, security/ : /Advisory.*security/);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, actionable ? 1 : 0);
+    assert.equal(h.lenses.filter(({ subject }) => subject.candidate.head === 'e'.repeat(40)).length, actionable ? 3 : 0);
+    if (actionable) {
+      const proof = h.calls.find(({ attempt }) => attempt.phase === 'proof').attempt;
+      assert.equal(proof.inputs['publish-re-review'].publication.candidate.head, 'e'.repeat(40));
+      if (loop) {
+        assert.equal(proof.inputs['publish-review'], undefined);
+        assert.equal(h.calls.find(({ attempt }) => attempt.phase === 'correct').attempt.inputs.correction.from, 'review');
+        await h.invoke(promoteDraft);
+        assert.equal((await h.settle()).result.status, 'verified-merge');
+      }
+    }
+  }
+});
+
+test('required lens skew or foreign publication cannot release proof', async (t) => {
+  for (const source of ['lens', 'publication']) {
+    const h = await harness(t, { panel: true, lensResponse(subject, result) {
+      return source === 'lens' && subject.lens.id === 'security' ? { ...result, version: 0 } : result;
+    }, respond({ attempt, result }) {
+      return source === 'publication' && attempt.phase === 'publish-review'
+        ? { ...result, receipt: { ...result.receipt, publication: { ...result.receipt.publication, state: 'APPROVED' } } }
+        : result;
+    } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.phase, source === 'lens' ? 'review' : 'publish-review');
+    assert(!h.calls.some(({ attempt }) => attempt.phase === 'proof'));
+  }
 });
 
 test('the promotion action reserves one merge successor without replaying a settled draft', async (t) => {
@@ -1402,6 +1515,125 @@ test('promotion discovers the current single-issue owner and retains the origina
   assert.equal((await h.settle()).result.status, 'verified-merge');
   assert.deepEqual(h.promotions.map(({ data }) => [data.promotion.planAttemptId, data.promotion.proofAttemptId]),
     [['native-run-2:plan', 'native-run-3:proof']]);
+});
+
+const actionableFinding = (cause, observation = 'The fixture returned a stale result.') => ({
+  cause, observation, expected: 'Return the result tied to the current snapshot.',
+  correction: 'Bind the receipt to the originating operation.', source: 'Exact candidate fixture comparison.',
+});
+
+test('actionable private critique revises the exact plan before the only plan publication', async (t) => {
+  const h = await harness(t, { loop: true, risky: true, respond({ attempt, result, mode }) {
+    if (attempt.attemptId === 'native-run:draft-critique') {
+      return { ...result, receipt: { ...result.receipt, accepted: false, feedback: actionableFinding('receipt-owner') } };
+    }
+    if (attempt.attemptId === 'native-run:draft-plan-2') {
+      assert.equal(attempt.inputs['draft-critique'].feedback.cause, 'receipt-owner');
+      return { ...result, receipt: { ...result.receipt, riskSignals: [] } };
+    }
+    if (attempt.phase === 'plan' && mode === 'execute') return undefined;
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).status, 'paused');
+  assert.deepEqual(h.calls.map(({ attempt }) => attempt.attemptId), [
+    'native-run:triage', 'native-run:draft-plan', 'native-run:draft-critique', 'native-run:draft-plan-2',
+    'native-run:draft-critique-2', 'native-run:plan',
+  ]);
+  h.connect();
+  const outcome = await h.invoke({ action: 'resume', ...select });
+  assert.equal(outcome.result.status, 'verified-draft');
+  assert.equal(h.read('native-run:plan:result').receipt.fingerprint,
+    h.read('native-run:draft-critique-2:result').receipt.planFingerprint);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'plan').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'implement').length, 1);
+  assert.equal(outcome.timeline.filter(({ phase }) => phase === 'Critique the plan draft').length, 2);
+});
+
+test('validation, re-review and proof defects each repair the same candidate and renew evidence', async (t) => {
+  const h = await harness(t, { loop: true, respond({ attempt, result }) {
+    const { phase, attemptId } = attempt;
+    if (phase === 'triage') return { ...result, receipt: { ...result.receipt, ...separateGate } };
+    if (phase === 'validate' || attemptId === 'native-run:proof-3') {
+      return { ...result, receipt: { baseSha: scope.baseSha, pr: target.pr, head: result.receipt.head,
+        ...(phase === 'validate' ? { validationPolicySha256: separateGate.validationPolicySha256 } : {}),
+        feedback: actionableFinding(phase === 'validate' ? 'required-gate' : 'proof-result') } };
+    }
+    if (attemptId === 'native-run:re-review-2') {
+      return { ...result, receipt: { ...result.receipt, clean: false, feedback: actionableFinding('persisted-scope') } };
+    }
+    if (phase === 're-review') return { ...result, receipt: { ...result.receipt, advisory: 'Consider refining terminology.' } };
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await h.settle();
+  assert.equal(result.status, 'verified-draft');
+  const ids = h.calls.map(({ attempt }) => attempt.attemptId.replace('native-run:', ''));
+  assert.deepEqual(ids, ['triage', 'draft-plan', 'plan', 'implement', 'validate', 'correct', 'revalidate-2',
+    're-review-2', 'correct-2', 'revalidate-3', 're-review-3', 'proof-3', 'correct-3',
+    'revalidate-4', 're-review-4', 'proof-4', 'assess']);
+  const repairs = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
+  let prior = target.head;
+  for (const [{ attempt }, index] of repairs.map((call, index) => [call, index])) {
+    const receipt = h.read(`${attempt.attemptId}:result`).receipt;
+    assert.equal(attempt.inputs.correction.cycle, index + 1);
+    assert.equal(receipt.previousHead, prior);
+    assert.equal(receipt.pr, target.pr);
+    prior = receipt.head;
+  }
+  assert.equal(result.head, prior);
+  assert.equal(h.calls.find(({ attempt }) => attempt.phase === 'assess').attempt.inputs.proof.head, prior);
+  await h.invoke(promoteDraft);
+  assert.equal((await h.settle()).result.status, 'verified-merge');
+  assert.equal(h.promotions[0].data.promotion.proofAttemptId, 'native-run:proof-4');
+});
+
+test('feedback cannot bypass the same-cause guard, shared budget, or external blockers', async (t) => {
+  for (const variant of ['same cause', 'budget', 'external']) {
+    const h = await harness(t, { loop: true, risky: variant === 'budget',
+      ...(variant === 'budget' ? { correctionLimit: 1 } : {}),
+      respond({ attempt, result }) {
+        if (attempt.attemptId === 'native-run:draft-critique' && variant === 'budget') {
+          return { ...result, receipt: { ...result.receipt, accepted: false, feedback: actionableFinding('first-plan') } };
+        }
+        if (!['review', 're-review'].includes(attempt.phase)) return result;
+        if (variant === 'external') return { attemptId: attempt.attemptId, binding: attempt.binding,
+          status: 'blocked', reason: 'Approval must be provided by the owner.' };
+        return { ...result, receipt: { ...result.receipt, clean: false,
+          feedback: actionableFinding('same-invariant', `Observation on ${attempt.attemptId}`) } };
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result.status, 'blocked');
+    assert.match(result.reason, variant === 'same cause' ? /no verified atomic update guard/
+      : variant === 'budget' ? /shared correction budget/ : /Approval/);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, variant === 'same cause' ? 2 : 0);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'plan').length, 1);
+    assert(!h.calls.some(({ attempt }) => ['assess', 'ship'].includes(attempt.phase)));
+  }
+});
+
+test('an interrupted correction reconciles once and stale proof on the old head cannot release delivery', async (t) => {
+  const h = await harness(t, { loop: true, respond({ attempt, mode, result }) {
+    if (attempt.phase === 'review') {
+      return { ...result, receipt: { ...result.receipt, clean: false, feedback: actionableFinding('frozen-receipt') } };
+    }
+    if (attempt.phase === 'correct' && mode === 'execute') return undefined;
+    if (attempt.phase === 'proof') return { ...result, receipt: { ...result.receipt, head: target.head } };
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).status, 'paused');
+  h.connect();
+  const status = await h.invoke({ action: 'resume', ...select });
+  assert.equal(status.result.phase, 'proof');
+  assert.equal(status.result.status, 'blocked');
+  const repairs = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
+  assert.deepEqual(repairs.map(({ mode }) => mode), ['execute', 'reconcile']);
+  assert.equal(repairs[0].attempt.binding, repairs[1].attempt.binding);
+  assert(!h.calls.some(({ attempt }) => ['assess', 'ship'].includes(attempt.phase)));
 });
 
 test('promotion retains the original plan owner after a settled Critique retry', async (t) => {

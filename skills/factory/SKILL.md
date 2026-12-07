@@ -68,6 +68,9 @@ for new starts, falling back to draft when no default is declared. Follow the
 [deterministic draft runner](references/draft-runner.md) for single issue
 kickoff, `--status`, `--resume` or an explicit `--retry` of a settled Triage or
 Plan Critique hold. Use the
+[bounded feedback loop](references/feedback-loop.md) for fresh runs: correctable
+plan critique returns to private planning; evidenced candidate defects return
+to the same PR owner. Then use the
 [batch runner](references/batch-runner.md) for multiple explicit issues in
 order, sequentially or with `--parallel --max-agents N`. For `--checkpoint`
 or `--continue`, follow the [shared checkpoint contract](references/shared-checkpoint.md).
@@ -448,6 +451,11 @@ Cross-process exclusivity cannot be inferred from a local receipt: recheck remot
 ownership and stop on competing implementation rather than claiming a lock.
 
 ## Per-issue owner chain
+
+For a new run use the [Factory review panel](references/review-panel.md) for
+independent Architecture, Engineering and defensive Security reviews, with one
+verified COMMENT publication per candidate. Use the same verifier for the
+model-coordinated and deterministic routes; standalone Review is unchanged.
 
 The feature coordinator owns this entire chain and dispatches its actual
 owning-skill actions to fresh bounded phase workers, including implementation,

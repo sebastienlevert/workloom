@@ -8,12 +8,12 @@ export const promotionKey = (scope) => `${issueKey(scope)}:promote-v1`;
 export const promotionPhase = 'Revalidate verified draft';
 
 export function promotionHistory(journal, key, runId, kickoff) {
-  const { scope, profile, feedback, splitProof, validationProtocol, checkpoint, critiqueRecovery } = kickoff.binding;
+  const { scope, profile, feedback, splitProof, validationProtocol, checkpoint, critiqueRecovery, feedbackProtocol, panelProtocol } = kickoff.binding;
   assert(scope?.endpoint === 'draft' && !kickoff.binding.batch && !kickoff.binding.promotion &&
     !pendingInput(journal, runId) && (validationProtocol === undefined || validationProtocol === 1),
   'Promotion requires a settled single-issue draft and its original validation protocol');
   const timeline = readTimeline({
-    binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol, critiqueRecovery },
+    binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol, panelProtocol },
     config: profile.config, select: (phase) => profile.selections[phase], journal,
   });
   assert(timeline.at(-1)?.phase.id === 'assess' && timeline.every(({ status }) => ['passed', 'skipped'].includes(status)),
@@ -29,7 +29,7 @@ export function promotionHistory(journal, key, runId, kickoff) {
   const planRun = checkpoint?.planRunId ?? checkpoint?.runId ?? critiqueRecovery?.runId;
   const planAttemptId = planRun ? `${planRun}:plan` : plan.attempt.attemptId;
   const proofAttemptId = proof.attempt.attemptId;
-  assert([planAttemptId, proofAttemptId].every((id) => /^[A-Za-z0-9_-]{1,160}:(plan|proof)$/.test(id)),
+  assert(/^[A-Za-z0-9_-]{1,160}:plan$/.test(planAttemptId) && /^[A-Za-z0-9_-]{1,160}:proof(?:-[2-9]|-\d{2,})?$/.test(proofAttemptId),
     'Original plan or proof ownership could not be established');
   const promotion = {
     version: 1, key, runId, kickoffFingerprint: kickoff.fingerprint, timelineFingerprint: digest(timeline),
