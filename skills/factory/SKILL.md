@@ -70,8 +70,9 @@ kickoff, `--status`, `--resume` or an explicit `--retry` of a settled Triage or
 Plan Critique hold. A private Plan Critique handoff failure has its own
 [verification and retry contract](references/private-critique-v1.md); do not
 edit or publish the private plan to retry it. For an inline handoff, Factory
-requires the settled reviewer's matching native failure reply with no earlier
-reply or tool activity. Missing or inconclusive native evidence holds. Use the
+requires the settled reviewer's matching native failure reply. Before that reply,
+Factory permits only a verified successful load of the required Review skill.
+Missing or inconclusive native evidence holds. Use the
 [bounded feedback loop](references/feedback-loop.md) for fresh runs: correctable
 plan critique returns to private planning; evidenced candidate defects return
 to the same PR owner. Then use the

@@ -8,6 +8,8 @@ const hashPlanBody = (body) => createHash('sha256').update(body, 'utf8').digest(
 const same = (a, b) => digest(a ?? null) === digest(b ?? null);
 const block = (attempt, reason) => ({ attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason });
 const hasEventId = (id) => typeof id === 'string' && id.length > 0;
+const noTools = (tools) => tools === undefined || Array.isArray(tools) && !tools.length;
+const reviewSkillArgs = (args) => args?.skill === 'review' && Object.keys(args).length === 1;
 
 function checkedEntry(journal, key, value) {
   const entry = journal.readEntry(key);
@@ -38,14 +40,28 @@ async function settledCritic(workflow, runId, label, { completedRun = false } = 
   return { detail, agent };
 }
 
+function onlyReviewSkillLoad(events) {
+  if (events.length === 0) return true;
+  if (events.length !== 3 || !events.every(({ id }) => hasEventId(id))) return false;
+  const [message, start, complete] = events;
+  const { toolRequests, content, serverTools } = message.data ?? {};
+  if (message.type !== 'assistant.message' || content !== '' || !noTools(serverTools) ||
+    !Array.isArray(toolRequests) || toolRequests.length !== 1) return false;
+  const [request] = toolRequests;
+  return request?.name === 'skill' && request.type === 'function' && reviewSkillArgs(request.arguments) &&
+    hasEventId(request.toolCallId) && start.type === 'tool.execution_start' &&
+    start.data?.toolCallId === request.toolCallId && start.data.toolName === 'skill' &&
+    !start.data.mcpServerName && reviewSkillArgs(start.data.arguments) &&
+    complete.type === 'tool.execution_complete' && complete.data?.toolCallId === request.toolCallId &&
+    complete.data.success === true && !complete.data.error;
+}
+
 async function settledHandoffFailure(session, attempt, handoff) {
   const { agent } = await settledCritic(session.workflow, handoff.runId, handoff.label);
   const events = await exactAgentEvents(session, agent.agentId, { strict: true });
-  const [final] = events;
-  // Inspecting the inline handoff does not require a tool or an earlier reply.
-  assert(events.length === 1 && final.type === 'assistant.message' && hasEventId(final.id) &&
-    typeof final.data?.content === 'string' &&
-    (final.data.toolRequests === undefined || Array.isArray(final.data.toolRequests) && !final.data.toolRequests.length));
+  const final = events.pop();
+  assert(onlyReviewSkillLoad(events) && final?.type === 'assistant.message' && hasEventId(final.id) &&
+    typeof final.data?.content === 'string' && noTools(final.data.toolRequests) && noTools(final.data.serverTools));
   const reply = normalize(attempt, handoff, JSON.parse(final.data.content));
   assert(reply?.receipt?.disposition === 'handoff-unusable');
   return { agentId: agent.agentId, toolCallId: agent.toolCallId, preReviewEventId: final.id };

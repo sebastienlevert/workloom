@@ -150,6 +150,18 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   }
 
   async function testPrivateCritique(suite) {
+    const reviewSkillLoad = ({ agentId }) => {
+      const toolCallId = `skill-${agentId}`;
+      const args = { skill: 'review' };
+      return [
+        { agentId, id: `request-${toolCallId}`, type: 'assistant.message',
+          data: { content: '', toolRequests: [{ toolCallId, name: 'skill', type: 'function', arguments: args }] } },
+        { agentId, id: `start-${toolCallId}`, type: 'tool.execution_start', ephemeral: true,
+          data: { toolCallId, toolName: 'skill', arguments: args } },
+        { agentId, id: `finish-${toolCallId}`, type: 'tool.execution_complete', data: { toolCallId, success: true } },
+      ];
+    };
+
     await suite.test('initial and revised private critics use only the checked inline handoff; publication uses the final exact bytes', async (t) => {
       const journalReads = [];
       const h = await harness(t, { loop: true, risky: true, privateCritique: true, journalReads,
@@ -177,7 +189,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
           typedEvents: (final) => outcome === 'typed-denial' ? [
             { agentId: final.agentId, type: 'tool.execution_complete',
               data: { toolCallId: 'denied-tool', success: false, error: { code: 'EACCES' } } }, final,
-          ] : [final],
+          ] : outcome === 'accept' ? [...reviewSkillLoad(final), final] : [final],
           projectUsage: (agents) => outcome === 'wrong-native'
             ? agents.map((agent) => agent.label === 'native-run:draft-critique-2:execute' ? { ...agent, runId: 'foreign-run' } : agent)
             : agents,
@@ -209,6 +221,22 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
 
     await suite.test('a typed hold without exact pre-review native evidence cannot retry or publish', async (t) => {
       const cases = {
+        'incomplete Review skill load': (final) => [...reviewSkillLoad(final).slice(0, -1), final],
+        'failed Review skill load': (final) => {
+          const [request, start, complete] = reviewSkillLoad(final);
+          return [request, start, { ...complete, data: { ...complete.data, success: false } }, final];
+        },
+        'unmatched Review skill completion': (final) => {
+          const [request, start, complete] = reviewSkillLoad(final);
+          return [request, start, { ...complete, data: { ...complete.data, toolCallId: 'different-call' } }, final];
+        },
+        'review text alongside the skill request': (final) => {
+          const [request, ...execution] = reviewSkillLoad(final);
+          return [{ ...request, data: { ...request.data, content: 'I assessed the plan.' } }, ...execution, final];
+        },
+        'skill load followed by prior review output': (final) => [
+          ...reviewSkillLoad(final), { ...final, id: 'prior', data: { content: 'I assessed the plan.' } }, final,
+        ],
         'successful read': (final) => [
           { agentId: final.agentId, type: 'tool.execution_start', ephemeral: true,
             data: { toolCallId: 'read', toolName: 'view', readOnly: true } },
