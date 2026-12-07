@@ -72,6 +72,17 @@ test('build discovers added, edited, renamed and removed skills and clears stale
   for (const old of ['alpha', 'beta']) assert.throws(() => read(`skills/${old}.html`), { code: 'ENOENT' });
 });
 
+test('catalog and skill pages render decoded YAML descriptions as text', (t) => {
+  const { directory, output } = siteFixture(t);
+  put(directory, 'skills/alpha/SKILL.md',
+    '---\nname: alpha\ndescription: "Read <em>this</em>\\n& that"\n---\n## Run it\n');
+  buildPages(directory, revision);
+  assert.equal(validatePages(directory, revision), 3);
+  for (const path of ['index.html', 'skills/alpha.html']) {
+    assert.match(readFileSync(join(output, path), 'utf8'), /<p>Read &lt;em&gt;this&lt;\/em&gt;\n&amp; that<\/p>/);
+  }
+});
+
 test('validator rejects missing pages and assets, invalid project paths, and broken fragments', (t) => {
   const { directory, output } = siteFixture(t);
   const cases = [

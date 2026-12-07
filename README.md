@@ -377,7 +377,7 @@ for Node tests that invoke it. Before opening a PR:
 | Command | What it does |
 |---|---|
 | `npm ci` | Installs dependencies from the lockfile. This is setup, not a check. |
-| `npm run validate` | Checks marketplace manifests, skill discovery, and README catalog links. |
+| `npm run validate` | Checks Agent Plugins 1.0.0 root manifest and Agent Skills frontmatter offline, plus host catalog parity, skill discovery, and README catalog links. |
 | `npm run pages:build` | Generates the documentation site in `.pages/workloom/`. |
 | `npm run pages:validate` | Checks generated inventory coverage, revision, internal links, fragments and assets at `/workloom/`. |
 | `npm test` | Runs the Node test suite. |
