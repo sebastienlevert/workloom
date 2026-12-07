@@ -5,7 +5,8 @@ import { githubHost, githubRoot, storedGitHubHost } from '../../../skills/setup-
 import { reviewPanelAttempts, verifyLens, consolidatePanel } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, phasesFor, feedbackPhases, runFactory, readSubmission, readTimeline, seedCheckpoint,
-  privatePredecessor, readPrivateRecovery, selectPinnedPhase, dispatchCapabilityHold } from './runner.mjs';
+  privatePredecessor, readPrivateRecovery, implementPredecessor, readImplementRecovery, selectPinnedPhase,
+  dispatchCapabilityHold } from './runner.mjs';
 import { bindCheckpoint, checkpointAcceptance, privateRecoveryCheckpointVersion } from './checkpoint.mjs';
 import { describeProgress, displayHoldReason, displayPostMergeEvidence, formatFinish, formatStatus, localTimestamp,
   logEntry, logProgress, readUsage } from './progress.mjs';
@@ -13,7 +14,8 @@ import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
   readPromotion, revalidatePromotion } from './promotion.mjs';
-import { dispatchPrivateCritique, handoffFailure, verifyLegacyPrivateFailure } from './private-critique.mjs';
+import { dispatchPrivateCritique, handoffFailure, verifyImplementStartFailure, verifyLegacyPrivateFailure } from './private-critique.mjs';
+import { phaseHoldKinds, PhaseStartError, workerStartFailure } from './phase-start.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
 const parallelPhase = 'Run parallel batch';
@@ -63,6 +65,9 @@ const replySchema = {
     reason: { type: 'string' }, receipt: { type: 'object' },
   },
 };
+const phaseStartReplySchema = { ...replySchema, required: [...replySchema.required, 'phaseStartFingerprint'],
+  properties: { ...replySchema.properties, phaseStartFingerprint: { type: 'string' },
+    disposition: { enum: phaseHoldKinds } } };
 const batchKey = (batch) => `batch:${issueKey(batch.issues[0])}`;
 const hostGuidanceMarker = /\r?\n<!-- workloom:github-target:v1 -->/;
 const runnerDiscovery = 'Use the tool named in the [Factory skill](../SKILL.md) and call `start`:';
@@ -170,7 +175,8 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection)
   } };
 }
 
-function ownerInstructions(endpoint, feedback, splitProof, checks, validation, feedbackProtocol, panelProtocol, privateCritiqueProtocol) {
+function ownerInstructions(endpoint, feedback, splitProof, checks, validation, feedbackProtocol, panelProtocol, privateCritiqueProtocol,
+  phaseStartProtocol) {
   const instructions = loadOwners(endpoint, feedback, splitProof, checks, validation, panelProtocol);
   if (feedbackProtocol) instructions['feedback-loop'] = readFileSync(
     new URL('../../../skills/factory/references/feedback-loop.md', import.meta.url), 'utf8');
@@ -180,14 +186,22 @@ function ownerInstructions(endpoint, feedback, splitProof, checks, validation, f
     assert(file.isFile() && file.size <= 32768, 'Bundled private critique instructions unavailable');
     instructions['private-critique'] = readFileSync(path, 'utf8');
   }
+  if (phaseStartProtocol) {
+    const path = new URL('../../../skills/factory/references/phase-start-v1.md', import.meta.url);
+    const file = lstatSync(path);
+    assert(file.isFile() && file.size <= 32768, 'Bundled phase start instructions unavailable');
+    instructions['phase-start'] = readFileSync(path, 'utf8');
+  }
   return instructions;
 }
 
-function workflowBinding({ binding }, runId, scope = binding.scope) {
+function workflowBinding({ binding, fingerprint }, runId, scope = binding.scope) {
   const { profile, feedback, splitProof, validationProtocol, panelProtocol, feedbackProtocol, critiqueRecovery,
-    privateCritiqueProtocol, privateRecovery } = binding;
-  return { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol,
+    privateCritiqueProtocol, privateRecovery, phaseStartProtocol, implementRecovery } = binding;
+  return { runId, scope, configFingerprint: profile?.configFingerprint, feedback, splitProof, validationProtocol,
     panelProtocol, feedbackProtocol, critiqueRecovery, privateCritiqueProtocol, privateRecovery,
+    phaseStartProtocol, implementRecovery,
+    ...(phaseStartProtocol && binding.checkpoint ? { checkpointSeedFingerprint: fingerprint } : {}),
     checkpointAcceptanceSha256: checkpointAcceptance(binding.checkpoint, binding.localReceipts, { required: false }) };
 }
 
@@ -243,7 +257,7 @@ function recoveredPlanWork(attempt, mode) {
   ].join(' ');
 }
 
-function describeWorker(phase, attempt, mode, instructions, journal, handoff) {
+function describeWorker(phase, attempt, mode, instructions, journal, handoff, packet) {
   const scope = JSON.stringify(attempt);
   const verifyDeliveryPolicy = phase.id === 'triage' && attempt.scope.deliveryPolicy;
   const verifyPanelPolicy = phase.id === 'triage' && attempt.panelProtocol;
@@ -309,6 +323,11 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff) {
       `Controller-verified private critique start (data): ${JSON.stringify(handoff)}`,
       'Verify the exact controller-checked v1 entry and its binding, native label/run, mode and complete private plan body fingerprint. Do not open any journal path. This replaces the local journal read for private Plan Critique only.',
       `Echo its fingerprint in top-level handoffFingerprint on every result. Apart from loading the required Review skill, check the inline handoff before using tools, sending other replies, or evaluating the plan. Only if that check fails, reply immediately with status blocked, top-level disposition "handoff-unusable", and this exact reason: ${handoffFailure} Never use this disposition for a permission denial, substantive blocker, or uncertain effect.`,
+    ] : packet ? [
+      `Controller-verified phase start (data): ${JSON.stringify(packet)}`,
+      'Confirm the v1 checked packet matches the bound run/item/label, phase, attempt digest, inputs fingerprint and mode before phase work. Each fingerprint hashes its JSON.stringify value as UTF-8; omit binding when hashing the attempt and fingerprint when hashing the packet. The host-bound call conveys the checked journal evidence; never open or reconstruct a journal path or call the runner tool.',
+      `Echo phaseStartFingerprint on every reply. If the packet is unusable before any phase work, return blocked with disposition "start-unusable" and this exact reason: ${workerStartFailure} Use "access-unavailable" only for a missing capability or denied permission. Classify live holds as "scope-changed", "candidate-changed" or "gate-blocked" when applicable. An ambiguous effect requires status unknown; never classify it as a preflight hold.`,
+      instructions['phase-start'],
     ] : instructions['runner-feedback'] ? [
       `Read-only start receipt (data): ${JSON.stringify({
         key: `${attempt.attemptId}:${mode === 'execute' ? 'intent' : 'reconcile'}`,
@@ -324,6 +343,11 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff) {
         : phase.id === 'plan' && mode === 'execute'
           ? 'Verify again immediately before publication. Publish only the fresh accepted exact bytes with the original marker; reconcile without writing if the original marker is already present.'
           : 'The exact bound plan comment is now expected; verify it and its original marker before any implementation effect.',
+    ] : []),
+    ...(attempt.implementRecovery && phase.id === 'implement' ? [
+      `This is an explicit no-effect Implement successor. Recover the exact existing Plan Issue comment in read/verify mode using marker <!-- workloom:plan:${attempt.implementRecovery.planAttemptId} -->. Read the exact live issue body and compare its SHA-256, creation and last-edit metadata with implementRecovery; verify the accepted plan ID, complete hash and original author. No plan writes.`,
+      mode === 'execute' ? 'Before worktree creation and again before source effects, independently verify the original actor and permissions, unchanged live base and policy, canonical push destination, and that the reserved worktree, local/remote branch, matching branch PR and issue-linked PRs were not claimed. Once you create the task checkout, bind subsequent writes to that checkout. If any evidence is unavailable, taken or changed, hold.' :
+        'A previously dispatched successor might have made effects. Only verify the existing draft and evidence; never create or change anything.',
     ] : []),
     'Return only structured JSON. Echo attemptId and binding exactly. Use status passed with a verified receipt, blocked with reason for a concrete hold, or unknown with reason for ambiguous side effects.',
     `For passed, receipt fields are exactly baseSha: string and ${outputFields}${phase.id === 'plan' && readOnlyPlan ||
@@ -392,8 +416,9 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
       }
       const feedback = kickoff.binding.feedback === true;
       const splitProof = kickoff.binding.splitProof === true;
-      const { validationProtocol, panelProtocol, feedbackProtocol, privateCritiqueProtocol, privateRecovery } = kickoff.binding;
+      const { validationProtocol, panelProtocol, feedbackProtocol, privateCritiqueProtocol, privateRecovery, phaseStartProtocol } = kickoff.binding;
       assert(panelProtocol === undefined || panelProtocol === 1, 'Incompatible review panel protocol');
+      assert(phaseStartProtocol === undefined || phaseStartProtocol === 1, 'Incompatible phase start protocol');
       assert(privateCritiqueProtocol === undefined || privateCritiqueProtocol === 1 && feedbackProtocol === 1 &&
         !kickoff.binding.checkpoint && !kickoff.binding.critiqueRecovery && !kickoff.binding.promotion,
       'Incompatible private critique protocol');
@@ -404,7 +429,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         !kickoff.binding.checkpoint && !kickoff.binding.critiqueRecovery, 'Unknown or incompatible feedback protocol');
       const instructions = pinnedOwnerInstructions(
         ownerInstructions(scope?.endpoint ?? 'draft', feedback, splitProof, kickoff.binding.requiredChecksOnly,
-          validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol),
+          validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol),
         kickoff.binding.owners, !(scope ?? batch?.issues[0])?.host);
       const run = { runId: ctx.runId, fingerprint: kickoff.fingerprint };
       const nativeKey = `${key}:native`;
@@ -443,9 +468,20 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         } catch { /* Missing or unreadable native capabilities cannot authorize a launch. */ }
         return 'The pinned model/effort is unavailable in the current native catalog; no worker was launched for this dispatch.';
       };
-      const { checkpoint, localReceipts, readinessRetry, shipRetryOf, promotion, critiqueRecovery } = kickoff.binding;
+      const { checkpoint, localReceipts, readinessRetry, shipRetryOf, promotion, critiqueRecovery, implementRecovery } = kickoff.binding;
       let history = promotion ? readPromotion(journal, promotion) : undefined;
       let promotionEvidence;
+      if (implementRecovery) {
+        try {
+          assert(implementRecovery.version === 1 && implementRecovery.runId === kickoff.binding.retryOf &&
+            scope && !checkpoint && !promotion && !critiqueRecovery && !privateRecovery && phaseStartProtocol === 1);
+          const native = await ctx.session.workflow.getRun(implementRecovery.runId);
+          const predecessor = await verifyImplementRecovery(ctx.session, native, journal, scope, implementRecovery);
+          history = predecessor.history;
+        } catch {
+          return { status: 'blocked', phase: 'implement', reason: 'The settled original Implement preflight evidence changed or is unavailable.' };
+        }
+      }
       if (privateRecovery) {
         try {
           const native = await ctx.session.workflow.getRun(privateRecovery.runId);
@@ -474,10 +510,11 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
       if (announce) {
         const action = resumed ? 'Resuming' : promotion ? 'Promoting' : checkpoint ? 'Continuing' : kickoff.binding.retryOf ? 'Retrying' : 'Starting';
         for (const [ordinal, item] of (batch?.issues ?? [scope]).entries()) {
-          let phase = privateRecovery ? 'Next: Critique the recovered private plan' : 'Next: Triage';
+          let phase = implementRecovery ? 'Next: Implement using the original plan' :
+            privateRecovery ? 'Next: Critique the recovered private plan' : 'Next: Triage';
           let pr = promotion?.candidate.pr ?? checkpoint?.pr;
           try {
-            if (promotion && !promotionRecovery(journal, ctx.runId)) {
+            if (promotion && !promotionRecovery(journal, ctx.runId, kickoff)) {
               phase = `Current: ${promotionPhase}; next: Check merge readiness`;
             } else if (checkpoint && journal.read(`${ctx.runId}:checkpoint-recovery:result`) === undefined) {
               phase = `Current: ${recoveryPhase}; next: ${readinessRetry ? 'Check merge readiness' : 'Review'}`;
@@ -485,7 +522,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
               const timeline = readTimeline({
                 binding: workflowBinding(kickoff, batch ? batchItemId(ctx.runId, ordinal) : ctx.runId, item),
                 config, select, journal, history,
-                promotion: promotion && deliveryEvidence(promotion, promotionRecovery(journal, ctx.runId)),
+                promotion: promotion && deliveryEvidence(promotion, promotionRecovery(journal, ctx.runId, kickoff)),
               });
               const next = timeline.find((entry) => !['passed', 'skipped', 'retrying'].includes(entry.status));
               phase = next ? `Next: ${next.phase.title}` : 'Checking saved outcome';
@@ -577,8 +614,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             : response.receipts;
           assert(journal.claim(`${recoveryKey}:result`, receipts), 'Checkpoint recovery result already exists');
         }
-        seedCheckpoint({ binding: { runId: ctx.runId, scope, configFingerprint, splitProof, validationProtocol,
-          checkpointAcceptanceSha256 },
+        seedCheckpoint({ binding: workflowBinding(kickoff, ctx.runId),
           config, select, journal, receipts, checkpoint });
       }
       const concurrent = batch?.concurrency > 1;
@@ -592,9 +628,28 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
           checkDispatch: (attempt, mode) =>
             // This private reconciliation only reads the saved handoff; it launches no worker.
             attempt.privateCritiqueProtocol && mode === 'reconcile' ? undefined : checkSelection(attempt.selection),
-          async dispatch(phase, attempt, mode, draftAttempt) {
+          async dispatch(phase, attempt, mode, draftAttempt, packet, verifyPacket) {
             if (!concurrent) ctx.phase(phase.title);
             logProgress(ctx, item, { phase, attempt, mode, status: 'started' }, undefined, modelNames);
+            const nativePhase = async () => {
+              const prompt = describeWorker(phase, attempt, mode, instructions, journal, undefined, packet);
+              const label = `${attempt.attemptId}:${mode}`;
+              if (packet) {
+                if (mode === 'reconcile') {
+                  const detail = await ctx.session.workflow.getRunDetail(ctx.runId);
+                  const prior = detail.agents.filter((agent) => agent.label === `${attempt.attemptId}:execute`);
+                  if (detail.runId !== ctx.runId || prior.length > 1 ||
+                    prior.some((agent) => agent.runId !== ctx.runId || !['completed', 'failed', 'cancelled'].includes(agent.status) ||
+                      !Number.isSafeInteger(agent.completedAt))) return;
+                }
+                try {
+                  assert(digest(verifyPacket()) === digest(packet) && packet.runId === ctx.runId &&
+                    packet.itemId === (batch ? batchItemId(ctx.runId, ordinal) : ctx.runId) && packet.label === label);
+                } catch { throw new PhaseStartError(); }
+              }
+              return ctx.agent(prompt, { label, schema: packet ? phaseStartReplySchema : replySchema,
+                model: attempt.selection.model, reasoningEffort: attempt.selection.reasoningEffort });
+            };
             const result = panelProtocol && ['review', 're-review'].includes(phase.id)
               ? await collectPanel(ctx, journal, attempt, instructions, checkSelection)
               : phase.id === 'draft-critique' && privateCritiqueProtocol
@@ -605,10 +660,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
                         disposition: { type: 'string', enum: ['handoff-unusable'] } } },
                     model: attempt.selection.model, reasoningEffort: attempt.selection.reasoningEffort,
                   }) })
-              : await ctx.agent(describeWorker(phase, attempt, mode, instructions, journal), {
-              label: `${attempt.attemptId}:${mode}`, schema: replySchema,
-              model: attempt.selection.model, reasoningEffort: attempt.selection.reasoningEffort,
-            });
+              : await nativePhase();
             if (feedback) usage = await readUsage(ctx.session?.workflow, ctx.runId);
             return result;
           },
@@ -689,16 +741,13 @@ const deliveryEvidence = (promotion, receipt) => ({
   binding: receipt.binding,
 });
 
-function itemView(native, scope, profile, journal, usage, feedback, splitProof, validationProtocol, runId = native.runId,
-  history, promotion, critiqueRecovery, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery,
-  checkpointAcceptanceSha256) {
+function itemView(native, scope, profile, journal, usage, binding, history, promotion) {
   const issue = `${githubRoot(scope)}/issues/${scope.issue}`;
   const summary = { issue, endpoint: scope.endpoint, ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) };
   let timeline;
   try {
     timeline = readTimeline({
-      binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol,
-        critiqueRecovery, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery, checkpointAcceptanceSha256 },
+      binding,
       config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal, history, promotion,
     }).map((entry) => describeProgress(entry, scope, native.status, usage));
   } catch {
@@ -710,21 +759,21 @@ function itemView(native, scope, profile, journal, usage, feedback, splitProof, 
 }
 
 async function statusView(native, kickoff, journal, workflow) {
-  const { scope, profile, batch, feedback, retryOf, splitProof, validationProtocol, promotion, critiqueRecovery,
-    feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery } = kickoff.binding;
+  const { scope, profile, batch, retryOf, promotion, critiqueRecovery, privateRecovery, implementRecovery } = kickoff.binding;
   const usage = await readUsage(workflow, native.runId);
   const summary = { asOf: localTimestamp(Date.now()), ...compact(native),
     ...(retryOf ? { retryOf } : {}),
     ...(critiqueRecovery ? { retryKind: 'critique' } : {}),
     ...(privateRecovery ? { retryKind: 'private-critique' } : {}),
+    ...(implementRecovery ? { retryKind: 'implement-preflight' } : {}),
     ...(promotion ? { promotedFrom: promotion.runId } : {}),
     ...(kickoff.binding.checkpoint ? { continuedFrom: kickoff.binding.checkpoint.runId } : {}),
     ...(native.status === 'running' && pendingInput(journal, native.runId) ? { attention: 'input-required' } : {}) };
   if (!batch) {
     if (promotion) {
       const history = readPromotion(journal, promotion);
-      const receipt = promotionRecovery(journal, native.runId);
-      const item = itemView(native, scope, profile, journal, usage, feedback, splitProof, validationProtocol, native.runId,
+      const receipt = promotionRecovery(journal, native.runId, kickoff);
+      const item = itemView(native, scope, profile, journal, usage, workflowBinding(kickoff, native.runId),
         history, receipt && deliveryEvidence(promotion, receipt));
       const shipId = `${native.runId}:ship`;
       const submission = readSubmission(journal, shipId);
@@ -747,12 +796,12 @@ async function statusView(native, kickoff, journal, workflow) {
         ...(submission ? { submission: { pr: submission.pr, head: submission.head, baseSha: submission.baseSha, state: submission.state } } : {}) };
     }
     let privateHistory;
-    try { privateHistory = privateRecovery && readPrivateRecovery(journal, scope, privateRecovery).history; }
-    catch { return { ...summary, timelineStatus: 'unavailable; could not verify the private critique predecessor' }; }
-    const { checkpoint, localReceipts } = kickoff.binding;
-    const item = itemView(native, scope, profile, journal, usage, feedback, splitProof, validationProtocol, native.runId,
-      privateHistory, undefined, critiqueRecovery, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery,
-      checkpointAcceptance(checkpoint, localReceipts, { required: false }));
+    try {
+      privateHistory = implementRecovery ? readImplementRecovery(journal, scope, implementRecovery).history :
+        privateRecovery && readPrivateRecovery(journal, scope, privateRecovery).history;
+    } catch { return { ...summary, timelineStatus: 'unavailable; could not verify the recovery predecessor' }; }
+    const { checkpoint } = kickoff.binding;
+    const item = itemView(native, scope, profile, journal, usage, workflowBinding(kickoff, native.runId), privateHistory);
     if (checkpoint && (native.result?.phase === 'checkpoint' || native.status === 'running' &&
       journal.read(`${native.runId}:checkpoint-recovery:result`) === undefined)) {
       const blocked = native.result?.phase === 'checkpoint';
@@ -766,8 +815,7 @@ async function statusView(native, kickoff, journal, workflow) {
   }
   return { ...summary, mode: batch.mode, concurrency: batch.concurrency,
     items: batch.issues.map((item, ordinal) => itemView(
-      native, item, profile, journal, usage, feedback, splitProof, validationProtocol, batchItemId(native.runId, ordinal),
-      undefined, undefined, undefined, feedbackProtocol, panelProtocol, privateCritiqueProtocol)) };
+      native, item, profile, journal, usage, workflowBinding(kickoff, batchItemId(native.runId, ordinal), item))) };
 }
 
 const singleKey = (scope, retry, continuation, ownerContinuation, recoveryRetry, readinessRetry, shipRetry) =>
@@ -797,14 +845,16 @@ function latestShipAttempt(scope, journal, firstKey) {
   return { key, kickoff };
 }
 
-const checkpointPlanRunId = (binding) => binding.critiqueRecovery?.runId ?? binding.privateRecovery?.runId;
+const checkpointPlanRunId = (binding) => binding.critiqueRecovery?.runId ?? binding.privateRecovery?.runId ??
+  binding.implementRecovery?.runId;
 
 function checkpointTimeline(native, kickoff, journal) {
-  const { scope, profile, privateRecovery } = kickoff.binding;
+  const { scope, profile, privateRecovery, implementRecovery } = kickoff.binding;
   return readTimeline({
     binding: workflowBinding(kickoff, native.runId),
     config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal,
-    ...(privateRecovery ? { history: readPrivateRecovery(journal, scope, privateRecovery).history } : {}),
+    ...(implementRecovery ? { history: readImplementRecovery(journal, scope, implementRecovery).history } :
+      privateRecovery ? { history: readPrivateRecovery(journal, scope, privateRecovery).history } : {}),
   });
 }
 
@@ -856,7 +906,7 @@ async function bindLegacyPrivateRetry(session, native, kickoff, journal, scope, 
     'The original private hold does not match its legacy journal, or its retry allowance was already handled.');
   const { feedback, splitProof, requiredChecksOnly, validationProtocol, feedbackProtocol, panelProtocol, owners } = original.binding;
   pinnedOwnerInstructions(ownerInstructions(scope.endpoint, feedback, splitProof, requiredChecksOnly,
-    validationProtocol, feedbackProtocol, panelProtocol), owners, !scope.host);
+    validationProtocol, feedbackProtocol, panelProtocol, undefined, original.binding.phaseStartProtocol), owners, !scope.host);
   let observed;
   try { observed = await verifyLegacyPrivateFailure(session, journal, native, hold); }
   catch { throw new assert.AssertionError({ message: 'Native evidence does not prove an exact legacy pre-review journal read failure distinct from permission denial.' }); }
@@ -873,9 +923,55 @@ async function bindLegacyPrivateRetry(session, native, kickoff, journal, scope, 
     revision: timeline.filter(({ phase }) => phase.id === 'draft-plan').length, issueBodySha256, issueCreatedAt, issueLastEditedAt };
 }
 
+function assertSettledImplement(native, journal, runId, hold) {
+  assert(native.runId === runId && native.status === 'completed' && native.result?.status === 'blocked' &&
+    native.result.phase === 'implement' && native.result.reason === hold.reason &&
+    native.result.inputRequired !== true && !pendingInput(journal, runId));
+}
+
+async function verifyImplementRecovery(session, native, journal, scope, recovery) {
+  const prior = readImplementRecovery(journal, scope, recovery);
+  assertSettledImplement(native, journal, recovery.runId, prior.hold);
+  assert(digest(await verifyImplementStartFailure(session, journal, native, prior.hold)) === recovery.nativeEvidenceFingerprint);
+  readImplementRecovery(journal, scope, recovery);
+  assertSettledImplement(native, journal, recovery.runId, prior.hold);
+  return prior;
+}
+
+async function bindImplementRetry(session, native, kickoff, journal, scope, evidence) {
+  const { runId } = native;
+  const prior = implementPredecessor(journal, scope, runId, kickoff.fingerprint);
+  assertSettledImplement(native, journal, runId, prior.hold);
+  const { feedback, splitProof, requiredChecksOnly, validationProtocol, feedbackProtocol, panelProtocol,
+    privateCritiqueProtocol, phaseStartProtocol, owners } = kickoff.binding;
+  pinnedOwnerInstructions(ownerInstructions(scope.endpoint, feedback, splitProof, requiredChecksOnly, validationProtocol,
+    feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol), owners, !scope.host);
+  const observed = await verifyImplementStartFailure(session, journal, native, prior.hold);
+  const { issueBodySha256, issueCreatedAt, issueLastEditedAt, implement } = evidence ?? {};
+  const timestamp = (value) => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value)
+    ? Date.parse(value) : NaN;
+  const created = timestamp(issueCreatedAt);
+  const edited = issueLastEditedAt === null ? created : timestamp(issueLastEditedAt);
+  const plan = prior.plan.receipt;
+  assert(typeof issueBodySha256 === 'string' && /^[a-f0-9]{64}$/.test(issueBodySha256) &&
+    Number.isSafeInteger(observed.startedAt) && created <= edited && edited < observed.startedAt &&
+    implement?.issueUrl === `${githubRoot(scope)}/issues/${scope.issue}` &&
+    implement.actor === scope.actor && implement.baseSha === scope.baseSha &&
+    implement.actorCanWrite === true && implement.issueOpen === true && implement.pushRepository === githubRoot(scope) &&
+    implement.planUrl === plan.url && implement.planFingerprint === plan.fingerprint &&
+    implement.planMarker === `${runId}:plan` && implement.destinationFingerprint === digest([scope.branch, scope.worktree]) &&
+    ['localBranchAbsent', 'remoteBranchAbsent', 'worktreeAbsent', 'branchPullsAbsent', 'issuePullsAbsent']
+      .every((key) => implement[key] === true),
+  'The current issue, accepted plan or independent no-effect observations could not be verified.');
+  return { version: 1, runId, kickoffFingerprint: kickoff.fingerprint, timelineFingerprint: digest(prior.timeline),
+    nativeEvidenceFingerprint: digest(observed), attemptId: prior.hold.attempt.attemptId,
+    planAttemptId: prior.plan.attempt.attemptId, plan, issueBodySha256, issueCreatedAt, issueLastEditedAt };
+}
+
 export function createController({ session, journal, workflow,
   profileReaders, resolveProfile = (target) => pinProfile(session.rpc?.model, undefined, { ...profileReaders, target }),
-  feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = 1 }) {
+  feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = 1, phaseStartProtocol = 1 }) {
+  assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
   return async function handle(args, invocation) {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
     assert(['start', 'status', 'resume', 'retry', 'checkpoint', 'continue', 'promote'].includes(args?.action), 'Unknown runner action');
@@ -883,7 +979,7 @@ export function createController({ session, journal, workflow,
     const retry = args.action === 'retry';
     const continuation = args.action === 'continue';
     const promote = args.action === 'promote';
-    assert(retry || args.retryEvidence === undefined, 'Private critique evidence requires explicit retry');
+    assert(retry || args.retryEvidence === undefined, 'Recovery evidence requires explicit retry');
     assert(continuation || args.checkpoint === undefined, 'Checkpoint requires explicit continuation');
     if (continuation) assert(args.scopes === undefined && args.repository === undefined && args.issue === undefined,
       'Continuation requires one fresh bound issue scope');
@@ -975,7 +1071,9 @@ export function createController({ session, journal, workflow,
       const { validationProtocol } = predecessor.binding;
       const binding = { scope, profile, feedback: true, humanInput: true, reportClock: true, splitProof: true,
         requiredChecksOnly: true, ...(validationProtocol ? { validationProtocol } : {}), promotion,
-        owners: digest(loadOwners('merge', true, true, true, validationProtocol)) };
+        ...(phaseStartProtocol ? { phaseStartProtocol } : {}),
+        owners: digest(ownerInstructions('merge', true, true, true, validationProtocol, undefined, undefined,
+          undefined, phaseStartProtocol)) };
       const kickoff = { version: 1, fingerprint: digest(binding), binding };
       assert(digest(ownerKeys.map((key) => journal.read(key))) === digest(owners) &&
         !pendingInput(journal, prior.runId), 'Competing ownership or pending input changed the predecessor');
@@ -1094,7 +1192,7 @@ export function createController({ session, journal, workflow,
       recoveryRetry || recoveryAdoption ? recoveryRetryKey : continuation || ownerAdoption ? continuationKey :
       legacyAdoption ? legacyKey : replacement ? retryKey : originalKey;
     const existing = continuation ? undefined : adopted || replacement || journal.read(originalKey);
-    let retryOf, critiqueRecovery, privateRecovery, retryFeedbackProtocol, retryPanelProtocol;
+    let retryOf, critiqueRecovery, privateRecovery, implementRecovery, retryFeedbackProtocol, retryPanelProtocol;
     if (existing) {
       assert(existing.version === 1 && existing.fingerprint === digest(existing.binding), 'Original kickoff is invalid');
       const recordedBatch = existing.binding.batch;
@@ -1160,8 +1258,14 @@ export function createController({ session, journal, workflow,
               ['Critique retry requires', 'Native Critique hold', 'A downstream dispatch'].some((prefix) => error.message.startsWith(prefix))
               ? error.message : 'Could not verify the original Critique hold and downstream journal.' };
           }
+        } else if (native.result?.phase === 'implement') {
+          try { implementRecovery = await bindImplementRetry(session, native, existing, journal, scope, args.retryEvidence); }
+          catch {
+            return { status: 'blocked',
+              reason: 'Implement retry requires verified settled native preflight activity, the unchanged accepted plan and independent proof of no effects.' };
+          }
         } else if (!canRetry(native, existing, journal)) {
-          return { status: 'blocked', reason: 'Retry requires a verified terminal Triage or Plan Critique hold.' };
+          return { status: 'blocked', reason: 'Retry requires a verified terminal Triage, Plan Critique or Implement preflight hold.' };
         }
         retryOf = native.runId;
         retryFeedbackProtocol = existing.binding.feedbackProtocol;
@@ -1202,36 +1306,50 @@ export function createController({ session, journal, workflow,
     if (hold) return hold;
     invocation.signal?.throwIfAborted();
     let profile;
-    try { profile = privateRecovery ? existing.binding.profile : await resolveProfile(target); }
+    try { profile = privateRecovery || implementRecovery ? existing.binding.profile : await resolveProfile(target); }
     catch {
       return { status: 'blocked', reason: 'Could not verify the trusted Factory routing source and advertised model/effort selections before admission.' };
     }
     invocation.signal?.throwIfAborted();
-    const splitProof = scope?.endpoint === 'merge';
-    const validationProtocol = privateRecovery ? existing.binding.validationProtocol :
+    const splitProof = implementRecovery ? existing.binding.splitProof : scope?.endpoint === 'merge';
+    const validationProtocol = privateRecovery || implementRecovery ? existing.binding.validationProtocol :
       checkpoint ? recoveredValidationProtocol ?? (localReceipts ? undefined : 1) : 1;
     const loopProtocol = start ? feedbackProtocol : retryFeedbackProtocol;
     const reviewProtocol = start ? panelProtocol : retryPanelProtocol;
-    const privateProtocol = privateRecovery ? 1 : loopProtocol && (start || retryOf && !critiqueRecovery)
-      ? privateCritiqueProtocol : undefined;
+    const privateProtocol = implementRecovery ? existing.binding.privateCritiqueProtocol :
+      privateRecovery ? 1 : loopProtocol && (start || retryOf && !critiqueRecovery) ? privateCritiqueProtocol : undefined;
+    const startProtocol = implementRecovery ? 1 : start || continuation ? phaseStartProtocol :
+      retryOf ? existing.binding.phaseStartProtocol : undefined;
     const binding = { ...(batch ? { batch } : { scope }), profile, feedback: true, humanInput: true, reportClock: true,
       ...(validationProtocol ? { validationProtocol } : {}),
       ...(loopProtocol ? { feedbackProtocol: loopProtocol } : {}),
       ...(reviewProtocol ? { panelProtocol: reviewProtocol } : {}),
       ...(privateProtocol ? { privateCritiqueProtocol: privateProtocol } : {}),
+      ...(startProtocol ? { phaseStartProtocol: startProtocol } : {}),
       requiredChecksOnly: true,
       ...(splitProof ? { splitProof } : {}),
       ...(checkpoint ? { checkpoint, ownerContinuation: true,
         ...(localReceipts ? { localReceipts } : {}), ...(recoveryRetry ? { recoveryRetry } : {}),
         ...(readinessRetry ? { readinessRetry } : {}), ...(shipRetryOf ? { shipRetryOf } : {}) } : {}),
       owners: digest(ownerInstructions(scope?.endpoint ?? 'draft', true, splitProof, true, validationProtocol, loopProtocol,
-        reviewProtocol, privateProtocol)),
+        reviewProtocol, privateProtocol, startProtocol)),
       ...(retryOf ? { retryOf } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}),
-      ...(privateRecovery ? { privateRecovery } : {}) };
+      ...(privateRecovery ? { privateRecovery } : {}),
+      ...(implementRecovery ? { implementRecovery } : {}) };
     const kickoff = { version: 1, fingerprint: digest(binding), binding };
     assert((batch?.issues ?? [target]).every((item) => journal.read(promotionKey(item)) === undefined),
       'A promotion already owns an issue in this request');
+    if (implementRecovery) {
+      try {
+        const predecessor = await session.workflow.getRun(implementRecovery.runId);
+        await verifyImplementRecovery(session, predecessor, journal, scope, implementRecovery);
+        invocation.signal?.throwIfAborted();
+      } catch {
+        return { status: 'blocked', reason: 'The original Implement preflight could not be reverified before reservation.' };
+      }
+    }
     if (!journal.claim(key, kickoff)) {
+      if (implementRecovery) return { status: 'blocked', reason: 'The one Implement successor is already reserved. Use status or resume.' };
       if (start && journal.read(key)) return handle(args, invocation);
       assert.fail('Kickoff already reserved; read the original run instead');
     }

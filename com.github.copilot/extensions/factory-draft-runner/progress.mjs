@@ -1,4 +1,5 @@
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
+import { phaseDiagnostics } from './phase-start.mjs';
 
 const narrative = {
   triage: ['Check the exact issue, ownership, and checkout prerequisites before planning.',
@@ -112,6 +113,7 @@ function postMergeProse(value) {
 const unavailableReason = 'No safe blocker detail is available.';
 // Match fixed controller messages only; worker prose is not display evidence.
 const displayableHoldReasons = new Set([
+  ...phaseDiagnostics,
   'The private critique retry is already reserved or its predecessor evidence changed.',
   'The private critique result lacks its verified handoff receipt.',
   'Plan feedback did not converge or the shared correction budget is exhausted.',
