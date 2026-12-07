@@ -4,6 +4,7 @@ import { digest } from './journal.mjs';
 
 export const handoffFailure = 'The private Plan Critique start handoff was unusable before evaluation.';
 export const privateRetryKey = (runId) => `${runId}:private-critique-retry-v1`;
+const fullEventHistoryVersion = 1;
 const hashPlanBody = (body) => createHash('sha256').update(body, 'utf8').digest('hex');
 const same = (a, b) => digest(a ?? null) === digest(b ?? null);
 const block = (attempt, reason) => ({ attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason });
@@ -42,8 +43,9 @@ async function settledCritic(workflow, runId, label, { completedRun = false } = 
 
 function onlyReviewSkillLoad(events) {
   if (events.length === 0) return true;
-  if (events.length !== 3 || !events.every(({ id }) => hasEventId(id))) return false;
-  const [message, start, complete] = events;
+  const [message, start, complete, invoked] = events;
+  if (events.length !== 3 && !(events.length === 4 &&
+    invoked.type === 'skill.invoked' && invoked.data?.name === 'review')) return false;
   const { toolRequests, content, serverTools } = message.data ?? {};
   if (message.type !== 'assistant.message' || content !== '' || !noTools(serverTools) ||
     !Array.isArray(toolRequests) || toolRequests.length !== 1) return false;
@@ -58,13 +60,14 @@ function onlyReviewSkillLoad(events) {
 
 async function settledHandoffFailure(session, attempt, handoff) {
   const { agent } = await settledCritic(session.workflow, handoff.runId, handoff.label);
-  const events = await exactAgentEvents(session, agent.agentId);
+  const events = reviewerActivity(await exactAgentEvents(session, agent.agentId), agent.agentId);
   const final = events.pop();
   assert(onlyReviewSkillLoad(events) && final?.type === 'assistant.message' && hasEventId(final.id) &&
     typeof final.data?.content === 'string' && noTools(final.data.toolRequests) && noTools(final.data.serverTools));
   const reply = normalize(attempt, handoff, JSON.parse(final.data.content));
   assert(reply?.receipt?.disposition === 'handoff-unusable');
-  return { agentId: agent.agentId, toolCallId: agent.toolCallId, preReviewEventId: final.id };
+  return { agentId: agent.agentId, toolCallId: agent.toolCallId, preReviewEventId: final.id,
+    eventHistoryVersion: fullEventHistoryVersion };
 }
 
 export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, dispatch }) {
@@ -86,7 +89,7 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
       if (saved.response?.disposition === 'handoff-unusable') {
         const observed = await settledHandoffFailure(ctx.session, attempt, handoff);
         if (saved.agentId !== observed.agentId || saved.toolCallId !== observed.toolCallId ||
-          saved.preReviewEventId !== observed.preReviewEventId) return;
+          saved.preReviewEventId !== observed.preReviewEventId || saved.eventHistoryVersion !== observed.eventHistoryVersion) return;
       }
       return normalize(attempt, handoff, saved.response);
     }
@@ -152,18 +155,18 @@ export function verifyPrivateOutcome(journal, attempt, result) {
     saved?.fingerprint === fingerprint &&
     (result.status === 'passed' || saved.agentId && saved.toolCallId) &&
     same(normalize(attempt, handoff, saved.response), result), 'The native private critique result does not match its controller-verified handoff.');
-  if (result.status === 'blocked' && !hasEventId(saved.preReviewEventId)) return;
+  if (result.status === 'blocked' &&
+    (saved.eventHistoryVersion !== fullEventHistoryVersion || !hasEventId(saved.preReviewEventId))) return;
   return { attemptId: key, binding: attempt.binding, handoffFingerprint: fingerprint,
     planFingerprint: handoff.planFingerprint };
 }
 
-async function exactAgentEvents(session, agentId, { allTypes = false } = {}) {
+async function exactAgentEvents(session, agentId) {
   const read = (query) => session.rpc.eventLog.read(query);
   const events = [];
   let cursor;
   for (let page = 0; page < 10; page++) {
     const next = await read({ agentIds: [agentId], includeEphemeral: true, max: 100,
-      ...(!allTypes ? { types: ['tool.execution_start', 'tool.execution_complete', 'assistant.message'] } : {}),
       ...(cursor ? { cursor } : {}) });
     assert(next.cursorStatus === 'ok' && typeof next.hasMore === 'boolean' && Array.isArray(next.events) &&
       next.events.every((event) => event.agentId === agentId && !event.checkpoint));
@@ -175,7 +178,7 @@ async function exactAgentEvents(session, agentId, { allTypes = false } = {}) {
   throw new Error('The exact reviewer evidence exceeded the bounded native read.');
 }
 
-function legacyActivity(events, agentId) {
+function reviewerActivity(events, agentId) {
   assert(events.every(({ id }) => hasEventId(id)) && new Set(events.map(({ id }) => id)).size === events.length);
   const activity = events.filter(({ type }) =>
     !['assistant.usage', 'assistant.reasoning_delta', 'assistant.streaming_delta'].includes(type));
@@ -213,11 +216,10 @@ export async function verifyLegacyPrivateFailure(session, journal, native, hold)
   const { detail, agent } = await settledCritic(session.workflow, native.runId, label, { completedRun: true });
   assert(detail.agents.every((other) => other === agent || other.runId === native.runId &&
     Number.isSafeInteger(other.completedAt) && other.completedAt <= agent.startedAt));
-  const events = legacyActivity(await exactAgentEvents(session, agent.agentId, { allTypes: true }), agent.agentId);
+  const events = reviewerActivity(await exactAgentEvents(session, agent.agentId), agent.agentId);
   assert(events.length >= 4);
   const [message, start, failed, final] = events.slice(-4);
   const earlier = events.slice(0, -4);
-  if (earlier.at(-1)?.type === 'skill.invoked') assert(earlier.length === 4 && earlier.pop().data?.name === 'review');
   const path = journal.pathFor(`${attempt.attemptId}:intent`);
   const readsEntry = (args) => args?.path === path && Object.keys(args).length === 1;
   const { content, toolRequests, serverTools } = message.data ?? {};

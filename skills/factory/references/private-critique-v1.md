@@ -15,6 +15,10 @@ correction or reset the budget. An actionable finding follows the normal feedbac
 loop. A second handoff failure holds. A generic blocker, permission denial,
 unverified result or hold-form follow-up does not authorize a retry. Recovery
 can read a saved native result; it cannot send the old dispatch again.
+The controller verifies the complete ordered reviewer event history, including
+ephemeral events. Only a verified Review skill load may precede the failure
+reply. Unmatched streamed output, permission events or an older receipt based
+on partial history cannot authorize an inline retry.
 
 ## Recover an eligible legacy hold
 

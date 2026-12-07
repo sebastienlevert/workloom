@@ -188,11 +188,20 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
 
     await suite.test('one settled handoff retry keeps the revision and correction budget; a second failure holds', async (t) => {
       for (const outcome of ['accept', 'finding', 'handoff', 'generic', 'wrong-native', 'typed-denial']) await t.test(outcome, async (t) => {
-        const h = await harness(t, { loop: true, risky: true, privateCritique: true, correctionLimit: 1,
+        const h = await harness(t, { loop: true, risky: true, privateCritique: true, correctionLimit: 1, eventPageSize: 2,
           typedEvents: (final) => outcome === 'typed-denial' ? [
             { agentId: final.agentId, type: 'tool.execution_complete',
               data: { toolCallId: 'denied-tool', success: false, error: { code: 'EACCES' } } }, final,
-          ] : outcome === 'accept' ? [...reviewSkillLoad(final), final] : [final],
+          ] : outcome === 'accept' ? [
+            { ...final, id: 'reviewer-started', type: 'subagent.started', data: { toolCallId: final.agentId } },
+            ...reviewSkillLoad(final), { ...final, id: 'skill-invoked', type: 'skill.invoked', data: { name: 'review' } },
+            { ...final, id: 'reply-start', type: 'assistant.message_start', ephemeral: true, data: { messageId: 'reply' } },
+            { ...final, id: 'reply-delta-1', type: 'assistant.message_delta', ephemeral: true,
+              data: { messageId: 'reply', deltaContent: final.data.content.slice(0, 20) } },
+            { ...final, id: 'reply-delta-2', type: 'assistant.message_delta', ephemeral: true,
+              data: { messageId: 'reply', deltaContent: final.data.content.slice(20) } },
+            final, { ...final, id: 'reviewer-completed', type: 'subagent.completed', data: { toolCallId: final.agentId } },
+          ] : [final],
           projectUsage: (agents) => outcome === 'wrong-native'
             ? agents.map((agent) => agent.label === 'native-run:draft-critique-2:execute' ? { ...agent, runId: 'foreign-run' } : agent)
             : agents,
@@ -250,17 +259,26 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             data: { toolCallId: 'pending', toolName: 'view', readOnly: true } }, final,
         ],
         'prior review output': (final) => [{ ...final, id: 'prior', data: { content: 'I assessed the plan.' } }, final],
+        'unmatched streamed assessment': (final) => [
+          ...reviewSkillLoad(final),
+          { ...final, id: 'assessment-delta', type: 'assistant.message_delta', ephemeral: true,
+            data: { messageId: 'assessment', deltaContent: 'I assessed the plan.' } }, final,
+        ],
+        'ephemeral permission denial': (final) => [
+          { ...final, id: 'permission', type: 'permission.completed', ephemeral: true,
+            data: { requestId: 'denied', result: { kind: 'denied' } } }, final,
+        ],
         'missing reply': () => [],
         'mismatched reply': (final) => [{ ...final, data: { content: JSON.stringify({
           ...JSON.parse(final.data.content), handoffFingerprint: 'f'.repeat(64),
         }) } }],
-        'older unverified receipt': (final) => [final],
+        'older partial transcript receipt': (final) => [final],
       };
       for (const [name, typedEvents] of Object.entries(cases)) await t.test(name, async (t) => {
         const h = await harness(t, { loop: true, risky: true, privateCritique: true, typedEvents,
           afterClaim(key, value, path) {
-            if (name !== 'older unverified receipt' || key !== 'native-run:draft-critique:handoff-result') return;
-            const { preReviewEventId, ...legacy } = value;
+            if (name !== 'older partial transcript receipt' || key !== 'native-run:draft-critique:handoff-result') return;
+            const { eventHistoryVersion, ...legacy } = value;
             writeFileSync(path, JSON.stringify({ version: 1, key, hash: digest(legacy), value: legacy }));
           },
           respond: ({ attempt, result }) => attempt.attemptId === 'native-run:draft-critique'
