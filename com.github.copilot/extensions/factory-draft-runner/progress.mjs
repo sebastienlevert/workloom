@@ -1,4 +1,5 @@
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
+import { phaseDiagnostics } from './phase-start.mjs';
 
 const narrative = {
   triage: ['Check the exact issue, ownership, and checkout prerequisites before planning.',
@@ -73,7 +74,9 @@ function stepUsage({ attempt, mode, status }, labels) {
   const keys = panel ? [...labels.keys()].filter((key) => key.startsWith(`${attempt.attemptId}:lens:`))
     : (mode === 'reconcile' ? ['execute', 'reconcile'] : ['execute']).map((kind) => `${attempt.attemptId}:${kind}`);
   return keys.map((key) => {
-    const kind = key.split(':').at(-1);
+    const parts = key.split(':');
+    const kind = parts.at(-1);
+    const lens = panel && /^[a-z][a-z0-9-]{0,31}$/.test(parts.at(-2)) ? parts.at(-2) : undefined;
     const agent = labels.get(key);
     const startedAt = localTimestamp(agent?.startedAt);
     const end = localTimestamp(agent?.completedAt);
@@ -81,7 +84,7 @@ function stepUsage({ attempt, mode, status }, labels) {
     const nanoAiu = Number.isSafeInteger(agent?.consumedNanoAiu) && agent.consumedNanoAiu >= 0
       ? agent.consumedNanoAiu : null;
     const observed = (value) => typeof value === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(value) ? value : null;
-    return { attempt: kind, startedAt, endedAt, nanoAiu,
+    return { attempt: kind, ...(lens ? { lens } : {}), startedAt, endedAt, nanoAiu,
       model: { requested: attempt.selection.model, resolved: observed(agent?.model?.resolved) },
       reasoningEffort: { requested: attempt.selection.reasoningEffort, resolved: observed(agent?.reasoningEffort?.resolved) },
       aiCredits: nanoAiu === null ? null : nanoAiu / 1_000_000_000,
@@ -89,50 +92,189 @@ function stepUsage({ attempt, mode, status }, labels) {
   });
 }
 
-export function describeProgress({ phase, attempt, candidate, status, receipt, reason, mode, historical }, scope, nativeStatus, labels) {
-  const { id, title } = phase;
+const proseLimit = 180;
+const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '[': '&#91;', ']': '&#93;', '|': '&#124;',
+  '`': '&#96;', '*': '&#42;', '_': '&#95;', '~': '&#126;', '@': '&#64;', '#': '&#35;' };
+const escapeProse = (value) => value.replace(/[&<>\[\]|`*_~@#]/g, (character) => entities[character]);
+const clip = (value) => {
+  const characters = [...value];
+  return characters.length > proseLimit ? `${characters.slice(0, proseLimit - 1).join('').trimEnd()}…` : value;
+};
+
+function postMergeProse(value) {
+  if (typeof value !== 'string' || value.length > 1024 ||
+    /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\/\\]/u.test(value) ||
+    /^\s*(?:\{|\[\s*["{\[]|(?:trace|debug|info|warn|error|fatal)\s*[:\[]|\$\s|\d{4}-\d{2}-\d{2}[T ])/i.test(value) ||
+    /(?:^|\s)~(?:\s|$)|\b[\w.-]+@[\w.-]+\.\w+|\bwww\.|\b(?:file|data|javascript|mailto|https?|ssh|ftp):/i.test(value) ||
+    /\b(?:bearer|basic)\s+\S+|\b(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?\s*[:=]|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA|ASIA|eyJ)[\w-]+|[A-Za-z0-9_+=-]{24,}/i.test(value)) return;
+  return value.trim().replace(/\s+/gu, ' ') || undefined;
+}
+
+const unavailableReason = 'No safe blocker detail is available.';
+// Match fixed controller messages only; worker prose is not display evidence.
+const displayableHoldReasons = new Set([
+  ...phaseDiagnostics,
+  'The private critique retry is already reserved or its predecessor evidence changed.',
+  'The private critique result lacks its verified handoff receipt.',
+  'Plan feedback did not converge or the shared correction budget is exhausted.',
+  'Candidate feedback did not converge or the shared correction budget is exhausted.',
+  'The finding requires correction before proof',
+  'No current recovered-plan verification before a new Implement dispatch.',
+  'Merge readiness did not pass in this activation; no Ship dispatch.',
+  'An existing dispatch reserved the attempt; no duplicate worker was started.',
+  'Previous reconciliation is unresolved; no write replay',
+  'No verified outcome; original dispatch remains reserved',
+  'Worker returned invalid or stale evidence; no write replay',
+  'Prior draft revalidation did not settle; no delivery was started.',
+]);
+function holdReason(id, reason) {
+  if (displayableHoldReasons.has(reason)) return reason;
+  if (['validate', 'revalidate', 'review', 're-review', 'proof'].includes(id) &&
+    typeof reason === 'string' &&
+    /^Replan required for [a-z0-9-]+\. The published plan has no verified atomic update guard; no further source write was started\.$/.test(reason)) {
+    return 'Replan required. The published plan has no verified atomic update guard; no further source write was started.';
+  }
+}
+
+export const displayHoldReason = (id, reason) => escapeProse(clip(holdReason(id, reason) ?? unavailableReason));
+
+const shortRevision = (value) => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value)
+  ? value.slice(0, 7) : null;
+
+function evidenceText(value) {
+  if (!postMergeProse(value) || !/^[\p{L}\p{M}\p{N} .,()'-]+$/u.test(value) ||
+    /\b(?:passwords?|passphrases?|secrets?|tokens?|credentials?|authorization|(?:api|access|private)[ -]?keys?)\b/i.test(value)) return null;
+  return value;
+}
+
+export function displayPostMergeEvidence(result) {
+  const root = githubRoot(result);
+  const actions = `${root}/actions/runs/`;
+  const merge = shortRevision(result.mergeCommit) ? `${root}/commit/${result.mergeCommit}` : null;
+  return result.postMergeEvidence.map(({ check, source }) => ({
+    check: evidenceText(check),
+    source: typeof source === 'string' && source === source.trim() &&
+      (source === merge || source.startsWith(actions) &&
+        /^[1-9]\d{0,19}(?:\/job\/[1-9]\d{0,19})?$/.test(source.slice(actions.length)))
+      ? source : null,
+  }));
+}
+
+function selectOutcome(entry, scope, nativeStatus, draft) {
+  const { phase, attempt, status, receipt, reason, mode, historical, submission } = entry;
+  const { id } = phase;
   const [purpose, passed] = attempt?.critiqueRecovery && id === 'plan'
     ? ['Read the revised original plan without publishing.', 'Recovered the revised original plan without publishing.']
     : attempt?.critiqueRecovery && id === 'critique'
       ? ['Independently review the recovered plan, regardless of its risk signals.', narrative.critique[1]]
-      : narrative[id];
-  const draft = ['implement', 'correct'].includes(id) && status === 'passed'
-    ? receipt : attempt?.inputs.correct ?? attempt?.inputs.implement ?? candidate;
-  const links = [];
-  if (receipt?.url) links.push({ label: ({ plan: 'Plan comment', implement: 'Draft PR', correct: 'Corrected draft', proof: 'Proof comment' })[id], url: receipt.url });
-  if (id === 'assess' && receipt) links.push({ label: 'Verified draft', url: attempt.inputs.implement.url });
-  if (id === 'verify-ready' && receipt) links.push({ label: 'Ready PR', url: attempt.inputs.implement.url });
-  if (receipt?.publication) links.push({ label: 'Panel review', url: receipt.publication.url });
-  if (id === 'verify-merge' && receipt) links.push({ label: 'Verified merge commit',
-    url: `${githubRoot(scope)}/commit/${receipt.mergeCommit}` });
-  const reportedReason = reason ?? receipt?.finding ??
-    (attempt?.privateCritiqueProtocol || historical && id === 'draft-critique' ? undefined : receipt?.feedback?.observation);
-  const detail = {
-    started: mode === 'reconcile'
-      ? 'The previous dispatch has no verified result. Check existing evidence read-only; do not repeat the write.'
-      : purpose,
-    passed: `${mode === 'reconcile' ? 'Recovered existing evidence without replaying the work. ' : ''}${
-      receipt?.validationState === 'pending' ? 'Frozen draft published; the separate repository gate is still pending.'
-        : receipt?.feedback ? 'Actionable feedback was verified; no successful gate is inferred.'
-        : ['review', 're-review'].includes(id) && receipt?.clean === false ? 'Review identified an actionable finding. Correction is required before proof.' : passed}${
-      id === 'assess' ? ({
-        merge: ' Next: merge-readiness checks.', ready: ' Next: ready eligibility.', draft: ' The runner stops at draft.',
-      })[scope.endpoint] : ''}`,
-    blocked: 'This step is on hold. No later phase was dispatched.',
-    retrying: 'A settled handoff failure permits one fresh critique of the same private revision.',
-    interrupted: 'No verified result. Pausing for read-only reconciliation; no write was replayed.',
-    skipped: 'No recorded plan risk triggered a separate critique under the pinned policy.',
-    pending: purpose,
-    'awaiting-evidence': mode === 'reconcile' ? 'Read-only recovery intent recorded; no verified result is recorded yet.'
-      : ['paused', 'halted', 'error'].includes(nativeStatus)
-        ? 'Original intent has no verified outcome. On explicit resume, reconcile the existing effect without replay.'
-        : 'Dispatch intent recorded; no verified result is recorded yet.',
-  }[status];
+      : Object.hasOwn(narrative, id) ? narrative[id] : ['Wait for verified phase evidence.', 'No further outcome detail is available.'];
+  const prefix = historical ? 'Reused predecessor evidence. '
+    : status === 'passed' && mode === 'reconcile' ? 'Recovered existing evidence read-only. ' : '';
+  const head = shortRevision(draft?.head);
+  const at = head ? ` on ${head}` : '';
+  let detail;
+  let note;
+  if (status === 'passed') {
+    if (id === 'draft-critique' && receipt?.accepted === false && receipt.feedback) {
+      detail = 'Actionable critique returned the private plan. A new revision and independent critique are needed before publication.';
+    } else if (id === 'draft-plan' && attempt?.inputs['draft-critique']?.accepted === false) {
+      detail = 'Recorded a revised private plan after actionable critique; it still needs independent acceptance.';
+    } else if (id === 'plan' && shortRevision(receipt?.fingerprint)) {
+      detail = attempt?.critiqueRecovery
+        ? `Recovered public plan revision ${shortRevision(receipt.fingerprint)} without publishing.`
+        : `Published and verified plan revision ${shortRevision(receipt.fingerprint)} on the original issue.`;
+    } else if (['implement', 'correct'].includes(id) && receipt) {
+      const previous = shortRevision(receipt.previousHead);
+      const revision = previous && head ? ` (${previous} → ${head})` : at;
+      detail = id === 'correct' ? `Updated the same draft${revision}.` : `Published a draft${revision}.`;
+      detail += receipt.validationState === 'pending' ? ' Repository gate pending.' : ' Candidate validated; review and proof still required.';
+      const from = attempt?.inputs.correction?.from;
+      const origin = id === 'correct' && (['review', 're-review'].includes(from) ? 'review'
+        : ['validate', 'revalidate'].includes(from) ? 'repository validation' : from === 'proof' ? 'proof' : null);
+      if (origin) detail += ` Repair followed a ${origin} finding.`;
+    } else if (['validate', 'revalidate', 'review', 're-review', 'proof'].includes(id) &&
+      (receipt?.feedback || receipt?.clean === false)) {
+      const source = ['validate', 'revalidate'].includes(id) ? 'The repository gate'
+        : id === 'proof' ? 'Proof' : 'Review';
+      detail = `${source} found a defect${at}; correction is required.`;
+    } else if (['validate', 'revalidate'].includes(id) && receipt?.exitCode === 0) {
+      detail = `The exact candidate${at} passed the repository gate.`;
+    } else if (['review', 're-review'].includes(id) && receipt?.clean === true) {
+      detail = `Review found no actionable findings${at}.`;
+    } else if (id === 'proof' && receipt?.result === 'proven') {
+      detail = `Verified published delivery proof for the exact candidate${at}. See the proof comment for what was exercised.`;
+    } else if (id === 'assess') {
+      detail = `Verified the draft${at}, original issue linkage, review and proof. ${{
+        merge: 'Next: merge-readiness checks.', ready: 'Next: ready eligibility.', draft: 'Stops at draft.',
+      }[scope.endpoint] ?? ''}`.trimEnd();
+    } else {
+      detail = passed;
+    }
+  } else if (receipt?.disposition === 'handoff-unusable' && ['blocked', 'retrying'].includes(status)) {
+    detail = 'Private plan handoff could not be used. No substantive critique was recorded; a fresh handoff is needed.';
+  } else if (id === 'ship' && ['queued', 'submitted'].includes(submission?.state)) {
+    detail = submission.state === 'queued' ? 'Native queue admission observed; merge is not verified.'
+      : 'Native merge submission observed; merge is not verified.';
+    detail += ' Check the existing outcome read-only.';
+  } else if (status === 'blocked' || status === 'interrupted') {
+    note = holdReason(id, reason);
+    const state = status === 'blocked' ? 'On hold.' : 'No verified outcome; reconcile read-only.';
+    detail = `${state} ${note ?? unavailableReason}`;
+  } else if (id === 'draft-critique' && phase.privateRetry && ['started', 'awaiting-evidence'].includes(status)) {
+    detail = 'Retry the same private plan revision after an unusable handoff.';
+  } else {
+    const pending = {
+      started: mode === 'reconcile'
+        ? 'The previous dispatch has no verified result. Check existing evidence read-only; do not repeat the write.'
+        : purpose,
+      skipped: id === 'critique' ? 'No recorded plan risk triggered a separate critique under the pinned policy.'
+        : 'This phase was not dispatched.',
+      pending: purpose,
+      'capability-hold': 'The pinned model/effort is unavailable. Resume this run when the pair returns.',
+      'awaiting-evidence': attempt?.panelProtocol && ['review', 're-review'].includes(id)
+        ? 'Panel intent recorded. Resume uses verified lens receipts and recovers or starts only unfinished lenses.'
+        : mode === 'reconcile' ? 'Read-only recovery intent recorded; no verified result is recorded yet.'
+        : ['paused', 'halted', 'error'].includes(nativeStatus)
+          ? 'Original intent has no verified outcome. On explicit resume, reconcile the existing effect without replay.'
+          : 'Dispatch intent recorded; no verified result is recorded yet.',
+    };
+    detail = Object.hasOwn(pending, status) ? pending[status] : 'No verified outcome is available for this entry.';
+  }
   return {
-    issue: { number: scope.issue, url: `${githubRoot(scope)}/issues/${scope.issue}` },
-    pr: draft ? { number: draft.pr, url: draft.url, head: draft.head } : null,
-    phase: title, status, detail: historical && status === 'passed' ? `Reused predecessor evidence. ${detail}` : detail,
-    ...(reportedReason ? { reason: reportedReason } : {}),
+    detail: escapeProse(clip(`${prefix}${detail}`)),
+    ...(note ? { reason: escapeProse(clip(note)) } : reason ? { reason: unavailableReason } : {}),
+  };
+}
+
+export function describeProgress(entry, scope, nativeStatus, labels) {
+  const { phase, attempt, candidate, status, receipt, mode, historical } = entry;
+  const { id, title } = phase;
+  const root = githubRoot(scope);
+  const bound = status === 'passed' && receipt?.pr && receipt?.head ? receipt
+    : attempt?.inputs.correct ?? attempt?.inputs.implement ?? candidate;
+  const draft = Number.isSafeInteger(bound?.pr) && bound.pr > 0 && shortRevision(bound.head)
+    ? { number: bound.pr, head: bound.head, url: `${root}/pull/${bound.pr}` } : null;
+  const links = [];
+  const add = (label, url) => links.push({ label, url });
+  const comment = receipt?.commentId;
+  const publication = receipt?.publication?.id;
+  if (status === 'passed') {
+    if (id === 'plan' && Number.isSafeInteger(comment) && comment > 0)
+      add('Plan comment', `${root}/issues/${scope.issue}#issuecomment-${comment}`);
+    if (draft) {
+      const label = { implement: 'Draft PR', correct: 'Corrected draft', assess: 'Verified draft', 'verify-ready': 'Ready PR' }[id];
+      if (label) add(label, draft.url);
+      if (id === 'proof' && receipt?.result === 'proven' && Number.isSafeInteger(comment) && comment > 0)
+        add('Proof comment', `${draft.url}#issuecomment-${comment}`);
+      if (['publish-review', 'publish-re-review'].includes(id) && Number.isSafeInteger(publication) && publication > 0)
+        add('Panel review', `${draft.url}#pullrequestreview-${publication}`);
+    }
+    if (id === 'verify-merge' && shortRevision(receipt?.mergeCommit))
+      add('Verified merge commit', `${root}/commit/${receipt.mergeCommit}`);
+  }
+  return {
+    issue: { number: scope.issue, url: `${root}/issues/${scope.issue}` },
+    pr: draft, phase: title, status, ...selectOutcome(entry, scope, nativeStatus, draft),
     ...(links.length ? { links } : {}),
     ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)
       ? { requestedModel: attempt.selection.model, requestedEffort: attempt.selection.reasoningEffort } : {}),
@@ -180,15 +322,15 @@ export function logProgress(ctx, scope, entry, usage, modelNames) {
     .map(({ label, url }) => link(label, url)).join(' | ');
   const issue = link(`Issue #${item.issue.number}`, item.issue.url);
   const pr = item.pr ? `${link(`PR #${item.pr.number}`, item.pr.url)} (\`${item.pr.head.slice(0, 7)}\`)` : 'PR not yet published';
-  const reason = item.reason ? ` Reason: ${item.reason}` : '';
   const step = item.usage?.find((record) => record.attempt === entry.mode);
   const model = entry.attempt
     ? ` ${formatModel(entry.attempt.selection.model, entry.attempt.selection.reasoningEffort,
       item.status === 'started' ? undefined : step ?? { model: {}, reasoningEffort: {} }, modelNames)}.` : '';
-  const measurement = step ? ` Usage${step.attempt === 'reconcile' ? ' (recovery)' : ''}: ${formatCredits(step)}.` : '';
+  const usageLabel = [step?.lens && `${step.lens} lens`, step?.attempt === 'reconcile' && 'recovery'].filter(Boolean).join(', ');
+  const measurement = step ? ` Usage${usageLabel ? ` (${usageLabel})` : ''}: ${formatCredits(step)}.` : '';
   // A visibility failure must not change execution or receipt handling.
   try {
-    ctx.log(`${logStamp()} ${issue} | ${pr} | ${item.phase}: ${capitalize(item.status)}. ${item.detail}${reason}${model}${measurement}${links ? ` ${links}` : ''}`);
+    ctx.log(`${logStamp()} ${issue} | ${pr} | ${item.phase}: ${capitalize(item.status)}. ${item.detail}${model}${measurement}${links ? ` ${links}` : ''}`);
   } catch { /* The native run and local journal remain authoritative. */ }
 }
 
@@ -218,20 +360,35 @@ const formatNanoAiu = (value) => `${value / 1_000_000_000n}${`.${String(value % 
 const setting = (requested, resolved, name) => resolved === requested ? name(resolved)
   : `${name(resolved)} (requested: ${name(requested)})`;
 
-function phaseRows(item, names, { summary, reconciled = false, asOf, prefix = [] } = {}) {
-  const { phase, status, usage, detail, reason } = item;
+function phaseRows(item, names, { reconciled = false, asOf, prefix = [] } = {}) {
+  const { phase, status, usage, detail } = item;
   const links = item.links?.map(({ label, url }) => link(label, url)) ?? [];
-  const description = [summary ?? detail, reason, ...links].filter(Boolean).join(' ');
+  const description = [detail, ...links].join(' ');
   const label = status === 'pending' ? 'Not started'
     : status === 'awaiting-evidence' && item.nativeStatus === 'running' ? 'Running'
       : capitalize(status.replaceAll('-', ' '));
   if (!usage.length) return [row(...prefix, phase, label, description, missing, missing, missing, missing)];
-  return usage.map((step) => {
+  if (usage.every((step) => step.lens)) {
+    return [
+      row(...prefix, phase, label, description, missing, missing, missing, missing),
+      ...usage.map((step) => row(...prefix,
+        `${phase} (${step.lens} lens${step.attempt === 'reconcile' ? ', recovery' : ''})`, missing,
+        'Worker usage only; see the panel outcome above.',
+        duration(Date.parse(step.endedAt ?? (label === 'Running' ? asOf : null)) - Date.parse(step.startedAt)),
+        step.aiCredits === null ? 'Unavailable' : `${step.aiCredits}${step.coverage === 'so-far' ? ' so far' : ''}`,
+        setting(step.model.requested, step.model.resolved, (id) => modelName(id, names)),
+        setting(step.reasoningEffort.requested, step.reasoningEffort.resolved, thinkingName))),
+    ];
+  }
+  const outcomeIndex = reconciled ? Math.max(0, usage.findIndex((step) => step.attempt === 'reconcile' && !step.lens)) : 0;
+  return usage.map((step, index) => {
     const recovery = step.attempt === 'reconcile';
-    const superseded = reconciled && !recovery;
+    const superseded = reconciled && !recovery && !step.lens && outcomeIndex !== index;
+    const qualifier = [step.lens && `${step.lens} lens`, recovery && 'recovery'].filter(Boolean).join(', ');
     const end = step.endedAt ?? (label === 'Running' && !superseded ? asOf : null);
-    return row(...prefix, `${phase}${recovery ? ' (recovery)' : ''}`, superseded ? 'Reconciled' : label,
-      superseded ? 'Original attempt; see read-only recovery below.' : description,
+    return row(...prefix, `${phase}${qualifier ? ` (${qualifier})` : ''}`, superseded ? 'Reconciled' : label,
+      superseded ? 'Original attempt; see read-only recovery below.'
+        : index === outcomeIndex ? description : 'See the phase outcome above.',
       duration(Date.parse(end) - Date.parse(step.startedAt)),
       step.aiCredits === null ? 'Unavailable' : `${step.aiCredits}${step.coverage === 'so-far' ? ' so far' : ''}`,
       setting(step.model.requested, step.model.resolved, (id) => modelName(id, names)),
@@ -380,38 +537,26 @@ export function formatFinish(items, labels, modelNames, startedAt) {
     const label = outcomeLabel[result.status] ?? 'Outcome unavailable';
     counts.set(label, (counts.get(label) ?? 0) + 1);
     const issue = link(`Issue #${scope.issue}`, `${githubRoot(scope)}/issues/${scope.issue}`);
-    const title = timeline.find(({ phase }) => phase.id === 'triage')?.receipt?.title;
-    const plan = timeline.find(({ phase }) => phase.id === 'plan')?.receipt;
-    const implementation = timeline.find(({ phase }) => phase.id === 'implement')?.receipt;
-    const correction = timeline.findLast(({ phase }) => phase.id === 'correct')?.receipt;
-    const proof = timeline.findLast(({ phase, receipt }) => phase.id === 'proof' && receipt?.result === 'proven')?.receipt;
-    const shipped = timeline.find(({ phase }) => phase.id === 'ship')?.receipt;
-    const deferred = plan?.postMergeChecks;
-    const links = [
-      implementation && link(`PR #${implementation.pr}`, implementation.url),
-      plan && link('Plan', plan.url),
-      proof && link('Proof', proof.url),
-      result.mergeUrl && link('Merge commit', result.mergeUrl),
-    ].filter(Boolean);
+    const plan = timeline.find(({ phase, status }) => phase.id === 'plan' && status === 'passed')?.receipt;
+    const evidence = timeline.map((entry) => describeProgress(entry, scope, undefined, labels));
+    const pr = evidence.findLast((item) => item.pr)?.pr;
+    const phase = Object.hasOwn(narrative, result.phase) || ['checkpoint', 'promotion'].includes(result.phase)
+      ? result.phase : null;
+    const displayedHold = displayHoldReason(result.phase, result.reason);
+    const holdInRow = timeline.some((entry) => entry.phase.id === result.phase && entry.status === result.status &&
+      entry.reason === result.reason);
     const outcome = [
-      `${issue}${title ? `: ${title}` : ''}`,
-      `Outcome: ${label}${result.phase ? ` (${result.phase})` : ''}`,
-      ...(shipped && result.status !== 'verified-merge'
+      issue,
+      `Outcome: ${label}${phase ? ` (${phase})` : ''}`,
+      ...(result.status !== 'verified-merge' && timeline.some(({ phase, status }) => phase.id === 'ship' && status === 'passed')
         ? ['Ship recorded a merge; final acceptance is not verified.'] : []),
-      ...(deferred ? [`Post-merge checks: ${result.status === 'verified-merge' ? 'Verified' : 'Not yet verified'} (${deferred.length}).`] : []),
-      ...(result.reason ? [`Why: ${result.reason}`] : []),
-      ...(implementation ? [`Implemented: ${implementation.summary ?? 'A description was not recorded in the implementation receipt.'}`]
-        : ['PR: No verified PR receipt']),
-      ...(correction?.summary ? [`Corrected after review: ${correction.summary}`] : []),
-      ...(links.length ? [`Links: ${links.join(' | ')}`] : []),
+      ...(plan?.postMergeChecks ? [`Post-merge checks: ${result.status === 'verified-merge' ? 'Verified' : 'Not yet verified'} (${plan.postMergeChecks.length}).`] : []),
+      ...(result.reason && !holdInRow ? [`Why: ${displayedHold}`] : []),
+      pr ? link(`PR #${pr.number}`, pr.url) : 'PR: No verified PR receipt',
     ];
-    const rows = timeline.flatMap((entry) => {
-      const item = describeProgress(entry, scope, undefined, labels);
-      const { id } = entry.phase;
+    const rows = evidence.flatMap((item, index) => {
       observed.push(...item.usage);
-      const summary = entry.status === 'skipped' && id !== 'critique' ? 'No correction attempt was scheduled.'
-        : [item.detail, entry.receipt?.summary].filter(Boolean).join(' ');
-      return phaseRows(item, modelNames, { summary, reconciled: entry.mode === 'reconcile' });
+      return phaseRows(item, modelNames, { reconciled: timeline[index].mode === 'reconcile' });
     });
     return { outcome: outcome.join('\n'), rows };
   });

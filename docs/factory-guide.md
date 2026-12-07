@@ -30,6 +30,65 @@ Git remote. Factory binds all [issue, PR and API operations](../skills/setup-rep
 to that host. GitHub.com and Enterprise runs can coexist without sharing
 reservations, including when their repository names and issue IDs match.
 
+## Configure phase routing
+
+Both Factory routes use the same order when a new run starts:
+
+1. `.workloom/factory.json` at the exact trusted base commit of the target
+   repository. Commit this file to the target base to share it with the team.
+2. `~/.workloom/<host>/<owner>/<repo>/factory.json`, only when the repository
+   file is verified absent. Use the canonical hostname and repository names,
+   for example `~/.workloom/github.com/owner/repo/factory.json`.
+3. The [bundled defaults](../skills/factory/config.json), only when both
+   locations are verified absent.
+
+Factory never creates either file. The sources do not mix, and an unsafe,
+unreadable or invalid file blocks rather than falling back. Omit any role to
+keep its bundled entry. A role you supply replaces that whole entry: include
+`model` and `reasoningEffort`, and omit `escalationEffort` if the role should not
+have an escalation. This partial example replaces only `planning`:
+
+```json
+{
+  "version": 1,
+  "phases": {
+    "planning": { "model": "gpt-6.2-sol", "reasoningEffort": "high" }
+  }
+}
+```
+
+This complete example shows all six roles. Check the native host's advertised
+selectable model catalog and supported reasoning levels before using these
+example IDs and levels. An unsupported default or escalation blocks launch.
+
+```json
+{
+  "version": 1,
+  "phases": {
+    "coordinator":    { "model": "gpt-6.2-sol", "reasoningEffort": "low" },
+    "planning":       { "model": "gpt-6.2-astra", "reasoningEffort": "high", "escalationEffort": "xhigh" },
+    "implementation": { "model": "gpt-6.2-sol", "reasoningEffort": "high" },
+    "review":         { "model": "gpt-6.1-terra", "reasoningEffort": "high", "escalationEffort": "xhigh" },
+    "proof":          { "model": "gpt-6-luna", "reasoningEffort": "medium", "escalationEffort": "high" },
+    "delivery":       { "model": "gpt-6.2-sol", "reasoningEffort": "low" }
+  }
+}
+```
+
+The [phase-worker contract](../skills/factory/references/phase-contract.md#phase-ownership)
+maps operations to roles for regular subagents and Flight Deck; the
+[runner mapping](../skills/factory/references/draft-runner.md#repository-phase-routing)
+covers its extra validation, review publication and delivery operations. These
+are not additional configuration keys. The file configures routing only, not
+permissions, delivery, process policies or budgets. Factory pins the chosen
+profile before launch. Edits affect new runs, not a resumed run's selections.
+
+If the deterministic runner cannot launch a worker with its pinned model and
+reasoning level, it pauses instead of substituting another pair. Once the pair
+is available again, use `--runner --resume` on the original issue in the same
+session. The runner keeps its original profile and reuses completed phase and
+review lens results. It does not replay an uncertain write.
+
 ## Choose the endpoint and execution mode separately
 
 | Request | Endpoint |

@@ -268,11 +268,11 @@ tracked by issue59, not permission to launch or merge work.
 **Evidence:** [Status confirmation work issue](https://github.com/sebastienlevert/workloom/issues/74).
 
 ### Phase profile
-**Definition:** The versioned, fingerprinted model/default-effort/escalation mapping and correction-budget default from Factory's bundled config.json, with execution settings resolved against advertised host capabilities.
+**Definition:** The versioned, fingerprinted model/default-effort/escalation mapping resolved against advertised host capabilities. Trusted-base routing overrides take precedence over personal per-repository routing; omitted roles keep the bundled defaults.
 **Relationships:** Selects execution settings for [phase workers](#phase-worker) and their [feature executor](#feature-executor), reported by [task usage](#task-usage-report).
-**Distinctions:** Defaults are not permission or merge consent; a changed file never resets or enlarges an active run's recorded budget or pinned selection.
-**Status:** Proposed.
-**Evidence:** [Phase-agent work issue](https://github.com/sebastienlevert/workloom/issues/68), [implementation plan](https://github.com/sebastienlevert/workloom/issues/68#issuecomment-7444138938).
+**Distinctions:** Routing overrides cannot change the bundled correction, process, or continuation settings. A profile is not permission or merge consent, and edits do not change an active run's pin.
+**Status:** Documented.
+**Evidence:** [Repository routing work issue](https://github.com/sebastienlevert/workloom/issues/120), [implementation plan](https://github.com/sebastienlevert/workloom/issues/120#issuecomment-7484320759).
 
 ### Invariant group
 **Definition:** A stable acceptance/state guarantee connecting related findings across coherent correction batches, including those whose individual tests pass.

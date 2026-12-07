@@ -4,7 +4,7 @@
   "tools": [
     {
       "name": "workloom_factory_runner",
-      "description": "List active Workloom workflows in this session, start, inspect or resume an exact run, retry an eligible settled Triage or Plan Critique hold, export/adopt a proof checkpoint, or promote a verified single-issue draft under fresh explicit merge authority.",
+      "description": "List active Workloom workflows in this session, start, inspect or resume an exact run, retry an eligible settled Triage, Plan Critique or no-effect Implement preflight hold, export/adopt a proof checkpoint, or promote a verified single-issue draft under fresh explicit merge authority.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -19,7 +19,29 @@
             "properties": {
               "issueBodySha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
               "issueCreatedAt": { "type": "string" },
-              "issueLastEditedAt": { "type": ["string", "null"] }
+              "issueLastEditedAt": { "type": ["string", "null"] },
+              "implement": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["issueUrl", "issueOpen", "actor", "actorCanWrite", "baseSha", "pushRepository", "planUrl", "planFingerprint", "planMarker", "destinationFingerprint", "localBranchAbsent", "remoteBranchAbsent", "worktreeAbsent", "branchPullsAbsent", "issuePullsAbsent"],
+                "properties": {
+                  "issueUrl": { "type": "string" },
+                  "issueOpen": { "const": true },
+                  "actor": { "type": "string" },
+                  "actorCanWrite": { "const": true },
+                  "baseSha": { "type": "string" },
+                  "pushRepository": { "type": "string" },
+                  "planUrl": { "type": "string" },
+                  "planFingerprint": { "type": "string" },
+                  "planMarker": { "type": "string" },
+                  "destinationFingerprint": { "type": "string" },
+                  "localBranchAbsent": { "const": true },
+                  "remoteBranchAbsent": { "const": true },
+                  "worktreeAbsent": { "const": true },
+                  "branchPullsAbsent": { "const": true },
+                  "issuePullsAbsent": { "const": true }
+                }
+              }
             }
           },
           "repository": { "type": "string" },
