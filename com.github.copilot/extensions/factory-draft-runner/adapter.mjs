@@ -19,8 +19,8 @@ const fields = {
   plan: 'commentId: integer, url: string, fingerprint: string, riskSignals: string[]',
   critique: 'planFingerprint: string, source: string, accepted: boolean',
   implement: 'pr: integer, url: string, head: string, planFingerprint: string, branch: string, draft: boolean, validation: string, optional summary: what was implemented and why it helps, one or two plain-text sentences on one line, at most 500 characters',
-  validate: 'pr: integer, head: string, exitCode: 0, terminalReceipt: string',
-  revalidate: 'pr: integer, head: string, exitCode: 0, terminalReceipt: string',
+  validate: 'pr: integer, head: string, exitCode: 0, terminalReceipt: string, validationPolicySha256: string',
+  revalidate: 'pr: integer, head: string, exitCode: 0, terminalReceipt: string, validationPolicySha256: string',
   review: 'pr: integer, head: string, source: string, clean: boolean',
   correct: 'pr: integer, url: string, head: string, previousHead: string, branch: string, draft: boolean, validation: string, optional summary: one plain-text line up to 500 characters',
   're-review': 'pr: integer, head: string, source: string, clean: true',
@@ -87,7 +87,7 @@ function describeWorker(phase, attempt, mode, instructions, journal) {
   const scope = JSON.stringify(attempt);
   const repairRoute = instructions['runner-feedback'] && phase.id === 'review';
   const validationFields = !attempt.validationProtocol ? '' : phase.id === 'triage'
-    ? ', validationMode: \"inline\" or \"separate\"'
+    ? ', validationMode: "inline" or "separate"; only for "separate", validationPolicySha256: SHA-256 of trusted FACTORY.md file bytes and validationInvocation: exact declared invocation'
     : ['implement', 'correct'].includes(phase.id) && attempt.inputs.triage.validationMode === 'separate'
       ? ', validationState: \"pending\" (validation is prepublication evidence only)' : '';
   const proofFields = !attempt.splitProof ? '' : ({

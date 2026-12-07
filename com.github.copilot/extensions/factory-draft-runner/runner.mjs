@@ -92,11 +92,15 @@ function validateReceipt(attempt, result) {
   const current = () => r.pr === candidate(inputs).pr && r.head === candidate(inputs).head;
   const deferred = inputs.plan?.postMergeChecks;
   const validationState = inputs.triage?.validationMode === 'separate' ? 'pending' : undefined;
-  const validated = () => exact(['pr', 'head', 'exitCode', 'terminalReceipt']) && current() &&
-    r.exitCode === 0 && bounded(r.terminalReceipt, 512);
+  const validated = () => exact(['pr', 'head', 'exitCode', 'terminalReceipt', 'validationPolicySha256']) && current() &&
+    r.exitCode === 0 && bounded(r.terminalReceipt, 512) &&
+    fingerprint(r.validationPolicySha256) && r.validationPolicySha256 === inputs.triage.validationPolicySha256;
   const checks = {
-    triage: () => exact(['ready', 'title', 'validationMode']) && r.ready === true &&
-      (attempt.validationProtocol ? ['inline', 'separate'].includes(r.validationMode) : r.validationMode === undefined),
+    triage: () => exact(['ready', 'title', 'validationMode', 'validationPolicySha256', 'validationInvocation']) && r.ready === true &&
+      (attempt.validationProtocol && r.validationMode === 'separate'
+        ? fingerprint(r.validationPolicySha256) && bounded(r.validationInvocation, 512)
+        : r.validationMode === (attempt.validationProtocol ? 'inline' : undefined) &&
+          r.validationPolicySha256 === undefined && r.validationInvocation === undefined),
     plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals', 'postMergeChecks']) &&
       (r.postMergeChecks === undefined || attempt.splitProof === true && scope.endpoint === 'merge' && postMergeChecks(r.postMergeChecks)) &&
       commentLink(scope, `issues/${scope.issue}`, r) && fingerprint(r.fingerprint) && Array.isArray(r.riskSignals) &&

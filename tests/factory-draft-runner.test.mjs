@@ -35,8 +35,10 @@ function passed(attempt, risky) {
     implement: { ...candidate, planFingerprint: planHash, branch: scope.branch, draft: true,
       url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'bound check receipt',
       summary: 'Added a README table to help readers choose the right workflow.' },
-    validate: { ...current, exitCode: 0, terminalReceipt: 'Verified initial terminal receipt' },
-    revalidate: { ...current, exitCode: 0, terminalReceipt: 'Verified corrected terminal receipt' },
+    validate: { ...current, exitCode: 0, terminalReceipt: 'Verified initial terminal receipt',
+      validationPolicySha256: attempt.inputs.triage?.validationPolicySha256 },
+    revalidate: { ...current, exitCode: 0, terminalReceipt: 'Verified corrected terminal receipt',
+      validationPolicySha256: attempt.inputs.triage?.validationPolicySha256 },
     review: { ...candidate, clean: true, source: 'observed diff review' },
     correct: { ...candidate, head: 'e'.repeat(40), previousHead: candidate.head, branch: scope.branch,
       draft: true, url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'correction checks passed' },
@@ -232,11 +234,16 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
 });
 
-test('repository gate validates each frozen candidate before review and proof', async (t) => {
+const separateGate = { validationMode: 'separate', validationInvocation: 'python tools/check.py <pr>',
+  validationPolicySha256: 'd'.repeat(64) };
+
+test('the FACTORY.md gate validates each frozen candidate before review and proof', async (t) => {
   const h = await harness(t, { respond({ attempt, prompt, result }) {
-    if (attempt.phase === 'triage') result.receipt.validationMode = 'separate';
+    if (attempt.phase === 'triage') Object.assign(result.receipt, separateGate);
     if (['validate', 'revalidate'].includes(attempt.phase)) {
-      assert.match(prompt, /npm run validate:pr -- --pr <number>/);
+      assert.match(prompt, /python tools\/check.py <pr>/);
+      assert.match(prompt, /Re-read `FACTORY.md`/);
+      assert.doesNotMatch(prompt, /npm run validate:pr/);
       assert.equal(attempt.inputs[attempt.phase === 'validate' ? 'implement' : 'correct'].validationState, 'pending');
     }
     if (attempt.phase === 'review') {
@@ -252,14 +259,16 @@ test('repository gate validates each frozen candidate before review and proof', 
     ['triage', 'plan', 'implement', 'validate', 'review', 'correct', 'revalidate', 're-review', 'proof', 'assess']);
 });
 
-test('a failed, stale or missing separate validation receipt does not admit Review', async (t) => {
-  for (const invalid of ['failed', 'stale', 'missing']) {
+test('separate validation cannot run without bound policy or advance on invalid evidence', async (t) => {
+  for (const invalid of ['undeclared', 'wrong-policy', 'failed', 'stale', 'missing']) {
     const h = await harness(t, { respond({ attempt, mode, result }) {
-      if (attempt.phase === 'triage') result.receipt.validationMode = 'separate';
+      if (attempt.phase === 'triage') Object.assign(result.receipt,
+        invalid === 'undeclared' ? { validationMode: 'separate' } : separateGate);
       if (attempt.phase !== 'validate') return result;
       if (mode === 'reconcile') return null;
       if (invalid === 'missing') return null;
-      if (invalid === 'failed') result.receipt.exitCode = 1;
+      if (invalid === 'wrong-policy') result.receipt.validationPolicySha256 = 'e'.repeat(64);
+      else if (invalid === 'failed') result.receipt.exitCode = 1;
       else result.receipt.head = 'f'.repeat(40);
       return result;
     } });
@@ -267,7 +276,9 @@ test('a failed, stale or missing separate validation receipt does not admit Revi
     const first = await h.settle();
     if (first.status === 'paused') await h.invoke({ action: 'resume', ...select });
     assert(!h.calls.some(({ attempt }) => attempt.phase === 'review'));
-    assert.equal(h.calls.filter(({ attempt, mode }) => attempt.phase === 'validate' && mode === 'execute').length, 1);
+    assert.equal(h.calls.filter(({ attempt, mode }) => attempt.phase === 'validate' && mode === 'execute').length,
+      invalid === 'undeclared' ? 0 : 1);
+    if (invalid === 'undeclared') assert(!h.calls.some(({ attempt }) => attempt.phase === 'implement'));
   }
 });
 
