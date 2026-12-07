@@ -180,7 +180,7 @@ PR, and proof as they arrive. Use the same `--runner`
 invocation with `--status` for an ordered recap, including skipped or blocked
 phases and any attempt still awaiting evidence.
 At finish, Factory posts a plain-language summary in the session: outcome,
-issue title and link, what changed, and the verified PR link. Batches include
+issue title and link, and the verified PR link. Batches include
 one entry per issue and distinguish holds and items that did not start.
 The finish report and `--status` show native worker start/end times in runner
 host local time and
@@ -194,7 +194,12 @@ thinking labels. Structured status retains the original IDs and values.
 Structured status retains precision and the local offset for machines. Missing
 measurements are marked unavailable, not zero.
 The finish report links the issue and any verified PR and shows each applicable
-phase's outcome, elapsed time, AIC and model in a Markdown table. The final row
+phase's outcome, elapsed time, AIC and model in a Markdown table. Live updates
+and the table use the same attempt evidence. They distinguish reported work,
+pending checks and verified outcomes, and link to published evidence when
+available. Secondary review lens rows show their own measurements without
+repeating the finding. Private plan details and unsafe text are not displayed.
+The final row
 reports run wall-clock time and combined measured worker AIC, including recovery
 attempts and labeling partial coverage. Parallel phases are not added into elapsed time.
 For guarded merge, [merge-dependent acceptance](skills/factory/references/split-proof.md)

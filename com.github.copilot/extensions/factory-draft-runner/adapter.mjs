@@ -8,7 +8,7 @@ import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, phasesFor, feedbackPhases, runFactory, readSubmission, readTimeline, seedCheckpoint,
   privatePredecessor, readPrivateRecovery } from './runner.mjs';
 import { bindCheckpoint, checkpointAcceptance, privateRecoveryCheckpointVersion } from './checkpoint.mjs';
-import { describeProgress, formatFinish, formatStatus, localTimestamp, logEntry, logProgress, readUsage } from './progress.mjs';
+import { describeProgress, displayHoldReason, formatFinish, formatStatus, localTimestamp, logEntry, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
@@ -605,8 +605,19 @@ export function defineDraftWorkflow(journal) {
   };
 }
 
+function displayResult(result) {
+  if (!result) return result;
+  // Old native reports are already rendered and may contain unfiltered prose.
+  const { reason, report, items, postMergeEvidence, ...rest } = result;
+  return { ...rest, ...(reason !== undefined ? { reason: displayHoldReason(result.phase, reason) } : {}),
+    ...(Array.isArray(items) ? { items: items.map(displayResult) } : {}),
+    ...(Array.isArray(postMergeEvidence) ? { postMergeEvidence: postMergeEvidence.map(() => ({
+      check: 'Planned check', source: 'See the verified merge evidence.',
+    })) } : {}) };
+}
+
 const compact = (native) => ({ runId: native.runId, nativeStatus: native.status,
-  ...(native.status === 'completed' ? { result: native.result } : {}),
+  ...(native.status === 'completed' ? { result: displayResult(native.result) } : {}),
   ...(native.failure?.type ? { nativeFailure: native.failure.type } : {}) });
 
 const deliveryEvidence = (promotion, receipt) => ({
@@ -666,11 +677,11 @@ async function statusView(native, kickoff, journal, workflow) {
         nativeStatus: native.status, usage: [], detail: receipt ? 'Original draft and proof verified read-only.'
           : 'Verify the original draft and proof before merge readiness.',
         pr: { number: promotion.candidate.pr, head: promotion.candidate.head, url: promotion.candidate.url },
-        ...(blocked ? { reason: native.result.reason } : {}) };
+        ...(blocked ? { reason: displayHoldReason('promotion', native.result.reason) } : {}) };
       const timeline = item.timeline ?? [];
       return { ...summary, ...item, current: receipt ? item.current : recovery, mergeState,
         timeline: [...timeline.slice(0, history.length), recovery, ...(receipt ? timeline.slice(history.length) : [])],
-        ...(submission ? { submission } : {}) };
+        ...(submission ? { submission: { pr: submission.pr, head: submission.head, baseSha: submission.baseSha, state: submission.state } } : {}) };
     }
     let privateHistory;
     try { privateHistory = privateRecovery && readPrivateRecovery(journal, scope, privateRecovery).history; }
@@ -685,7 +696,7 @@ async function statusView(native, kickoff, journal, workflow) {
       const recovery = { phase: recoveryPhase, status: blocked ? 'blocked' : 'awaiting-evidence',
         nativeStatus: native.status, usage: [], detail: `Revalidate the saved draft${kickoff.binding.readinessRetry ? ' and proof before merge readiness' : ' before Review'}.`,
         pr: { number: checkpoint.pr, head: checkpoint.head, url: `${githubRoot(scope)}/pull/${checkpoint.pr}` },
-        ...(blocked ? { reason: native.result.reason } : {}) };
+        ...(blocked ? { reason: displayHoldReason('checkpoint', native.result.reason) } : {}) };
       return { ...summary, ...item, current: recovery, timeline: [recovery, ...(item.timeline ?? [])] };
     }
     return { ...summary, ...item };

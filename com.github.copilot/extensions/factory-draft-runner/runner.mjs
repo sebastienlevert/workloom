@@ -609,8 +609,8 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     if (cached === undefined) {
       const isNew = journal.claim(`${key}:intent`, attempt.binding);
       let mode = isNew ? 'execute' : 'reconcile';
-      const hold = (reason, status = mode === 'execute' ? 'interrupted' : 'blocked') => {
-        progress({ phase, attempt, mode, status, reason });
+      const hold = (reason, status = mode === 'execute' ? 'interrupted' : 'blocked', submission) => {
+        progress({ phase, attempt, mode, status, reason, ...(submission ? { submission } : {}) });
         return { status, phase: phase.id, reason };
       };
       // Never let a second caller mistake an in-progress write for an absent operation.
@@ -644,6 +644,7 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
             readSubmission(journal, key) === undefined) {
             const { pr, head, baseSha, state, source } = submission;
             journal.claim(`${key}:submission`, { binding: attempt.binding, receipt: { pr, head, baseSha, state, source } });
+            return hold(checked.reason, undefined, { state });
           }
           return hold(checked.reason);
         }
@@ -736,7 +737,9 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       else if (looping) break;
       else pastFrontier = true;
     } else {
-      timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode });
+      const submission = intent && promotion && phase.id === 'ship' ? readSubmission(journal, key) : undefined;
+      timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode,
+        ...(submission ? { submission: { state: submission.state } } : {}) });
       if (looping) break;
       pastFrontier = true;
     }
