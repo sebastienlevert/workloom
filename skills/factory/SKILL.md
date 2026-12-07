@@ -6,7 +6,7 @@ description: >
   with one feature coordinator and fresh configurable phase agents per feature:
   Flight Deck coordinator sessions when selected or verified in use, regular subagents
   otherwise. Flight Deck runs arm one bounded parent checkpoint. Model/effort and
-  continuation profiles live in config.json. --auto selects fresh eligible issues
+  continuation defaults live in config.json; routing can be scoped per repository. --auto selects fresh eligible issues
   within the execution cap, default at most five admissions. Default manual mode is one
   issue and draft delivery; --ship
   delegates the post-implementation lifecycle to Ship with gated merge by default,
@@ -67,8 +67,10 @@ The opt-in `--runner` route uses the [trusted-base delivery default](references/
 for new starts, falling back to draft when no default is declared. Discover the
 packaged `workloom_factory_runner` tool to run these operations. Follow the
 [deterministic draft runner](references/draft-runner.md) for single issue
-kickoff, `--status`, `--resume` or an explicit `--retry` of a settled Triage or
-Plan Critique hold. A private Plan Critique handoff failure has its own
+kickoff, `--status`, `--resume` or an explicit `--retry` of an eligible settled
+hold. [Controller-verified phase starts](references/phase-start-v1.md) remove the
+worker's journal dependency on new runs and define the narrow no-effect
+Implement retry. A private Plan Critique handoff failure has its own
 [verification and retry contract](references/private-critique-v1.md); do not
 edit or publish the private plan to retry it. For an inline handoff, Factory
 requires the settled reviewer's matching native failure reply. Before that reply,
@@ -179,11 +181,23 @@ Editing this skill is not a Factory start.
 
 ### Configurable phase agents
 
-Read the bundled [config.json](config.json) using
-[phase-config.mjs](scripts/phase-config.mjs), resolve all configured model/effort
-pairs against current advertised capabilities, and pin its version/fingerprint
-and selections before launch. The profile is the single editable source of
-routing, not another authority or global settings file.
+Before launching a new model-coordinated run, resolve the canonical target and
+trusted base commit. Run the [shared `phase-config.mjs` target resolver](references/phase-contract.md#one-editable-model-profile)
+with that host, repository, base SHA and the authorized host's advertised
+selectable model/effort catalog. It checks `.workloom/factory.json` at the exact
+base, then `~/.workloom/<host>/<owner>/<repo>/factory.json` only on verified
+absence, then the [bundled config](config.json). A read error or invalid winning
+file is a hold, not permission to fall back. Resolve compatible batch scope
+once. The deterministic runner uses the same resolver before reservation.
+
+Pin the normalized effective config, selected source kind and byte digest,
+effective fingerprint and exact role selections in the private kickoff
+binding. Pass the pinned coordinator pair through the authorized native
+arguments for either regular subagents or Flight Deck, then bind the same
+non-sensitive provenance and each exact phase pair to its worker attempt.
+On resume, verify the existing pin and native selection availability without
+rereading current configuration. Never print or publish a personal path or
+file content. The profile routes work; it does not grant authority.
 Keep the same feature coordinator across fresh planning, implementation, review,
 proof and delivery workers. Source-writing resolve/address work uses the
 implementation profile; routine bookkeeping stays with the coordinator.

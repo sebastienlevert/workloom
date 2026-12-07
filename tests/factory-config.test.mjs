@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  readFactoryConfig, resolveCorrectionBudget, resolveFactoryProfile, selectFactoryPhase, validateFactoryConfig,
+  readFactoryConfig, resolveCorrectionBudget, resolveFactoryProfile, resolveTargetFactoryProfile,
+  selectFactoryPhase, validateFactoryConfig,
 } from '../skills/factory/scripts/phase-config.mjs';
 import { evaluateFactoryProcess } from '../skills/factory/scripts/process-gates.mjs';
 import { prepareFactoryContinuation } from '../skills/factory/scripts/continuation.mjs';
+import { routingGit } from './helpers/factory-routing.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const configPath = join(root, 'skills', 'factory', 'config.json');
@@ -19,6 +21,114 @@ const config = () => readFactoryConfig(configPath);
 const capabilities = (profile) => ({
   models: [...new Set(Object.values(profile.phases).map((entry) => entry.model))]
     .map((id) => ({ id, reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] })),
+});
+
+const routingTarget = { host: 'github.example.test', repository: 'team/project', baseSha: 'a'.repeat(40) };
+const planning = { model: 'gpt-6.2-sol', reasoningEffort: 'high' };
+const override = JSON.stringify({ version: 1, phases: { planning } });
+
+test('routing reads only the exact repository tree, then a canonical isolated personal path, then the bundle', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'workloom-routing-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const personal = join(home, '.workloom', routingTarget.host, 'team', 'project');
+  mkdirSync(personal, { recursive: true });
+  const alternate = { ...planning, reasoningEffort: 'low' };
+  writeFileSync(join(personal, 'factory.json'), JSON.stringify({ version: 1, phases: { planning: alternate } }));
+  const original = config();
+  const native = capabilities(original);
+  const team = routingGit(routingTarget, override);
+  const repo = resolveTargetFactoryProfile(routingTarget, native, {
+    readGit: team.readGit, homeDirectory: () => { assert.fail('Repository winner must not probe home'); },
+  });
+  const clean = (result) => {
+    const { phases, configFingerprint, capabilitiesChecked, profileSource, ...policy } = result;
+    return { phases, configFingerprint, capabilitiesChecked, profileSource, policy };
+  };
+  const { phases, profileSource, policy } = clean(repo);
+  assert.equal(profileSource.source, 'repository');
+  assert.deepEqual(phases, { ...original.phases, planning });
+  const { phases: _phases, ...basePolicy } = original;
+  assert.deepEqual(policy, basePolicy);
+  assert.equal(team.calls.length, 4);
+  const absent = (scope) => ({ readGit: routingGit(scope).readGit, homeDirectory: () => home });
+  const local = resolveTargetFactoryProfile(routingTarget, native, absent(routingTarget));
+  assert.equal(local.profileSource.source, 'personal');
+  assert.deepEqual(local.phases.planning, alternate);
+  for (const other of [{ ...routingTarget, host: 'github.com' }, { ...routingTarget, repository: 'other/project' }]) {
+    const fallback = resolveTargetFactoryProfile(other, native, absent(other));
+    assert.equal(fallback.profileSource.source, 'bundled');
+    assert.equal(fallback.configFingerprint, resolveFactoryProfile(original, native).configFingerprint);
+  }
+});
+
+test('an unreadable, ambiguous or unsafe winning source never falls back or leaks its content', (t) => {
+  const native = capabilities(config());
+  const denyPersonal = () => assert.fail('Invalid remote input must not read home');
+  for (const modify of [
+    (data) => { data[Object.keys(data)[0]].sha = 'b'.repeat(40); },
+    (data) => { const tree = data[Object.keys(data)[1]]; tree.truncated = true; },
+    (data) => { const { tree } = data[Object.keys(data)[1]]; tree.push({ ...tree[0], path: '.Workloom' }); },
+    (data) => { const { tree } = data[Object.keys(data)[2]]; tree[0].mode = '120000'; },
+    (data) => { delete data[Object.keys(data)[3]]; },
+    (data) => { data[Object.keys(data)[3]].content = Buffer.from(override.replace('high', 'xhigh')).toString('base64'); },
+  ]) {
+    const fixture = routingGit(routingTarget, override);
+    modify(fixture.endpoints);
+    assert.throws(() => resolveTargetFactoryProfile(routingTarget, native, {
+      readGit: fixture.readGit, homeDirectory: denyPersonal,
+    }), /Repository Factory routing could not be verified/);
+  }
+  for (const value of [
+    '{"version":1,"phases":{"planning":{"model":"sensitive-model","\\u006dodel":"gpt-6.2-sol","reasoningEffort":"high"}}}',
+    '{"version":1,"phases":{},"limits":{"correctionCycles":100}}',
+    JSON.stringify({ version: 1, phases: { planning: { ...planning, escalationEffort: 'low' } } }),
+    JSON.stringify({ version: 1, phases: { planning: { ...planning, escalationEffort: 'max' } } }),
+    JSON.stringify({ version: 1, phases: { planning: { ...planning, model: 'sensitive-model' } } }),
+    Buffer.from([0xff]),
+  ]) {
+    assert.throws(() => resolveTargetFactoryProfile(routingTarget, native, {
+      ...routingGit(routingTarget, value), homeDirectory: denyPersonal,
+    }), /^Error: Invalid or unsupported repository Factory routing;/);
+  }
+  const home = mkdtempSync(join(tmpdir(), 'workloom-routing-link-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const outside = join(home, 'sensitive-path');
+  mkdirSync(outside);
+  symlinkSync(outside, join(home, '.workloom'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => resolveTargetFactoryProfile(routingTarget, native, {
+    ...routingGit(routingTarget), homeDirectory: () => home,
+  }), /^Error: Personal Factory routing could not be verified under a safe user-home path$/);
+});
+
+test('the model-coordinated CLI pins the same effective profile as the in-process resolver', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'workloom-routing-cli-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const capfile = join(dir, 'capabilities.json');
+  const shim = join(dir, 'github-fixture.cjs');
+  const native = capabilities(config());
+  const all = JSON.stringify({ version: 1, phases: { ...config().phases, planning } });
+  const fixture = routingGit(routingTarget, all);
+  writeFileSync(capfile, JSON.stringify(native));
+  writeFileSync(shim, `
+    const cp = require('node:child_process');
+    cp.execFileSync = (name, [api, flag, host, endpoint]) => {
+      if (name !== 'gh' || api !== 'api' || flag !== '--hostname' || host !== ${JSON.stringify(routingTarget.host)})
+        throw new Error('Unexpected GitHub target');
+      const replies = ${JSON.stringify(fixture.endpoints)};
+      return JSON.stringify(replies[endpoint]);
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const { host, repository, baseSha } = routingTarget;
+  const launch = spawnSync(process.execPath, ['--require', shim, script, '--target', host, repository, baseSha, capfile], { encoding: 'utf8' });
+  assert.equal(launch.status, 0, launch.stderr);
+  const cli = JSON.parse(launch.stdout);
+  assert.deepEqual(cli, resolveTargetFactoryProfile(routingTarget, native, fixture));
+  const reordered = resolveTargetFactoryProfile(routingTarget, native, routingGit(routingTarget, `${all}\n`));
+  assert.equal(cli.configFingerprint, reordered.configFingerprint);
+  assert.notEqual(cli.profileSource.sha256, reordered.profileSource.sha256);
+  const factory = read('skills/factory/SKILL.md');
+  assert.match(factory, /shared `phase-config\.mjs` target resolver[\s\S]*pinned coordinator pair[\s\S]*regular subagents or Flight Deck/);
 });
 
 test('editing only the model profile changes selection and preserves canonical fingerprints', (t) => {

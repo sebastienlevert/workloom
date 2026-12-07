@@ -22,7 +22,10 @@ Use `/factory owner/repo#123 --runner --promote --merge` in the session that
 owns the completed single-issue `verified-draft` run. Require both flags and
 fresh explicit merge consent. Do not combine this route with batch, checkpoint,
 retry or continuation flags. A portable Proof-hold checkpoint is a different
-operation and cannot supply promotion authority.
+operation and cannot supply promotion authority. A completed continuation can
+be promoted from its owning session under fresh merge consent. The runner
+verifies checkpoint-seeded receipts against the original continuation binding
+without requiring phase starts for those receipts.
 
 1. Read runner `status` for the exact original issue. Verify the original
    authenticated actor, branch, worktree, current base, and existing same-repo
@@ -37,6 +40,9 @@ operation and cannot supply promotion authority.
    or insufficient for merge acceptance, it holds. It never republishes
    proof, replans, implements, or creates another PR. It then runs fresh merge
    readiness, guarded Ship, and independent final verification.
+   If the pinned planning model or reasoning level is unavailable before
+   revalidation starts, the successor pauses without reserving a worker. Use
+   `--runner --resume` after that pair returns; resume keeps the same selection.
 4. Use `--status` or `--resume` for that successor; never promote again after
    an uncertain admission or submission. Status distinguishes not submitted by
    this continuation, observed submission or queue admission without verified

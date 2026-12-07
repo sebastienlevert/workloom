@@ -207,3 +207,27 @@ admission. Status and resume follow that reservation. Shared proof
 checkpoint export/adoption and draft promotion do not carry a moved
 private-planning chain in this version. Older journals keep their
 original execution semantics.
+
+<!-- workloom:repository-routing:v1 -->
+## Repository phase routing
+
+Before reserving a new run or compatible batch, the controller resolves one
+profile for the verified target and exact base. It uses the same
+[resolver and precedence](phase-contract.md#one-editable-model-profile) as
+model-coordinated Factory, with the native selectable catalog. The private
+kickoff pins the source kind, exact byte SHA-256, effective configuration
+fingerprint and resolved selections, not a personal path or original file.
+Worker attempts bind the frozen role, selections and source evidence. A
+reservation loser observes the winner rather than using its own snapshot.
+
+The runner uses `planning` for Triage, Plan and plan recovery, `implementation`
+for Implement and corrections, and `review` for critique, candidate lenses and
+ready/merge eligibility. `proof` covers Prove and ready/merge outcome
+verification. `delivery` covers separate validation, panel publication,
+assessment and authorized ready/merge transitions. The native workflow handles
+the coordinator bookkeeping without launching a separate `coordinator` worker.
+
+Status, reconciliation and resume keep the original pin and attempt format.
+If the original selections are no longer available on the host, hold instead
+of selecting alternatives. Profile edits do not reset the correction budget
+or change delivery authority.

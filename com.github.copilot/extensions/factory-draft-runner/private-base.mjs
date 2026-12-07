@@ -44,10 +44,10 @@ export function sameTriageRequirements(before, after) {
     digest(unstamp(before.panelPolicy)) === digest(unstamp(after.panelPolicy));
 }
 
-const transitionKey = (runId, previous) => `${runId}:base-transition:${digest(previous)}`;
+export const baseTransitionKey = (runId, previous) => `${runId}:base-transition:${digest(previous)}`;
 
 export function recordBaseTransition(journal, runId, transition, write, seen, verifiedKeys) {
-  const key = transitionKey(runId, transition.predecessor);
+  const key = baseTransitionKey(runId, transition.predecessor);
   const saved = journal.read(key);
   if (saved === undefined) {
     const observed = new Set([key, ...seen, ...verifiedKeys, ...[

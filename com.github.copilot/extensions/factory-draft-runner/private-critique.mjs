@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { digest } from './journal.mjs';
 import { baseObservation } from './private-base.mjs';
 import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
+import { checkPhaseReply, phaseStartKey, usesPhaseStart, workerStartFailure } from './phase-start.mjs';
 
 export const handoffFailure = 'The private Plan Critique start handoff was unusable before evaluation.';
 export const privateRetryKey = (runId) => `${runId}:private-critique-retry-v1`;
@@ -12,7 +13,6 @@ const same = (a, b) => digest(a ?? null) === digest(b ?? null);
 const block = (attempt, reason) => ({ attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason });
 const hasEventId = (id) => typeof id === 'string' && id.length > 0;
 const noTools = (tools) => tools === undefined || Array.isArray(tools) && !tools.length;
-const reviewSkillArgs = (args) => args?.skill === 'review' && Object.keys(args).length === 1;
 
 function checkedEntry(journal, key, value) {
   const entry = journal.readEntry(key);
@@ -43,19 +43,20 @@ async function settledCritic(workflow, runId, label, { completedRun = false } = 
   return { detail, agent };
 }
 
-function onlyReviewSkillLoad(events) {
+function onlyOwnerSkillLoad(events, skill) {
+  const skillArgs = (args) => args?.skill === skill && Object.keys(args).length === 1;
   if (events.length === 0) return true;
   const [message, start, complete, invoked] = events;
   if (events.length !== 3 && !(events.length === 4 &&
-    invoked.type === 'skill.invoked' && invoked.data?.name === 'review')) return false;
+    invoked.type === 'skill.invoked' && invoked.data?.name === skill)) return false;
   const { toolRequests, content, serverTools } = message.data ?? {};
   if (message.type !== 'assistant.message' || content !== '' || !noTools(serverTools) ||
     !Array.isArray(toolRequests) || toolRequests.length !== 1) return false;
   const [request] = toolRequests;
-  return request?.name === 'skill' && request.type === 'function' && reviewSkillArgs(request.arguments) &&
+  return request?.name === 'skill' && request.type === 'function' && skillArgs(request.arguments) &&
     hasEventId(request.toolCallId) && start.type === 'tool.execution_start' &&
     start.data?.toolCallId === request.toolCallId && start.data.toolName === 'skill' &&
-    !start.data.mcpServerName && reviewSkillArgs(start.data.arguments) &&
+    !start.data.mcpServerName && skillArgs(start.data.arguments) &&
     complete.type === 'tool.execution_complete' && complete.data?.toolCallId === request.toolCallId &&
     complete.data.success === true && !complete.data.error;
 }
@@ -64,7 +65,7 @@ async function settledHandoffFailure(session, attempt, handoff) {
   const { agent } = await settledCritic(session.workflow, handoff.runId, handoff.label);
   const events = reviewerActivity(await exactAgentEvents(session, agent.agentId), agent.agentId);
   const final = events.pop();
-  assert(onlyReviewSkillLoad(events) && final?.type === 'assistant.message' && hasEventId(final.id) &&
+  assert(onlyOwnerSkillLoad(events, 'review') && final?.type === 'assistant.message' && hasEventId(final.id) &&
     typeof final.data?.content === 'string' && noTools(final.data.toolRequests) && noTools(final.data.serverTools));
   const reply = normalize(attempt, handoff, JSON.parse(final.data.content));
   assert(reply?.receipt?.disposition === 'handoff-unusable');
@@ -220,19 +221,42 @@ function reviewerActivity(events, agentId) {
 }
 
 export async function verifyLegacyPrivateFailure(session, journal, native, hold) {
+  return verifySettledStartFailure(session, journal, native, hold, 'review');
+}
+
+export async function verifyImplementStartFailure(session, journal, native, hold) {
+  return verifySettledStartFailure(session, journal, native, hold, 'implement');
+}
+
+async function verifySettledStartFailure(session, journal, native, hold, skill) {
   const { attempt } = hold;
   const label = `${attempt.attemptId}:execute`;
   const { detail, agent } = await settledCritic(session.workflow, native.runId, label, { completedRun: true });
   assert(detail.agents.every((other) => other === agent || other.runId === native.runId &&
     Number.isSafeInteger(other.completedAt) && other.completedAt <= agent.startedAt));
   const events = reviewerActivity(await exactAgentEvents(session, agent.agentId), agent.agentId);
-  assert(events.length >= 4);
-  const [message, start, failed, final] = events.slice(-4);
-  const earlier = events.slice(0, -4);
+  const final = events.pop();
+  assert(final?.type === 'assistant.message' && typeof final.data?.content === 'string' &&
+    noTools(final.data.toolRequests) && noTools(final.data.serverTools));
+  const reply = JSON.parse(final.data.content);
+  assert(reply?.attemptId === attempt.attemptId && reply.binding === attempt.binding &&
+    reply.status === 'blocked' && reply.reason === hold.reason);
+  checkedEntry(journal, `${attempt.attemptId}:intent`, attempt.binding);
+  if (usesPhaseStart(attempt)) {
+    const packet = journal.read(phaseStartKey(attempt.attemptId, 'execute'));
+    assert(skill === 'implement' && onlyOwnerSkillLoad(events, skill) && hold.reason === workerStartFailure &&
+      reply.disposition === 'start-unusable' && reply.phaseStartFingerprint === packet.fingerprint &&
+      reply.phaseStartFingerprint === hold.stored.phaseStartFingerprint && Object.keys(reply).length === 6);
+    return { agentId: agent.agentId, toolCallId: agent.toolCallId, startEventId: final.id, startedAt: detail.startedAt };
+  }
+  assert(Object.keys(reply).length === 4);
+  assert(events.length >= 3);
+  const [message, start, failed] = events.slice(-3);
+  const earlier = events.slice(0, -3);
   const path = journal.pathFor(`${attempt.attemptId}:intent`);
   const readsEntry = (args) => args?.path === path && Object.keys(args).length === 1;
   const { content, toolRequests, serverTools } = message.data ?? {};
-  assert(onlyReviewSkillLoad(earlier) && message.type === 'assistant.message' && content === '' &&
+  assert(onlyOwnerSkillLoad(earlier, skill) && message.type === 'assistant.message' && content === '' &&
     noTools(serverTools) && Array.isArray(toolRequests) && toolRequests.length === 1,
   'No exact native start-entry read before evaluation.');
   const [request] = toolRequests;
@@ -245,13 +269,6 @@ export async function verifyLegacyPrivateFailure(session, journal, native, hold)
     failed.data.toolCallId === start.data.toolCallId && failed.data.success === false &&
     failed.data.error?.code === 'ENOENT' && !failed.data.error.remediation,
   'The start-entry read did not record a narrow non-permission failure.');
-  assert(final.type === 'assistant.message' && typeof final.data?.content === 'string' &&
-    noTools(final.data.toolRequests) && noTools(final.data.serverTools));
-  const reply = JSON.parse(final.data.content);
-  assert(reply?.attemptId === attempt.attemptId &&
-    reply.binding === attempt.binding && reply.status === 'blocked' && reply.reason === hold.reason &&
-    Object.keys(reply).length === 4, 'No exact native pre-review disposition matches the journal.');
-  checkedEntry(journal, `${attempt.attemptId}:intent`, attempt.binding);
   return { agentId: agent.agentId, toolCallId: agent.toolCallId, readEventId: failed.id, startedAt: detail.startedAt };
 }
 
@@ -260,6 +277,13 @@ export async function verifySettledBaseMovement(session, journal, native, observ
   const { scope } = attempt;
   const label = `${attempt.attemptId}:execute`;
   const { detail, agent } = await settledCritic(session.workflow, native.runId, label, { completedRun: true });
+  const checkedReply = (step, reply) => {
+    const subject = step.attempt;
+    if (!usesPhaseStart(subject)) return reply;
+    const packet = journal.read(phaseStartKey(subject.attemptId, 'execute'));
+    assert(packet && packet.fingerprint === step.stored?.phaseStartFingerprint);
+    return checkPhaseReply(subject, packet, reply);
+  };
   let verifiedBy;
   if (typed) {
     const verification = typed.attempt;
@@ -270,8 +294,8 @@ export async function verifySettledBaseMovement(session, journal, native, observ
     const reply = reviewerActivity(await exactAgentEvents(session, verifier.agentId), verifier.agentId).at(-1);
     assert(reply?.type === 'assistant.message' && typeof reply.data?.content === 'string' &&
       noTools(reply.data.toolRequests) && noTools(reply.data.serverTools));
-    const response = JSON.parse(reply.data.content);
-    assert(response.attemptId === verification.attemptId && response.binding === verification.binding &&
+    const response = checkedReply(typed, JSON.parse(reply.data.content));
+    assert(response?.attemptId === verification.attemptId && response.binding === verification.binding &&
       response.status === 'blocked' && response.reason === typed.reason,
     'The settled verification worker did not corroborate this recoverable hold.');
     verifiedBy = { agentId: verifier.agentId, toolCallId: verifier.toolCallId, replyEventId: reply.id };
@@ -283,8 +307,8 @@ export async function verifySettledBaseMovement(session, journal, native, observ
   const final = events.pop();
   assert(final?.type === 'assistant.message' && typeof final.data?.content === 'string' &&
     noTools(final.data.toolRequests) && noTools(final.data.serverTools));
-  const reply = JSON.parse(final.data.content);
-  assert(reply.attemptId === attempt.attemptId && reply.binding === attempt.binding &&
+  const reply = checkedReply(observed, JSON.parse(final.data.content));
+  assert(reply?.attemptId === attempt.attemptId && reply.binding === attempt.binding &&
     reply.status === 'blocked', 'The private hold has no matching native terminal reply.');
   checkedEntry(journal, `${attempt.attemptId}:intent`, attempt.binding);
   if (typed) {
