@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,7 +33,7 @@ function passed(attempt, risky) {
     plan: { commentId: 9, url: `https://github.com/${scope.repository}/issues/${scope.issue}#issuecomment-9`,
       fingerprint: planHash, riskSignals: risky ? ['lifecycle'] : [] },
     critique: { planFingerprint: planHash, accepted: true, source: 'observed plan review' },
-    implement: { ...candidate, planFingerprint: planHash, branch: scope.branch, draft: true,
+    implement: { ...candidate, planFingerprint: attempt.inputs.plan?.fingerprint ?? planHash, branch: scope.branch, draft: true,
       url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'bound check receipt',
       summary: 'Added a README table to help readers choose the right workflow.' },
     validate: { ...current, exitCode: 0, terminalReceipt: 'Verified initial terminal receipt',
@@ -44,7 +45,8 @@ function passed(attempt, risky) {
       draft: true, url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'correction checks passed' },
     're-review': { ...current, clean: true, source: 'corrected diff review' },
     proof: { ...current, commentId: 19, url: `https://github.com/${scope.repository}/pull/${pr}#issuecomment-19`, result: 'proven' },
-    assess: { ...current, draft: true, planFingerprint: planHash, proofCommentId: 19, closingIssue: scope.issue, verified: true },
+    assess: { ...current, draft: true, planFingerprint: attempt.inputs.plan?.fingerprint ?? planHash,
+      proofCommentId: 19, closingIssue: scope.issue, verified: true },
     'merge-check': { ...current, checksPassed: true, reviewVerified: true, proofCommentId: 19,
       policyVerified: true, source: 'bound merge-readiness receipt' },
     ship: { ...current, mergeCommit, merged: true },
@@ -141,6 +143,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             assert.deepEqual(entry, { version: 1, key: start.key, hash: start.sha256, value: attempt.binding });
             assert.equal(start.key, `${attempt.attemptId}:${mode === 'execute' ? 'intent' : 'reconcile'}`);
             const profileKey = { triage: 'planning', plan: 'planning', critique: 'review',
+              'verify-recovered-plan': 'planning',
               implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery',
               correct: 'implementation', 're-review': 'review',
               validate: 'delivery', revalidate: 'delivery',
@@ -188,6 +191,32 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     read: (key) => journal.read(key),
     claim: (key, value) => journal.claim(key, value),
     reviseNative(id, update) { nativeRuns.set(id, update(nativeRuns.get(id))); },
+    recordLegacyCritique(item, { phaseRecords = [], nativeStatus = 'completed', nativeResult = {}, plan = {} } = {}) {
+      const runId = 'legacy-critique';
+      const key = `kickoff:${item.repository}#${item.issue}`;
+      const binding = { scope: item, profile, feedback: true };
+      const fingerprint = digest(binding);
+      journal.claim(key, { version: 1, fingerprint, binding });
+      journal.claim(`${key}:native`, { fingerprint, runId });
+      const inputs = {};
+      const reason = 'Verification does not cover the retry race';
+      for (const phase of ['triage', 'plan', 'critique']) {
+        const attempt = { attemptId: `${runId}:${phase}`, phase, scope: item,
+          configFingerprint: profile.configFingerprint, inputs: { ...inputs },
+          selection: profile.selections[phase === 'critique' ? 'review' : 'planning'] };
+        attempt.binding = digest(attempt);
+        const result = phase === 'critique' ? { attemptId: attempt.attemptId, binding: attempt.binding,
+          status: 'blocked', reason } : passed(attempt, true);
+        if (phase === 'plan') Object.assign(result.receipt, plan);
+        if (result.receipt) inputs[phase] = result.receipt;
+        journal.claim(`${attempt.attemptId}:intent`, attempt.binding);
+        journal.claim(`${attempt.attemptId}:result`, result);
+      }
+      for (const [suffix, value] of phaseRecords) journal.claim(`${runId}:${suffix}`, value);
+      nativeRuns.set(runId, { runId, status: nativeStatus, result: { status: 'blocked', phase: 'critique', reason, ...nativeResult } });
+      return { runId, saved: () => [key, `${key}:native`, ...['triage', 'plan', 'critique'].flatMap((phase) =>
+        ['intent', 'result'].map((suffix) => `${runId}:${phase}:${suffix}`))].map((key) => journal.read(key)) };
+    },
     recordLegacyContinuation(binding, result, status = 'completed') {
       const key = `kickoff:${binding.scope.repository}#${binding.scope.issue}:continue`;
       const fingerprint = digest(binding);
@@ -639,6 +668,172 @@ test('retry refuses later holds and never replays unknown replacement admission'
   }
 });
 
+const hashBody = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+const originalPlanBody = 'Original plan without a concurrent retry check';
+const revisedPlanBody = 'Revised plan with concurrent retry verification';
+const acceptanceBody = 'Recover the original plan and start only one Implement worker';
+const blockedPlan = { fingerprint: hashBody(originalPlanBody) };
+
+function recoveryFixture({ deny, body = revisedPlanBody } = {}) {
+  const observed = { body, acceptance: acceptanceBody, planOwner: 'maintainer' };
+  return { observed, respond({ attempt, result, prompt, mode }) {
+    const { phase, scope, critiqueRecovery, inputs } = attempt;
+    if (!critiqueRecovery) return result;
+    const hold = (reason) => ({ attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason });
+    if (phase === 'plan') {
+      assert.match(prompt, /strictly read-only/);
+      assert.match(prompt, /<!-- workloom:plan:legacy-critique:plan -->/);
+      assert.doesNotMatch(prompt, /Publish and verify the full plan/);
+      if (observed.planOwner !== scope.actor || deny === 'ownership' || deny === 'acceptance' || deny === 'destination') {
+        return hold('Live original evidence did not match');
+      }
+      Object.assign(result.receipt, { ...critiqueRecovery.plan, riskSignals: [], fingerprint: hashBody(observed.body),
+        acceptanceSha256: hashBody(observed.acceptance) });
+      if (deny === 'comment') result.receipt.commentId++;
+    }
+    if (phase === 'critique') {
+      assert.match(prompt, mode === 'execute' ? /even if riskSignals is empty/ : /Do not perform a second critique/);
+      if (deny === 'declined') return hold('Revision did not address the independent critique');
+      result.receipt.planFingerprint = deny === 'stale' ? critiqueRecovery.plan.fingerprint : inputs.plan.fingerprint;
+    }
+    if (phase === 'verify-recovered-plan') {
+      assert.match(prompt, /strictly read-only/);
+      assert.equal(inputs.critique.planFingerprint, inputs.plan.fingerprint);
+      if (deny === 'plan-drift') observed.body += '\nAnother revision';
+      if (deny === 'acceptance-drift') observed.acceptance += '\nDifferent outcome';
+      result.receipt = { baseSha: scope.baseSha, commentId: inputs.plan.commentId, fingerprint: hashBody(observed.body),
+        acceptanceSha256: hashBody(observed.acceptance) };
+    }
+    if (phase === 'implement') {
+      assert.match(prompt, /Before creating or recovering the reserved worktree/);
+      assert.equal(inputs['verify-recovered-plan'].fingerprint, hashBody(observed.body));
+      assert.equal(inputs['verify-recovered-plan'].acceptanceSha256, hashBody(observed.acceptance));
+    }
+    if (phase === 'implement' || phase === 'assess') result.receipt.planFingerprint = inputs.plan.fingerprint;
+    return result;
+  } };
+}
+
+test('explicit Critique retry recovers the original plan read-only and dispatches one fresh writer after critique', async (t) => {
+  for (const item of [scope, mergeScope]) {
+    const fixture = recoveryFixture();
+    const h = await harness(t, fixture);
+    const predecessor = h.recordLegacyCritique(item, { plan: blockedPlan });
+    const snapshots = predecessor.saved();
+    h.connect();
+    const retry = { action: 'retry', scope: { ...item, authorityRef: 'user-turn-2' } };
+    const promises = await Promise.allSettled([h.invoke(retry), h.invoke(retry)]);
+    assert(promises.some(({ value }) => value?.nativeStatus === 'running'));
+    assert.equal(h.starts, 1);
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.equal(status.retryOf, predecessor.runId);
+    assert.equal(status.retryKind, 'critique');
+    assert.equal(status.endpoint, item.endpoint);
+    assert.equal((await h.settle()).result.status, `verified-${item.endpoint}`);
+    const byPhase = (phase) => h.calls.filter(({ attempt }) => attempt.phase === phase);
+    assert.deepEqual(h.calls.slice(0, 5).map(({ attempt }) => attempt.phase),
+      ['triage', 'plan', 'critique', 'verify-recovered-plan', 'implement']);
+    assert.equal(byPhase('implement').length, 1);
+    assert.equal(byPhase('implement')[0].attempt.inputs.plan.commentId, 9);
+    assert.equal(byPhase('critique')[0].attempt.inputs.plan.fingerprint, hashBody(revisedPlanBody));
+    assert.deepEqual(byPhase('critique')[0].attempt.inputs.plan.riskSignals, []);
+    assert.notEqual(byPhase('critique')[0].attempt.attemptId, `${predecessor.runId}:critique`);
+    const finished = await h.invoke({ action: 'status', ...select });
+    assert.equal(finished.timeline.find(({ phase }) => phase === 'Verify recovered plan').status, 'passed');
+    assert.match(finished.timeline.find(({ phase }) => phase === 'Plan').detail, /without publishing/);
+    assert.equal((await h.invoke({ ...retry, scope: { ...retry.scope, authorityRef: 'user-turn-3' } })).status, 'blocked');
+    assert.deepEqual(predecessor.saved(), snapshots);
+    assert.equal(h.starts, 1);
+  }
+});
+
+test('Critique retry refuses disputed predecessors, pending input, scope drift and all downstream evidence', async (t) => {
+  for (const invalid of [
+    { nativeStatus: 'running' },
+    { nativeStatus: 'halted' },
+    { nativeResult: { reason: 'A different settled outcome' } },
+    { nativeResult: { status: 'interrupted' } },
+    { nativeResult: { inputRequired: true } },
+    { phaseRecords: [['human-input:blocked', { version: 1 }]] },
+    ...['implement:intent', 'implement:result', 'proof:reconcile'].map((key) => ({ phaseRecords: [[key, true]] })),
+  ]) {
+    const h = await harness(t);
+    h.recordLegacyCritique(scope, invalid);
+    assert.equal((await h.invoke({ action: 'retry', scope: { ...scope, authorityRef: 'user-turn-2' } })).status, 'blocked');
+    assert.equal(h.starts, 0);
+  }
+  const h = await harness(t);
+  h.recordLegacyCritique(scope);
+  for (const item of [scope, { ...mergeScope, authorityRef: 'user-turn-2' },
+    { ...scope, authorityRef: 'user-turn-2', actor: 'other-actor' },
+    { ...scope, authorityRef: 'user-turn-2', baseSha: 'f'.repeat(40) },
+    { ...scope, authorityRef: 'user-turn-2', branch: 'different/branch' },
+    { ...scope, authorityRef: 'user-turn-2', worktree: 'E:\\project\\other' }]) {
+    assert.equal((await h.invoke({ action: 'retry', scope: item })).status, 'blocked');
+  }
+  assert.equal(h.starts, 0);
+});
+
+test('Critique retry cannot reach Implement with an unverified plan, stale critique or drift at the writer boundary', async (t) => {
+  for (const input of [{ body: originalPlanBody },
+    ...['comment', 'ownership', 'acceptance', 'destination', 'declined', 'stale', 'plan-drift', 'acceptance-drift'].map((deny) => ({ deny }))]) {
+    const h = await harness(t, recoveryFixture(input));
+    const predecessor = h.recordLegacyCritique(scope, { plan: blockedPlan });
+    const snapshots = predecessor.saved();
+    const retry = { action: 'retry', scope: { ...scope, authorityRef: 'user-turn-2' } };
+    await h.invoke(retry);
+    assert.equal((await h.settle()).result?.status, 'blocked', JSON.stringify(input));
+    assert(h.calls.every(({ attempt }) => attempt.phase !== 'implement'));
+    assert.deepEqual(predecessor.saved(), snapshots);
+    assert.equal(h.starts, 1);
+  }
+});
+
+test('lost Critique retry admission remains reserved and is never replayed', async (t) => {
+  const h = await harness(t, { failAdmission: true });
+  h.recordLegacyCritique(scope);
+  const retry = { action: 'retry', scope: { ...scope, authorityRef: 'user-turn-2' } };
+  await assert.rejects(h.invoke(retry), /admission reply lost/);
+  h.connect();
+  assert.equal((await h.invoke(retry)).status, 'admission-unknown');
+  assert.equal((await h.invoke({ action: 'status', ...select })).status, 'admission-unknown');
+  assert.equal(h.starts, 1);
+});
+
+test('Critique successor reconciles an interrupted boundary read and preserves the plan owner in a proof checkpoint', async (t) => {
+  const fixture = recoveryFixture();
+  const h = await harness(t, {
+    recoverCheckpoint(prompt) {
+      assert.match(prompt, /"planRunId":"legacy-critique"/);
+      return { owner: scope.actor };
+    },
+    respond(request) {
+      const { attempt, mode } = request;
+      if (attempt.phase === 'verify-recovered-plan' && mode === 'execute') return null;
+      if (attempt.phase === 'proof' && attempt.critiqueRecovery) return {
+        attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Proof prerequisite unavailable',
+      };
+      return fixture.respond(request);
+    },
+  });
+  h.recordLegacyCritique(scope, { plan: blockedPlan });
+  await h.invoke({ action: 'retry', scope: { ...scope, authorityRef: 'user-turn-2' } });
+  assert.equal((await h.settle()).status, 'paused');
+  assert(h.calls.every(({ attempt }) => attempt.phase !== 'implement'));
+  h.connect();
+  const settled = await h.invoke({ action: 'resume', ...select });
+  assert.equal(settled.result.phase, 'proof');
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'verify-recovered-plan').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
+  assert.equal(checkpoint.version, 2);
+  assert.equal(checkpoint.planRunId, 'legacy-critique');
+  assert.equal(checkpoint.planHash, hashBody(revisedPlanBody));
+  await h.invoke({ action: 'continue', scope: { ...scope, authorityRef: 'user-turn-3' }, checkpoint });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'implement').length, 1);
+});
+
 test('native input can request read-only recovery without replaying an unknown write', async (t) => {
   const h = await harness(t, {
     answer: () => ({ action: 'accept', content: { decision: 'reconcile' } }),
@@ -972,6 +1167,20 @@ test('promotion discovers the current single-issue owner and retains the origina
   assert.equal((await h.settle()).result.status, 'verified-merge');
   assert.deepEqual(h.promotions.map(({ data }) => [data.promotion.planAttemptId, data.promotion.proofAttemptId]),
     [['native-run-2:plan', 'native-run-3:proof']]);
+});
+
+test('promotion retains the original plan owner after a settled Critique retry', async (t) => {
+  const h = await harness(t, recoveryFixture());
+  const predecessor = h.recordLegacyCritique(scope, { plan: blockedPlan });
+  const original = predecessor.saved();
+  await h.invoke({ action: 'retry', scope: { ...scope, authorityRef: 'critique-retry' } });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  assert.equal((await h.invoke(promoteDraft)).promotedFrom, 'native-run');
+  assert.equal((await h.settle()).result.status, 'verified-merge');
+  assert.deepEqual(h.promotions.map(({ data }) => [data.promotion.planAttemptId, data.promotion.proofAttemptId]),
+    [[`${predecessor.runId}:plan`, 'native-run:proof']]);
+  assert.deepEqual(phasesAfterDraft(h).map(({ attempt }) => attempt.phase), ['merge-check', 'ship', 'verify-merge']);
+  assert.deepEqual(predecessor.saved(), original);
 });
 
 test('promotion fails closed on missing authority, ownership, or mismatched historical completion', async (t) => {

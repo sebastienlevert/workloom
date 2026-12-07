@@ -21,6 +21,11 @@ HTML comment containing the exported JSON. Hidden does not mean private.
 Never publish paths, credentials, consent, or raw worker results. A null metric
 means unavailable.
 
+The JSON uses version 2 only when a Plan Critique retry retained an earlier
+run's plan marker. In that case `runId` identifies the settled proof hold
+and `planRunId` identifies the original plan marker. For version 1, use `runId`
+for both. Keep the exported version and IDs unchanged.
+
 ## Continue
 
 Use `--runner --continue` for draft or `--runner --continue --merge` for

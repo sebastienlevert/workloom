@@ -214,9 +214,12 @@ Interactive or Autopilot mode. Plan mode cannot execute. On a hold, the original
 session shows native **Input Required** with
 the affected issue, phase, reason and next step. Unknown effects can only be
 reconciled read-only; the form does not grant approvals or clear required gates.
-After fixing a terminal Triage blocker, use `--runner --retry` for one new
-attempt in the same session. Keep `--merge` if originally selected. Factory
-preserves the original run and refuses retries once a later phase was reached.
+After resolving a terminal Triage or Plan Critique hold, use `--runner --retry`
+for one successor in the same session. Keep `--merge` if originally selected.
+A [Plan Critique retry](skills/factory/references/draft-runner.md#retry-a-settled-pre-write-hold)
+uses the corrected original plan comment without reposting it and requires a
+fresh critique before Implement. Factory refuses the retry if a later phase
+was dispatched or the original outcome is uncertain.
 
 The editable [Factory config](skills/factory/config.json) is the single source
 of model, reasoning-effort, correction-budget and Flight Deck continuation defaults. The

@@ -5,16 +5,18 @@ const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const marker = 'workloom:factory-checkpoint:v1';
 const fields = ['version', 'repository', 'issue', 'runId', 'plan', 'planHash', 'pr', 'head', 'base', 'branch',
   'phase', 'elapsedMs', 'nanoAiu'];
+const runId = (value) => typeof value === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(value);
 
 export function bindCheckpoint(value, scope) {
-  assert(value && Object.keys(value).length === fields.length && fields.every((key) => Object.hasOwn(value, key)) &&
-    value.version === 1 && value.repository === scope.repository && value.issue === scope.issue &&
-    typeof value.runId === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(value.runId) &&
+  const shape = value?.version === 2 ? [...fields, 'planRunId'] : fields;
+  assert(value && Object.keys(value).length === shape.length && shape.every((key) => Object.hasOwn(value, key)) &&
+    (value.version === 1 || value.version === 2 && runId(value.planRunId) && value.planRunId !== value.runId) &&
+    value.repository === scope.repository && value.issue === scope.issue && runId(value.runId) &&
     positive(value.plan) && /^[a-f0-9]{64}$/.test(value.planHash) && positive(value.pr) && sha(value.head) &&
     value.base === scope.baseSha && value.branch === scope.branch && value.phase === 'proof' &&
     [value.elapsedMs, value.nanoAiu].every((metric) => metric === null || Number.isSafeInteger(metric) && metric >= 0),
   'Checkpoint is not an exact pre-merge proof hold for this scope');
-  return Object.fromEntries(fields.map((key) => [key, value[key]]));
+  return Object.fromEntries(shape.map((key) => [key, value[key]]));
 }
 
 export function checkpointBody(checkpoint) {

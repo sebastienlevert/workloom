@@ -91,19 +91,36 @@ uses a separately reserved same-session successor under fresh merge authority.
 It preserves this run's draft endpoint and receipts; ordinary resume never
 upgrades delivery.
 
-## Retry a terminal Triage hold
+## Retry a settled pre-write hold
 
 After resolving the prerequisite, explicitly invoke
 `/factory owner/repo#123 --runner --retry`. Include `--merge` if the original
 endpoint was guarded merge. Follow the kickoff checks again, verifying the issue
-is still open and the reserved branch and checkout are still unused. Call
-`retry` with the same single-issue kickoff scope, a fresh `authorityRef`, and
-the refreshed `baseSha`. Keep the original actor, branch, checkout, base branch,
-backend and endpoint. Do not create the worktree or post the plan at kickoff.
+is still open, the exact actor still has write access, and no competing
+issue-linked or branch PR, local or remote branch, or checkout claims the
+reserved destination. Call `retry` with the same single-issue kickoff scope
+and a fresh `authorityRef`. Keep the original actor, branch, checkout, base
+branch, backend and endpoint. Do not create the worktree or post the plan at
+kickoff.
 
-Retry requires native completion and a matching verified Triage hold in the
-original journal. It starts at Triage in one replacement run and preserves
-the predecessor as `retryOf` in status. A second retry, batch, later hold or
-unknown admission cannot start another run. Status and resume address the
-replacement once reserved. Use resume, not retry, for interrupted attempts
-that may have made changes.
+- **Triage:** Require native completion and a matching verified Triage hold
+  in the original journal. Use the refreshed `baseSha`; the successor starts
+  at Triage and otherwise follows ordinary planning.
+- **Plan Critique:** Require a completed native run with a matching blocked
+  Critique receipt, verified Triage and Plan, no pending input, and no later
+  intent, result, reconciliation, or observed effect. Require the exact original
+  `baseSha`. Correct the existing owned plan separately before invoking retry;
+  retry never edits or replaces it. The successor recovers the same comment
+  read-only, verifies the original ID, target, author and marker, and requires
+  a different full-body fingerprint and independently corroborated original
+  acceptance. A fresh reviewer must accept that exact revision even when its
+  actual risk list is empty. Factory verifies the live plan, issue and
+  destination again immediately before dispatch; Implement rechecks them
+  before its first effect. An unverifiable original acceptance, mismatched
+  evidence or intervening change is a hold.
+
+The original run and journal stay unchanged. Status reports the predecessor
+as `retryOf`; status and resume address the one reserved successor, even after
+a lost admission reply. A second retry, batch, checkpoint adoption, later hold
+or unknown state cannot start another run. Use resume, not retry, for interrupted
+attempts that may have made changes.

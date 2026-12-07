@@ -12,6 +12,10 @@ contract's draft-only scope. Pass `endpoint: "merge"` and
 together with its stable `authorityRef`. Status, resume, and Autopilot cannot
 upgrade a draft endpoint. The explicit promotion route below handles that case.
 
+After a settled Triage or Plan Critique hold, `--runner --retry --merge`
+preserves the original merge endpoint under the single-issue retry rules.
+It does not change merge authority or skip any merge gate.
+
 ## Promote a verified draft
 
 Use `/factory owner/repo#123 --runner --promote --merge` in the session that
@@ -38,8 +42,6 @@ operation and cannot supply promotion authority.
    this continuation, observed submission or queue admission without verified
    merge, unknown submission, and a verified merge that closed the issue.
    A queue receipt is not a merge; resume reconciles existing effects read-only.
-After a terminal Triage hold, `--runner --retry --merge` explicitly preserves
-the original merge endpoint under the single-issue retry rules.
 
 The runner completes the same draft checkpoint first, including plan critique
 where triggered, implementation validation, review and published proof.
