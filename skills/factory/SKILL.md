@@ -38,6 +38,7 @@ the [executor contract](references/executor-contract.md), not another batch.
 /factory owner/repo#123 --runner --merge
 /factory owner/repo#123 owner/repo#124 --runner
 /factory owner/repo#123 owner/repo#124 --runner --parallel --max-agents 2
+/workloom:factory --status
 /factory owner/repo#123 --runner --status
 /factory owner/repo#123 --runner --resume
 /factory owner/repo#123 --runner --retry
@@ -60,8 +61,17 @@ the [executor contract](references/executor-contract.md), not another batch.
 /factory stop <batch-id>
 ```
 
-These are skill-request options, not executable CLI commands. Resolve the exact
-repository, ordered issue references, selected endpoint and explicit finite limits.
+These are skill-request options, not executable CLI commands. Route a bare
+`/workloom:factory --status` (or `/factory --status`) directly to the packaged
+`workloom_factory_runner` with only `{ "action": "overview" }`, before resolving
+any repository, issue or delivery options. Return its compact report. It lists
+verified native Factory workflows in this CLI session: running, waiting for
+input, awaiting approval, and native paused, halted or error runs that can
+resume. It excludes completed, cancelled, nonresumable and superseded runs.
+Report incomplete or unavailable coverage as such; do not start, resume or
+watch work. Do not add an issue or batch ID. Targeted status forms are unchanged.
+For other requests, resolve the exact repository, ordered issue references,
+selected endpoint and explicit finite limits.
 
 The opt-in `--runner` route uses the [trusted-base delivery default](references/ready-runner.md)
 for new starts, falling back to draft when no default is declared. Discover the

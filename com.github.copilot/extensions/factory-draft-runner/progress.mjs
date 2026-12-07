@@ -213,6 +213,8 @@ const duration = (milliseconds) => {
 const row = (...cells) => `| ${cells.map((cell) => cell.replaceAll('|', '\\|').replace(/\s+/g, ' ').trim()).join(' | ')} |`;
 const columns = '| Phase | Status | Summary | Elapsed | AIC | Model | Thinking |\n| --- | --- | --- | ---: | ---: | --- | --- |';
 const missing = '—';
+const measurable = (value) => Number.isSafeInteger(value) && value >= 0;
+const formatNanoAiu = (value) => `${value / 1_000_000_000n}${`.${String(value % 1_000_000_000n).padStart(9, '0')}`.replace(/\.?0+$/, '')}`;
 const setting = (requested, resolved, name) => resolved === requested ? name(resolved)
   : `${name(resolved)} (requested: ${name(requested)})`;
 
@@ -265,6 +267,101 @@ export function formatStatus(status, modelNames) {
     '', ...header, ...rows].join('\n');
 }
 
+function overviewCredits(native, workers) {
+  const total = native.consumed?.nanoAiu;
+  if (measurable(total)) return `${formatNanoAiu(BigInt(total))} (native total)`;
+  if (!Array.isArray(workers)) return 'Unavailable';
+  const attempts = new Map();
+  const calls = new Map();
+  let partial = !measurable(native.totalSpawnedAgentCount);
+  for (const agent of workers) {
+    if (agent?.runId !== native.runId || typeof agent.agentId !== 'string' || !agent.agentId ||
+      typeof agent.toolCallId !== 'string' || !agent.toolCallId) {
+      partial = true;
+      continue;
+    }
+    const credit = measurable(agent.consumedNanoAiu) ? agent.consumedNanoAiu : null;
+    const previous = attempts.get(agent.agentId);
+    attempts.set(agent.agentId, previous === undefined ? { call: agent.toolCallId, credit } :
+      previous?.call === agent.toolCallId && previous.credit === credit ? previous : null);
+    const owner = calls.get(agent.toolCallId);
+    calls.set(agent.toolCallId, owner === undefined || owner === agent.agentId ? agent.agentId : null);
+  }
+  let sum = 0n, measured = 0;
+  for (const [id, attempt] of attempts) {
+    if (!attempt || attempt.credit === null || calls.get(attempt.call) !== id) {
+      partial = true;
+      continue;
+    }
+    sum += BigInt(attempt.credit);
+    measured++;
+  }
+  partial ||= attempts.size !== native.totalSpawnedAgentCount;
+  return measured ? `${formatNanoAiu(sum)} (${partial ? 'partial workers' : 'workers only'})` : 'Unavailable';
+}
+
+const overviewText = (value) => typeof value === 'string' && value.trim()
+  ? value.trim().replace(/\s+/g, ' ').slice(0, 96).replace(/[!"#&'()*<>[\\\]_`{|}~]/g, (char) => `&#${char.charCodeAt(0)};`)
+  : missing;
+
+function overviewRow({ native, scopes, items, attention, observedAt, workers }) {
+  const status = {
+    pending: 'Awaiting approval',
+    running: attention === 'input-required' ? 'Waiting for input' : 'Running',
+    paused: 'Paused (resumable)',
+    halted: 'Halted (resumable)',
+    error: 'Error (resumable)',
+  }[native.status];
+  const show = (scope, item, batch) => {
+    const root = githubRoot(scope);
+    const pr = item.current?.pr ?? item.timeline?.findLast((entry) => entry.pr)?.pr;
+    const step = overviewText(native.status === 'pending' && item.current?.status === 'pending'
+      ? undefined : item.current?.phase);
+    return [
+      link(`#${scope.issue}`, `${root}/issues/${scope.issue}`),
+      Number.isSafeInteger(pr?.number) && pr.number > 0 ? link(`#${pr.number}`, `${root}/pull/${pr.number}`) : missing,
+      batch ? `#${scope.issue}: ${step}` : step,
+    ];
+  };
+  let cells;
+  let label = status;
+  if (scopes.length === 1) {
+    cells = show(scopes[0], items[0], false);
+  } else {
+    const running = [];
+    let queued = 0, unknown = 0;
+    for (const [ordinal, item] of items.entries()) {
+      if (item.timelineStatus) unknown++;
+      else if (item.current && (item.current.status !== 'pending' || item.timeline?.some(({ status }) => status === 'passed'))) {
+        running.push(show(scopes[ordinal], item, true));
+      } else if (item.current?.status === 'pending') queued++;
+    }
+    const visible = running.slice(0, 3);
+    cells = visible.length ? [0, 1, 2].map((index) => visible.map((item) => item[index]).join('; '))
+      : [missing, missing, unknown ? 'No active item verified' : queued === items.length ? 'No item started' : 'No active item'];
+    if (running.length > visible.length) label += `; +${running.length - visible.length} more active`;
+    label += `; ${queued} queued`;
+    if (unknown) label += `; ${unknown} item status unavailable`;
+  }
+  const startedAt = native.startedAt;
+  const elapsed = localTimestamp(startedAt) && localTimestamp(observedAt) ? duration(observedAt - startedAt) : 'Unavailable';
+  return row(...cells, label, overviewCredits(native, workers), elapsed);
+}
+
+export function formatOverview(rows, coverage, asOf) {
+  const heading = `Factory workflows in this CLI session (as of ${localTimestamp(asOf) ?? 'unavailable'})`;
+  if (coverage === 'unavailable') return `${heading}\n\nNative workflow listing is unavailable.`;
+  const caveat = coverage === 'incomplete' ? '\n\nCoverage is incomplete; only verified workflows are shown.' : '';
+  if (!rows.length) return `${heading}${caveat}\n\n${coverage === 'complete'
+    ? 'No active Factory workflows were found.' : 'No active Factory workflow could be verified in this snapshot.'}`;
+  return [heading + caveat, '',
+    '| Issue | PR | Current step | Status | AI credits used so far | Elapsed |',
+    '| --- | --- | --- | --- | ---: | ---: |',
+    ...rows.map(overviewRow), '',
+    'Credits show the native run total or measured direct workers only, at the run observation. Elapsed is wall-clock time from run start.',
+  ].join('\n');
+}
+
 export function formatFinish(items, labels, modelNames, startedAt) {
   const counts = new Map();
   const observed = [];
@@ -312,7 +409,7 @@ export function formatFinish(items, labels, modelNames, startedAt) {
     : [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`).join('; ');
   const measured = observed.filter((step) => step.nanoAiu !== null);
   const nanoAiu = measured.reduce((sum, step) => sum + BigInt(step.nanoAiu), 0n);
-  const credits = `${nanoAiu / 1_000_000_000n}${`.${String(nanoAiu % 1_000_000_000n).padStart(9, '0')}`.replace(/\.?0+$/, '')}`;
+  const credits = formatNanoAiu(nanoAiu);
   const coverage = [
     measured.length !== observed.length && 'partial',
     measured.some(({ coverage }) => coverage === 'so-far') && 'so far',
