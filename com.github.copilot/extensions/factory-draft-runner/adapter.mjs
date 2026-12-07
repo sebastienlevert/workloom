@@ -13,12 +13,14 @@ export const workflowName = 'workloom-factory-draft-v1';
 const parallelPhase = 'Run parallel batch';
 const recoveryPhase = 'Recover shared checkpoint';
 const configPath = new URL('../../../skills/factory/config.json', import.meta.url);
-const owners = [...new Set(phases.filter(({ skill }) => !['ship', 'address'].includes(skill)).map(({ skill }) => skill))];
+const owners = [...new Set(phases.filter(({ skill }) => !['ship', 'address', 'candidate-validation'].includes(skill)).map(({ skill }) => skill))];
 const fields = {
   triage: 'ready: boolean, optional title: the exact issue title (one line, at most 180 characters)',
   plan: 'commentId: integer, url: string, fingerprint: string, riskSignals: string[]',
   critique: 'planFingerprint: string, source: string, accepted: boolean',
   implement: 'pr: integer, url: string, head: string, planFingerprint: string, branch: string, draft: boolean, validation: string, optional summary: what was implemented and why it helps, one or two plain-text sentences on one line, at most 500 characters',
+  validate: 'pr: integer, head: string, exitCode: 0, terminalReceipt: string, validationPolicySha256: string',
+  revalidate: 'pr: integer, head: string, exitCode: 0, terminalReceipt: string, validationPolicySha256: string',
   review: 'pr: integer, head: string, source: string, clean: boolean',
   correct: 'pr: integer, url: string, head: string, previousHead: string, branch: string, draft: boolean, validation: string, optional summary: one plain-text line up to 500 characters',
   're-review': 'pr: integer, head: string, source: string, clean: true',
@@ -32,6 +34,8 @@ const recovery = {
   plan: 'Read all relevant comments on the original issue; match the exact attempt marker, author and full-body hash.',
   implement: 'Verify the expected worktree/branch, original plan link, exact pushed head, canonical draft, closing issue and complete validation of that head. A partial push or missing draft is unknown; never finish publication in recovery.',
   correct: 'Verify that the original draft branch contains the actual scoped correction after previousHead and the new head passed validation. Do not edit, push, or reopen discussion.',
+  validate: 'Read the existing completed repository validation receipt. Never rerun the gate.',
+  revalidate: 'Read the exact corrected-head terminal receipt. Never rerun the gate.',
   proof: 'Find the exact attempt-marked comment and run the existing proof checker in read-only published mode for the same candidate.',
   ship: 'Read the exact PR and native queue entry, expected candidate and merge commit. Return passed only if that candidate actually merged. Do not resubmit, withdraw, ready or rerun Ship.',
 };
@@ -45,12 +49,13 @@ const replySchema = {
 };
 const batchKey = (batch) => `batch:${issueKey(batch.issues[0])}`;
 
-function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly) {
+function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validationProtocol) {
   const mergeOwners = endpoint === 'merge' ? ['merge-runner', 'ship', 'merge'] : [];
   return Object.fromEntries([...owners, 'draft-runner', ...mergeOwners, ...(splitProof ? ['split-proof'] : []),
     ...(requiredChecksOnly ? ['required-checks'] : []),
+    ...(validationProtocol ? ['candidate-validation'] : []),
     ...(feedback ? ['address', 'runner-feedback'] : [])].map((owner) => {
-    const path = new URL(['draft-runner', 'merge-runner', 'runner-feedback', 'split-proof', 'required-checks'].includes(owner)
+    const path = new URL(['draft-runner', 'merge-runner', 'runner-feedback', 'split-proof', 'required-checks', 'candidate-validation'].includes(owner)
       ? `../../../skills/factory/references/${owner}.md` : `../../../skills/${owner}/SKILL.md`, import.meta.url);
     const file = lstatSync(path);
     assert(file.isFile() && file.size <= (owner === 'ship' ? 49152 : 32768),
@@ -81,6 +86,10 @@ export async function pinProfile(modelApi, config = readFactoryConfig(fileURLToP
 function describeWorker(phase, attempt, mode, instructions, journal) {
   const scope = JSON.stringify(attempt);
   const repairRoute = instructions['runner-feedback'] && phase.id === 'review';
+  const validationFields = !attempt.validationProtocol ? '' : phase.id === 'triage'
+    ? ', validationMode: "inline" or "separate"; only for "separate", validationPolicySha256: SHA-256 of trusted FACTORY.md file bytes and validationInvocation: exact declared invocation'
+    : ['implement', 'correct'].includes(phase.id) && attempt.inputs.triage.validationMode === 'separate'
+      ? ', validationState: \"pending\" (validation is prepublication evidence only)' : '';
   const proofFields = !attempt.splitProof ? '' : ({
     plan: ', optional postMergeChecks: ordered string array (omit unless applicable)',
     proof: ', postMergeChecks: exact plan array when present, otherwise omit',
@@ -106,13 +115,14 @@ function describeWorker(phase, attempt, mode, instructions, journal) {
       'Verify this exact journal entry before any phase work: version 1, matching key, value equal to the bound input fingerprint, and matching entry hash. Do not call the root-only runner tool from a worker. The bundled instructions below are the pinned owner references; an older globally installed copy is not this run’s contract. Hold if the entry or any required dependency cannot be read through native permissions.',
     ] : []),
     'Return only structured JSON. Echo attemptId and binding exactly. Use status passed with a verified receipt, blocked with reason for a concrete hold, or unknown with reason for ambiguous side effects.',
-    `For passed, receipt fields are exactly baseSha: string and ${fields[phase.id]}${proofFields}${repairRoute ? ', finding: string only when clean is false' : ''}. Do not return raw logs, prompts or credentials.`,
+    `For passed, receipt fields are exactly baseSha: string and ${fields[phase.id]}${proofFields}${validationFields}${repairRoute ? ', finding: string only when clean is false' : ''}. Do not return raw logs, prompts or credentials.`,
     ...(instructions['runner-feedback'] ? [instructions['runner-feedback']] : []),
     `Owning skill from the installed Workloom package:\n${instructions[phase.skill]}`,
     `Runner contract from the same package:\n${instructions['draft-runner']}`,
     ...(instructions['merge-runner'] ? [`Explicit merge endpoint overlay:\n${instructions['merge-runner']}`] : []),
     ...(instructions['split-proof'] ? [instructions['split-proof']] : []),
     ...(instructions['required-checks'] ? [instructions['required-checks']] : []),
+    ...(instructions['candidate-validation'] && phase.skill !== 'candidate-validation' ? [instructions['candidate-validation']] : []),
     ...(phase.id === 'ship' ? [`Existing Merge owner from the same package:\n${instructions.merge}`] : []),
     'The bounded phase operation above controls which effects are authorized. A read-only recovery never publishes or edits, even if the skill normally can.',
   ].join('\n');
@@ -156,7 +166,8 @@ export function defineDraftWorkflow(journal) {
       }
       const feedback = kickoff.binding.feedback === true;
       const splitProof = kickoff.binding.splitProof === true;
-      const instructions = loadOwners(scope?.endpoint ?? 'draft', feedback, splitProof, kickoff.binding.requiredChecksOnly);
+      const { validationProtocol } = kickoff.binding;
+      const instructions = loadOwners(scope?.endpoint ?? 'draft', feedback, splitProof, kickoff.binding.requiredChecksOnly, validationProtocol);
       assert(digest(instructions) === kickoff.binding.owners, 'Pinned owning skills changed; hold original run');
       const run = { runId: ctx.runId, fingerprint: kickoff.fingerprint };
       const nativeKey = `${key}:native`;
@@ -183,7 +194,7 @@ export function defineDraftWorkflow(journal) {
               phase = `Current: ${recoveryPhase}; next: ${readinessRetry ? 'Check merge readiness' : 'Review'}`;
             } else if (resumed) {
               const timeline = readTimeline({
-                binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId, scope: item, configFingerprint, feedback, splitProof },
+                binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId, scope: item, configFingerprint, feedback, splitProof, validationProtocol },
                 config, select: (key) => selections[key], journal,
               });
               const next = timeline.find((entry) => !['passed', 'skipped'].includes(entry.status));
@@ -208,12 +219,12 @@ export function defineDraftWorkflow(journal) {
               ? 'The journal already contains the original receipts through Verify draft. Do not reconstruct them or republish proof. Verify the exact saved proof comment, author, head/base, deferred checks, linked evidence, and published checker result using the existing Prove contract. Check that Ship never changed the draft or entered a merge queue. Return owner and the exact verified proof URL as proofUrl. Reuse existing valid evidence; do not redo review or proof.'
               : localReceipts
               ? 'The local journal already has validated receipts. Do not reconstruct them. After all live checks pass, return owner (the verified login). For merge only, optionally return postMergeChecks from the exact verified plan, only for checks that require the actual merge.'
-              : 'Only after verification return owner (the verified GitHub login) and receipts for triage, plan, implement, and critique if required. Each receipt must include baseSha. Use the real recorded evidence. Carry any clearly planned merge-dependent checks into the plan receipt only on the merge endpoint.',
+              : 'Only after verification return owner (the verified GitHub login) and receipts for triage, plan, implement, and critique if required. Each receipt must include baseSha. Use the real recorded evidence. Carry any clearly planned merge-dependent checks into the plan receipt only on the merge endpoint. With validationProtocol 1, determine the validation mode from the exact trusted base and report it in triage. For separate mode, adopt only after verifying the existing terminal validation receipt for the exact draft; return it in receipts.validate. Do not run the gate during checkpoint recovery.',
             'If blocked, omit owner and return blocker: ownership, candidate, checkout, validation, prior-effects, or unavailable.',
             instructions['required-checks'],
             shipRetryOf && 'Reconcile the prior settled Ship attempt read-only. Verify the exact PR is still open, draft, unmerged and at the same head/base; read current native merge queue and auto-merge state and the PR timeline during and after the prior attempt. Require no readying, approval, queue, auto-merge or merge effects from that attempt, and no unresolved submission. If any evidence is unknown or missing, return blocker prior-effects. Only on success return shipUnchanged: true and the exact prior run ID as shipRetryOf. Never submit any operation in this recovery phase.',
             shipRetryOf && 'A separately published advisory COMMENT review is not an approval or merge effect. If present, revalidate it against the exact head and base and let the delivery owners reuse it.',
-            `Bound data: ${JSON.stringify({ scope, checkpoint, fields, ...(readinessRetry && { proof: localReceipts.proof }),
+            `Bound data: ${JSON.stringify({ scope, checkpoint, fields, validationProtocol, ...(readinessRetry && { proof: localReceipts.proof }),
               ...(shipRetryOf && { shipRetryOf }) })}`,
           ].filter(Boolean).join('\n'), {
             label: recoveryKey, schema: { type: 'object', properties: {
@@ -249,14 +260,14 @@ export function defineDraftWorkflow(journal) {
             : response.receipts;
           assert(journal.claim(`${recoveryKey}:result`, receipts), 'Checkpoint recovery result already exists');
         }
-        seedCheckpoint({ binding: { runId: ctx.runId, scope, configFingerprint, splitProof },
+        seedCheckpoint({ binding: { runId: ctx.runId, scope, configFingerprint, splitProof, validationProtocol },
           config, select: (phase) => selections[phase], journal, receipts, checkpoint });
       }
       const concurrent = batch?.concurrency > 1;
       const runItem = (item, ordinal) => {
         let usage;
         return runFactory({
-          binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId, scope: item, configFingerprint, feedback, splitProof },
+          binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId, scope: item, configFingerprint, feedback, splitProof, validationProtocol },
           config, select: (phase) => selections[phase], journal, signal: ctx.signal,
           progress: (entry) => logProgress(ctx, item, entry, usage, modelNames),
           async dispatch(phase, attempt, mode) {
@@ -295,10 +306,11 @@ export function defineDraftWorkflow(journal) {
       try {
         const items = (batch?.issues ?? [scope]).map((item, ordinal) => {
           const timeline = readTimeline({ binding: { runId: batch ? batchItemId(ctx.runId, ordinal) : ctx.runId,
-            scope: item, configFingerprint, feedback, splitProof }, config, select: (phase) => selections[phase], journal });
+            scope: item, configFingerprint, feedback, splitProof, validationProtocol }, config, select: (phase) => selections[phase], journal });
           const byPhase = new Map(timeline.map((entry) => [entry.phase.id, entry]));
           return { scope: item, result: batch ? result.items[ordinal] : result,
-            timeline: phasesFor(item).map((phase) => byPhase.get(phase.id) ?? { phase, status: 'skipped' }) };
+            timeline: phasesFor(item, timeline[0]?.receipt?.validationMode === 'separate')
+              .map((phase) => byPhase.get(phase.id) ?? { phase, status: 'skipped' }) };
         });
         const usage = await readUsage(ctx.session?.workflow, ctx.runId);
         let startedAt;
@@ -316,13 +328,13 @@ const compact = (native) => ({ runId: native.runId, nativeStatus: native.status,
   ...(native.status === 'completed' ? { result: native.result } : {}),
   ...(native.failure?.type ? { nativeFailure: native.failure.type } : {}) });
 
-function itemView(native, scope, profile, journal, usage, feedback, splitProof, runId = native.runId) {
+function itemView(native, scope, profile, journal, usage, feedback, splitProof, validationProtocol, runId = native.runId) {
   const issue = `https://github.com/${scope.repository}/issues/${scope.issue}`;
   const summary = { issue, endpoint: scope.endpoint };
   let timeline;
   try {
     timeline = readTimeline({
-      binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof },
+      binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol },
       config: profile.config, select: (phase) => profile.selections[phase], journal,
     }).map((entry) => describeProgress(entry, scope, native.status, usage));
   } catch {
@@ -334,14 +346,14 @@ function itemView(native, scope, profile, journal, usage, feedback, splitProof, 
 }
 
 async function statusView(native, kickoff, journal, workflow) {
-  const { scope, profile, batch, feedback, retryOf, splitProof } = kickoff.binding;
+  const { scope, profile, batch, feedback, retryOf, splitProof, validationProtocol } = kickoff.binding;
   const usage = await readUsage(workflow, native.runId);
   const summary = { asOf: localTimestamp(Date.now()), ...compact(native),
     ...(retryOf ? { retryOf } : {}),
     ...(kickoff.binding.checkpoint ? { continuedFrom: kickoff.binding.checkpoint.runId } : {}),
     ...(native.status === 'running' && pendingInput(journal, native.runId) ? { attention: 'input-required' } : {}) };
   if (!batch) {
-    const item = itemView(native, scope, profile, journal, usage, feedback, splitProof);
+    const item = itemView(native, scope, profile, journal, usage, feedback, splitProof, validationProtocol);
     const checkpoint = kickoff.binding.checkpoint;
     if (checkpoint && (native.result?.phase === 'checkpoint' || native.status === 'running' &&
       journal.read(`${native.runId}:checkpoint-recovery:result`) === undefined)) {
@@ -356,7 +368,7 @@ async function statusView(native, kickoff, journal, workflow) {
   }
   return { ...summary, mode: batch.mode, concurrency: batch.concurrency,
     items: batch.issues.map((item, ordinal) => itemView(
-      native, item, profile, journal, usage, feedback, splitProof, batchItemId(native.runId, ordinal))) };
+      native, item, profile, journal, usage, feedback, splitProof, validationProtocol, batchItemId(native.runId, ordinal))) };
 }
 
 const singleKey = (scope, retry, continuation, ownerContinuation, recoveryRetry, readinessRetry, shipRetry) =>
@@ -387,9 +399,9 @@ function latestShipAttempt(scope, journal, firstKey) {
 }
 
 function checkpointTimeline(native, kickoff, journal) {
-  const { scope, profile, feedback, splitProof } = kickoff.binding;
+  const { scope, profile, feedback, splitProof, validationProtocol } = kickoff.binding;
   return readTimeline({
-    binding: { runId: native.runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof },
+    binding: { runId: native.runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol },
     config: profile.config, select: (phase) => profile.selections[phase], journal,
   });
 }
@@ -413,11 +425,7 @@ function readinessReceipts(native, kickoff, journal, checkpoint, shipRetry = fal
 function canRetry(native, kickoff, journal) {
   if (native.status !== 'completed' || native.result?.status !== 'blocked' || native.result.phase !== 'triage' ||
     pendingInput(journal, native.runId)) return false;
-  const { scope, profile, feedback, splitProof } = kickoff.binding;
-  const [triage] = readTimeline({
-    binding: { runId: native.runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof },
-    config: profile.config, select: (phase) => profile.selections[phase], journal,
-  });
+  const [triage] = checkpointTimeline(native, kickoff, journal);
   return triage?.phase.id === 'triage' && triage.status === 'blocked' && triage.reason === native.result.reason;
 }
 
@@ -456,6 +464,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
     const legacyAdoption = !batch && journal.read(legacyKey);
     const adopted = shipAdoption || readinessAdoption || recoveryAdoption || ownerAdoption || legacyAdoption;
     let localReceipts;
+    let recoveredValidationProtocol;
     let readinessRetry = false;
     let shipRetryOf;
     if (continuation) {
@@ -477,10 +486,12 @@ export function createController({ session, journal, workflow, resolveProfile = 
           native.result?.status === 'blocked', 'Continuation did not settle before delivery');
         if (scope.endpoint === 'merge' && native.result.phase === 'ship') {
           localReceipts = readinessReceipts(native, superseded, journal, checkpoint, true);
+          recoveredValidationProtocol = superseded.binding.validationProtocol;
           readinessRetry = true;
           shipRetryOf = native.runId;
         } else if (!shipAdoption && !readinessAdoption && scope.endpoint === 'merge' && native.result.phase === 'merge-check') {
           localReceipts = readinessReceipts(native, superseded, journal, checkpoint);
+          recoveredValidationProtocol = superseded.binding.validationProtocol;
           readinessRetry = true;
         } else {
           assert(!shipAdoption && !readinessAdoption && !recoveryAdoption && native.result.phase === 'checkpoint' &&
@@ -502,8 +513,9 @@ export function createController({ session, journal, workflow, resolveProfile = 
         const timeline = checkpointTimeline(native, predecessor, journal);
         const proof = timeline.find(({ phase }) => phase.id === 'proof');
         localReceipts = Object.fromEntries(timeline.filter(({ phase, status }) =>
-          status === 'passed' && ['triage', 'plan', 'critique', 'implement'].includes(phase.id))
+          status === 'passed' && ['triage', 'plan', 'critique', 'implement', 'validate'].includes(phase.id))
           .map(({ phase, receipt }) => [phase.id, receipt]));
+        recoveredValidationProtocol = predecessor.binding.validationProtocol;
         assert(!pendingInput(journal, native.runId) && proof?.status === 'blocked' && proof.reason === native.result.reason &&
           !timeline.some(({ phase, receipt }) => phase.id === 'correct' && receipt) &&
           localReceipts.plan?.commentId === checkpoint.plan && localReceipts.plan?.fingerprint === checkpoint.planHash &&
@@ -607,13 +619,15 @@ export function createController({ session, journal, workflow, resolveProfile = 
     const profile = await resolveProfile();
     invocation.signal?.throwIfAborted();
     const splitProof = scope?.endpoint === 'merge';
+    const validationProtocol = checkpoint ? recoveredValidationProtocol ?? (localReceipts ? undefined : 1) : 1;
     const binding = { ...(batch ? { batch } : { scope }), profile, feedback: true, humanInput: true, reportClock: true,
+      ...(validationProtocol ? { validationProtocol } : {}),
       requiredChecksOnly: true,
       ...(splitProof ? { splitProof } : {}),
       ...(checkpoint ? { checkpoint, ownerContinuation: true,
         ...(localReceipts ? { localReceipts } : {}), ...(recoveryRetry ? { recoveryRetry } : {}),
         ...(readinessRetry ? { readinessRetry } : {}), ...(shipRetryOf ? { shipRetryOf } : {}) } : {}),
-      owners: digest(loadOwners(scope?.endpoint ?? 'draft', true, splitProof, true)), ...(retryOf ? { retryOf } : {}) };
+      owners: digest(loadOwners(scope?.endpoint ?? 'draft', true, splitProof, true, validationProtocol)), ...(retryOf ? { retryOf } : {}) };
     const kickoff = { version: 1, fingerprint: digest(binding), binding };
     assert(journal.claim(key, kickoff), 'Kickoff already reserved; read the original run instead');
     if (batch) {

@@ -37,10 +37,14 @@ export const phases = [
     work: 'Read the exact plan and challenge its invariants and coverage using the Factory process contract. No GitHub writes. Pass only if accepted; otherwise return blocked.' },
   { id: 'implement', title: 'Implement', profile: 'implementation', skill: 'implement',
     work: 'Use the exact prepared branch/worktree destination, verified original plan and any accepted critique. Create or recover only this worktree, implement, validate, push and publish one draft. Return its canonical number, head and complete validation receipt reference; return blocked if a prerequisite changed. Do not repair via another attempt.' },
+  { id: 'validate', title: 'Validate PR', profile: 'delivery', skill: 'candidate-validation',
+    work: 'As a separate visible validation-only worker, run the trusted repository gate attached on the exact frozen draft. Verify the completed receipt and recheck the candidate.' },
   { id: 'review', title: 'Review', profile: 'review', skill: 'review',
     work: 'Review the bound draft and required checks at the exact head/base. Advisory only; pass only when no actionable findings remain. Return the stable review evidence reference.' },
   { id: 'correct', title: 'Correct the draft', profile: 'implementation', skill: 'address',
     work: 'Address exactly the attached Review finding in one correction batch. Verify the existing plan covers it, preserve the same PR, draft state, branch and base, validate and push normally. No reply to a nonexistent thread, no unrelated changes, no new attempt.' },
+  { id: 'revalidate', title: 'Validate corrected PR', profile: 'delivery', skill: 'candidate-validation',
+    work: 'Run the same attached repository gate on the corrected exact draft. Never reuse old-head validation.' },
   { id: 're-review', title: 'Re-review the corrected draft', profile: 'review', skill: 'review',
     work: 'Review the corrected candidate and verify the finding no longer applies and the fix introduced no consequential regressions. Return blocked if more work is needed; do not edit.' },
   { id: 'proof', title: 'Prove', profile: 'proof', skill: 'prove',
@@ -56,8 +60,11 @@ export const phases = [
 ];
 
 const finalDraftPhase = phases.findIndex(({ id }) => id === 'assess');
-export const phasesFor = (scope) => scope.endpoint === 'merge' ? phases : phases.slice(0, finalDraftPhase + 1);
-const repairPhase = (id) => id === 'correct' || id === 're-review';
+const validationPhase = (id) => id === 'validate' || id === 'revalidate';
+export const phasesFor = (scope, separateValidation) =>
+  (scope.endpoint === 'merge' ? phases : phases.slice(0, finalDraftPhase + 1))
+    .filter(({ id }) => separateValidation || !validationPhase(id));
+const repairPhase = (id) => id === 'correct' || id === 're-review' || id === 'revalidate';
 const candidate = (inputs) => inputs.correct ?? inputs.implement;
 const repairAllowed = (binding, config, inputs) =>
   binding.feedback === true && config.limits?.correctionCycles > 0 && inputs.review?.clean === false;
@@ -84,8 +91,16 @@ function validateReceipt(attempt, result) {
   const exact = (keys) => keysAre(r, ['baseSha', ...keys]);
   const current = () => r.pr === candidate(inputs).pr && r.head === candidate(inputs).head;
   const deferred = inputs.plan?.postMergeChecks;
+  const validationState = inputs.triage?.validationMode === 'separate' ? 'pending' : undefined;
+  const validated = () => exact(['pr', 'head', 'exitCode', 'terminalReceipt', 'validationPolicySha256']) && current() &&
+    r.exitCode === 0 && bounded(r.terminalReceipt, 512) &&
+    fingerprint(r.validationPolicySha256) && r.validationPolicySha256 === inputs.triage.validationPolicySha256;
   const checks = {
-    triage: () => exact(['ready', 'title']) && r.ready === true,
+    triage: () => exact(['ready', 'title', 'validationMode', 'validationPolicySha256', 'validationInvocation']) && r.ready === true &&
+      (attempt.validationProtocol && r.validationMode === 'separate'
+        ? fingerprint(r.validationPolicySha256) && bounded(r.validationInvocation, 512)
+        : r.validationMode === (attempt.validationProtocol ? 'inline' : undefined) &&
+          r.validationPolicySha256 === undefined && r.validationInvocation === undefined),
     plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals', 'postMergeChecks']) &&
       (r.postMergeChecks === undefined || attempt.splitProof === true && scope.endpoint === 'merge' && postMergeChecks(r.postMergeChecks)) &&
       commentLink(scope, `issues/${scope.issue}`, r) && fingerprint(r.fingerprint) && Array.isArray(r.riskSignals) &&
@@ -93,17 +108,19 @@ function validateReceipt(attempt, result) {
       new Set(r.riskSignals).size === r.riskSignals.length,
     critique: () => exact(['planFingerprint', 'source', 'accepted']) &&
       r.planFingerprint === inputs.plan.fingerprint && bounded(r.source, 512) && r.accepted === true,
-    implement: () => exact(['pr', 'url', 'head', 'planFingerprint', 'branch', 'draft', 'validation', 'summary']) &&
+    implement: () => exact(['pr', 'url', 'head', 'planFingerprint', 'branch', 'draft', 'validation', 'validationState', 'summary']) &&
       positive(r.pr) && r.url === `https://github.com/${scope.repository}/pull/${r.pr}` &&
       sha(r.head) && r.planFingerprint === inputs.plan.fingerprint && r.branch === scope.branch &&
-      r.draft === true && bounded(r.validation, 512),
+      r.draft === true && bounded(r.validation, 512) && r.validationState === validationState,
+    validate: validated,
     review: () => exact(['pr', 'head', 'source', 'clean', 'finding']) && current() && bounded(r.source, 512) &&
       (r.clean === true && r.finding === undefined || r.clean === false && bounded(r.finding, 1024)),
-    correct: () => exact(['pr', 'url', 'head', 'previousHead', 'branch', 'draft', 'validation', 'summary']) &&
+    correct: () => exact(['pr', 'url', 'head', 'previousHead', 'branch', 'draft', 'validation', 'validationState', 'summary']) &&
       r.pr === inputs.implement.pr && r.url === inputs.implement.url &&
       sha(r.head) && r.head !== inputs.implement.head && r.previousHead === inputs.implement.head &&
-      r.branch === scope.branch && r.draft === true && bounded(r.validation, 512) &&
+      r.branch === scope.branch && r.draft === true && bounded(r.validation, 512) && r.validationState === validationState &&
       (r.summary === undefined || bounded(r.summary, 500)),
+    revalidate: validated,
     're-review': () => exact(['pr', 'head', 'source', 'clean']) && current() && r.clean === true && bounded(r.source, 512),
     proof: () => exact(['pr', 'head', 'commentId', 'url', 'result', 'postMergeChecks']) && current() &&
       commentLink(scope, `pull/${r.pr}`, r) && r.result === 'proven' &&
@@ -145,9 +162,10 @@ function planGate(runId, config, inputs) {
   });
 }
 
-function makeAttempt({ runId, scope, configFingerprint, splitProof }, phase, inputs, select) {
+function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol }, phase, inputs, select) {
   const attempt = { attemptId: `${runId}:${phase.id}`, phase: phase.id, scope, configFingerprint,
-    inputs: { ...inputs }, selection: select(phase.profile), ...(splitProof ? { splitProof: true } : {}) };
+    inputs: { ...inputs }, selection: select(phase.profile), ...(splitProof ? { splitProof: true } : {}),
+    ...(validationProtocol ? { validationProtocol } : {}) };
   attempt.binding = digest(attempt);
   return attempt;
 }
@@ -155,8 +173,9 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof }, phase, inp
 export function seedCheckpoint({ binding, config, select, journal, receipts, checkpoint }) {
   const inputs = {};
   const seeds = [];
-  const through = receipts.assess ? finalDraftPhase : phases.findIndex(({ id }) => id === 'implement');
+  const through = receipts.assess ? finalDraftPhase : phases.findIndex(({ id }) => id === 'validate');
   for (const phase of phases.slice(0, through + 1)) {
+    if (validationPhase(phase.id) && inputs.triage?.validationMode !== 'separate') continue;
     if (phase.id === 'critique' && planGate(binding.runId, config, inputs).action === 'proceed') continue;
     if (repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
     const attempt = makeAttempt(binding, phase, inputs, select);
@@ -178,7 +197,8 @@ export function seedCheckpoint({ binding, config, select, journal, receipts, che
 export async function runFactory({ binding, config, select, journal, dispatch, signal, progress = () => {} }) {
   const { runId, scope } = binding;
   const inputs = {};
-  for (const phase of phasesFor(scope)) {
+  for (const phase of phasesFor(scope, binding.validationProtocol)) {
+    if (validationPhase(phase.id) && inputs.triage?.validationMode !== 'separate') continue;
     signal?.throwIfAborted();
     if (repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
     if (phase.id === 'proof' && inputs.review?.clean === false && !inputs['re-review']) {
@@ -258,7 +278,8 @@ export function readTimeline({ binding, config, select, journal }) {
   const inputs = {};
   const timeline = [];
   let pastFrontier = false;
-  for (const phase of phasesFor(binding.scope)) {
+  for (const phase of phasesFor(binding.scope, binding.validationProtocol)) {
+    if (validationPhase(phase.id) && !pastFrontier && inputs.triage?.validationMode !== 'separate') continue;
     if (repairPhase(phase.id)) {
       if (binding.feedback !== true) continue;
       if (!pastFrontier && !repairAllowed(binding, config, inputs)) continue;

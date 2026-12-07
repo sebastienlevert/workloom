@@ -7,10 +7,12 @@ const narrative = {
     'A separate reviewer accepted the exact plan and its verification coverage.'],
   implement: ['Implement only the bound plan in the reserved worktree; validate and push one draft.',
     'The implementation worker validated the candidate and published a draft. Review and proof are still required.'],
+  validate: ['Run the repository gate on the frozen draft.', 'The exact draft passed the repository gate.'],
   review: ['Review the exact draft candidate before investing in proof or accepting delivery.',
     'The review found no actionable findings on the bound candidate.'],
   correct: ['Fix the in-scope finding on the existing draft and validate the new head.',
     'The correction was validated and pushed to the same draft. Its new head needs fresh review and proof.'],
+  revalidate: ['Run the repository gate on the corrected draft.', 'The exact corrected draft passed the repository gate.'],
   're-review': ['Check that the correction resolves the finding without introducing regressions.',
     'The corrected candidate passed review. Proof can now run at the new head.'],
   proof: ['Verify the requested outcome and publish evidence on the same draft.',
@@ -82,7 +84,8 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
       ? 'The previous dispatch has no verified result. Check existing evidence read-only; do not repeat the write.'
       : purpose,
     passed: `${mode === 'reconcile' ? 'Recovered existing evidence without replaying the work. ' : ''}${
-      id === 'review' && receipt?.clean === false ? 'Review identified an actionable finding. Correction is required before proof.' : passed}${
+      receipt?.validationState === 'pending' ? 'Frozen draft published; the separate repository gate is still pending.'
+        : id === 'review' && receipt?.clean === false ? 'Review identified an actionable finding. Correction is required before proof.' : passed}${
       id === 'assess' ? (scope.endpoint === 'merge' ? ' Next: merge-readiness checks.' : ' The runner stops at draft.') : ''}`,
     blocked: 'This step is on hold. No later phase was dispatched.',
     interrupted: 'No verified result. Pausing for read-only reconciliation; no write was replayed.',
