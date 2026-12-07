@@ -13,6 +13,7 @@
           "action": { "type": "string", "enum": ["start", "status", "resume", "retry", "checkpoint", "continue", "promote"] },
           "checkpoint": { "type": "object" },
           "repository": { "type": "string" },
+          "host": { "type": "string" },
           "issue": { "type": "integer", "minimum": 1 },
           "scopes": { "type": "array", "minItems": 2, "maxItems": 16, "items": { "type": "object" } },
           "mode": { "type": "string", "enum": ["sequential", "parallel"] },
@@ -23,6 +24,7 @@
             "required": ["repository", "issue", "actor", "authorityRef", "base", "baseSha", "branch", "worktree", "backend"],
             "properties": {
               "repository": { "type": "string" },
+              "host": { "type": "string" },
               "issue": { "type": "integer", "minimum": 1 },
               "actor": { "type": "string" },
               "authorityRef": { "type": "string" },

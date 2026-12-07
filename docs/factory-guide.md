@@ -25,6 +25,11 @@ With no delivery flags, it stops at a verified **draft PR**. Check the returned
 batch ID, issue, plan comment, draft PR and validation evidence. A running
 executor or a pushed branch alone is not a completed item.
 
+On GitHub Enterprise, select the repository using its real host or verified
+Git remote. Factory binds all [issue, PR and API operations](../skills/setup-repo/references/github-target.md)
+to that host. GitHub.com and Enterprise runs can coexist without sharing
+reservations, including when their repository names and issue IDs match.
+
 ## Choose the endpoint and execution mode separately
 
 | Request | Endpoint |

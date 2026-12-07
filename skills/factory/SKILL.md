@@ -682,3 +682,8 @@ canonical terms and aliases; reference the glossary in artifacts and pass its
 term map/revision to other owners. Consultation is read-only. Missing or changed
 terms remain proposals unless document writes are already authorized within scope;
 include needed edits in the task's existing plan/worktree/PR.
+
+<!-- workloom:github-target:v1 -->
+Use the [verified GitHub target](../setup-repo/references/github-target.md)
+for admission, checkpoints and phase handoffs. Include the hostname in
+Enterprise kickoff and original-run lookups.

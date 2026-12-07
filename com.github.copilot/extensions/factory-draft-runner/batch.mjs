@@ -7,7 +7,7 @@ export function bindBatch({ scopes, mode = 'sequential', maxAgents }) {
     'An explicit batch requires two to sixteen issues');
   const issues = scopes.map(bindScope);
   const first = issues[0];
-  const compatible = ['repository', 'base', 'baseSha', 'actor', 'authorityRef'];
+  const compatible = ['host', 'repository', 'base', 'baseSha', 'actor', 'authorityRef'];
   assert(issues.every((item) => item.endpoint === 'draft' && compatible.every((key) => item[key] === first[key])),
     'A batch requires compatible scope and a draft endpoint');
   assert(new Set(issues.map(issueKey)).size === issues.length &&
@@ -28,7 +28,9 @@ export function bindBatch({ scopes, mode = 'sequential', maxAgents }) {
 export const batchItemId = (runId, ordinal) => `${runId}:item-${ordinal + 1}`;
 
 export async function runBatch(batch, runItem, signal) {
-  const results = batch.issues.map(({ issue }) => ({ issue, status: 'pending' }));
+  const identity = (scope, ordinal) => ({ issue: scope.issue,
+    ...(scope.host ? { host: scope.host, repository: scope.repository, ordinal } : {}) });
+  const results = batch.issues.map((scope, ordinal) => ({ ...identity(scope, ordinal), status: 'pending' }));
   let cursor = 0;
   let paused = false;
   const workers = Array.from({ length: batch.concurrency }, async () => {
@@ -38,7 +40,7 @@ export async function runBatch(batch, runItem, signal) {
       const scope = batch.issues[ordinal];
       try {
         const result = await runItem(scope, ordinal);
-        results[ordinal] = { ...result, issue: scope.issue };
+        results[ordinal] = { ...result, ...identity(scope, ordinal) };
         if (result.status !== 'verified-draft') paused = true;
       } catch (error) {
         paused = true;

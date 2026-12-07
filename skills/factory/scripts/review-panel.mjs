@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { githubHost, githubRoot } from '../../setup-repo/scripts/github-target.mjs';
 
 export const panelVersion = 1;
 const hash = (value) => createHash('sha256').update(value).digest('hex');
@@ -54,7 +55,8 @@ export function reviewPanelPolicy(baseSha, source) {
 export function reviewPanelAttempts({ panel, candidate, attempt }) {
   assert(panel?.version === panelVersion && sha(candidate?.head) && sha(candidate?.baseSha) &&
     candidate.baseSha === panel.baseSha && Number.isSafeInteger(candidate.pr) && candidate.pr > 0 &&
-    text(candidate.repository, 160) && text(attempt, 240) &&
+    text(candidate.repository, 160) && (candidate.host === undefined || githubHost(candidate.host) === candidate.host) &&
+    text(attempt, 240) &&
     (panel.policySha256 === null || /^[a-f0-9]{64}$/.test(panel.policySha256)) &&
     binding(normalizeLenses(panel.lenses)) === binding(panel.lenses), 'Invalid panel binding or incompatible protocol');
   if (panel.policySha256 === null) assert(binding(panel.lenses) === binding(defaults), 'No policy may not override default lenses');
@@ -115,7 +117,7 @@ export function verifyPanelPublication(panel, receipt, actor) {
   assert(receipt?.version === panelVersion && receipt.state === 'COMMENTED' &&
     receipt.bodySha256 === bodySha256 && receipt.actor === actor &&
     binding(receipt.candidate) === binding(candidate) && Number.isSafeInteger(receipt.id) && receipt.id > 0 &&
-    receipt.url === `https://github.com/${candidate.repository}/pull/${candidate.pr}#pullrequestreview-${receipt.id}`,
+    receipt.url === `${githubRoot(candidate)}/pull/${candidate.pr}#pullrequestreview-${receipt.id}`,
   'Missing or foreign exact-candidate COMMENT publication');
   return receipt.url;
 }

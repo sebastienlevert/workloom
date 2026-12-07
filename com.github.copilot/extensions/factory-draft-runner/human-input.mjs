@@ -1,4 +1,5 @@
 import { phases } from './runner.mjs';
+import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
 
 const nextStep = {
   triage: 'Resolve missing issue details, ownership, or dependencies on the original issue.',
@@ -62,7 +63,7 @@ export async function escalateHold({ session, journal, runId, items, signal }) {
   if (!journal.claim(key, { version: 1 })) return 'hold';
   const details = items.map(({ scope, phase, reason }) => {
     const title = phases.find(({ id }) => id === phase)?.title ?? 'current phase';
-    const issue = `https://github.com/${scope.repository}/issues/${scope.issue}`;
+    const issue = `${githubRoot(scope)}/issues/${scope.issue}`;
     const detail = `${scope.repository}#${scope.issue} (${issue}) — ${title}: ${reason ?? 'No verified result was recorded.'}`;
     return interrupted ? detail : `${detail}\nNext: ${nextStep[phase] ?? 'Verify the original run and its existing effects.'}`;
   }).join('\n');
