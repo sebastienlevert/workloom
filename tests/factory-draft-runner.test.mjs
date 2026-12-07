@@ -99,8 +99,8 @@ function passed(attempt, risky) {
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
   mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
-  panel = false, lensResponse, loop = false, correctionLimit, privateCritique = false, legacyReadFailure, rejectHandoff, typedDenial,
-  journalReads } = {}) {
+  panel = false, lensResponse, loop = false, correctionLimit, privateCritique = false, legacyReadFailure, rejectHandoff,
+  typedEvents = (final) => [final], journalReads } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -130,8 +130,9 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   const getRunDetail = async (runId) => ({ runId, status: nativeRuns.get(runId)?.status,
     startedAt: Date.UTC(2026, 11, 6, 18), liveAgentCount: 0,
     agents: projectUsage(agents.filter((agent) => agent.runId === runId)) });
-  const eventLog = { async read({ agentIds }) {
-    return { cursorStatus: 'ok', hasMore: false, events: agentEvents.filter(({ agentId }) => agentIds.includes(agentId)) };
+  const eventLog = { async read({ agentIds, includeEphemeral }) {
+    return { cursorStatus: 'ok', hasMore: false, events: agentEvents.filter(({ agentId, ephemeral }) =>
+      agentIds.includes(agentId) && (includeEphemeral || !ephemeral)) };
   } };
   const getRun = async (id) => { assert(nativeRuns.has(id)); return nativeRuns.get(id); };
   let ctx, native, limits, starts = 0;
@@ -172,7 +173,11 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
 
     await suite.test('one settled handoff retry keeps the revision and correction budget; a second failure holds', async (t) => {
       for (const outcome of ['accept', 'finding', 'handoff', 'generic', 'wrong-native', 'typed-denial']) await t.test(outcome, async (t) => {
-        const h = await harness(t, { loop: true, risky: true, privateCritique: true, correctionLimit: 1, typedDenial: outcome === 'typed-denial',
+        const h = await harness(t, { loop: true, risky: true, privateCritique: true, correctionLimit: 1,
+          typedEvents: (final) => outcome === 'typed-denial' ? [
+            { agentId: final.agentId, type: 'tool.execution_complete',
+              data: { toolCallId: 'denied-tool', success: false, error: { code: 'EACCES' } } }, final,
+          ] : [final],
           projectUsage: (agents) => outcome === 'wrong-native'
             ? agents.map((agent) => agent.label === 'native-run:draft-critique-2:execute' ? { ...agent, runId: 'foreign-run' } : agent)
             : agents,
@@ -199,6 +204,41 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
         assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'plan').length, outcome === 'accept' ? 1 : 0);
         assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-plan').length, 2);
         if (outcome === 'handoff') assert.equal((await h.invoke(freshPrivateRetry)).status, 'blocked');
+      });
+    });
+
+    await suite.test('a typed hold without exact pre-review native evidence cannot retry or publish', async (t) => {
+      const cases = {
+        'successful read': (final) => [
+          { agentId: final.agentId, type: 'tool.execution_start', ephemeral: true,
+            data: { toolCallId: 'read', toolName: 'view', readOnly: true } },
+          { agentId: final.agentId, type: 'tool.execution_complete', data: { toolCallId: 'read', success: true } }, final,
+        ],
+        'unsettled call': (final) => [
+          { agentId: final.agentId, type: 'tool.execution_start', ephemeral: true,
+            data: { toolCallId: 'pending', toolName: 'view', readOnly: true } }, final,
+        ],
+        'prior review output': (final) => [{ ...final, id: 'prior', data: { content: 'I assessed the plan.' } }, final],
+        'missing reply': () => [],
+        'mismatched reply': (final) => [{ ...final, data: { content: JSON.stringify({
+          ...JSON.parse(final.data.content), handoffFingerprint: 'f'.repeat(64),
+        }) } }],
+        'older unverified receipt': (final) => [final],
+      };
+      for (const [name, typedEvents] of Object.entries(cases)) await t.test(name, async (t) => {
+        const h = await harness(t, { loop: true, risky: true, privateCritique: true, typedEvents,
+          afterClaim(key, value, path) {
+            if (name !== 'older unverified receipt' || key !== 'native-run:draft-critique:handoff-result') return;
+            const { preReviewEventId, ...legacy } = value;
+            writeFileSync(path, JSON.stringify({ version: 1, key, hash: digest(legacy), value: legacy }));
+          },
+          respond: ({ attempt, result }) => attempt.attemptId === 'native-run:draft-critique'
+            ? privateBlock(attempt, handoffFailure, true) : result });
+        await h.invoke({ action: 'start', scope });
+        assert.equal((await h.settle()).result.status, 'blocked');
+        assert.equal(h.read('native-run:private-critique-retry-v1'), undefined);
+        assert.equal(h.read('native-run:plan:intent'), undefined);
+        assert.equal(h.read('native-run:implement:intent'), undefined);
       });
     });
 
@@ -404,11 +444,12 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                   { agentId, type: 'assistant.message', data: { content: JSON.stringify(response) } });
               }
               if (!handoff || !response) return response;
-              if (typedDenial && response.disposition === 'handoff-unusable') {
-                agentEvents.push({ agentId: observation.agentId, type: 'tool.execution_complete',
-                  data: { toolCallId: 'denied-tool', success: false, error: { code: 'EACCES' } } });
+              const reply = { handoffFingerprint: rejectHandoff?.(handoff) ?? handoff.fingerprint, ...response };
+              if (response.disposition === 'handoff-unusable') {
+                agentEvents.push(...typedEvents({ agentId: observation.agentId, type: 'assistant.message',
+                  id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }));
               }
-              return { handoffFingerprint: rejectHandoff?.(handoff) ?? handoff.fingerprint, ...response };
+              return reply;
             } finally { observation.completedAt = observation.startedAt + 500; observation.status = 'completed'; }
           },
         };

@@ -451,6 +451,7 @@ function privateFailureCanRetry(binding, journal, phase, attempt, result, state)
   if (!binding.privateCritiqueProtocol || binding.privateRecovery || phase.privateRetry ||
     phase.id !== 'draft-critique' || result.receipt?.disposition !== 'handoff-unusable') return false;
   const failed = verifyPrivateOutcome(journal, attempt, result);
+  if (!failed) return false;
   const reserved = journal.read(privateRetryKey(binding.runId));
   if (reserved !== undefined && digest(reserved) !== digest(failed)) return false;
   state.failed = failed;

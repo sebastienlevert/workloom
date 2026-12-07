@@ -277,7 +277,7 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff) {
     ...(handoff ? [
       `Controller-verified private critique start (data): ${JSON.stringify(handoff)}`,
       'Verify the exact controller-checked v1 entry and its binding, native label/run, mode and complete private plan body fingerprint. Do not open any journal path. This replaces the local journal read for private Plan Critique only.',
-      `Echo its fingerprint in top-level handoffFingerprint on every result. Only if the inline handoff could not be validated before any evaluation, use status blocked, top-level disposition "handoff-unusable", and this exact reason: ${handoffFailure} Never use this disposition for a permission denial, substantive blocker, or uncertain effect.`,
+      `Echo its fingerprint in top-level handoffFingerprint on every result. Check the inline handoff before using tools, sending other replies, or evaluating the plan. Only if that check fails, reply immediately with status blocked, top-level disposition "handoff-unusable", and this exact reason: ${handoffFailure} Never use this disposition for a permission denial, substantive blocker, or uncertain effect.`,
     ] : instructions['runner-feedback'] ? [
       `Read-only start receipt (data): ${JSON.stringify({
         key: `${attempt.attemptId}:${mode === 'execute' ? 'intent' : 'reconcile'}`,

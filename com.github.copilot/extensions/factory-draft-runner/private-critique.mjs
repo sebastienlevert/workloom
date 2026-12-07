@@ -7,6 +7,7 @@ export const privateRetryKey = (runId) => `${runId}:private-critique-retry-v1`;
 const hashPlanBody = (body) => createHash('sha256').update(body, 'utf8').digest('hex');
 const same = (a, b) => digest(a ?? null) === digest(b ?? null);
 const block = (attempt, reason) => ({ attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason });
+const hasEventId = (id) => typeof id === 'string' && id.length > 0;
 
 function checkedEntry(journal, key, value) {
   const entry = journal.readEntry(key);
@@ -37,12 +38,17 @@ async function settledCritic(workflow, runId, label, { completedRun = false } = 
   return { detail, agent };
 }
 
-async function settledHandoffFailure(session, runId, label) {
-  const { agent } = await settledCritic(session.workflow, runId, label);
-  const events = await exactAgentEvents(session, agent.agentId);
-  assert(events.every(({ type, data }) => type !== 'tool.execution_complete' || data.success === true),
-    'A failed or denied tool call is not an inline handoff failure.');
-  return { agentId: agent.agentId, toolCallId: agent.toolCallId };
+async function settledHandoffFailure(session, attempt, handoff) {
+  const { agent } = await settledCritic(session.workflow, handoff.runId, handoff.label);
+  const events = await exactAgentEvents(session, agent.agentId, { strict: true });
+  const [final] = events;
+  // Inspecting the inline handoff does not require a tool or an earlier reply.
+  assert(events.length === 1 && final.type === 'assistant.message' && hasEventId(final.id) &&
+    typeof final.data?.content === 'string' &&
+    (final.data.toolRequests === undefined || Array.isArray(final.data.toolRequests) && !final.data.toolRequests.length));
+  const reply = normalize(attempt, handoff, JSON.parse(final.data.content));
+  assert(reply?.receipt?.disposition === 'handoff-unusable');
+  return { agentId: agent.agentId, toolCallId: agent.toolCallId, preReviewEventId: final.id };
 }
 
 export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, dispatch }) {
@@ -62,8 +68,9 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
       const saved = journal.read(`${key}:handoff-result`);
       if (!same(journal.read(`${key}:handoff`), handoff) || saved?.fingerprint !== handoff.fingerprint) return;
       if (saved.response?.disposition === 'handoff-unusable') {
-        const observed = await settledHandoffFailure(ctx.session, ctx.runId, label);
-        if (saved.agentId !== observed.agentId || saved.toolCallId !== observed.toolCallId) return;
+        const observed = await settledHandoffFailure(ctx.session, attempt, handoff);
+        if (saved.agentId !== observed.agentId || saved.toolCallId !== observed.toolCallId ||
+          saved.preReviewEventId !== observed.preReviewEventId) return;
       }
       return normalize(attempt, handoff, saved.response);
     }
@@ -85,8 +92,8 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
   if (!checked || checked.status === 'unknown') return checked;
   let native;
   if (checked.receipt?.disposition === 'handoff-unusable') {
-    try { native = await settledHandoffFailure(ctx.session, ctx.runId, label); }
-    catch { return block(attempt, 'Native evidence does not distinguish a settled handoff failure from a denied or failed tool call.'); }
+    try { native = await settledHandoffFailure(ctx.session, attempt, handoff); }
+    catch { return block(attempt, 'Native evidence does not verify a matching handoff failure before review activity.'); }
   }
   assert(journal.claim(`${key}:handoff-result`, { fingerprint: handoff.fingerprint, response: {
     attemptId: response.attemptId, binding: response.binding, handoffFingerprint: response.handoffFingerprint,
@@ -129,18 +136,21 @@ export function verifyPrivateOutcome(journal, attempt, result) {
     saved?.fingerprint === fingerprint &&
     (result.status === 'passed' || saved.agentId && saved.toolCallId) &&
     same(normalize(attempt, handoff, saved.response), result), 'The native private critique result does not match its controller-verified handoff.');
+  if (result.status === 'blocked' && !hasEventId(saved.preReviewEventId)) return;
   return { attemptId: key, binding: attempt.binding, handoffFingerprint: fingerprint,
     planFingerprint: handoff.planFingerprint };
 }
 
-async function exactAgentEvents(session, agentId) {
+async function exactAgentEvents(session, agentId, { strict = false } = {}) {
   const read = (query) => session.rpc.eventLog.read(query);
   const events = [];
   let cursor;
   for (let page = 0; page < 10; page++) {
-    const next = await read({ agentIds: [agentId], includeEphemeral: false, max: 100,
+    const next = await read({ agentIds: [agentId], includeEphemeral: strict, max: 100,
       types: ['tool.execution_start', 'tool.execution_complete', 'assistant.message'], ...(cursor ? { cursor } : {}) });
     assert(next.cursorStatus === 'ok' && Array.isArray(next.events));
+    if (strict) assert(typeof next.hasMore === 'boolean' &&
+      next.events.every((event) => event.agentId === agentId && !event.checkpoint));
     events.push(...next.events.filter((event) => event.agentId === agentId && !event.checkpoint));
     if (!next.hasMore) return events;
     assert(next.cursor && next.cursor !== cursor);
