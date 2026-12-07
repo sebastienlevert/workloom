@@ -8,7 +8,7 @@ import { bindScope, issueKey, phases, phasesFor, feedbackPhases, runFactory, rea
   privatePredecessor, readPrivateRecovery, implementPredecessor, readImplementRecovery, selectPinnedPhase,
   dispatchCapabilityHold } from './runner.mjs';
 import { bindCheckpoint, checkpointAcceptance, privateRecoveryCheckpointVersion } from './checkpoint.mjs';
-import { describeProgress, displayHoldReason, displayPostMergeEvidence, formatFinish, formatStatus, localTimestamp,
+import { describeProgress, displayHoldReason, displayPostMergeEvidence, formatFinish, formatOverview, formatStatus, localTimestamp,
   logEntry, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
@@ -758,9 +758,9 @@ function itemView(native, scope, profile, journal, usage, binding, history, prom
   return { ...summary, timeline, current: current ?? null };
 }
 
-async function statusView(native, kickoff, journal, workflow) {
+async function statusView(native, kickoff, journal, workflow, usage) {
   const { scope, profile, batch, retryOf, promotion, critiqueRecovery, privateRecovery, implementRecovery } = kickoff.binding;
-  const usage = await readUsage(workflow, native.runId);
+  usage ??= await readUsage(workflow, native.runId);
   const summary = { asOf: localTimestamp(Date.now()), ...compact(native),
     ...(retryOf ? { retryOf } : {}),
     ...(critiqueRecovery ? { retryKind: 'critique' } : {}),
@@ -843,6 +843,187 @@ function latestShipAttempt(scope, journal, firstKey) {
     kickoff = successor;
   }
   return { key, kickoff };
+}
+
+function continuationState(target, journal, batch) {
+  const legacyKey = singleKey(target, false, true);
+  const continuationKey = singleKey(target, false, true, true);
+  const recoveryRetryKey = singleKey(target, false, true, true, true);
+  const readinessRetryKey = singleKey(target, false, true, true, false, true);
+  const shipRetryKey = singleKey(target, false, true, true, false, true, true);
+  const ship = batch ? undefined : latestShipAttempt(target, journal, shipRetryKey);
+  const shipAdoption = ship?.kickoff;
+  const readinessAdoption = !batch && journal.read(readinessRetryKey);
+  const recoveryAdoption = !batch && journal.read(recoveryRetryKey);
+  const ownerAdoption = !batch && journal.read(continuationKey);
+  const legacyAdoption = !batch && journal.read(legacyKey);
+  const adopted = shipAdoption || readinessAdoption || recoveryAdoption || ownerAdoption || legacyAdoption;
+  return { legacyKey, continuationKey, recoveryRetryKey, readinessRetryKey, shipRetryKey, ship,
+    shipAdoption, readinessAdoption, recoveryAdoption, ownerAdoption, legacyAdoption, adopted };
+}
+
+function verifyOverviewOwner(journal, key, runId, receipt) {
+  const kickoff = journal.read(key);
+  const current = journal.read(`${key}:native`);
+  assert(kickoff?.version === 1 && kickoff.fingerprint === receipt.fingerprint &&
+    kickoff.fingerprint === digest(kickoff.binding) && current?.runId === runId &&
+    current.fingerprint === kickoff.fingerprint, 'Native admission does not match its kickoff');
+  const { batch, scope, promotion } = kickoff.binding;
+  if (batch) {
+    assert(!scope && digest(bindBatch({ scopes: batch.issues, mode: batch.mode,
+      ...(batch.mode === 'parallel' ? { maxAgents: batch.concurrency } : {}) })) === digest(batch) &&
+      key === batchKey(batch) && batch.issues.every((item) => {
+        const reservation = journal.read(issueKey(item));
+        return reservation?.batch === key && reservation.fingerprint === kickoff.fingerprint;
+      }), 'Batch reservations are incomplete or changed');
+    return { kickoff };
+  }
+
+  const target = bindScope(scope);
+  const originalKey = issueKey(target);
+  const retryKey = singleKey(target, true);
+  assert(!journal.read(originalKey)?.batch, 'A batch owns this issue');
+  const promotionOwner = journal.read(promotionKey(target));
+  const continuation = continuationState(target, journal);
+  const { ship, shipRetryKey, readinessAdoption, readinessRetryKey, recoveryAdoption, recoveryRetryKey,
+    ownerAdoption, continuationKey, legacyAdoption, legacyKey } = continuation;
+  const ownerKey = promotionOwner ? promotionKey(target) :
+    ship?.kickoff ? ship.key : readinessAdoption ? readinessRetryKey : recoveryAdoption ? recoveryRetryKey :
+      ownerAdoption ? continuationKey : legacyAdoption ? legacyKey : journal.read(retryKey) ? retryKey : originalKey;
+  const owner = ownerKey === key ? kickoff : journal.read(ownerKey);
+  const ownerRun = ownerKey === key ? current : journal.read(`${ownerKey}:native`);
+  assert(owner?.version === 1 && owner.fingerprint === digest(owner.binding) &&
+    issueKey(bindScope(owner.binding.scope)) === originalKey &&
+    ownerRun?.fingerprint === owner.fingerprint && typeof ownerRun.runId === 'string' && ownerRun.runId,
+  'Current Factory admission could not be verified');
+  const { binding } = owner;
+  const expectedKey = binding.promotion ? promotionKey(target) :
+    binding.shipRetryOf && ownerKey !== shipRetryKey ? shipSuccessorKey(target, binding.shipRetryOf) :
+      singleKey(target, Boolean(binding.retryOf), Boolean(binding.checkpoint), Boolean(binding.ownerContinuation),
+        Boolean(binding.recoveryRetry), Boolean(binding.readinessRetry), Boolean(binding.shipRetryOf));
+  assert(expectedKey === ownerKey && (!binding.promotion || binding.promotion.version === 1) &&
+    (!promotion || key === promotionKey(target)), 'Current Factory kickoff key differs');
+  return ownerKey === key ? { kickoff } : { supersededBy: ownerRun.runId };
+}
+
+const stopStatuses = new Set(['paused', 'halted', 'error']);
+const nativeStatuses = new Set(['pending', 'running', 'completed', 'cancelled', ...stopStatuses]);
+const activeRun = (run) => ['pending', 'running'].includes(run.status) || stopStatuses.has(run.status) && run.canResume === true;
+const validOverviewRun = (run) => run?.workflowName === workflowName && typeof run.runId === 'string' && run.runId &&
+  Number.isSafeInteger(run.revision) && run.revision >= 0 && nativeStatuses.has(run.status) &&
+  (!stopStatuses.has(run.status) || typeof run.canResume === 'boolean');
+const observationTime = (run) => Number.isSafeInteger(run.observedAt) && run.observedAt > 0 ? run.observedAt : 0;
+const observationOrder = (a, b) => a.revision - b.revision || observationTime(a) - observationTime(b);
+const conflictingStatus = (a, b) => a.status !== b.status || activeRun(a) !== activeRun(b);
+
+async function overview(workflow, journal, signal, now) {
+  const rows = [];
+  let incomplete = false;
+  const runs = new Map();
+  const ambiguous = new Set();
+  const foreignIds = new Set();
+  let observed = 0, beforeSeq;
+  const pageLimit = 10, pageSize = 100, observationLimit = 2000, activeLimit = 100;
+  for (let pageIndex = 0; pageIndex < pageLimit; pageIndex++) {
+    signal?.throwIfAborted();
+    let page;
+    try { page = await workflow.listRuns({ limit: pageSize, ...(beforeSeq === undefined ? {} : { beforeSeq }) }); }
+    catch { /* Report unavailable or partial native listing. */ }
+    if (!Array.isArray(page?.runs)) {
+      if (pageIndex === 0) return { status: 'unavailable', report: formatOverview(rows, 'unavailable', now()) };
+      incomplete = true;
+      break;
+    }
+    for (const run of page.runs) {
+      if (++observed > observationLimit) break;
+      if (run?.workflowName !== workflowName) {
+        if (typeof run?.runId === 'string') foreignIds.add(run.runId);
+        continue;
+      }
+      if (!validOverviewRun(run)) {
+        incomplete = true;
+        continue;
+      }
+      const prior = runs.get(run.runId);
+      const order = prior ? observationOrder(run, prior) : 1;
+      if (order > 0) {
+        runs.set(run.runId, run);
+        ambiguous.delete(run.runId);
+      } else if (order === 0 && conflictingStatus(run, prior)) ambiguous.add(run.runId);
+    }
+    if (observed > observationLimit) {
+      incomplete = true;
+      break;
+    }
+    if (page.omittedOlder === 0) break;
+    const next = page.oldestSeq;
+    if (!Number.isSafeInteger(page.omittedOlder) || page.omittedOlder < 0 ||
+      !Number.isSafeInteger(next) || next < 0 || beforeSeq !== undefined && next >= beforeSeq ||
+      pageIndex === pageLimit - 1) {
+      incomplete = true;
+      break;
+    }
+    beforeSeq = next;
+  }
+  for (const id of foreignIds) if (runs.has(id)) ambiguous.add(id);
+  incomplete ||= ambiguous.size > 0;
+  const active = [...runs.values()].filter((run) => activeRun(run) && !ambiguous.has(run.runId));
+  incomplete ||= active.length > activeLimit;
+  const admissions = new Map();
+  if (active.length) {
+    try {
+      const scan = journal.scanEntries((key) => /^(?:batch:)?kickoff:.*:native$/.test(key));
+      incomplete ||= scan.incomplete;
+      for (const { key, value } of scan.entries) {
+        const id = value?.runId;
+        if (typeof id !== 'string' || !id) incomplete = true;
+        else admissions.set(id, admissions.has(id) ? null : { key: key.slice(0, -':native'.length), receipt: value });
+      }
+    } catch { incomplete = true; }
+  }
+  for (const run of active.slice(0, activeLimit)) {
+    signal?.throwIfAborted();
+    const admission = admissions.get(run.runId);
+    if (!admission) {
+      incomplete = true;
+      continue;
+    }
+    const { key, receipt } = admission;
+    const readOwner = () => {
+      const { kickoff, supersededBy } = verifyOverviewOwner(journal, key, run.runId, receipt);
+      if (supersededBy && (!runs.has(supersededBy) || ambiguous.has(supersededBy))) incomplete = true;
+      return kickoff;
+    };
+    try {
+      if (!readOwner()) continue;
+      let detail;
+      try { detail = await workflow.getRunDetail(run.runId); }
+      catch { /* Keep the independently verified listing snapshot, marked incomplete. */ }
+      if (detail && (!validOverviewRun(detail) || detail.runId !== run.runId)) {
+        incomplete = true;
+        continue;
+      }
+      const order = detail ? observationOrder(detail, run) : -1;
+      if (order === 0 && conflictingStatus(detail, run)) {
+        incomplete = true;
+        continue;
+      }
+      if (order < 0) incomplete = true;
+      const native = order >= 0 ? detail : run;
+      if (!activeRun(native)) continue;
+      const kickoff = readOwner();
+      if (!kickoff) continue;
+      const scopes = kickoff.binding.batch?.issues ?? [kickoff.binding.scope];
+      const view = await statusView(native, kickoff, journal, workflow, new Map());
+      if (!readOwner()) continue;
+      const items = view.items ?? [view];
+      incomplete ||= items.some(({ timelineStatus }) => Boolean(timelineStatus));
+      rows.push({ native, scopes, items, attention: view.attention, observedAt: native.observedAt ?? now(),
+        workers: order >= 0 ? detail.agents : undefined });
+    } catch { incomplete = true; }
+  }
+  const status = incomplete ? 'incomplete' : 'complete';
+  return { status, report: formatOverview(rows, status, now()) };
 }
 
 const checkpointPlanRunId = (binding) => binding.critiqueRecovery?.runId ?? binding.privateRecovery?.runId ??
@@ -970,10 +1151,14 @@ async function bindImplementRetry(session, native, kickoff, journal, scope, evid
 
 export function createController({ session, journal, workflow,
   profileReaders, resolveProfile = (target) => pinProfile(session.rpc?.model, undefined, { ...profileReaders, target }),
-  feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = 1, phaseStartProtocol = 1 }) {
+  feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = 1, phaseStartProtocol = 1, now = Date.now }) {
   assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
   return async function handle(args, invocation) {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
+    if (args?.action === 'overview') {
+      assert(Object.keys(args).length === 1, 'Factory overview accepts no target or execution options');
+      return overview(session.workflow, journal, invocation.signal, now);
+    }
     assert(['start', 'status', 'resume', 'retry', 'checkpoint', 'continue', 'promote'].includes(args?.action), 'Unknown runner action');
     const start = args.action === 'start';
     const retry = args.action === 'retry';
@@ -1024,18 +1209,9 @@ export function createController({ session, journal, workflow,
       const status = await statusView(native, promoted, journal, session.workflow);
       return { ...status, report: formatStatus(status, promoted.binding.profile?.modelNames) };
     }
-    const legacyKey = singleKey(target, false, true);
-    const continuationKey = singleKey(target, false, true, true);
-    const recoveryRetryKey = singleKey(target, false, true, true, true);
-    const readinessRetryKey = singleKey(target, false, true, true, false, true);
-    const shipRetryKey = singleKey(target, false, true, true, false, true, true);
-    const ship = batch ? undefined : latestShipAttempt(target, journal, shipRetryKey);
-    const shipAdoption = ship?.kickoff;
-    const readinessAdoption = !batch && journal.read(readinessRetryKey);
-    const recoveryAdoption = !batch && journal.read(recoveryRetryKey);
-    const ownerAdoption = !batch && journal.read(continuationKey);
-    const legacyAdoption = !batch && journal.read(legacyKey);
-    const adopted = shipAdoption || readinessAdoption || recoveryAdoption || ownerAdoption || legacyAdoption;
+    const { legacyKey, continuationKey, recoveryRetryKey, readinessRetryKey, shipRetryKey, ship,
+      shipAdoption, readinessAdoption, recoveryAdoption, ownerAdoption, legacyAdoption, adopted } =
+      continuationState(target, journal, batch);
     if (promote) {
       const retryKey = singleKey(target, true);
       const ownerKeys = [ship?.key, shipRetryKey, readinessRetryKey, recoveryRetryKey, continuationKey, legacyKey,

@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import MarkdownIt from 'markdown-it';
 import { createController, defineDraftWorkflow, pinProfile, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
 import { phaseStartFailure, phaseResultFailure, workerStartFailure } from '../com.github.copilot/extensions/factory-draft-runner/phase-start.mjs';
-import { describeProgress, localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
-import { issueKey } from '../com.github.copilot/extensions/factory-draft-runner/runner.mjs';
+import { describeProgress, formatOverview, localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
+import { issueKey, runFactory } from '../com.github.copilot/extensions/factory-draft-runner/runner.mjs';
+import { batchItemId, bindBatch } from '../com.github.copilot/extensions/factory-draft-runner/batch.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 import { readDeliveryPolicy } from '../skills/factory/scripts/delivery-policy.mjs';
 import { reviewPanelPolicy } from '../skills/factory/scripts/review-panel.mjs';
@@ -690,6 +692,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       nativeRuns.set(runId, { runId, status, result });
     },
     calls, logs, nativePhases, finishReports, questions, promotions, publications, workflow: () => workflow,
+    profile, path, journal: () => journal,
     get starts() { return starts; }, get limits() { return limits; } };
 }
 
@@ -3100,6 +3103,238 @@ test('queued or interrupted Ship reconciles read-only and never fabricates closu
   assert.equal((await h.invoke({ action: 'status', ...select })).current.phase, 'Verify merged outcome');
 });
 
+const overviewClock = Date.UTC(2026, 11, 7, 13);
+const listPage = (runs, omittedOlder = 0, oldestSeq = null) => ({ runs, omittedOlder, oldestSeq });
+const overviewNative = (runId, fields) => ({
+  runId, workflowName: 'workloom-factory-draft-v1', status: 'running', revision: 2, canResume: false,
+  startedAt: overviewClock - 90_000, observedAt: overviewClock, agents: [], ...fields,
+});
+const overviewAgent = (runId, agentId, consumedNanoAiu, toolCallId = `call-${agentId}`) =>
+  ({ runId, agentId, toolCallId, consumedNanoAiu });
+const overviewRows = ({ report }) => report.split('\n').filter((line) => line.startsWith('| ')).slice(2);
+
+async function overviewHarness(t) {
+  const h = await harness(t);
+  const journal = h.journal();
+  const native = new Map();
+  const detailCalls = [], writes = [];
+  const claim = (key, value) => assert(journal.claim(key, value));
+  const add = (runId, { scope: item, batch, key = item ? issueKey(item) : `batch:${issueKey(batch.issues[0])}`,
+    ...rest }, fields) => {
+    const binding = { ...(item ? { scope: item } : { batch }), profile: h.profile, ...rest };
+    const fingerprint = digest(binding);
+    claim(key, { version: 1, binding, fingerprint });
+    claim(`${key}:native`, { runId, fingerprint });
+    if (batch) for (const member of batch.issues) claim(issueKey(member), { batch: key, fingerprint });
+    const run = overviewNative(runId, fields);
+    native.set(runId, run);
+    return run;
+  };
+  const advance = (runId, item, until) => runFactory({
+    binding: { runId, scope: item, configFingerprint: h.profile.configFingerprint },
+    config: h.profile.config, select: (phase) => h.profile.selections[phase], journal,
+    dispatch: ({ id }, attempt) => id === until ? null : passed(attempt, false),
+  });
+  const attemptWrite = (operation) => { writes.push(operation); throw new Error('Overview must never write'); };
+  const invoke = ({ list = () => listPage([...native.values()]), detail = (id) => native.get(id),
+    storage = journal, args = { action: 'overview' }, owner = invoker } = {}) => createController({
+    session: { sessionId: invoker.sessionId, workflow: {
+      listRuns: list, getRunDetail: (id) => { detailCalls.push(id); return detail(id); },
+      start: () => attemptWrite('start'), resume: () => attemptWrite('resume'), cancel: () => attemptWrite('cancel'),
+    }, ui: { elicitation: () => attemptWrite('prompt') } },
+    journal: { ...storage, claim: () => attemptWrite('claim') }, now: () => overviewClock,
+    resolveProfile: () => attemptWrite('resolve-profile'),
+  })(args, owner);
+  t.after(() => assert.deepEqual(writes, []));
+  return { add, advance, claim, invoke, detailCalls, native, journal, path: h.path };
+}
+
+test('Factory overview lists one row per verified native run, with bounded batch associations and measured usage', async (t) => {
+  const h = await overviewHarness(t);
+  const single = h.add('single', { scope }, {
+    consumed: { nanoAiu: 3_000_000_000 }, agents: [overviewAgent('single', 'worker', 2_000_000_000)],
+  });
+  await h.advance('single', scope, 'implement');
+  const scopes = [21, 22, 23, 24, 25].map((issue) => ({
+    ...scope, host: 'github.example.com', issue, branch: `feat/${issue}-overview`, worktree: `E:\\project\\${issue}-overview`,
+  }));
+  const batch = bindBatch({ scopes, mode: 'parallel', maxAgents: 4 });
+  const first = overviewAgent('batch', 'execute', 2_000_000_000);
+  const parallel = h.add('batch', { batch }, { totalSpawnedAgentCount: 2,
+    agents: [first, { ...first }, overviewAgent('batch', 'late-lens', 1_000_000_000)] });
+  for (const [ordinal, item] of scopes.slice(0, 4).entries()) {
+    await h.advance(batchItemId('batch', ordinal), item, ordinal === 0 ? 'review' : 'plan');
+  }
+  h.claim('batch:human-input:blocked', { version: 1 });
+  const before = readdirSync(dirname(h.journal.pathFor('single')));
+  const calls = [];
+  const result = await h.invoke({ list: (options) => {
+    calls.push(options);
+    return calls.length === 1 ? listPage([single, parallel], 1, 40)
+      : listPage([{ ...parallel, revision: 1, status: 'pending' }]);
+  } });
+  assert.equal(result.status, 'complete');
+  assert.deepEqual(calls, [{ limit: 100 }, { limit: 100, beforeSeq: 40 }]);
+  assert.deepEqual(h.detailCalls, ['single', 'batch']);
+  assert.deepEqual(readdirSync(dirname(h.journal.pathFor('single'))), before);
+  assert.match(result.report, /\| Issue \| PR \| Current step \| Status \| AI credits used so far \| Elapsed \|/);
+  const [singleRow, batchRow] = overviewRows(result);
+  assert.equal(overviewRows(result).length, 2);
+  assert.match(singleRow, /\[#7\]\(https:\/\/github\.com\/test-owner\/project\/issues\/7\) \| — \| Implement \| Running \| 3 \(native total\) \| 1m 30s \|/);
+  assert.match(batchRow, /\[#21\]\(https:\/\/github\.example\.com\/test-owner\/project\/issues\/21\)/);
+  assert.match(batchRow, /\[#26\]\(https:\/\/github\.example\.com\/test-owner\/project\/pull\/26\); —; — \| #21: Review; #22: Plan; #23: Plan \| Waiting for input; \+1 more active; 1 queued \| 3 \(workers only\)/);
+  assert.doesNotMatch(batchRow, /#24|#25/);
+  assert(overviewRows(result).every((line) => line.split('|').length === 8));
+  h.claim('batch:human-input:blocked:settled', { decision: 'hold' });
+  assert.match(overviewRows(await h.invoke())[1], /\| Running; \+1 more active; 1 queued \|/);
+});
+
+test('Factory overview identifies batches awaiting approval with bounded queued issue links', async (t) => {
+  const h = await overviewHarness(t);
+  const scopes = [21, 22, 23, 24].map((issue) => ({
+    ...scope, host: 'github.example.com', issue, branch: `feat/${issue}-overview`, worktree: `E:\\project\\${issue}-overview`,
+  }));
+  h.add('pending-batch', { batch: bindBatch({ scopes }) }, { status: 'pending' });
+  const result = await h.invoke();
+  assert.equal(result.status, 'complete');
+  const rows = overviewRows(result);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0].slice(2).split(' | ').slice(0, 4), [
+    '[#21](https://github.example.com/test-owner/project/issues/21); [#22](https://github.example.com/test-owner/project/issues/22); [#23](https://github.example.com/test-owner/project/issues/23); +1 more',
+    '—',
+    'No item started',
+    'Awaiting approval; 4 queued',
+  ]);
+});
+
+test('Factory overview identifies batches whose items finished before the native run', async (t) => {
+  const h = await overviewHarness(t);
+  const scopes = [21, 22, 23, 24].map((issue) => ({
+    ...scope, host: 'github.example.com', issue, branch: `feat/${issue}-overview`, worktree: `E:\\project\\${issue}-overview`,
+  }));
+  const batch = h.add('finished-items', { batch: bindBatch({ scopes }) });
+  for (const [ordinal, item] of scopes.entries()) {
+    assert.equal((await h.advance(batchItemId(batch.runId, ordinal), item)).status, 'verified-draft');
+  }
+  for (const [status, canResume, label] of [['running', false, 'Running'], ['halted', true, 'Halted (resumable)']]) {
+    const result = await h.invoke({ detail: () => ({ ...batch, revision: 3, status, canResume }) });
+    assert.equal(result.status, 'complete');
+    const rows = overviewRows(result);
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0].slice(2).split(' | ').slice(0, 4), [
+      '[#21](https://github.example.com/test-owner/project/issues/21); [#22](https://github.example.com/test-owner/project/issues/22); [#23](https://github.example.com/test-owner/project/issues/23); +1 more',
+      '—',
+      'No active item',
+      `${label}; 0 queued`,
+    ]);
+  }
+});
+
+test('Factory overview honors current native eligibility and exact successor ownership', async (t) => {
+  const h = await overviewHarness(t);
+  const item = (issue) => ({ ...scope, issue });
+  h.add('prior', { scope: item(8) });
+  h.add('retry', { scope: item(8), key: `${issueKey(item(8))}:retry`, retryOf: 'prior' }, { status: 'pending' });
+  h.add('mid-read', { scope: item(9) });
+  h.add('paused', { scope: item(10) }, { status: 'paused', canResume: true });
+  h.add('halted', { scope: item(11) }, { status: 'halted', canResume: true });
+  h.add('unresumable', { scope: item(12) }, { status: 'error', canResume: false });
+  h.add('resumable-error', { scope: item(13) }, { status: 'error', canResume: true });
+  h.add('blocked-terminal', { scope: item(14) }, { status: 'completed', result: { status: 'blocked' } });
+  h.add('cancelled', { scope: item(15) }, { status: 'cancelled' });
+  h.add('unrelated', { scope: item(16) }, { workflowName: 'other-workflow' });
+  const result = await h.invoke({ detail(id) {
+    const run = h.native.get(id);
+    return id === 'mid-read' ? { ...run, status: 'completed', revision: run.revision + 1 } : run;
+  } });
+  assert.equal(result.status, 'complete');
+  assert.deepEqual(h.detailCalls, ['retry', 'mid-read', 'paused', 'halted', 'resumable-error']);
+  assert.deepEqual(overviewRows(result).map((line) => line.split(' | ')[3]),
+    ['Awaiting approval', 'Paused (resumable)', 'Halted (resumable)', 'Error (resumable)']);
+});
+
+test('Factory overview drops an owner superseded during an exact-run read', async (t) => {
+  const h = await overviewHarness(t);
+  const prior = h.add('original', { scope }, { status: 'paused', canResume: true });
+  const result = await h.invoke({ list: () => listPage([prior]), detail() {
+    h.add('new', { scope, key: `${issueKey(scope)}:retry`, retryOf: 'original' }, { status: 'pending' });
+    return prior;
+  } });
+  assert.equal(result.status, 'incomplete');
+  assert.equal(overviewRows(result).length, 0);
+  assert.match(overviewRows(await h.invoke())[0], /Awaiting approval/);
+});
+
+test('Factory overview distinguishes incomplete scans and unavailable listing from a verified cold empty session', async (t) => {
+  const h = await overviewHarness(t);
+  const cold = join(h.path, 'not-created');
+  const empty = await h.invoke({ list: () => listPage([]), storage: openJournal(cold) });
+  assert.deepEqual([empty.status, existsSync(cold)], ['complete', false]);
+  assert.match(empty.report, /No active Factory workflows were found/);
+  const unavailable = await h.invoke({ list: () => { throw new Error('not supported'); } });
+  assert.equal(unavailable.status, 'unavailable');
+  assert.doesNotMatch(unavailable.report, /No active Factory workflows were found/);
+  const valid = h.add('valid', { scope });
+  const duplicate = h.add('duplicate', { scope: { ...scope, issue: 31 } });
+  h.add('duplicate', { scope: { ...scope, issue: 32 } });
+  const corrupt = h.add('corrupt', { scope: { ...scope, issue: 33 } });
+  writeFileSync(h.journal.pathFor(`${issueKey({ ...scope, issue: 33 })}:native`), '{');
+  const foreign = overviewNative('not-in-this-journal');
+  const result = await h.invoke({ list: () => listPage([valid, duplicate, corrupt, foreign], 1, 12) });
+  assert.equal(result.status, 'incomplete');
+  assert.equal(overviewRows(result).length, 1);
+  assert.match(result.report, /Coverage is incomplete/);
+  assert.doesNotMatch(result.report, /#3[123]|not-in-this-journal/);
+  let pages = 0;
+  const capped = await h.invoke({ list: () => listPage([valid], 50, 100 - pages++) });
+  assert.equal(capped.status, 'incomplete');
+  assert.equal(overviewRows(capped).length, 1);
+  assert.equal(pages, 10);
+  const missingCursor = await h.invoke({ list: () => listPage([valid], 1) });
+  assert.equal(missingCursor.status, 'incomplete');
+  const noDiscovery = () => assert.fail('Invalid invocation must be rejected before discovery');
+  await assert.rejects(h.invoke({ list: noDiscovery, owner: { ...invoker, agentId: 'worker' } }), /original root session/);
+  await assert.rejects(h.invoke({ list: noDiscovery, owner: { sessionId: 'another-session' } }), /original root session/);
+  await assert.rejects(h.invoke({ list: noDiscovery, args: { action: 'overview', issue: 7 } }), /no target/);
+});
+
+test('Factory overview omits unknown spend and timing, and labels partially attributable direct workers', async (t) => {
+  const h = await overviewHarness(t);
+  const item = (issue) => ({ scope: { ...scope, issue } });
+  h.add('zero', item(41), { consumed: { nanoAiu: 0 }, startedAt: null });
+  h.add('partial', item(42), { totalSpawnedAgentCount: 3, agents: [
+    overviewAgent('partial', 'execute', 2_000_000_000), overviewAgent('partial', 'reconcile'),
+    overviewAgent('predecessor', 'old', 9_000_000_000),
+  ], startedAt: overviewClock + 1000 });
+  h.add('ambiguous', item(43), { totalSpawnedAgentCount: 2, agents: [
+    overviewAgent('ambiguous', 'id', 1_000_000_000, 'same-call'), overviewAgent('ambiguous', 'other-id', 2_000_000_000, 'same-call'),
+  ] });
+  h.add('clock', item(44), { observedAt: undefined, totalSpawnedAgentCount: 0 });
+  const rows = overviewRows(await h.invoke());
+  assert.match(rows[0], /\| 0 \(native total\) \| Unavailable \|$/);
+  assert.match(rows[1], /\| 2 \(partial workers\) \| Unavailable \|$/);
+  assert.match(rows[2], /\| Unavailable \| 1m 30s \|$/);
+  assert.match(rows[3], /\| Unavailable \| 1m 30s \|$/);
+});
+
+test('Factory overview renderer keeps untrusted display text inside one cell and links at the verified host', () => {
+  const report = formatOverview([{ native: overviewNative('escaping'), scopes: [scope], observedAt: overviewClock,
+    items: [{ current: { phase: 'Phase | after\n<em> [link](https://untrusted.example) `code`',
+      pr: { number: 12, url: 'https://untrusted.example' } } }],
+  }], 'complete', overviewClock);
+  const [line] = overviewRows({ report });
+  assert.equal(line.split('|').length, 8);
+  assert.match(line, /Phase &#124; after &#60;em&#62; &#91;link&#93;&#40;https:\/\/untrusted\.example&#41;/);
+  assert.match(line, /\[#12\]\(https:\/\/github\.com\/test-owner\/project\/pull\/12\)/);
+  assert.doesNotMatch(report, /<em>|\[link\]\(|`code`/);
+  const tokens = new MarkdownIt({ html: true }).parse(report, {});
+  assert.equal(tokens.filter(({ type }) => type === 'td_open').length, 6);
+  const inlines = tokens.flatMap(({ children }) => children ?? []);
+  assert.deepEqual(inlines.filter(({ type }) => type === 'link_open').map((token) => token.attrGet('href')),
+    ['https://github.com/test-owner/project/issues/7', 'https://github.com/test-owner/project/pull/12']);
+  assert(!inlines.some(({ type }) => type === 'html_inline' || type === 'code_inline'));
+});
+
 test('the shared catalog discovers the opt-in Factory runner and the skill routes to the same tool', () => {
   const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
   const manifest = JSON.parse(read('../com.github.copilot/extensions/factory-draft-runner/extension.json'));
@@ -3111,6 +3346,8 @@ test('the shared catalog discovers the opt-in Factory runner and the skill route
   assert.match(read('../skills/factory/references/draft-runner.md'), /\[Factory skill\]\(\.\.\/SKILL\.md\).*call `start`:/);
   assert.match(read('../skills/factory/SKILL.md'), /--runner[\s\S]*references\/draft-runner\.md/);
   assert(manifest.tools[0].parameters.properties.action.enum.includes('promote'));
+  assert(manifest.tools[0].parameters.properties.action.enum.includes('overview'));
+  assert.match(read('../skills/factory/SKILL.md'), /\/workloom:factory --status[\s\S]*\{ "action": "overview" \}/);
   assert.match(read('../skills/factory/SKILL.md'), /--runner --promote --merge/);
   assert.match(read('../skills/factory/references/merge-runner.md'), /action: "promote"/);
 });
