@@ -18,6 +18,7 @@ function fixture(t) {
     '.claude-plugin',
     '.codex-plugin',
     '.agents',
+    'com.github.copilot',
     'skills',
     'README.md',
     'WRITING.md',
@@ -498,6 +499,15 @@ test('Ship rejects stale ticks and cannot replace uncertain or unfinished owned 
   assert.match(migration, /old component prompt returns\s+locally before any GitHub reads\/writes/);
   assert.match(migration, /No cross-session edits/);
   assert.match(migration, /never resets consumed repair budgets/);
+});
+
+test('rejects a legacy extension path in the portable manifest and a missing Copilot entry', (t) => {
+  const directory = fixture(t);
+  editJson(directory, 'plugin.json', (value) => { value.extensions = './extensions'; });
+  assert.throws(() => validateMarketplace(directory), /portable extensions must map namespaces to objects/);
+  editJson(directory, 'plugin.json', (value) => { delete value.extensions; });
+  rmSync(join(directory, 'com.github.copilot/extensions/factory-draft-runner/extension.mjs'));
+  assert.throws(() => validateMarketplace(directory), /Factory extension entry is required/);
 });
 
 test('rejects compatibility-manifest version drift', (t) => {

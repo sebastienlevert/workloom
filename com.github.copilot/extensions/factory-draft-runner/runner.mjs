@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { isAbsolute, win32 } from 'node:path';
-import { evaluateFactoryProcess } from '../../skills/factory/scripts/process-gates.mjs';
+import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-gates.mjs';
 import { digest } from './journal.mjs';
 
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);

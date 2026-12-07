@@ -15,7 +15,7 @@ using `gh`, not the issue body or plan comment. Reuse an identical comment;
 hold on conflicting or multiple comments, and reconcile an uncertain write
 before doing anything further. Read back the exact author, issue, ID and body.
 
-Use `checkpointBody` in `extensions/factory-draft-runner/checkpoint.mjs` for the
+Use `checkpointBody` in `com.github.copilot/extensions/factory-draft-runner/checkpoint.mjs` for the
 format: visible status and links followed by the `workloom:factory-checkpoint:v1`
 HTML comment containing the exported JSON. Hidden does not mean private.
 Never publish paths, credentials, consent, or raw worker results. A null metric
