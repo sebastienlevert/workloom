@@ -71,7 +71,7 @@ function stepUsage({ attempt, mode, status }, labels) {
   });
 }
 
-export function describeProgress({ phase, attempt, candidate, status, receipt, reason, mode }, scope, nativeStatus, labels) {
+export function describeProgress({ phase, attempt, candidate, status, receipt, reason, mode, historical }, scope, nativeStatus, labels) {
   const { id, title } = phase;
   const [purpose, passed] = attempt?.critiqueRecovery && id === 'plan'
     ? ['Read the revised original plan without publishing.', 'Recovered the revised original plan without publishing.']
@@ -105,12 +105,13 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
   return {
     issue: { number: scope.issue, url: `https://github.com/${scope.repository}/issues/${scope.issue}` },
     pr: draft ? { number: draft.pr, url: draft.url, head: draft.head } : null,
-    phase: title, status, detail, ...(reason || receipt?.finding ? { reason: reason ?? receipt.finding } : {}),
+    phase: title, status, detail: historical && status === 'passed' ? `Reused predecessor evidence. ${detail}` : detail,
+    ...(reason || receipt?.finding ? { reason: reason ?? receipt.finding } : {}),
     ...(links.length ? { links } : {}),
     ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)
       ? { requestedModel: attempt.selection.model, requestedEffort: attempt.selection.reasoningEffort } : {}),
     ...(status === 'awaiting-evidence' && nativeStatus ? { nativeStatus } : {}),
-    ...(labels ? { usage: stepUsage({ attempt, mode, status }, labels) } : {}),
+    ...(labels ? { usage: historical ? [] : stepUsage({ attempt, mode, status }, labels) } : {}),
   };
 }
 
@@ -223,7 +224,16 @@ export function formatStatus(status, modelNames) {
   });
   const header = columns.split('\n').map((line, index) => index === 0
     ? `| Issue | PR | Endpoint ${line}` : `| --- | --- | --- ${line}`);
+  const mergeState = {
+    'not-submitted': 'Not submitted by this continuation',
+    'submitted-unverified': 'Submission observed; merge not verified',
+    'queued-unverified': 'Queue admission observed; merge not verified',
+    'merged-unverified': 'Ship recorded a merge; final verification is incomplete',
+    'verified-merged': 'Merge and original issue closure verified',
+    unknown: 'Submission outcome unknown; read-only reconciliation only',
+  }[status.mergeState];
   return [`Factory status: ${capitalize(status.nativeStatus)}${status.result?.status ? ` — ${outcomeLabel[status.result.status] ?? status.result.status}` : ''}${status.attention === 'input-required' ? ' — Input required' : ''}`,
+    ...(mergeState ? [`Merge: ${mergeState}.`] : []),
     '', ...header, ...rows].join('\n');
 }
 

@@ -62,6 +62,7 @@ export const phases = [
 ];
 
 const finalDraftPhase = phases.findIndex(({ id }) => id === 'assess');
+const shipPhase = phases.find(({ id }) => id === 'ship');
 const validationPhase = (id) => id === 'validate' || id === 'revalidate';
 export const phasesFor = (scope, separateValidation, critiqueRecovery) =>
   (scope.endpoint === 'merge' ? phases : phases.slice(0, finalDraftPhase + 1))
@@ -174,8 +175,9 @@ function planGate({ runId, critiqueRecovery }, config, inputs) {
 const skipCritique = (binding, config, inputs) =>
   !binding.critiqueRecovery && planGate(binding, config, inputs).action === 'proceed';
 
-function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery }, phase, inputs, select) {
-  const attempt = { attemptId: `${runId}:${phase.id}`, phase: phase.id, scope, configFingerprint,
+function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery }, phase, inputs, select,
+  id = phase.id) {
+  const attempt = { attemptId: `${runId}:${id}`, phase: phase.id, scope, configFingerprint,
     inputs: { ...inputs }, selection: select(phase.profile), ...(splitProof ? { splitProof: true } : {}),
     ...(validationProtocol ? { validationProtocol } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}) };
   attempt.binding = digest(attempt);
@@ -207,11 +209,66 @@ export function seedCheckpoint({ binding, config, select, journal, receipts, che
   }
 }
 
-export async function runFactory({ binding, config, select, journal, dispatch, signal, progress = () => {} }) {
-  const { scope, critiqueRecovery } = binding;
-  const inputs = {};
+const historyInputs = (history, promotion) => ({
+  ...Object.fromEntries(history.filter(({ status }) => status === 'passed').map(({ phase, receipt }) => [phase.id, receipt])),
+  ...(promotion ? { promotion } : {}),
+});
+
+function acceptReceipt(inputs, attempt, receipt) {
+  inputs[attempt.phase] = receipt;
+  if (attempt.phase === 'merge-check' && !attempt.attemptId.endsWith(':merge-check')) {
+    inputs.mergeReadinessAttemptId = attempt.attemptId;
+  }
+  return inputs;
+}
+
+function phaseAttempt(binding, phase, inputs, select, journal, refresh = false) {
+  let attempt = makeAttempt(binding, phase, inputs, select);
+  if (!inputs.promotion || phase.id !== 'merge-check') return attempt;
+
+  const shipIntent = journal.read(`${binding.runId}:ship:intent`);
+  // Before Ship, reconcile unfinished readiness before taking a new observation.
+  // Once Ship is reserved, its exact input binding selects the saved receipt.
+  for (let number = 1; ; number++) {
+    const stored = journal.read(`${attempt.attemptId}:result`);
+    if (stored === undefined) {
+      assert(shipIntent === undefined, 'Ship intent does not match journaled merge readiness');
+      return attempt;
+    }
+    assert(journal.read(`${attempt.attemptId}:intent`) === attempt.binding, 'Readiness result has no original intent');
+    const checked = validateReceipt(attempt, stored);
+    if (checked.status === 'blocked' || (number === 1 && checked.status !== 'passed')) return attempt;
+    if (shipIntent !== undefined && checked.status === 'passed' && shipIntent ===
+      makeAttempt(binding, shipPhase, acceptReceipt({ ...inputs }, attempt, checked.receipt), select).binding) {
+      return attempt;
+    }
+    const next = makeAttempt(binding, phase, inputs, select, `merge-check-refresh-${number}`);
+    const intent = journal.read(`${next.attemptId}:intent`);
+    if (intent === undefined) {
+      assert(shipIntent === undefined, 'Ship intent does not match journaled merge readiness');
+      return refresh ? next : attempt;
+    }
+    assert(intent === next.binding, 'Readiness refresh inputs changed');
+    attempt = next;
+  }
+}
+
+export function readSubmission(journal, attemptId) {
+  const saved = journal.read(`${attemptId}:submission`);
+  if (saved === undefined) return;
+  assert(fingerprint(saved.binding) && saved.binding === journal.read(`${attemptId}:intent`),
+    'Submission evidence differs from the Ship intent');
+  return saved.receipt;
+}
+
+export async function runFactory({ binding, config, select, journal, dispatch, signal, progress = () => {},
+  history = [], promotion }) {
+  const { runId, scope, critiqueRecovery } = binding;
+  const inputs = historyInputs(history, promotion);
+  let checkedReadiness = false;
   let verifiedBeforeDispatch = false;
   for (const phase of phasesFor(scope, binding.validationProtocol, critiqueRecovery)) {
+    if (promotion && phases.indexOf(phase) <= finalDraftPhase) continue;
     if (validationPhase(phase.id) && inputs.triage?.validationMode !== 'separate') continue;
     signal?.throwIfAborted();
     if (repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
@@ -226,7 +283,7 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
         return { status: 'blocked', phase: phase.id, reason: gate.reason };
       }
     }
-    const attempt = makeAttempt(binding, phase, inputs, select);
+    const attempt = phaseAttempt(binding, phase, inputs, select, journal, true);
     const key = attempt.attemptId;
     const cached = journal.read(`${key}:result`);
     const existing = journal.read(`${key}:intent`);
@@ -236,6 +293,9 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     }
     if (existing !== undefined) assert(existing === attempt.binding, 'Attempt inputs changed');
     if (cached !== undefined) assert(existing === attempt.binding, 'Result has no original intent');
+    if (promotion && phase.id === 'ship' && !checkedReadiness && existing === undefined) {
+      return { status: 'blocked', phase: phase.id, reason: 'Merge readiness did not pass in this activation; no Ship dispatch.' };
+    }
     let result = cached;
     if (cached === undefined) {
       const isNew = journal.claim(`${key}:intent`, attempt.binding);
@@ -267,12 +327,23 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
       try {
         if (response == null) return hold('No verified outcome; original dispatch remains reserved');
         const checked = validateReceipt(attempt, response);
-        if (checked.status === 'unknown') return hold(checked.reason);
+        if (checked.status === 'unknown') {
+          const submission = response.receipt;
+          if (promotion && phase.id === 'ship' && submission && submission.pr === candidate(inputs).pr &&
+            submission.head === candidate(inputs).head && submission.baseSha === scope.baseSha &&
+            ['submitted', 'queued'].includes(submission.state) && bounded(submission.source, 512) &&
+            readSubmission(journal, key) === undefined) {
+            const { pr, head, baseSha, state, source } = submission;
+            journal.claim(`${key}:submission`, { binding: attempt.binding, receipt: { pr, head, baseSha, state, source } });
+          }
+          return hold(checked.reason);
+        }
         result = { attemptId: attempt.attemptId, binding: attempt.binding, ...checked };
       } catch {
         return hold('Worker returned invalid or stale evidence; no write replay');
       }
       assert(journal.claim(`${key}:result`, result), 'Outcome already recorded; stop concurrent processing');
+      if (phase.id === 'merge-check' && result.status === 'passed') checkedReadiness = true;
       progress({ phase, attempt, ...result, mode });
       if (phase.id === 'plan' && result.status === 'passed' &&
         skipCritique(binding, config, { plan: result.receipt })) {
@@ -284,7 +355,7 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
 
     const checked = validateReceipt(attempt, result);
     if (checked.status !== 'passed') return { ...checked, phase: phase.id };
-    inputs[phase.id] = checked.receipt;
+    acceptReceipt(inputs, attempt, checked.receipt);
   }
   const merged = scope.endpoint === 'merge';
   return { status: merged ? 'verified-merge' : 'verified-draft', repository: scope.repository, issue: scope.issue,
@@ -295,11 +366,12 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
       ...(inputs['verify-merge'].postMergeEvidence ? { postMergeEvidence: inputs['verify-merge'].postMergeEvidence } : {}) } : {}) };
 }
 
-export function readTimeline({ binding, config, select, journal }) {
-  const inputs = {};
-  const timeline = [];
+export function readTimeline({ binding, config, select, journal, history = [], promotion }) {
+  const inputs = historyInputs(history, promotion);
+  const timeline = history.map((entry) => ({ ...entry, historical: true }));
   let pastFrontier = false;
   for (const phase of phasesFor(binding.scope, binding.validationProtocol, binding.critiqueRecovery)) {
+    if (history.length > 0 && phases.indexOf(phase) <= finalDraftPhase) continue;
     if (validationPhase(phase.id) && !pastFrontier && inputs.triage?.validationMode !== 'separate') continue;
     if (repairPhase(phase.id)) {
       if (binding.feedback !== true) continue;
@@ -313,7 +385,7 @@ export function readTimeline({ binding, config, select, journal }) {
       timeline.push({ phase, status: 'skipped' });
       continue;
     }
-    const attempt = makeAttempt(binding, phase, inputs, select);
+    const attempt = phaseAttempt(binding, phase, inputs, select, journal);
     const key = attempt.attemptId;
     const intent = journal.read(`${key}:intent`);
     const stored = journal.read(`${key}:result`);
@@ -324,7 +396,7 @@ export function readTimeline({ binding, config, select, journal }) {
     if (stored !== undefined) {
       const outcome = validateReceipt(attempt, stored);
       timeline.push({ phase, attempt, ...outcome, mode });
-      if (outcome.status === 'passed') inputs[phase.id] = outcome.receipt;
+      if (outcome.status === 'passed') acceptReceipt(inputs, attempt, outcome.receipt);
       else pastFrontier = true;
     } else {
       timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode });

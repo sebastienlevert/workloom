@@ -164,6 +164,13 @@ issues, sequential by default or with an explicit `--parallel --max-agents N`.
 Explicit [`--runner --merge`](skills/factory/references/merge-runner.md) adds
 an independent readiness check, existing guarded Ship gates, and final merge
 verification. It works in Autopilot without turning that mode into merge consent.
+To continue an already verified draft in its original session, use
+[`--runner --promote --merge`](skills/factory/references/merge-runner.md#promote-a-verified-draft).
+This selects guarded merge for the same PR without rerunning implementation or
+republishing proof. If interrupted before Ship is reserved, `--resume` checks
+merge readiness again before dispatching Ship. After reservation, recovery
+checks the existing Ship outcome without resubmitting. Queue admission alone
+does not verify a merge.
 Each workflow update links the issue and the PR with short Markdown labels
 (or says no PR is published),
 explains the phase's purpose or outcome, and links to the verified plan, draft
