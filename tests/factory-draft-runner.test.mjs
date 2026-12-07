@@ -844,6 +844,36 @@ test('merge-dependent acceptance needs matching pre-merge proof and exact post-m
   }
 });
 
+test('verified merge status preserves safe deferred evidence and marks unsafe fields', async (t) => {
+  const evidence = [
+    { check: 'Verify the deployed revision', source: 'Verified the deployment against the merged revision' },
+    { check: 'Verify the production workflow', source: `https://github.com/${scope.repository}/actions/runs/123/job/456` },
+    { check: 'Verify the public site', source: 'The password was example-value' },
+    { check: 'Verify the config at E:\\private\\settings', source: 'Verified the deployed configuration' },
+    { check: 'Verify the public report', source: `https://github.com/${scope.repository}/actions/runs/789?detail=private` },
+  ];
+  const h = await harness(t, { respond({ attempt, result }) {
+    if (['plan', 'proof'].includes(attempt.phase)) result.receipt.postMergeChecks = evidence.map(({ check }) => check);
+    if (attempt.phase === 'verify-merge') result.receipt.postMergeEvidence = evidence;
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  const completed = await h.settle();
+  assert.equal(completed.result.status, 'verified-merge');
+  assert.deepEqual(completed.result.postMergeEvidence, evidence);
+
+  const calls = h.calls.length;
+  const { result } = await h.invoke({ action: 'status', ...select });
+  assert.equal(result.mergeUrl, `https://github.com/${scope.repository}/commit/${mergeCommit}`);
+  assert.equal(result.plan, completed.result.plan);
+  assert.deepEqual(result.postMergeEvidence, [
+    evidence[0], evidence[1], { ...evidence[2], source: null }, { ...evidence[3], check: null },
+    { ...evidence[4], source: null },
+  ]);
+  assert.deepEqual(completed.result.postMergeEvidence, evidence);
+  assert.equal(h.calls.length, calls);
+});
+
 test('a second session can checkpoint a settled draft and continue without replaying implementation', async (t) => {
   const origin = await harness(t, { respond({ attempt, result }) {
     return attempt.phase === 'proof'

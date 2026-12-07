@@ -129,6 +129,25 @@ export const displayHoldReason = (id, reason) => escapeProse(clip(holdReason(id,
 const shortRevision = (value) => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value)
   ? value.slice(0, 7) : null;
 
+function evidenceText(value) {
+  if (!safeProse(value) || !/^[\p{L}\p{M}\p{N} .,()'-]+$/u.test(value) ||
+    /\b(?:passwords?|passphrases?|secrets?|tokens?|credentials?|authorization|(?:api|access|private)[ -]?keys?)\b/i.test(value)) return null;
+  return value;
+}
+
+export function displayPostMergeEvidence(result) {
+  const root = githubRoot(result);
+  const actions = `${root}/actions/runs/`;
+  const merge = shortRevision(result.mergeCommit) ? `${root}/commit/${result.mergeCommit}` : null;
+  return result.postMergeEvidence.map(({ check, source }) => ({
+    check: evidenceText(check),
+    source: typeof source === 'string' && source === source.trim() &&
+      (source === merge || source.startsWith(actions) &&
+        /^[1-9]\d{0,19}(?:\/job\/[1-9]\d{0,19})?$/.test(source.slice(actions.length)))
+      ? source : evidenceText(source),
+  }));
+}
+
 function selectOutcome(entry, scope, nativeStatus, draft) {
   const { phase, attempt, status, receipt, reason, mode, historical, submission } = entry;
   const { id } = phase;

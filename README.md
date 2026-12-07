@@ -206,6 +206,11 @@ For guarded merge, [merge-dependent acceptance](skills/factory/references/split-
 can be planned for after merge when trusted policy permits. Pre-merge proof
 and all other merge gates still apply. Factory does not report delivery complete
 until it verifies the deferred checks against the actual merge commit.
+Structured status lists those checks and their verified sources in plan order.
+A `null` check or source means the field was withheld from display, not that
+verification was skipped. To locate the evidence, find the check at the same
+position in the linked plan and follow its read-only verification steps for the
+linked merge commit.
 The deterministic runner distinguishes required gates from advisory signals.
 Repositories can tailor phase evidence with a root `FACTORY.md` on the trusted
 base. See [required gates and project overrides](skills/factory/references/required-checks.md).

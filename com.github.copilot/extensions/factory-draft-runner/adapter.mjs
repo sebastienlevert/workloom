@@ -8,7 +8,8 @@ import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, phasesFor, feedbackPhases, runFactory, readSubmission, readTimeline, seedCheckpoint,
   privatePredecessor, readPrivateRecovery } from './runner.mjs';
 import { bindCheckpoint, checkpointAcceptance, privateRecoveryCheckpointVersion } from './checkpoint.mjs';
-import { describeProgress, displayHoldReason, formatFinish, formatStatus, localTimestamp, logEntry, logProgress, readUsage } from './progress.mjs';
+import { describeProgress, displayHoldReason, displayPostMergeEvidence, formatFinish, formatStatus, localTimestamp,
+  logEntry, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
@@ -611,9 +612,7 @@ function displayResult(result) {
   const { reason, report, items, postMergeEvidence, ...rest } = result;
   return { ...rest, ...(reason !== undefined ? { reason: displayHoldReason(result.phase, reason) } : {}),
     ...(Array.isArray(items) ? { items: items.map(displayResult) } : {}),
-    ...(Array.isArray(postMergeEvidence) ? { postMergeEvidence: postMergeEvidence.map(() => ({
-      check: 'Planned check', source: 'See the verified merge evidence.',
-    })) } : {}) };
+    ...(Array.isArray(postMergeEvidence) ? { postMergeEvidence: displayPostMergeEvidence(result) } : {}) };
 }
 
 const compact = (native) => ({ runId: native.runId, nativeStatus: native.status,
