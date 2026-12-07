@@ -1,20 +1,16 @@
 ---
 name: factory
 description: >
-  Coordinate a finite ordered list or bounded --auto triaged backlog sequentially
-  by default, or in explicit parallel mode with --max-agents N,
-  with one feature coordinator and fresh configurable phase agents per feature:
-  Flight Deck coordinator sessions when selected or verified in use, regular subagents
-  otherwise. Flight Deck runs arm one bounded parent checkpoint. Model/effort and
-  continuation defaults live in config.json; routing can be scoped per repository. --auto selects fresh eligible issues
-  within the execution cap, default at most five admissions. Default manual mode is one
-  issue and draft delivery; --ship
-  delegates the post-implementation lifecycle to Ship with gated merge by default,
-  unless an explicit draft/ready endpoint is selected; --merge implies
-  --ship --merge for policy-gated issue-to-merge delivery. Preserve legacy
-  --mode draft|ready|merge. Reuse slots only after verified endpoint and cleanup;
-  coordinate shared-branch merges serially. No implicit or unbounded concurrency,
-  self-approval, policy bypass or unbounded queue.
+  Deliver an ordered list of GitHub issues or a bounded --auto triaged backlog
+  (default at most five admissions). Run sequentially unless explicit --parallel
+  --max-agents N is selected. Use Flight Deck coordinator sessions when selected
+  or verified in use, otherwise use subagents. Select --runner for deterministic
+  single-issue delivery or a compatible explicit draft-only batch. Manual mode
+  defaults to one issue and a draft PR. Select --mode draft or --mode ready for
+  non-merging delivery. --ship delegates the remaining lifecycle to Ship and
+  defaults to gated merge unless a non-merging endpoint is selected. Use --merge
+  or legacy --mode merge for policy-gated issue-to-merge delivery. Never imply
+  unbounded concurrency, self-approval or policy bypass.
 ---
 
 # Software delivery factory

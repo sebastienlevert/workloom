@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { validateMarketplace } from '../scripts/validate-marketplace.mjs';
+import { readSkillInventory } from '../scripts/skill-inventory.mjs';
+import { validateMarketplace, validatePortableManifest } from '../scripts/validate-marketplace.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -34,6 +35,84 @@ function editJson(directory, path, edit) {
   edit(value);
   writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 }
+
+function skillFixture(t, name = 'fixture') {
+  mkdirSync(join(root, '.pages'), { recursive: true });
+  const directory = mkdtempSync(join(root, '.pages', 'inventory-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const skill = join(directory, 'skills', name);
+  mkdirSync(skill, { recursive: true });
+  return (text) => {
+    writeFileSync(join(skill, 'SKILL.md'), text);
+    return readSkillInventory(directory)[0];
+  };
+}
+
+test('inventory uses YAML-decoded descriptions and preserves raw frontmatter and Markdown', (t) => {
+  const read = skillFixture(t);
+  const body = '# Instructions\n\n---\nnot: frontmatter\n';
+  for (const eol of ['\n', '\r\n']) {
+    for (const [source, expected] of [
+      ['>\n  First\n  second', 'First second\n'],
+      ['|-\n  First\n  second', 'First\nsecond'],
+      ['|+\n  First\n  second\n', 'First\nsecond\n\n'],
+      ['"Say \\"hi\\"\\nnext"', 'Say "hi"\nnext'],
+    ]) {
+      const frontmatter = `name: "fixture" # name\ndescription: ${source}`.replaceAll('\n', eol);
+      const skill = read(`---${eol}${frontmatter}${eol}---${eol}${body}`);
+      assert.equal(skill.description, expected);
+      assert.equal(skill.frontmatter, frontmatter);
+      assert.equal(skill.body, body);
+    }
+  }
+});
+
+test('inventory checks name and decoded character limits, including significant trailing newlines', (t) => {
+  const name = 'a'.repeat(64);
+  const read = skillFixture(t, name);
+  const description = `${'x'.repeat(1023)}🙂`;
+  const compatibility = `${'x'.repeat(499)}🙂`;
+  const file = (fields) => `---\nname: ${name}\n${fields}\n---\n`;
+  assert.equal(read(file(`description: "${description}"\ncompatibility: "${compatibility}"`)).description, description);
+  assert.throws(() => read(file(`description: |\n  ${description}`)), /description.*1024/);
+  assert.throws(() => read(file(`description: valid\ncompatibility: "${compatibility}x"`)), /compatibility.*500/);
+
+  for (const invalid of ['a'.repeat(65), 'left--right']) {
+    const readInvalid = skillFixture(t, invalid);
+    assert.throws(() => readInvalid(`---\nname: ${invalid}\ndescription: valid\n---\n`), /name.*1-64/);
+  }
+});
+
+test('inventory rejects malformed YAML and invalid metadata rather than coercing values', (t) => {
+  const read = skillFixture(t);
+  const file = (fields) => `---\n${fields}\n---\n`;
+  const valid = 'name: fixture\ndescription: valid';
+  assert.equal(read(file(`${valid}\nlicense: MIT\nallowed-tools: Read\nmetadata: { "7": "1.0" }`)).description, 'valid');
+  for (const [text, diagnostic] of [
+    [`---\n${valid}\n`, /missing .*frontmatter/],
+    [file('- name: fixture'), /frontmatter must be a mapping/],
+    [file(`true: invalid\n${valid}`), /frontmatter keys must be strings/],
+    [file(`${valid}\ndescription: duplicate`), /frontmatter:.*unique/],
+    [file('name: fixture\ndescription: [unfinished'), /invalid SKILL\.md frontmatter/],
+    [file('name: fixture\ndescription: []'), /description must be a string/],
+    [file('name: fixture\ndescription: " "'), /empty description/],
+    [file(`${valid}\ncompatibility: ""`), /compatibility must be/],
+    [file(`${valid}\nlicense: false`), /license must be a string/],
+    [file(`${valid}\nallowed-tools: [Read]`), /allowed-tools must be a string/],
+    [file(`${valid}\nmetadata: []`), /metadata must be a mapping/],
+    [file(`${valid}\nmetadata: { 7: text }`), /metadata keys must be strings/],
+    [file(`${valid}\nmetadata: { version: 1 }`), /metadata\.version must be a string/],
+    [file(`${valid}\nother: text`), /unknown .*"other"/],
+  ]) assert.throws(() => read(text), diagnostic);
+});
+
+test('packaged Factory still advertises its main routing choices', () => {
+  const { description } = readSkillInventory(root).find(({ name }) => name === 'factory');
+  for (const cue of ['ordered', '--auto', 'sequentially', '--parallel', '--max-agents', 'Flight Deck',
+    'subagents', '--runner', '--mode draft', '--mode ready', '--ship', '--merge']) {
+    assert(description.includes(cue), `Factory description is missing ${cue}`);
+  }
+});
 
 test('all native catalogs resolve the same toolkit and discover bundled skills', () => {
   const result = validateMarketplace(root);
@@ -521,6 +600,49 @@ test('rejects a legacy extension path in the portable manifest and a missing Cop
   assert.throws(() => validateMarketplace(directory), /Factory extension entry is required/);
 });
 
+test('portable manifests validate types without imposing Workloom release or URL conventions', () => {
+  const schema = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
+  const minimal = { $schema: schema, name: 'acme.tools' };
+  validatePortableManifest(minimal);
+  validatePortableManifest({
+    ...minimal,
+    name: 'a'.repeat(64),
+    version: 'not-semver',
+    description: '',
+    homepage: 'not a URL',
+    repository: 'not a URL',
+    license: 'not SPDX',
+    author: { name: 'Acme', email: 'not an email', url: 'not a URL' },
+    keywords: ['lint'],
+    extensions: { 'com.example.client': { nested: [null, false] } },
+  });
+  assert.throws(() => validatePortableManifest([]), /plugin\.json must be an object/);
+  for (const [fields, diagnostic] of [
+    [{ $schema: `${schema}?other` }, /schema/],
+    ...['', 'a'.repeat(65), '.acme', 'acme-', 'Acme', 'a--b', 'a..b', 'a\n'].map((name) => [{ name }, /name/]),
+    [{ skillPath: './skills' }, /unknown field "skillPath"/],
+    [{ version: 1 }, /version must be a string/],
+    [{ description: false }, /description must be a string/],
+    [{ homepage: null }, /homepage must be a string/],
+    [{ repository: {} }, /repository must be a string/],
+    [{ license: [] }, /license must be a string/],
+    [{ author: ['Acme'] }, /author must be an object/],
+    [{ author: { email: 1 } }, /author\.email/],
+    [{ author: { handle: 'acme' } }, /author\.handle/],
+    [{ keywords: ['lint', 1] }, /keywords must be an array of strings/],
+    [{ extensions: { 'not-a-domain': {} } }, /reverse-domain identifier/],
+    [{ extensions: { 'com.-example': {} } }, /reverse-domain identifier/],
+    [{ extensions: { 'com.example': [] } }, /extensions\.com\.example must be an object/],
+  ]) assert.throws(() => validatePortableManifest({ ...minimal, ...fields }), diagnostic);
+});
+
+test('agreeing host catalogs cannot make an invalid portable manifest pass', (t) => {
+  const directory = fixture(t);
+  assert.equal(validateMarketplace(directory).name, 'workloom');
+  editJson(directory, 'plugin.json', (value) => { value.keywords = ['skills', false]; });
+  assert.throws(() => validateMarketplace(directory), /portable manifest keywords/);
+});
+
 test('rejects compatibility-manifest version drift', (t) => {
   const directory = fixture(t);
   editJson(directory, '.claude-plugin/plugin.json', (value) => {
@@ -594,6 +716,7 @@ test('rejects initialization metadata that loses user discovery or the explicit-
   for (const [path, from, to, expected] of [
     ['skills/init/SKILL.md', 'disable-model-invocation: false', 'disable-model-invocation: true', /natural-language discovery/],
     ['skills/init/SKILL.md', 'user-invocable: true', 'user-invocable: false', /retain user invocation/],
+    ['skills/init/SKILL.md', 'user-invocable: true', 'user-invocable: "true"', /user-invocable must be a boolean/],
     ['skills/init/SKILL.md', 'Ordinary repository work never', 'Ordinary repository work always', /explicit initialization-intent boundary/],
     ['skills/init/agents/openai.yaml', 'allow_implicit_invocation: true', 'allow_implicit_invocation: false', /Codex natural-language discovery/],
   ]) {
