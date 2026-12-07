@@ -57,11 +57,10 @@ function passed(attempt, risky) {
 }
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
-  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion } = {}) {
+  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
-  let journal = openJournal(path);
-  let workflow = defineDraftWorkflow(journal);
+  let journal, workflow;
   const config = readFactoryConfig();
   const models = [...new Set(Object.values(config.phases).map((phase) => phase.model))].map((modelId) => ({
     modelId, needsEnablement: false, reasoningEfforts: Object.values(config.phases)
@@ -174,7 +173,12 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   };
   let controller;
   const connect = () => {
-    journal = openJournal(path);
+    const storage = openJournal(path);
+    journal = afterClaim ? { ...storage, claim(key, value) {
+      const claimed = storage.claim(key, value);
+      if (claimed) afterClaim(key, value);
+      return claimed;
+    } } : storage;
     workflow = defineDraftWorkflow(journal);
     controller = createController({ session, journal, workflow });
   };
@@ -1044,6 +1048,70 @@ test('unknown promotion admission, unknown Ship effects, and known queue admissi
     assert.equal((await h.invoke({ action: 'resume', ...select })).mergeState, 'verified-merged');
     assert.deepEqual(phasesAfterDraft(h).filter(({ attempt }) => attempt.phase === 'ship').map(({ mode }) => mode),
       ['execute', 'reconcile']);
+    assert.equal(h.promotions.length, 1);
+  }
+});
+
+test('promotion refreshes journaled readiness after each interruption before first Ship', async (t) => {
+  for (const ready of [true, false]) {
+    let remainingInterruptions = ready ? 2 : 1;
+    let checks = 0;
+    const h = await harness(t, {
+      afterClaim(key) {
+        if (remainingInterruptions > 0 && /^native-run-2:merge-check(?:-refresh-\d+)?:result$/.test(key)) {
+          remainingInterruptions--;
+          throw new Error('Process stopped after persisting readiness');
+        }
+      },
+      respond({ attempt, mode, result, prompt }) {
+        if (attempt.phase === 'merge-check') {
+          checks++;
+          if (checks > 1) assert.match(prompt, /Re-read the original issue, plan, and published proof/);
+          if (!ready && checks > 1) {
+            const { attemptId, binding } = attempt;
+            return { attemptId, binding, status: 'blocked', reason: 'A required check is no longer passing' };
+          }
+          return { ...result, receipt: { ...result.receipt, source: `Readiness observation ${checks}` } };
+        }
+        if (attempt.phase === 'ship') {
+          assert.equal(attempt.inputs['merge-check'].source, 'Readiness observation 3');
+          assert.equal(attempt.inputs.mergeReadinessAttemptId, 'native-run-2:merge-check-refresh-2');
+          if (mode === 'execute') return undefined;
+        }
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).result.status, 'verified-draft');
+    await h.invoke(promoteDraft);
+    assert.equal((await h.settle()).status, 'halted');
+    const expectNoShip = async () => {
+      assert.equal(h.read('native-run-2:ship:intent'), undefined);
+      assert.equal((await h.invoke({ action: 'status', ...select })).mergeState, 'not-submitted');
+      h.connect();
+    };
+    await expectNoShip();
+    if (ready) {
+      assert.equal((await h.invoke({ action: 'resume', ...select })).nativeStatus, 'halted');
+      await expectNoShip();
+    }
+    let outcome = await h.invoke({ action: 'resume', ...select });
+    if (ready) {
+      assert.equal(outcome.nativeStatus, 'paused');
+      assert.equal(outcome.mergeState, 'unknown');
+      h.connect();
+      outcome = await h.invoke({ action: 'resume', ...select });
+      assert.deepEqual(phasesAfterDraft(h).filter(({ attempt }) => attempt.phase === 'ship').map(({ mode }) => mode),
+        ['execute', 'reconcile']);
+    }
+    assert.equal(outcome.result.status, ready ? 'verified-merge' : 'blocked');
+    assert.equal(outcome.mergeState, ready ? 'verified-merged' : 'not-submitted');
+    assert.deepEqual(phasesAfterDraft(h).map(({ attempt }) => attempt.phase), ready
+      ? ['merge-check', 'merge-check', 'merge-check', 'ship', 'ship', 'verify-merge'] : ['merge-check', 'merge-check']);
+    const refreshes = phasesAfterDraft(h).filter(({ attempt }) => attempt.attemptId.includes('-refresh-'));
+    assert.equal(refreshes.length, ready ? 2 : 1);
+    for (const { attempt } of refreshes) assert(h.read(`${attempt.attemptId}:result`));
+    assert.equal(h.starts, 2);
     assert.equal(h.promotions.length, 1);
   }
 });

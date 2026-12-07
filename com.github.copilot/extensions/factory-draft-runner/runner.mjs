@@ -60,6 +60,7 @@ export const phases = [
 ];
 
 const finalDraftPhase = phases.findIndex(({ id }) => id === 'assess');
+const shipPhase = phases.find(({ id }) => id === 'ship');
 const validationPhase = (id) => id === 'validate' || id === 'revalidate';
 export const phasesFor = (scope, separateValidation) =>
   (scope.endpoint === 'merge' ? phases : phases.slice(0, finalDraftPhase + 1))
@@ -162,8 +163,9 @@ function planGate(runId, config, inputs) {
   });
 }
 
-function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol }, phase, inputs, select) {
-  const attempt = { attemptId: `${runId}:${phase.id}`, phase: phase.id, scope, configFingerprint,
+function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol }, phase, inputs, select,
+  id = phase.id) {
+  const attempt = { attemptId: `${runId}:${id}`, phase: phase.id, scope, configFingerprint,
     inputs: { ...inputs }, selection: select(phase.profile), ...(splitProof ? { splitProof: true } : {}),
     ...(validationProtocol ? { validationProtocol } : {}) };
   attempt.binding = digest(attempt);
@@ -199,6 +201,43 @@ const historyInputs = (history, promotion) => ({
   ...(promotion ? { promotion } : {}),
 });
 
+function acceptReceipt(inputs, attempt, receipt) {
+  inputs[attempt.phase] = receipt;
+  if (attempt.phase === 'merge-check' && !attempt.attemptId.endsWith(':merge-check')) {
+    inputs.mergeReadinessAttemptId = attempt.attemptId;
+  }
+  return inputs;
+}
+
+function phaseAttempt(binding, phase, inputs, select, journal, refresh = false) {
+  let attempt = makeAttempt(binding, phase, inputs, select);
+  if (!inputs.promotion || phase.id !== 'merge-check') return attempt;
+
+  const shipIntent = journal.read(`${binding.runId}:ship:intent`);
+  // Each pre-Ship activation needs a new read. Once Ship is reserved, its exact input
+  // binding selects the saved readiness receipt, including during read-only recovery.
+  for (let number = 1; ; number++) {
+    const stored = journal.read(`${attempt.attemptId}:result`);
+    if (stored !== undefined) {
+      assert(journal.read(`${attempt.attemptId}:intent`) === attempt.binding, 'Readiness result has no original intent');
+    }
+    const checked = stored === undefined ? undefined : validateReceipt(attempt, stored);
+    if (checked?.status === 'blocked' || (number === 1 && checked?.status !== 'passed')) return attempt;
+    if (shipIntent !== undefined && checked?.status === 'passed' && shipIntent ===
+      makeAttempt(binding, shipPhase, acceptReceipt({ ...inputs }, attempt, checked.receipt), select).binding) {
+      return attempt;
+    }
+    const next = makeAttempt(binding, phase, inputs, select, `merge-check-refresh-${number}`);
+    const intent = journal.read(`${next.attemptId}:intent`);
+    if (intent === undefined) {
+      assert(shipIntent === undefined, 'Ship intent does not match journaled merge readiness');
+      return refresh ? next : attempt;
+    }
+    assert(intent === next.binding, 'Readiness refresh inputs changed');
+    attempt = next;
+  }
+}
+
 export function readSubmission(journal, attemptId) {
   const saved = journal.read(`${attemptId}:submission`);
   if (saved === undefined) return;
@@ -227,7 +266,7 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
         return { status: 'blocked', phase: phase.id, reason: gate.reason };
       }
     }
-    const attempt = makeAttempt(binding, phase, inputs, select);
+    const attempt = phaseAttempt(binding, phase, inputs, select, journal, true);
     const key = attempt.attemptId;
     const cached = journal.read(`${key}:result`);
     const existing = journal.read(`${key}:intent`);
@@ -293,7 +332,7 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
 
     const checked = validateReceipt(attempt, result);
     if (checked.status !== 'passed') return { ...checked, phase: phase.id };
-    inputs[phase.id] = checked.receipt;
+    acceptReceipt(inputs, attempt, checked.receipt);
   }
   const merged = scope.endpoint === 'merge';
   return { status: merged ? 'verified-merge' : 'verified-draft', repository: scope.repository, issue: scope.issue,
@@ -323,7 +362,7 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       timeline.push({ phase, status: 'skipped' });
       continue;
     }
-    const attempt = makeAttempt(binding, phase, inputs, select);
+    const attempt = phaseAttempt(binding, phase, inputs, select, journal);
     const key = attempt.attemptId;
     const intent = journal.read(`${key}:intent`);
     const stored = journal.read(`${key}:result`);
@@ -334,7 +373,7 @@ export function readTimeline({ binding, config, select, journal, history = [], p
     if (stored !== undefined) {
       const outcome = validateReceipt(attempt, stored);
       timeline.push({ phase, attempt, ...outcome, mode });
-      if (outcome.status === 'passed') inputs[phase.id] = outcome.receipt;
+      if (outcome.status === 'passed') acceptReceipt(inputs, attempt, outcome.receipt);
       else pastFrontier = true;
     } else {
       timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode });
