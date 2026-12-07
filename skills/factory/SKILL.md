@@ -68,6 +68,9 @@ for new starts, falling back to draft when no default is declared. Follow the
 [deterministic draft runner](references/draft-runner.md) for single issue
 kickoff, `--status`, `--resume` or an explicit `--retry` of a settled Triage or
 Plan Critique hold. Use the
+[bounded feedback loop](references/feedback-loop.md) for fresh runs: correctable
+plan critique returns to private planning; evidenced candidate defects return
+to the same PR owner. Then use the
 [batch runner](references/batch-runner.md) for multiple explicit issues in
 order, sequentially or with `--parallel --max-agents N`. For `--checkpoint`
 or `--continue`, follow the [shared checkpoint contract](references/shared-checkpoint.md).

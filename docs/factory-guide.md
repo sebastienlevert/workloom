@@ -45,6 +45,12 @@ Security reviews trust boundaries defensively. Factory publishes one combined
 COMMENT on the exact candidate. The repository can configure lenses; advisory
 feedback does not block a passing delivery gate.
 
+New deterministic runs [loop back on actionable feedback](../skills/factory/references/feedback-loop.md).
+The planning owner corrects private drafts before publication. After draft PR
+publication, a demonstrated defect goes back to the same authoring owner and
+the corrected head gets fresh verification. Ambiguous writes, external
+blockers, or exhausted budgets remain holds.
+
 Use an explicit ordered list to run a batch. Sequential is the default; adding
 `--sequential` is equivalent. An unfinished item pauses the next admission.
 

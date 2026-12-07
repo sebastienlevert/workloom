@@ -3,6 +3,10 @@ const narrative = {
     'The issue and its prerequisites passed the readiness check.'],
   plan: ['Publish a plan on the original issue before any implementation writes.',
     'The planning worker published and read back the original-issue plan.'],
+  'draft-plan': ['Draft or revise the plan privately, without a GitHub write.',
+    'The private plan revision was recorded.'],
+  'draft-critique': ['Challenge the exact private plan revision independently.',
+    'A separate reviewer accepted this exact plan revision.'],
   critique: ['The pinned process policy requires a separate plan review for the recorded risks.',
     'A separate reviewer accepted the exact plan and its verification coverage.'],
   'verify-recovered-plan': ['Recheck the recovered plan, issue and destination before Implement.',
@@ -105,6 +109,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
       : purpose,
     passed: `${mode === 'reconcile' ? 'Recovered existing evidence without replaying the work. ' : ''}${
       receipt?.validationState === 'pending' ? 'Frozen draft published; the separate repository gate is still pending.'
+        : receipt?.feedback ? 'Actionable feedback was verified; no successful gate is inferred.'
         : ['review', 're-review'].includes(id) && receipt?.clean === false ? 'Review identified an actionable finding. Correction is required before proof.' : passed}${
       id === 'assess' ? ({
         merge: ' Next: merge-readiness checks.', ready: ' Next: ready eligibility.', draft: ' The runner stops at draft.',
@@ -122,7 +127,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
     issue: { number: scope.issue, url: `https://github.com/${scope.repository}/issues/${scope.issue}` },
     pr: draft ? { number: draft.pr, url: draft.url, head: draft.head } : null,
     phase: title, status, detail: historical && status === 'passed' ? `Reused predecessor evidence. ${detail}` : detail,
-    ...(reason || receipt?.finding ? { reason: reason ?? receipt.finding } : {}),
+    ...(reason || receipt?.finding || receipt?.feedback ? { reason: reason ?? receipt.finding ?? receipt.feedback.observation } : {}),
     ...(links.length ? { links } : {}),
     ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)
       ? { requestedModel: attempt.selection.model, requestedEffort: attempt.selection.reasoningEffort } : {}),
@@ -265,8 +270,8 @@ export function formatFinish(items, labels, modelNames, startedAt) {
     const title = timeline.find(({ phase }) => phase.id === 'triage')?.receipt?.title;
     const plan = timeline.find(({ phase }) => phase.id === 'plan')?.receipt;
     const implementation = timeline.find(({ phase }) => phase.id === 'implement')?.receipt;
-    const correction = timeline.find(({ phase }) => phase.id === 'correct')?.receipt;
-    const proof = timeline.find(({ phase }) => phase.id === 'proof')?.receipt;
+    const correction = timeline.findLast(({ phase }) => phase.id === 'correct')?.receipt;
+    const proof = timeline.findLast(({ phase, receipt }) => phase.id === 'proof' && receipt?.result === 'proven')?.receipt;
     const shipped = timeline.find(({ phase }) => phase.id === 'ship')?.receipt;
     const deferred = plan?.postMergeChecks;
     const links = [
