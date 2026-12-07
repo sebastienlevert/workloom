@@ -125,7 +125,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
   panel = false, lensResponse, loop = false, correctionLimit, privateCritique = false, legacyReadFailure, rejectHandoff,
   typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
-  movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders } = {}) {
+  movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
+  workerRecovery = false, recoveryEvents = (final) => [final] } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -158,7 +159,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   } };
   const agents = [], agentEvents = [];
   const getRunDetail = async (runId) => ({ runId, status: nativeRuns.get(runId)?.status,
-    startedAt: Date.UTC(2026, 11, 6, 18), liveAgentCount: 0,
+    startedAt: Date.UTC(2026, 11, 6, 18),
+    liveAgentCount: workerRecovery ? agents.filter((agent) => agent.runId === runId && agent.status === 'running').length : 0,
     agents: projectUsage(agents.filter((agent) => agent.runId === runId)) });
   const eventLog = { async read({ agentIds, includeEphemeral, types, cursor }) {
     const matching = agentEvents.filter(({ agentId, ephemeral, type }) =>
@@ -504,6 +506,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               assert.equal(opts.model, profile.selections.review.model);
               lenses.push({ subject, prompt, label: opts.label });
               agents.push({ runId: ctx.runId, label: opts.label, agentId: `lens-${agents.length}`,
+                status: 'completed',
                 startedAt: Date.UTC(2026, 11, 6, 18, 0), completedAt: Date.UTC(2026, 11, 6, 18, 0, 0, 500),
                 consumedNanoAiu: 200_000_000, model: { resolved: opts.model },
                 reasoningEffort: { resolved: opts.reasoningEffort } });
@@ -542,13 +545,22 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             const attempt = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound input (data): '))
               .slice('Bound input (data): '.length));
             const mode = opts.label.split(':').at(-1);
+            const tokenLabel = 'Controller-checked reply token: ';
+            const token = prompt.split('\n').find((line) => line.startsWith(tokenLabel))?.slice(tokenLabel.length);
             const inline = 'Controller-verified private critique start (data): ';
             const startLine = prompt.split('\n').find((line) => line.startsWith(inline));
             const phaseStartLabel = 'Controller-verified phase start (data): ';
             const packetLine = prompt.split('\n').find((line) => line.startsWith(phaseStartLabel));
             const startLabel = 'Read-only start receipt (data): ';
             let handoff, start, packet;
-            if (startLine) {
+            if (token) {
+              assert(!packetLine && !prompt.includes(startLabel) && !prompt.includes(path));
+              assert(!Object.hasOwn(attempt, 'configFingerprint') && !Object.hasOwn(attempt, 'selection'));
+              assert.equal(token, journal.read(opts.label.includes(':worker-recovery:')
+                ? opts.label : `${attempt.attemptId}:phase-start:${mode}`).fingerprint);
+              Object.assign(attempt, { workerRecoveryProtocol: 1, validationProtocol: 1,
+                ...(panel && { panelProtocol: 1 }), ...(movement && { baseMovement: 1 }) });
+            } else if (startLine) {
               assert.equal(attempt.phase, 'draft-critique');
               assert(!prompt.includes(startLabel));
               handoff = JSON.parse(startLine.slice(inline.length));
@@ -588,10 +600,12 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               validate: 'delivery', revalidate: 'delivery',
               'ready-check': 'review', ready: 'delivery', 'verify-ready': 'proof',
               'merge-check': 'review', ship: 'delivery', 'verify-merge': 'proof' }[attempt.phase];
-            if (attempt.selection.profileSource) assert.equal(attempt.selection.phase, profileKey);
+            if (attempt.selection?.profileSource) assert.equal(attempt.selection.phase, profileKey);
             else assert.equal(opts.model, profile.selections[profileKey].model);
-            assert.equal(opts.model, attempt.selection.model);
-            assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
+            if (!token) {
+              assert.equal(opts.model, attempt.selection.model);
+              assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
+            }
             calls.push({ attempt, mode, prompt, handoff, packet });
             const result = passed(attempt, risky);
             const observation = { label: opts.label, runId: ctx.runId, agentId: `agent-${calls.length}`,
@@ -602,6 +616,13 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             agents.push(observation);
             try {
               const response = respond ? await respond({ attempt, mode, prompt, result, publications, handoff, packet }) : result;
+              if (token) {
+                const reply = response && { phaseStartFingerprint: token, ...response };
+                const final = { agentId: observation.agentId, type: 'assistant.message',
+                  id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply ?? null) } };
+                agentEvents.push(...recoveryEvents(final, { attempt, mode, result: { phaseStartFingerprint: token, ...result } }));
+                return reply;
+              }
               if (start && ['draft-critique', 'implement'].includes(attempt.phase) && response?.status === 'blocked' && legacyReadFailure) {
                 const { agentId } = observation;
                 const data = { toolCallId: 'view-start', toolName: 'view', readOnly: true, arguments: { path: start.path } };
@@ -684,7 +705,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     workflow = defineDraftWorkflow(journal);
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       privateCritiqueProtocol: privateCritique ? 1 : 0, phaseStartProtocol: phaseStart ? 1 : 0,
-      baseMovement: movement ? 1 : 0,
+      baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
       ...(profileReaders ? { profileReaders } : { resolveProfile: async () => profile }) });
   };
   connect();
@@ -2704,6 +2725,245 @@ const panelFinding = {
   impact: 'Evidence would bind to the wrong candidate', correction: 'Compare receipt identity before dispatch',
   evidence: 'Exact journal replay fixture',
 };
+
+function falseStart({ attemptId, binding }) {
+  return { attemptId, binding, status: 'blocked', reason: workerStartFailure, disposition: 'start-unusable' };
+}
+
+function nativeToolEvents(final, name, args, readOnly) {
+  const { agentId } = final;
+  const toolCallId = `call-${agentId}`;
+  return [
+    { agentId, id: `request-${agentId}`, type: 'assistant.message',
+      data: { content: '', toolRequests: [{ type: 'function', name, arguments: args, toolCallId }] } },
+    { agentId, id: `start-${agentId}`, type: 'tool.execution_start',
+      data: { toolName: name, arguments: args, toolCallId, readOnly } },
+    { agentId, id: `complete-${agentId}`, type: 'tool.execution_complete', data: { toolCallId, success: true } },
+    final,
+  ];
+}
+
+test('worker correction preserves the panel and posts exactly once on initial and corrected heads', async (t) => {
+  for (const corrected of [false, true]) {
+    const phase = corrected ? 'publish-re-review' : 'publish-review';
+    const writes = [];
+    const h = await harness(t, { panel: true, loop: true, phaseStart: true, workerRecovery: true, eventPageSize: 2,
+      lensResponse(subject, result) {
+        return corrected && subject.candidate.head === target.head && subject.lens.id === 'architecture'
+          ? { ...result, finding: panelFinding } : result;
+      },
+      recoveryEvents(final, { attempt, mode }) {
+        return attempt.phase === phase && mode === 'execute'
+          ? nativeToolEvents(final, 'powershell', { command: `gh api --hostname github.com repos/${scope.repository}/pulls/12` }, true)
+          : [final];
+      },
+      respond({ attempt, mode, result, publications, prompt }) {
+        if (!['publish-review', 'publish-re-review'].includes(attempt.phase)) return result;
+        assert(!Object.hasOwn(attempt.inputs, 'draft-plan'));
+        if (attempt.phase === phase && mode === 'execute') return falseStart(result);
+        const { baseSha, pr, head, publication } = result.receipt;
+        if (mode === 'verify-no-effect') {
+          assert.match(prompt, /Never post/);
+          assert(!publications.has(head));
+          return { ...result, receipt: { baseSha, pr, head, actor: scope.actor,
+            bodySha256: publication.bodySha256, noPublication: true } };
+        }
+        assert(!publications.has(head));
+        writes.push(head);
+        publications.set(head, publication);
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).result?.status, 'verified-draft');
+    assert.deepEqual(writes, corrected ? [target.head, 'e'.repeat(40)] : [target.head]);
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === phase).map(({ mode }) => mode),
+      ['execute', 'verify-no-effect', 'redispatch']);
+    assert.equal(h.lenses.length, corrected ? 6 : 3);
+    for (const upstream of ['triage', 'plan', 'implement', 'proof'])
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === upstream).length, 1);
+    assert.match(h.logs.join('\n'), /Worker rejected a controller-verified start.*allow one corrected publication/);
+    assert.equal((await h.invoke({ action: 'status', ...select })).result.status, 'verified-draft');
+  }
+});
+
+test('a possible review write is reconciled only, and absence or incomplete activity never releases a writer', async (t) => {
+  for (const scenario of ['posted', 'opaque', 'incomplete', 'denied', 'drift']) {
+    const writes = [];
+    const h = await harness(t, { panel: true, loop: true, phaseStart: true, workerRecovery: true, movement: true,
+      recoveryEvents(final, { attempt, mode }) {
+        if (attempt.phase !== 'publish-review' || mode !== 'execute') return [final];
+        if (scenario === 'opaque' || scenario === 'posted')
+          return nativeToolEvents(final, 'powershell', { command: 'opaque shell activity' }, true);
+        if (scenario === 'incomplete') return [{ ...final, checkpoint: true }];
+        return [final];
+      },
+      respond({ attempt, mode, result, publications }) {
+        if (attempt.phase !== 'publish-review') return result;
+        const { publication, head } = result.receipt;
+        if (mode === 'redispatch' || mode === 'verify-no-effect') assert.fail('An uncertain writer must never be retried');
+        if (scenario === 'posted' && mode === 'execute') {
+          writes.push(head);
+          publications.set(head, publication);
+        }
+        if (mode === 'reconcile') return publications.has(head) ? result : {
+          attemptId: result.attemptId, binding: result.binding, status: 'unknown', reason: 'No verified publication',
+        };
+        if (scenario === 'denied' || scenario === 'drift') return { ...falseStart(result),
+          disposition: scenario === 'denied' ? 'access-unavailable' : 'candidate-changed', reason: 'Private diagnostic' };
+        return falseStart(result);
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    const settled = await h.settle();
+    assert.equal(settled.result?.status ?? settled.status,
+      scenario === 'posted' ? 'verified-draft' : 'blocked', scenario);
+    assert.equal(h.calls.some(({ attempt, mode }) => attempt.phase === 'publish-review' && mode === 'reconcile'),
+      !['denied', 'drift'].includes(scenario), scenario);
+    assert.deepEqual(writes, scenario === 'posted' ? [target.head] : []);
+    assert.equal(h.lenses.length, 3);
+    assert.doesNotMatch(h.logs.join('\n'), /Private diagnostic|opaque shell activity/);
+  }
+});
+
+test('settled read-only defects reuse exact native evidence or retry one check and stop', async (t) => {
+  for (const scenario of ['native-result', 'reread', 'repeated']) {
+    const h = await harness(t, { panel: true, loop: true, phaseStart: true, workerRecovery: true,
+      recoveryEvents(final, { attempt, mode, result }) {
+        return scenario === 'native-result' && attempt.phase === 'assess' && mode === 'execute'
+          ? [{ ...final, data: { content: `\`\`\`json\n${JSON.stringify(result)}\n\`\`\`` } }] : [final];
+      },
+      respond({ attempt, mode, result, prompt }) {
+        if (attempt.phase !== 'assess') return result;
+        if (mode === 'reread') assert.match(prompt, /Worker correction \(invalid-receipt\)/);
+        return mode === 'execute' || scenario === 'repeated' ? { ...result, receipt: { baseSha: scope.baseSha } } : result;
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).result?.status, scenario === 'repeated' ? 'blocked' : 'verified-draft');
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'assess').map(({ mode }) => mode),
+      scenario === 'native-result' ? ['execute'] : ['execute', 'reread']);
+  }
+});
+
+test('worker recovery preserves a corrected review on lost acknowledgement or restart without another POST', async (t) => {
+  for (const interruption of ['lost-reply', 'reserved-write', 'recorded-effect']) {
+    let paused = false;
+    const written = new Map();
+    const h = await harness(t, { panel: true, loop: true, phaseStart: true, workerRecovery: true,
+      afterClaim(key) {
+        const suffix = interruption === 'reserved-write' ? 'redispatch' : 'result';
+        if (interruption !== 'lost-reply' && !paused && key === `native-run:publish-review:worker-recovery:${suffix}`) {
+          paused = true;
+          throw Object.assign(new Error('Interrupted with a retained correction reservation'), { code: 'paused' });
+        }
+      },
+      respond({ attempt, mode, result, prompt }) {
+        if (attempt.phase !== 'publish-review') return result;
+        if (mode === 'execute') return falseStart(result);
+        const { baseSha, pr, head, publication } = result.receipt;
+        if (mode === 'verify-no-effect') return { ...result, receipt: {
+          baseSha, pr, head, actor: scope.actor, bodySha256: publication.bodySha256, noPublication: true,
+        } };
+        if (mode === 'redispatch') {
+          assert(!written.has(head));
+          written.set(head, publication);
+          return interruption === 'lost-reply' ? undefined : result;
+        }
+        assert.match(prompt, /[Nn]ever post|do not rerun, write, post/);
+        return written.has(head) ? result : {
+          attemptId: attempt.attemptId, binding: attempt.binding, status: 'unknown', reason: 'No verified effect',
+        };
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    const initial = await h.settle();
+    if (interruption !== 'lost-reply') {
+      assert.equal(initial.status, 'paused');
+      h.connect();
+      assert.equal((await h.invoke({ action: 'resume', ...select })).result.status,
+        interruption === 'recorded-effect' ? 'verified-draft' : 'blocked');
+    } else {
+      assert.equal(initial.result.status, 'verified-draft');
+      assert.match(h.logs.join('\n'), /observe the existing publication without another write/);
+    }
+    const actions = h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').map(({ mode }) => mode);
+    assert.deepEqual(actions, ['execute', 'verify-no-effect', ...(interruption === 'reserved-write' ? ['reconcile'] :
+      interruption === 'lost-reply' ? ['redispatch', 'observe-effect'] : ['redispatch'])]);
+    assert.equal(written.size, interruption === 'reserved-write' ? 0 : 1);
+    assert.equal(h.keys('native-run:worker-recovery-budget:').length, 1);
+  }
+});
+
+test('worker reply corrections stop at their run allowance without restarting prior checks', async (t) => {
+  const malformed = ['triage', 'draft-plan', 'assess'];
+  const h = await harness(t, { panel: true, loop: true, phaseStart: true, workerRecovery: true,
+    respond({ attempt, mode, result }) {
+      if (malformed.includes(attempt.phase) && mode === 'execute') {
+        const { receipt, ...rest } = result;
+        return rest;
+      }
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  const settled = await h.settle();
+  assert.equal(settled.result.phase, 'assess');
+  assert.equal(settled.result.status, 'blocked');
+  assert.match(settled.result.reason, /correction budget is exhausted/);
+  assert.deepEqual(h.calls.filter(({ mode }) => mode === 'reread').map(({ attempt }) => attempt.phase), ['triage', 'draft-plan']);
+  assert.equal(h.keys('native-run:worker-recovery-budget:').length, 2);
+});
+
+test('competing recovery activation cannot dispatch a second writer or a check beside an active writer', { timeout: 10_000 }, async (t) => {
+  let entered, release;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const complete = new Promise((resolve) => { release = resolve; });
+  t.after(release);
+  const writes = [];
+  const h = await harness(t, { panel: true, loop: true, phaseStart: true, workerRecovery: true,
+    async respond({ attempt, mode, result }) {
+      if (attempt.phase !== 'publish-review') return result;
+      if (mode === 'execute') return falseStart(result);
+      const { baseSha, pr, head, publication } = result.receipt;
+      if (mode === 'verify-no-effect') return { ...result, receipt: {
+        baseSha, pr, head, actor: scope.actor, bodySha256: publication.bodySha256, noPublication: true,
+      } };
+      assert.equal(mode, 'redispatch');
+      writes.push(head);
+      entered();
+      await complete;
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  const owner = h.settle();
+  await started;
+  const competitor = await h.settle();
+  release();
+  await owner;
+  assert.equal(competitor.result.status, 'blocked');
+  assert.deepEqual(writes, [target.head]);
+  assert.equal(h.keys('native-run:worker-recovery-budget:').length, 1);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').map(({ mode }) => mode),
+    ['execute', 'verify-no-effect', 'redispatch']);
+});
+
+test('a possible Ship submission is never redispatched under worker correction', async (t) => {
+  const h = await harness(t, { panel: true, loop: true, phaseStart: true, workerRecovery: true,
+    respond({ attempt, mode, result }) {
+      if (attempt.phase !== 'ship') return result;
+      assert(mode === 'execute' || mode === 'reconcile');
+      return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'unknown', reason: 'Submission could have happened' };
+    },
+  });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  assert.equal((await h.settle()).status, 'paused');
+  h.connect();
+  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'blocked');
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'ship').map(({ mode }) => mode), ['execute', 'reconcile']);
+  assert.equal(h.keys('native-run:worker-recovery-budget:').length, 0);
+});
 
 test('Factory runs three separate required lenses and publishes one exact COMMENT before proof', async (t) => {
   const h = await harness(t, { panel: true, respond({ attempt, mode, result }) {

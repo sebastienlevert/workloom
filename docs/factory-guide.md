@@ -89,6 +89,12 @@ is available again, use `--runner --resume` on the original issue in the same
 session. The runner keeps its original profile and reuses completed phase and
 review lens results. It does not replay an uncertain write.
 
+New single-issue deterministic runs can
+[correct a malformed worker reply in the same run](../skills/factory/references/worker-recovery-v1.md)
+without restarting upstream phases. A corrected review publication requires
+positive native evidence that the original attempt made no write. If a write
+may have happened, Factory only verifies the existing effect.
+
 ## Choose the endpoint and execution mode separately
 
 | Request | Endpoint |

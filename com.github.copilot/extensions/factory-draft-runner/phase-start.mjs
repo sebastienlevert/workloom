@@ -67,11 +67,12 @@ export function verifyPhaseStart(journal, attempt, mode, itemId, producing) {
   return packet;
 }
 
-export function rememberProducer(producing, attempt, stored, receipt, mode, name = attempt.phase) {
+export function rememberProducer(producing, attempt, stored, receipt, mode, name = attempt.phase, recovery = []) {
   producing.set(name, { receiptHash: digest(receipt), entries: [
     { key: `${attempt.attemptId}:intent`, hash: digest(attempt.binding) },
     { key: `${attempt.attemptId}:result`, hash: digest(stored) },
     ...(stored.phaseStartFingerprint ? [{ key: phaseStartKey(attempt.attemptId, mode), fingerprint: stored.phaseStartFingerprint }] : []),
+    ...recovery,
     ...(stored.checkpointSeed ? [stored.checkpointSeed] : []),
   ] });
 }
@@ -83,6 +84,7 @@ export function checkPhaseReply(attempt, packet, response) {
   if (!Object.keys(result).every((key) => ['attemptId', 'binding', 'status', 'reason', 'receipt'].includes(key))) return;
   if (disposition !== undefined && (result.status !== 'blocked' || result.receipt !== undefined ||
     !Object.hasOwn(phaseHolds, disposition))) return;
+  if (attempt.workerRecoveryProtocol && result.status === 'passed' && result.reason !== undefined) return;
   if (result.status === 'blocked' || result.status === 'unknown') {
     const shipSubmission = attempt.phase === 'ship' && attempt.inputs.promotion && packet.mode === 'execute' &&
       result.status === 'unknown';
