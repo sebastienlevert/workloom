@@ -7,12 +7,12 @@ export const promotionKey = (scope) => `${issueKey(scope)}:promote-v1`;
 export const promotionPhase = 'Revalidate verified draft';
 
 export function promotionHistory(journal, key, runId, kickoff) {
-  const { scope, profile, feedback, splitProof, validationProtocol, checkpoint, critiqueRecovery } = kickoff.binding;
+  const { scope, profile, feedback, splitProof, validationProtocol, checkpoint, critiqueRecovery, panelProtocol } = kickoff.binding;
   assert(scope?.endpoint === 'draft' && !kickoff.binding.batch && !kickoff.binding.promotion &&
     !pendingInput(journal, runId) && (validationProtocol === undefined || validationProtocol === 1),
   'Promotion requires a settled single-issue draft and its original validation protocol');
   const timeline = readTimeline({
-    binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol, critiqueRecovery },
+    binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol, critiqueRecovery, panelProtocol },
     config: profile.config, select: (phase) => profile.selections[phase], journal,
   });
   assert(timeline.at(-1)?.phase.id === 'assess' && timeline.every(({ status }) => ['passed', 'skipped'].includes(status)),

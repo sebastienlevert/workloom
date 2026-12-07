@@ -10,6 +10,7 @@ import { digest, openJournal } from '../com.github.copilot/extensions/factory-dr
 import { localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 import { readDeliveryPolicy } from '../skills/factory/scripts/delivery-policy.mjs';
+import { reviewPanelPolicy } from '../skills/factory/scripts/review-panel.mjs';
 
 const scope = {
   repository: 'test-owner/project', issue: 7, actor: 'maintainer', authorityRef: 'user-turn-1',
@@ -31,6 +32,7 @@ function passed(attempt, risky) {
   const receipts = {
     triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices`,
       ...(attempt.validationProtocol ? { validationMode: 'inline' } : {}),
+      ...(attempt.panelProtocol ? { panelPolicy: reviewPanelPolicy(scope.baseSha, null) } : {}),
       ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) },
     plan: { commentId: 9, url: `https://github.com/${scope.repository}/issues/${scope.issue}#issuecomment-9`,
       fingerprint: planHash, riskSignals: risky ? ['lifecycle'] : [] },
@@ -46,6 +48,13 @@ function passed(attempt, risky) {
     correct: { ...candidate, head: 'e'.repeat(40), previousHead: candidate.head, branch: scope.branch,
       draft: true, url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'correction checks passed' },
     're-review': { ...current, clean: true, source: 'corrected diff review' },
+    ...Object.fromEntries(['publish-review', 'publish-re-review'].map((phase, index) => {
+      const observed = attempt.inputs[phase === 'publish-review' ? 'review' : 're-review']?.panel;
+      const id = index + 41;
+      return [phase, { ...current, publication: { version: 1, candidate: observed?.candidate, actor: scope.actor,
+        bodySha256: observed?.bodySha256, state: 'COMMENTED', id,
+        url: `https://github.com/${scope.repository}/pull/${pr}#pullrequestreview-${id}` } }];
+    })),
     proof: { ...current, commentId: 19, url: `https://github.com/${scope.repository}/pull/${pr}#issuecomment-19`, result: 'proven' },
     assess: { ...current, draft: true, planFingerprint: attempt.inputs.plan?.fingerprint ?? planHash,
       proofCommentId: 19, closingIssue: scope.issue, verified: true },
@@ -66,7 +75,8 @@ function passed(attempt, risky) {
 }
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
-  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim } = {}) {
+  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
+  panel = false, lensResponse } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -83,7 +93,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     getSelectionPolicy: async () => ({ ready: true, models }),
   };
   const profile = await pinProfile(model, config);
-  const calls = [], logs = [], finishReports = [], promotions = [], publications = new Map();
+  const calls = [], logs = [], finishReports = [], promotions = [], publications = new Map(), lenses = [];
   const questions = [];
   const human = { capabilities: { ui: { elicitation: supportsInput } }, ui: {
     async elicitation(form) {
@@ -125,6 +135,15 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             log: async (message) => { finishReports.push(message); } },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
+            if (opts.label.includes(':lens:')) {
+              const subject = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound review lens: '))
+                .slice('Bound review lens: '.length));
+              assert.equal(opts.model, profile.selections.review.model);
+              lenses.push({ subject, prompt, label: opts.label });
+              const result = { version: 1, lens: subject.lens.id, binding: subject.binding, candidate: subject.candidate,
+                summary: 'The trace covered restart and state ownership.' };
+              return lensResponse ? lensResponse(subject, result) : result;
+            }
             if (opts.label.endsWith(':checkpoint-recovery')) return recoverCheckpoint(prompt);
             if (opts.label.endsWith(':promotion-recovery-v1')) {
               const data = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound promotion data: '))
@@ -153,6 +172,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               'verify-recovered-plan': 'planning',
               implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery',
               correct: 'implementation', 're-review': 'review',
+              'publish-review': 'delivery', 'publish-re-review': 'delivery',
               validate: 'delivery', revalidate: 'delivery',
               'ready-check': 'review', ready: 'delivery', 'verify-ready': 'proof',
               'merge-check': 'review', ship: 'delivery', 'verify-merge': 'proof' }[attempt.phase];
@@ -191,10 +211,10 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       return claimed;
     } } : storage;
     workflow = defineDraftWorkflow(journal);
-    controller = createController({ session, journal, workflow });
+    controller = createController({ session, journal, workflow, panelProtocol: panel ? 1 : 0 });
   };
   connect();
-  return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
+  return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses,
     setMode: (next) => { mode = next; },
     read: (key) => journal.read(key),
     claim: (key, value) => journal.claim(key, value),
@@ -1209,6 +1229,77 @@ test('a policy-selected draft keeps promotion and proof checkpoint recovery avai
   const checkpoint = await held.invoke({ action: 'checkpoint', ...select });
   await held.invoke({ action: 'continue', scope: { ...scope, authorityRef: 'fresh-checkpoint-owner' }, checkpoint });
   assert.equal((await held.settle()).result.status, 'verified-draft');
+});
+
+const panelFinding = {
+  invariant: 'Only the current owner can activate a candidate', trigger: 'An old receipt is presented',
+  impact: 'Evidence would bind to the wrong candidate', correction: 'Compare receipt identity before dispatch',
+  evidence: 'Exact journal replay fixture',
+};
+
+test('Factory runs three separate required lenses and publishes one exact COMMENT before proof', async (t) => {
+  const h = await harness(t, { panel: true, respond({ attempt, mode, result }) {
+    if (attempt.phase === 'publish-review' && mode === 'execute') return undefined;
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).status, 'paused');
+  assert.deepEqual(h.lenses.map(({ subject }) => subject.lens.id), ['architecture', 'engineering', 'security']);
+  assert(h.lenses.every(({ subject }) => subject.lens.required && subject.candidate.head === target.head));
+  assert.match(h.lenses[0].subject.lens.scope, /simplest viable alternative.*concurrency.*rollback/);
+  assert.match(h.lenses[2].subject.lens.scope, /defensively/);
+  assert.equal(new Set(h.lenses.map(({ subject }) => subject.binding)).size, 3);
+  h.connect();
+  const status = await h.invoke({ action: 'resume', ...select });
+  assert.equal(status.result.status, 'verified-draft');
+  assert.equal(h.lenses.length, 3);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  const proof = h.calls.find(({ attempt }) => attempt.phase === 'proof').attempt.inputs['publish-review'];
+  assert.equal(proof.publication.state, 'COMMENTED');
+  assert.equal(proof.publication.candidate.head, target.head);
+});
+
+test('only required panel findings trigger correction and all lenses review its validated head', async (t) => {
+  for (const actionable of [false, true]) {
+    const h = await harness(t, { panel: true, respond({ attempt, result }) {
+      if (attempt.phase !== 'triage') return result;
+      const text = '```workloom-review-panel\n[{"id":"security","required":false}]\n```\n';
+      return { ...result, receipt: { ...result.receipt, panelPolicy: reviewPanelPolicy(scope.baseSha, Buffer.from(text)) } };
+    }, lensResponse(subject, result) {
+      return subject.candidate.head === target.head && (subject.lens.id === 'security' ||
+        actionable && subject.lens.id === 'architecture') ? { ...result, finding: panelFinding } : result;
+    } });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).result.status, 'verified-draft');
+    const publications = h.calls.filter(({ attempt }) => attempt.phase.startsWith('publish-'));
+    assert.equal(publications.length, actionable ? 2 : 1);
+    const body = publications[0].attempt.inputs.review.panel.body;
+    assert.match(body, actionable ? /Actionable.*architecture, security/ : /Advisory.*security/);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, actionable ? 1 : 0);
+    assert.equal(h.lenses.filter(({ subject }) => subject.candidate.head === 'e'.repeat(40)).length, actionable ? 3 : 0);
+    if (actionable) {
+      const proof = h.calls.find(({ attempt }) => attempt.phase === 'proof').attempt;
+      assert.equal(proof.inputs['publish-re-review'].publication.candidate.head, 'e'.repeat(40));
+    }
+  }
+});
+
+test('required lens skew or foreign publication cannot release proof', async (t) => {
+  for (const source of ['lens', 'publication']) {
+    const h = await harness(t, { panel: true, lensResponse(subject, result) {
+      return source === 'lens' && subject.lens.id === 'security' ? { ...result, version: 0 } : result;
+    }, respond({ attempt, result }) {
+      return source === 'publication' && attempt.phase === 'publish-review'
+        ? { ...result, receipt: { ...result.receipt, publication: { ...result.receipt.publication, state: 'APPROVED' } } }
+        : result;
+    } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.phase, source === 'lens' ? 'review' : 'publish-review');
+    assert(!h.calls.some(({ attempt }) => attempt.phase === 'proof'));
+  }
 });
 
 test('the promotion action reserves one merge successor without replaying a settled draft', async (t) => {

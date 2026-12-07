@@ -449,6 +449,11 @@ ownership and stop on competing implementation rather than claiming a lock.
 
 ## Per-issue owner chain
 
+For a new run use the [Factory review panel](references/review-panel.md) for
+independent Architecture, Engineering and defensive Security reviews, with one
+verified COMMENT publication per candidate. Use the same verifier for the
+model-coordinated and deterministic routes; standalone Review is unchanged.
+
 The feature coordinator owns this entire chain and dispatches its actual
 owning-skill actions to fresh bounded phase workers, including implementation,
 functional/e2e verification, review/repair and optional guarded merge. Use the

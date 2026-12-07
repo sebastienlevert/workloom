@@ -12,11 +12,13 @@ const narrative = {
   validate: ['Run the repository gate on the frozen draft.', 'The exact draft passed the repository gate.'],
   review: ['Review the exact draft candidate before investing in proof or accepting delivery.',
     'The review found no actionable findings on the bound candidate.'],
+  'publish-review': ['Publish one exact-head panel COMMENT.', 'Verified one consolidated native COMMENT.'],
   correct: ['Fix the in-scope finding on the existing draft and validate the new head.',
     'The correction was validated and pushed to the same draft. Its new head needs fresh review and proof.'],
   revalidate: ['Run the repository gate on the corrected draft.', 'The exact corrected draft passed the repository gate.'],
   're-review': ['Check that the correction resolves the finding without introducing regressions.',
     'The corrected candidate passed review. Proof can now run at the new head.'],
+  'publish-re-review': ['Publish the corrected-head panel COMMENT.', 'Verified the corrected revision’s consolidated COMMENT.'],
   proof: ['Verify the requested outcome and publish evidence on the same draft.',
     'The proof worker published and verified delivery evidence for the bound candidate.'],
   assess: ['Independently verify the draft state, issue linkage, and current review and proof.',
@@ -61,8 +63,12 @@ export async function readUsage(workflow, runId) {
 
 function stepUsage({ attempt, mode, status }, labels) {
   if (!attempt || ['skipped', 'pending'].includes(status)) return [];
-  return (mode === 'reconcile' ? ['execute', 'reconcile'] : ['execute']).map((kind) => {
-    const agent = labels.get(`${attempt.attemptId}:${kind}`);
+  const panel = attempt.panelProtocol && ['review', 're-review'].includes(attempt.phase);
+  const keys = panel ? [...labels.keys()].filter((key) => key.startsWith(`${attempt.attemptId}:lens:`))
+    : (mode === 'reconcile' ? ['execute', 'reconcile'] : ['execute']).map((kind) => `${attempt.attemptId}:${kind}`);
+  return keys.map((key) => {
+    const kind = key.split(':').at(-1);
+    const agent = labels.get(key);
     const startedAt = localTimestamp(agent?.startedAt);
     const end = localTimestamp(agent?.completedAt);
     const endedAt = end && (!startedAt || agent.completedAt >= agent.startedAt) ? end : null;
@@ -90,6 +96,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
   if (receipt?.url) links.push({ label: ({ plan: 'Plan comment', implement: 'Draft PR', correct: 'Corrected draft', proof: 'Proof comment' })[id], url: receipt.url });
   if (id === 'assess' && receipt) links.push({ label: 'Verified draft', url: attempt.inputs.implement.url });
   if (id === 'verify-ready' && receipt) links.push({ label: 'Ready PR', url: attempt.inputs.implement.url });
+  if (receipt?.publication) links.push({ label: 'Panel review', url: receipt.publication.url });
   if (id === 'verify-merge' && receipt) links.push({ label: 'Verified merge commit',
     url: `https://github.com/${scope.repository}/commit/${receipt.mergeCommit}` });
   const detail = {
@@ -98,7 +105,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
       : purpose,
     passed: `${mode === 'reconcile' ? 'Recovered existing evidence without replaying the work. ' : ''}${
       receipt?.validationState === 'pending' ? 'Frozen draft published; the separate repository gate is still pending.'
-        : id === 'review' && receipt?.clean === false ? 'Review identified an actionable finding. Correction is required before proof.' : passed}${
+        : ['review', 're-review'].includes(id) && receipt?.clean === false ? 'Review identified an actionable finding. Correction is required before proof.' : passed}${
       id === 'assess' ? ({
         merge: ' Next: merge-readiness checks.', ready: ' Next: ready eligibility.', draft: ' The runner stops at draft.',
       })[scope.endpoint] : ''}`,

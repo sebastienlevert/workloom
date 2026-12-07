@@ -39,6 +39,12 @@ The deterministic runner also accepts `--mode draft` and explicit `--merge`.
 With neither option, it uses the [trusted-base `FACTORY.md` default](../skills/factory/references/ready-runner.md),
 or draft when no default is set. A repository default cannot authorize a merge.
 
+New runs use a [review panel](../skills/factory/references/review-panel.md):
+Architecture challenges the design, Engineering checks correctness, and
+Security reviews trust boundaries defensively. Factory publishes one combined
+COMMENT on the exact candidate. The repository can configure lenses; advisory
+feedback does not block a passing delivery gate.
+
 Use an explicit ordered list to run a batch. Sequential is the default; adding
 `--sequential` is equivalent. An unfinished item pauses the next admission.
 
