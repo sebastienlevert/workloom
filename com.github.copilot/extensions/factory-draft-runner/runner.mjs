@@ -127,7 +127,8 @@ const actionable = (value) => value && typeof value === 'object' && !Array.isArr
   ['observation', 'expected', 'correction', 'source'].every((key) => bounded(value[key], 512));
 
 function validateReceipt(attempt, result) {
-  const { phase, scope, inputs, critiqueRecovery, feedbackProtocol, panelProtocol, privateRecovery, privateCritiqueProtocol } = attempt;
+  const { phase, scope, inputs, critiqueRecovery, feedbackProtocol, panelProtocol, privateRecovery, privateCritiqueProtocol,
+    checkpointAcceptanceSha256 } = attempt;
   assert(result && result.attemptId === attempt.attemptId && result.binding === attempt.binding &&
     ['passed', 'blocked', 'unknown'].includes(result.status) &&
     keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt']), 'Missing or foreign worker result');
@@ -201,7 +202,7 @@ function validateReceipt(attempt, result) {
       (critiqueRecovery
         ? r.commentId === critiqueRecovery.plan.commentId && r.url === critiqueRecovery.plan.url &&
           r.fingerprint !== critiqueRecovery.plan.fingerprint && fingerprint(r.acceptanceSha256)
-        : r.acceptanceSha256 === undefined) &&
+        : r.acceptanceSha256 === checkpointAcceptanceSha256) &&
       (!feedbackProtocol || r.fingerprint === inputs['draft-plan'].fingerprint &&
         digest(r.riskSignals) === digest(inputs['draft-plan'].riskSignals) &&
         digest(r.postMergeChecks ?? null) === digest(inputs['draft-plan'].postMergeChecks ?? null)) &&
@@ -281,7 +282,7 @@ const skipCritique = (binding, config, inputs) =>
   !binding.critiqueRecovery && planGate(binding, config, inputs).action === 'proceed';
 
 function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol,
-  panelProtocol, privateCritiqueProtocol, privateRecovery },
+  panelProtocol, privateCritiqueProtocol, privateRecovery, checkpointAcceptanceSha256 },
   phase, inputs, select,
   id = phase.attemptName ?? phase.id) {
   const attempt = { attemptId: `${runId}:${id}`, phase: phase.id, scope, configFingerprint,
@@ -289,7 +290,8 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof, validationPr
     ...(validationProtocol ? { validationProtocol } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}),
     ...(feedbackProtocol ? { feedbackProtocol } : {}), ...(panelProtocol ? { panelProtocol } : {}),
     ...(privateCritiqueProtocol && phase.id === 'draft-critique' ? { privateCritiqueProtocol } : {}),
-    ...(privateRecovery ? { privateRecovery } : {}) };
+    ...(privateRecovery ? { privateRecovery } : {}),
+    ...(checkpointAcceptanceSha256 && phase.id === 'plan' ? { checkpointAcceptanceSha256 } : {}) };
   attempt.binding = digest(attempt);
   return attempt;
 }

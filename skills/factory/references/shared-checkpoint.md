@@ -51,8 +51,13 @@ cannot be replaced.
 
 If the original run is in the current journal, the continuation reuses its
 verified planning and implementation receipts after read-only live verification.
-Otherwise the worker reconstructs those receipts from current evidence. Both
-paths re-review the existing candidate before Proof and the selected delivery gates.
+Otherwise the worker reconstructs those receipts from current evidence, unless
+Plan Critique recovery retained an earlier plan marker (`planRunId`). For a
+recovered plan, continue in the session with the original verified acceptance
+fingerprint. Factory requires the complete live issue body's SHA-256 to match
+that fingerprint. A changed body or missing evidence blocks continuation. The
+public checkpoint does not carry the fingerprint. Both supported paths re-review
+the existing candidate before Proof and the selected delivery gates.
 If that continuation later ends on hold at Check merge readiness, the same
 session can use the same checkpoint with a fresh `--runner --continue --merge`
 invocation once. Factory requires an unchanged candidate, saved receipts

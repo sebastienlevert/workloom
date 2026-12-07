@@ -8,6 +8,14 @@ const fields = ['version', 'repository', 'issue', 'runId', 'plan', 'planHash', '
   'phase', 'elapsedMs', 'nanoAiu'];
 const runId = (value) => typeof value === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(value);
 
+export function checkpointAcceptance(checkpoint, localReceipts, { required = true } = {}) {
+  if (!checkpoint?.planRunId) return undefined;
+  const hash = localReceipts?.plan?.acceptanceSha256;
+  if (typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)) return hash;
+  assert(!required, 'A recovered plan checkpoint requires the original verified acceptance fingerprint in this session');
+  return undefined;
+}
+
 export function bindCheckpoint(value, scope) {
   const host = storedGitHubHost(scope.host);
   const bound = value?.version === 3;

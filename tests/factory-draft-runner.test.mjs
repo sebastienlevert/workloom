@@ -480,6 +480,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               const receipt = { binding, actor: scope.actor, issue: scope.issue, baseSha: scope.baseSha, branch: scope.branch,
                 pr: promotion.candidate.pr, head: promotion.candidate.head, planCommentId: promotion.plan.commentId,
                 planFingerprint: promotion.plan.fingerprint, proofCommentId: promotion.proof.commentId,
+                ...(promotion.plan.acceptanceSha256 && { acceptanceSha256: promotion.plan.acceptanceSha256 }),
                 proofFingerprint: 'f'.repeat(64), verified: true };
               return recoverPromotion ? recoverPromotion(receipt) : receipt;
             }
@@ -1213,7 +1214,7 @@ test('Critique successor reconciles an interrupted boundary read and preserves t
   const h = await harness(t, {
     recoverCheckpoint(prompt) {
       assert.match(prompt, /"planRunId":"legacy-critique"/);
-      return { owner: scope.actor };
+      return { owner: scope.actor, acceptanceSha256: hashBody(acceptanceBody) };
     },
     respond(request) {
       const { attempt, mode } = request;
@@ -1242,38 +1243,63 @@ test('Critique successor reconciles an interrupted boundary read and preserves t
   assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'implement').length, 1);
 });
 
-test('a private Critique successor continues a proof checkpoint under the original plan owner', async (t) => {
-  const h = await harness(t, {
-    loop: true, risky: true, legacyReadFailure: 'ENOENT',
-    recoverCheckpoint(prompt) {
-      assert.match(prompt, /"planRunId":"native-run"/);
-      return { owner: scope.actor };
-    },
-    respond({ attempt, result }) {
-      if (attempt.attemptId === 'native-run:draft-critique') {
-        return privateBlock(attempt, 'Could not verify the start entry.');
-      }
-      if (attempt.attemptId === 'native-run-2:proof') {
-        return privateBlock(attempt, 'Proof prerequisite unavailable');
-      }
-      return result;
-    },
-  });
-  await h.invoke({ action: 'start', scope });
-  assert.equal((await h.settle()).result.phase, 'draft-critique');
-  await h.invoke(freshPrivateRetry);
-  assert.equal((await h.settle()).result.phase, 'proof');
+test('a private Critique proof checkpoint requires the original acceptance before continuing or promoting', async (t) => {
+  for (const observedHash of [privateEvidence.issueBodySha256, 'f'.repeat(64), undefined]) {
+    await t.test(observedHash === privateEvidence.issueBodySha256 ? 'unchanged' : observedHash ? 'changed' : 'unavailable',
+      async (t) => {
+        const h = await harness(t, {
+          loop: true, risky: true, legacyReadFailure: 'ENOENT',
+          recoverCheckpoint(prompt) {
+            assert.match(prompt, /"planRunId":"native-run"/);
+            assert.match(prompt, /return the independently observed hash as acceptanceSha256/);
+            assert(prompt.includes(`"acceptanceSha256":"${privateEvidence.issueBodySha256}"`));
+            return { owner: scope.actor, acceptanceSha256: observedHash };
+          },
+          respond({ attempt, result }) {
+            if (attempt.attemptId === 'native-run:draft-critique') {
+              return privateBlock(attempt, 'Could not verify the start entry.');
+            }
+            if (attempt.attemptId === 'native-run-2:proof') {
+              return privateBlock(attempt, 'Proof prerequisite unavailable');
+            }
+            return result;
+          },
+        });
+        await h.invoke({ action: 'start', scope });
+        assert.equal((await h.settle()).result.phase, 'draft-critique');
+        await h.invoke(freshPrivateRetry);
+        assert.equal((await h.settle()).result.phase, 'proof');
 
-  const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
-  assert.equal(checkpoint.planRunId, 'native-run');
-  assert.equal(checkpoint.planHash, h.read('native-run:draft-plan:result').receipt.fingerprint);
-  const continuation = { action: 'continue', scope: { ...scope, authorityRef: 'user-turn-3' }, checkpoint };
-  await assert.rejects(h.invoke({ ...continuation, checkpoint: { ...checkpoint, planRunId: 'unrelated-run' } }),
-    /Checkpoint does not match the original plan owner/);
-  await h.invoke(continuation);
-  assert.equal((await h.settle()).result.status, 'verified-draft');
-  for (const phase of ['plan', 'implement']) {
-    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === phase).length, 1);
+        const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
+        assert.equal(checkpoint.planRunId, 'native-run');
+        assert.equal(checkpoint.planHash, h.read('native-run:draft-plan:result').receipt.fingerprint);
+        assert(!JSON.stringify(checkpoint).includes(privateEvidence.issueBodySha256));
+        const continuation = { action: 'continue', scope: { ...scope, authorityRef: 'user-turn-3' }, checkpoint };
+        if (observedHash === privateEvidence.issueBodySha256) {
+          const other = await harness(t);
+          await assert.rejects(other.invoke(continuation), /requires the original verified acceptance fingerprint in this session/);
+          assert.equal(other.starts, 0);
+          await assert.rejects(h.invoke({ ...continuation, checkpoint: { ...checkpoint, planRunId: 'unrelated-run' } }),
+            /Checkpoint does not match the original plan owner/);
+        }
+        await h.invoke(continuation);
+        const { result } = await h.settle();
+        if (observedHash === privateEvidence.issueBodySha256) {
+          assert.equal(result.status, 'verified-draft');
+          assert((await h.invoke({ action: 'status', ...select })).timeline);
+          await h.invoke(promoteDraft);
+          assert.equal((await h.settle()).result.status, 'verified-merge');
+          assert.equal(h.promotions[0].data.promotion.planAttemptId, 'native-run:plan');
+          assert.equal(h.promotions[0].data.promotion.plan.acceptanceSha256, privateEvidence.issueBodySha256);
+        } else {
+          assert.equal(result.phase, 'checkpoint');
+          assert.match(result.reason, /acceptance fingerprint no longer matches or could not be verified/);
+          assert(!h.calls.some(({ attempt }) => attempt.attemptId.startsWith('native-run-3:')));
+        }
+        for (const phase of ['plan', 'implement']) {
+          assert.equal(h.calls.filter(({ attempt }) => attempt.phase === phase).length, 1);
+        }
+      });
   }
 });
 
@@ -2043,6 +2069,34 @@ test('promotion retains the original plan owner after a settled Critique retry',
     [[`${predecessor.runId}:plan`, 'native-run:proof']]);
   assert.deepEqual(phasesAfterDraft(h).map(({ attempt }) => attempt.phase), ['merge-check', 'ship', 'verify-merge']);
   assert.deepEqual(predecessor.saved(), original);
+});
+
+test('promotion of a private Critique successor verifies its pinned issue acceptance', async (t) => {
+  for (const observedHash of [privateEvidence.issueBodySha256, 'f'.repeat(64), undefined]) {
+    const h = await harness(t, {
+      loop: true, risky: true, legacyReadFailure: 'ENOENT',
+      respond({ attempt, result }) {
+        return attempt.attemptId === 'native-run:draft-critique' ?
+          privateBlock(attempt, 'Could not verify the start entry.') : result;
+      },
+      recoverPromotion: (receipt) => ({ ...receipt, acceptanceSha256: observedHash }),
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).result.phase, 'draft-critique');
+    await h.invoke(freshPrivateRetry);
+    assert.equal((await h.settle()).result.status, 'verified-draft');
+    await h.invoke(promoteDraft);
+    const { result } = await h.settle();
+    assert.equal(h.promotions[0].data.promotion.plan.acceptanceSha256, privateEvidence.issueBodySha256);
+    assert.match(h.promotions[0].prompt, /return the independently observed hash as acceptanceSha256/);
+    if (observedHash === privateEvidence.issueBodySha256) {
+      assert.equal(result.status, 'verified-merge');
+    } else {
+      assert.equal(result.phase, 'promotion');
+      assert.match(result.reason, /acceptance fingerprint no longer matches or could not be verified/);
+      assert(!h.calls.some(({ attempt }) => attempt.phase === 'ship'));
+    }
+  }
 });
 
 test('promotion fails closed on missing authority, ownership, or mismatched historical completion', async (t) => {
