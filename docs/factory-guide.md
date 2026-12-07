@@ -122,9 +122,10 @@ completed runs (even those that completed with a blocker), cancelled and
 nonresumable runs, superseded attempts, other sessions, and legacy coordinators
 without a native run. A batch shows a bounded sample of its active or held
 items and a queued count, not one row per issue. If no active or held items
-are verified, the Issue column shows up to three verified queued issue links
-and counts any additional queued issues. If the list is incomplete, the
-report says so and keeps the rows it could verify.
+are verified, the Issue column shows up to three queued issue links. If there
+are no queued items, it shows up to three verified batch member links instead.
+In either case, it counts any additional issues. If the list is incomplete,
+the report says so and keeps the rows it could verify.
 
 Elapsed time is measured from the recorded run start to observation. AI
 credits use the exact native run total or measured direct-worker usage when

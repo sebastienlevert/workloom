@@ -2611,6 +2611,29 @@ test('Factory overview identifies batches awaiting approval with bounded queued 
   ]);
 });
 
+test('Factory overview identifies batches whose items finished before the native run', async (t) => {
+  const h = await overviewHarness(t);
+  const scopes = [21, 22, 23, 24].map((issue) => ({
+    ...scope, host: 'github.example.com', issue, branch: `feat/${issue}-overview`, worktree: `E:\\project\\${issue}-overview`,
+  }));
+  const batch = h.add('finished-items', { batch: bindBatch({ scopes }) });
+  for (const [ordinal, item] of scopes.entries()) {
+    assert.equal((await h.advance(batchItemId(batch.runId, ordinal), item)).status, 'verified-draft');
+  }
+  for (const [status, canResume, label] of [['running', false, 'Running'], ['halted', true, 'Halted (resumable)']]) {
+    const result = await h.invoke({ detail: () => ({ ...batch, revision: 3, status, canResume }) });
+    assert.equal(result.status, 'complete');
+    const rows = overviewRows(result);
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0].slice(2).split(' | ').slice(0, 4), [
+      '[#21](https://github.example.com/test-owner/project/issues/21); [#22](https://github.example.com/test-owner/project/issues/22); [#23](https://github.example.com/test-owner/project/issues/23); +1 more',
+      '—',
+      'No active item',
+      `${label}; 0 queued`,
+    ]);
+  }
+});
+
 test('Factory overview honors current native eligibility and exact successor ownership', async (t) => {
   const h = await overviewHarness(t);
   const item = (issue) => ({ ...scope, issue });

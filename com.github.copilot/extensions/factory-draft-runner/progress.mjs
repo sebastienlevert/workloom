@@ -343,8 +343,9 @@ function overviewRow({ native, scopes, items, attention, observedAt, workers }) 
     if (visible.length) {
       cells = [0, 1, 2].map((index) => visible.map((item) => item[index]).join('; '));
     } else {
-      const issues = queued.slice(0, limit).map(issueLink);
-      if (queued.length > limit) issues.push(`+${queued.length - limit} more`);
+      const members = queued.length ? queued : scopes;
+      const issues = members.slice(0, limit).map(issueLink);
+      if (members.length > limit) issues.push(`+${members.length - limit} more`);
       cells = [issues.join('; ') || missing, missing,
         unknown ? 'No active item verified' : queued.length === items.length ? 'No item started' : 'No active item'];
     }
