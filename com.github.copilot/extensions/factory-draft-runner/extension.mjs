@@ -4,11 +4,14 @@ import { createController, defineDraftWorkflow } from './adapter.mjs';
 import manifest from './extension.json' with { type: 'json' };
 
 let journal, handle;
-const workflow = defineWorkflow(defineDraftWorkflow({
+const journalAccess = {
   read: (...args) => journal.read(...args),
+  readEntry: (...args) => journal.readEntry(...args),
+  keysWithPrefix: (...args) => journal.keysWithPrefix(...args),
   claim: (...args) => journal.claim(...args),
   pathFor: (...args) => journal.pathFor(...args),
-}));
+};
+const workflow = defineWorkflow(defineDraftWorkflow(journalAccess));
 const session = await joinSession({
   workflows: [workflow],
   tools: [{

@@ -2,21 +2,24 @@ import assert from 'node:assert/strict';
 import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { digest } from './journal.mjs';
 import { pendingInput } from './human-input.mjs';
-import { issueKey, phases, readTimeline } from './runner.mjs';
+import { issueKey, phases, readPrivateRecovery, readTimeline } from './runner.mjs';
 
 export const promotionKey = (scope) => `${issueKey(scope)}:promote-v1`;
 export const promotionPhase = 'Revalidate verified draft';
 
 export function promotionHistory(journal, key, runId, kickoff) {
-  const { scope, profile, feedback, splitProof, validationProtocol, checkpoint, critiqueRecovery, feedbackProtocol, panelProtocol } = kickoff.binding;
+  const { scope, profile, feedback, splitProof, validationProtocol, checkpoint, critiqueRecovery, feedbackProtocol,
+    panelProtocol, privateCritiqueProtocol, privateRecovery } = kickoff.binding;
   assert(scope?.endpoint === 'draft' && !kickoff.binding.batch && !kickoff.binding.promotion &&
     !pendingInput(journal, runId) && (validationProtocol === undefined || validationProtocol === 1),
   'Promotion requires a settled single-issue draft and its original validation protocol');
   const timeline = readTimeline({
-    binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol, panelProtocol },
+    binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol,
+      critiqueRecovery, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery },
     config: profile.config, select: (phase) => profile.selections[phase], journal,
+    ...(privateRecovery ? { history: readPrivateRecovery(journal, scope, privateRecovery).history } : {}),
   });
-  assert(timeline.at(-1)?.phase.id === 'assess' && timeline.every(({ status }) => ['passed', 'skipped'].includes(status)),
+  assert(timeline.at(-1)?.phase.id === 'assess' && timeline.every(({ status }) => ['passed', 'skipped', 'retrying'].includes(status)),
     'The original draft timeline is incomplete');
   const recorded = new Map(timeline.map((entry) => [entry.phase.id, entry]));
   assert(phases.every(({ id }) => recorded.get(id)?.status === 'passed' ||
@@ -26,7 +29,7 @@ export function promotionHistory(journal, key, runId, kickoff) {
   const proof = recorded.get('proof');
   const candidate = (recorded.get('correct') ?? recorded.get('implement')).receipt;
   // Checkpoint adoption can seed the plan receipt but never owns its original comment.
-  const planRun = checkpoint?.planRunId ?? checkpoint?.runId ?? critiqueRecovery?.runId;
+  const planRun = checkpoint?.planRunId ?? checkpoint?.runId ?? critiqueRecovery?.runId ?? privateRecovery?.runId;
   const planAttemptId = planRun ? `${planRun}:plan` : plan.attempt.attemptId;
   const proofAttemptId = proof.attempt.attemptId;
   assert(/^[A-Za-z0-9_-]{1,160}:plan$/.test(planAttemptId) && /^[A-Za-z0-9_-]{1,160}:proof(?:-[2-9]|-\d{2,})?$/.test(proofAttemptId),

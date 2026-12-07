@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { createController, defineDraftWorkflow, pinProfile, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
+import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
 import { localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 import { readDeliveryPolicy } from '../skills/factory/scripts/delivery-policy.mjs';
@@ -23,6 +24,19 @@ const target = { baseSha: scope.baseSha, pr: 12, head: 'b'.repeat(40) };
 const planHash = 'c'.repeat(64);
 const mergeScope = { ...scope, endpoint: 'merge', mergeConsent: '--runner --merge' };
 const mergeCommit = 'd'.repeat(40);
+const privateFinding = { cause: 'journal-owner', observation: 'The reviewer owns a controller-side file read.',
+  expected: 'The controller verifies its own journal.', correction: 'Pass the checked receipt to the reviewer.',
+  source: 'Controller dispatch and native reviewer trace' };
+const privateEvidence = { issueBodySha256: 'a'.repeat(64), issueCreatedAt: '2026-12-05T18:00:00Z', issueLastEditedAt: null };
+const freshPrivateRetry = { action: 'retry', scope: { ...scope, authorityRef: 'user-turn-2' }, retryEvidence: privateEvidence };
+
+function privateRejection(result) {
+  return { ...result, receipt: { ...result.receipt, accepted: false, feedback: privateFinding } };
+}
+
+function privateBlock({ attemptId, binding }, reason, typed = false) {
+  return { attemptId, binding, status: 'blocked', reason, ...(typed ? { disposition: 'handoff-unusable' } : {}) };
+}
 
 function passed(attempt, risky) {
   const { scope } = attempt;
@@ -31,7 +45,8 @@ function passed(attempt, risky) {
   const candidate = { ...target, baseSha: scope.baseSha, pr };
   const current = { ...candidate, head: attempt.inputs.correct?.head ?? candidate.head };
   const id = attempt.attemptId ?? attempt.phase;
-  const body = `<!-- workloom:plan:${id.replace(/:draft-plan(?:-\d+)?$/, ':plan')} -->\n## Full plan\nRevision ${id}`;
+  const marker = attempt.privateRecovery ? `${attempt.privateRecovery.runId}:plan` : id.replace(/:draft-plan(?:-\d+)?$/, ':plan');
+  const body = `<!-- workloom:plan:${marker} -->\n## Full plan\nRevision ${id}`;
   const draftPlan = attempt.inputs['draft-plan'];
   const receipts = {
     triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices`,
@@ -39,7 +54,8 @@ function passed(attempt, risky) {
       ...(attempt.panelProtocol ? { panelPolicy: reviewPanelPolicy(scope.baseSha, null) } : {}),
       ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) },
     'draft-plan': { body, fingerprint: hashBody(body), riskSignals: risky ? ['lifecycle'] : [] },
-    'draft-critique': { planFingerprint: draftPlan?.fingerprint, accepted: true, source: 'observed draft critique' },
+    'draft-critique': { planFingerprint: draftPlan?.fingerprint, accepted: true, source: 'observed draft critique',
+      ...(attempt.privateRecovery ? { acceptanceSha256: attempt.privateRecovery.issueBodySha256 } : {}) },
     plan: { commentId: 9, url: `${root}/issues/${scope.issue}#issuecomment-9`,
       fingerprint: draftPlan?.fingerprint ?? planHash, riskSignals: draftPlan?.riskSignals ?? (risky ? ['lifecycle'] : []) },
     critique: { planFingerprint: planHash, accepted: true, source: 'observed plan review' },
@@ -83,7 +99,8 @@ function passed(attempt, risky) {
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
   mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
-  panel = false, lensResponse, loop = false, correctionLimit } = {}) {
+  panel = false, lensResponse, loop = false, correctionLimit, privateCritique = false, legacyReadFailure, rejectHandoff, typedDenial,
+  journalReads } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -109,8 +126,14 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       return answer ? answer(form) : { action: 'accept', content: { decision: 'hold' } };
     },
   } };
-  const agents = [];
-  const getRunDetail = async (runId) => ({ runId, agents: projectUsage(agents) });
+  const agents = [], agentEvents = [];
+  const getRunDetail = async (runId) => ({ runId, status: nativeRuns.get(runId)?.status,
+    startedAt: Date.UTC(2026, 11, 6, 18), liveAgentCount: 0,
+    agents: projectUsage(agents.filter((agent) => agent.runId === runId)) });
+  const eventLog = { async read({ agentIds }) {
+    return { cursorStatus: 'ok', hasMore: false, events: agentEvents.filter(({ agentId }) => agentIds.includes(agentId)) };
+  } };
+  const getRun = async (id) => { assert(nativeRuns.has(id)); return nativeRuns.get(id); };
   let ctx, native, limits, starts = 0;
   const nativeRuns = new Map();
   const nativePhases = [];
@@ -120,11 +143,171 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     } catch (error) {
       native = { runId: ctx.runId, status: error.code === 'paused' ? 'paused' : 'halted' };
     }
+
     nativeRuns.set(native.runId, native);
     return native;
   }
+
+  async function testPrivateCritique(suite) {
+    await suite.test('initial and revised private critics use only the checked inline handoff; publication uses the final exact bytes', async (t) => {
+      const journalReads = [];
+      const h = await harness(t, { loop: true, risky: true, privateCritique: true, journalReads,
+        respond({ attempt, result, handoff }) {
+          if (attempt.attemptId === 'native-run:draft-critique') return privateRejection(result);
+          if (attempt.attemptId === 'native-run:draft-plan-2') result.receipt.riskSignals = [];
+          if (attempt.attemptId === 'native-run:draft-critique-2') assert(handoff);
+          return result;
+        } });
+      await h.invoke({ action: 'start', scope });
+      assert.equal((await h.settle()).result.status, 'verified-draft');
+      const dispatched = h.calls.map(({ attempt }) => attempt.attemptId);
+      assert.deepEqual(dispatched.slice(0, 7), ['native-run:triage', 'native-run:draft-plan', 'native-run:draft-critique',
+        'native-run:draft-plan-2', 'native-run:draft-critique-2', 'native-run:plan', 'native-run:implement']);
+      assert(!journalReads.includes('draft-critique'));
+      assert(journalReads.includes('plan') && journalReads.includes('implement'));
+      const revised = h.read('native-run:draft-plan-2:result').receipt;
+      assert.equal(h.read('native-run:plan:result').receipt.fingerprint, revised.fingerprint);
+      assert.equal(h.read('native-run:implement:result').receipt.planFingerprint, revised.fingerprint);
+    });
+
+    await suite.test('one settled handoff retry keeps the revision and correction budget; a second failure holds', async (t) => {
+      for (const outcome of ['accept', 'finding', 'handoff', 'generic', 'wrong-native', 'typed-denial']) await t.test(outcome, async (t) => {
+        const h = await harness(t, { loop: true, risky: true, privateCritique: true, correctionLimit: 1, typedDenial: outcome === 'typed-denial',
+          projectUsage: (agents) => outcome === 'wrong-native'
+            ? agents.map((agent) => agent.label === 'native-run:draft-critique-2:execute' ? { ...agent, runId: 'foreign-run' } : agent)
+            : agents,
+          respond({ attempt, result }) {
+            if (attempt.attemptId === 'native-run:draft-critique') return privateRejection(result);
+            if (attempt.attemptId === 'native-run:draft-critique-2') return outcome === 'generic'
+              ? privateBlock(attempt, handoffFailure) : privateBlock(attempt, handoffFailure, true);
+            if (attempt.attemptId === 'native-run:draft-critique-retry-2') {
+              if (outcome === 'handoff') return privateBlock(attempt, handoffFailure, true);
+              if (outcome === 'finding') return privateRejection(result);
+            }
+            return result;
+          } });
+        await h.invoke({ action: 'start', scope });
+        const done = await h.settle();
+        const retries = h.calls.filter(({ attempt }) => attempt.attemptId.includes(':draft-critique-retry-'));
+        assert.equal(retries.length, ['generic', 'wrong-native', 'typed-denial'].includes(outcome) ? 0 : 1);
+        if (retries.length) {
+          assert.equal(retries[0].handoff.planFingerprint, h.read('native-run:draft-plan-2:result').receipt.fingerprint);
+          assert.equal((await h.invoke({ action: 'status', ...select })).timeline
+            .filter(({ status }) => status === 'retrying').length, 1);
+        }
+        assert.equal(done.result.status, outcome === 'accept' ? 'verified-draft' : 'blocked');
+        assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'plan').length, outcome === 'accept' ? 1 : 0);
+        assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-plan').length, 2);
+        if (outcome === 'handoff') assert.equal((await h.invoke(freshPrivateRetry)).status, 'blocked');
+      });
+    });
+
+    await suite.test('private critique holds on bad parent entries or foreign replies without replaying the native reviewer', async (t) => {
+      for (const variant of ['wrong-key', 'corrupt', 'missing', 'changed-draft', 'no-handoff-record', 'lost', 'foreign']) await t.test(variant, async (t) => {
+        const h = await harness(t, { loop: true, risky: true, privateCritique: true,
+          afterClaim(key, value, path) {
+            if (key === 'native-run:draft-critique:handoff' && variant === 'changed-draft') {
+              const draftPath = join(dirname(path), `${digest('native-run:draft-plan:result')}.json`);
+              const entry = JSON.parse(readFileSync(draftPath, 'utf8'));
+              entry.value.receipt.body += '\nUnplanned change';
+              writeFileSync(draftPath, JSON.stringify({ ...entry, hash: digest(entry.value) }));
+            }
+            if (key === 'native-run:draft-critique:result' && variant === 'no-handoff-record') {
+              rmSync(join(dirname(path), `${digest('native-run:draft-critique:handoff-result')}.json`));
+            }
+            if (key !== 'native-run:draft-critique:intent') return;
+            if (variant === 'wrong-key') writeFileSync(path, JSON.stringify({ version: 1, key: 'foreign:intent', hash: digest(value), value }));
+            if (variant === 'corrupt') writeFileSync(path, '{');
+            if (variant === 'missing') rmSync(path);
+          },
+          respond: ({ attempt, result }) => attempt.phase === 'draft-critique' && variant === 'lost' ? null : result,
+          rejectHandoff: variant === 'foreign' ? () => 'f'.repeat(64) : undefined });
+        await h.invoke({ action: 'start', scope });
+        await h.settle();
+        const nativeCritics = () => h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique').length;
+        assert.equal(nativeCritics(), ['lost', 'foreign', 'no-handoff-record'].includes(variant) ? 1 : 0);
+        assert.equal(h.read('native-run:plan:intent'), undefined);
+        if (['lost', 'foreign'].includes(variant)) {
+          h.connect();
+          await h.invoke({ action: 'resume', ...select });
+          assert.equal(nativeCritics(), 1);
+          assert.equal(h.read('native-run:implement:intent'), undefined);
+        }
+      });
+    });
+
+    await suite.test('explicit private retry reuses a proven legacy revision and never redrafts or publishes before fresh acceptance', async (t) => {
+      const h = await harness(t, { loop: true, risky: true, legacyReadFailure: 'ENOENT',
+        respond({ attempt, mode, result, publications }) {
+          if (attempt.attemptId === 'native-run:draft-critique') return privateRejection(result);
+          if (attempt.attemptId === 'native-run:draft-plan-2') result.receipt.riskSignals = [];
+          if (attempt.attemptId === 'native-run:draft-critique-2') return privateBlock(attempt, 'Could not verify the start entry.');
+          if (attempt.attemptId === 'native-run-2:plan') {
+            const key = 'native-run:plan';
+            if (mode === 'execute') {
+              assert(!publications.has(key));
+              publications.set(key, result);
+              return null;
+            }
+            return publications.get(key);
+          }
+          return result;
+        } });
+      await h.invoke({ action: 'start', scope });
+      const original = await h.settle();
+      assert.equal(original.result.phase, 'draft-critique');
+      const saved = h.read('native-run:draft-critique-2:result');
+      const originalDraft = h.read('native-run:draft-plan-2:result').receipt;
+      const [retry, duplicate] = await Promise.allSettled([h.invoke(freshPrivateRetry), h.invoke(freshPrivateRetry)]);
+      assert([retry, duplicate].some(({ value }) => value?.retryOf === original.runId));
+      assert.equal(h.calls.filter(({ attempt }) => attempt.attemptId.startsWith('native-run-2:')).length, 0);
+      h.connect();
+      assert.equal((await h.settle()).status, 'paused');
+      assert.equal(h.read('native-run-2:implement:intent'), undefined);
+      h.connect();
+      const successor = await h.invoke({ action: 'resume', ...select });
+      assert.equal(successor.result.status, 'verified-draft');
+      const resumed = h.calls.filter(({ attempt }) => attempt.attemptId.startsWith('native-run-2:'));
+      assert.deepEqual(resumed.slice(0, 4).map(({ attempt, mode }) => [attempt.phase, mode]),
+        [['draft-critique', 'execute'], ['plan', 'execute'], ['plan', 'reconcile'], ['implement', 'execute']]);
+      assert.equal(resumed[0].handoff.planFingerprint, originalDraft.fingerprint);
+      assert.equal(resumed[1].attempt.inputs['draft-plan'].body, originalDraft.body);
+      assert(resumed[1].prompt.includes('<!-- workloom:plan:native-run:plan -->'));
+      assert.deepEqual(h.read('native-run:draft-critique-2:result'), saved);
+      assert.equal(h.read('native-run:plan:intent'), undefined);
+      assert.equal(h.publications.size, 1);
+      assert.equal((await h.invoke({ action: 'status', ...select })).retryKind, 'private-critique');
+    });
+
+    await suite.test('legacy private retry holds without native proof, unchanged acceptance, fresh authority or a clean frontier', async (t) => {
+      for (const variant of ['deny', 'no-proof', 'acceptance', 'authority', 'destination', 'later-intent', 'pending-input', 'lost-admission']) {
+        await t.test(variant, async (t) => {
+          const h = await harness(t, { loop: true, risky: true,
+            legacyReadFailure: variant === 'deny' ? 'EACCES' : variant === 'no-proof' ? undefined : 'ENOENT',
+            failAdmission: variant === 'lost-admission' ? (starts) => starts === 2 : undefined,
+            respond: ({ attempt, result }) => attempt.phase === 'draft-critique'
+              ? privateBlock(attempt, 'Could not verify the start entry.') : result });
+          await h.invoke({ action: 'start', scope });
+          await h.settle();
+          const request = structuredClone(freshPrivateRetry);
+          if (variant === 'authority') request.scope.authorityRef = scope.authorityRef;
+          if (variant === 'acceptance') request.retryEvidence.issueLastEditedAt = '2026-12-06T18:30:00Z';
+          if (variant === 'destination') request.scope.branch = 'feat/7-other';
+          if (variant === 'later-intent') h.claim('native-run:implement-91:intent', 'x');
+          if (variant === 'pending-input') h.claim('native-run:human-input:reconcile', { version: 1 });
+          if (variant === 'lost-admission') {
+            await assert.rejects(h.invoke(request), /admission reply lost/);
+            h.connect();
+            assert.equal((await h.invoke({ action: 'status', ...select })).status, 'admission-unknown');
+            assert.equal((await h.invoke(request)).status, 'admission-unknown');
+          } else assert.equal((await h.invoke(request)).status, 'blocked');
+          assert(!h.calls.some(({ attempt }) => attempt.phase === 'plan' || attempt.phase === 'implement'));
+        });
+      }
+    });
+  }
   const session = {
-    ...human, sessionId: invoker.sessionId, rpc: { model, mode: { get: async () => mode } },
+    ...human, sessionId: invoker.sessionId, rpc: { model, mode: { get: async () => mode }, eventLog },
     workflow: {
       start: async (definition, options) => {
         assert.equal(definition, workflow);
@@ -139,7 +322,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             nativePhases.push(title);
           },
           log(line) { logs.push(line); },
-          session: { ...human, workflow: { getRunDetail }, send: sendFollowUp,
+          session: { ...human, rpc: { eventLog }, workflow: { getRunDetail, getRun }, send: sendFollowUp,
             log: async (message) => { finishReports.push(message); } },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
@@ -170,12 +353,28 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             const attempt = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound input (data): '))
               .slice('Bound input (data): '.length));
             const mode = opts.label.split(':').at(-1);
-            assert.equal(journal.read(`${attempt.attemptId}:intent`), attempt.binding);
-            const start = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Read-only start receipt (data): '))
-              .slice('Read-only start receipt (data): '.length));
-            const entry = JSON.parse(readFileSync(start.path, 'utf8'));
-            assert.deepEqual(entry, { version: 1, key: start.key, hash: start.sha256, value: attempt.binding });
-            assert.equal(start.key, `${attempt.attemptId}:${mode === 'execute' ? 'intent' : 'reconcile'}`);
+            const inline = 'Controller-verified private critique start (data): ';
+            const startLine = prompt.split('\n').find((line) => line.startsWith(inline));
+            const startLabel = 'Read-only start receipt (data): ';
+            let handoff, start;
+            if (startLine) {
+              assert.equal(attempt.phase, 'draft-critique');
+              assert(!prompt.includes(startLabel));
+              handoff = JSON.parse(startLine.slice(inline.length));
+              const { fingerprint, ...payload } = handoff;
+              assert.equal(fingerprint, digest(payload));
+              assert.deepEqual(payload, { version: 1, runId: ctx.runId, label: opts.label, mode: 'execute',
+                attemptId: attempt.attemptId, binding: attempt.binding, baseSha: attempt.scope.baseSha,
+                planFingerprint: hashBody(attempt.inputs['draft-plan'].body),
+                start: { version: 1, key: `${attempt.attemptId}:intent`, hash: digest(attempt.binding), value: attempt.binding } });
+            } else {
+              assert.equal(journal.read(`${attempt.attemptId}:intent`), attempt.binding);
+              start = JSON.parse(prompt.split('\n').find((line) => line.startsWith(startLabel)).slice(startLabel.length));
+              journalReads?.push(attempt.phase);
+              const entry = JSON.parse(readFileSync(start.path, 'utf8'));
+              assert.deepEqual(entry, { version: 1, key: start.key, hash: start.sha256, value: attempt.binding });
+              assert.equal(start.key, `${attempt.attemptId}:${mode === 'execute' ? 'intent' : 'reconcile'}`);
+            }
             const profileKey = { triage: 'planning', plan: 'planning', critique: 'review', 'draft-plan': 'planning', 'draft-critique': 'review',
               'verify-recovered-plan': 'planning',
               implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery',
@@ -186,22 +385,38 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               'merge-check': 'review', ship: 'delivery', 'verify-merge': 'proof' }[attempt.phase];
             assert.equal(opts.model, profile.selections[profileKey].model);
             assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
-            calls.push({ attempt, mode, prompt });
+            calls.push({ attempt, mode, prompt, handoff });
             const result = passed(attempt, risky);
-            const observation = { label: opts.label, runId: ctx.runId,
+            const observation = { label: opts.label, runId: ctx.runId, agentId: `agent-${calls.length}`,
+              toolCallId: `native-tool-${calls.length}`, status: 'running',
               startedAt: Date.UTC(2026, 11, 6, 18, 0, calls.length),
               model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort },
               consumedNanoAiu: attempt.phase === 'triage' ? 0 : attempt.scope.issue * 100_000_000 };
             agents.push(observation);
-            try { return respond ? await respond({ attempt, mode, prompt, result, publications }) : result; }
-            finally { observation.completedAt = observation.startedAt + 500; }
+            try {
+              const response = respond ? await respond({ attempt, mode, prompt, result, publications, handoff }) : result;
+              if (!handoff && start && attempt.phase === 'draft-critique' && response?.status === 'blocked' && legacyReadFailure) {
+                const { agentId } = observation;
+                const data = { toolCallId: 'view-start', toolName: 'view', readOnly: true, arguments: { path: start.path } };
+                agentEvents.push({ agentId, type: 'tool.execution_start', data },
+                  { agentId, type: 'tool.execution_complete', id: `failed-${agentId}`, data: {
+                    toolCallId: data.toolCallId, success: false, error: { code: legacyReadFailure } } },
+                  { agentId, type: 'assistant.message', data: { content: JSON.stringify(response) } });
+              }
+              if (!handoff || !response) return response;
+              if (typedDenial && response.disposition === 'handoff-unusable') {
+                agentEvents.push({ agentId: observation.agentId, type: 'tool.execution_complete',
+                  data: { toolCallId: 'denied-tool', success: false, error: { code: 'EACCES' } } });
+              }
+              return { handoffFingerprint: rejectHandoff?.(handoff) ?? handoff.fingerprint, ...response };
+            } finally { observation.completedAt = observation.startedAt + 500; observation.status = 'completed'; }
           },
         };
         native = { runId: ctx.runId, status: 'running' };
         nativeRuns.set(native.runId, native);
         return native;
       },
-      getRun: async (id) => { assert(nativeRuns.has(id)); return nativeRuns.get(id); },
+      getRun,
       getRunDetail,
       resume: async (id, options) => {
         assert.equal(id, native.runId);
@@ -215,15 +430,16 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     const storage = openJournal(path);
     journal = afterClaim ? { ...storage, claim(key, value) {
       const claimed = storage.claim(key, value);
-      if (claimed) afterClaim(key, value);
+      if (claimed) afterClaim(key, value, storage.pathFor(key));
       return claimed;
     } } : storage;
     workflow = defineDraftWorkflow(journal);
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
+      privateCritiqueProtocol: privateCritique ? 1 : 0,
       ...(correctionLimit === undefined ? {} : { resolveProfile: async () => profile }) });
   };
   connect();
-  return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses,
+  return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, testPrivateCritique,
     setMode: (next) => { mode = next; },
     async recordPreHostKickoff(owners) {
       const key = 'kickoff:test-owner/project#7';
@@ -276,6 +492,11 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     calls, logs, nativePhases, finishReports, questions, promotions, publications, workflow: () => workflow,
     get starts() { return starts; }, get limits() { return limits; } };
 }
+
+test('private Plan Critique handoff and recovery', async (t) => {
+  const { testPrivateCritique } = await harness(t);
+  await testPrivateCritique(t);
+});
 
 test('one kickoff runs all skills in order, critiques risk and independently verifies a draft', async (t) => {
   const h = await harness(t, { risky: true });
