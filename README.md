@@ -153,6 +153,60 @@ Confirmation piggybacks on existing reads/replies, not another approval prompt,
 heartbeat loop or worker. An unavailable old-session adapter is reported, not
 silently fixed by reinstalling the plugin or restarting a session.
 
+**Opt-in:** `/factory owner/repo#123 --runner` starts the
+[deterministic draft runner](skills/factory/references/draft-runner.md). Code
+dispatches existing Workloom skill workers in order and persists the intent
+and receipt for each stage. A restart reconciles unknown work without
+replaying it. This first route uses Copilot's native workflow workers for one
+issue and defaults to a verified draft; no Flight Deck child sessions.
+Use [an ordered draft batch](skills/factory/references/batch-runner.md) for multiple
+issues, sequential by default or with an explicit `--parallel --max-agents N`.
+Explicit [`--runner --merge`](skills/factory/references/merge-runner.md) adds
+an independent readiness check, existing guarded Ship gates, and final merge
+verification. It works in Autopilot without turning that mode into merge consent.
+Each workflow update links the issue and the PR with short Markdown labels
+(or says no PR is published),
+explains the phase's purpose or outcome, and links to the verified plan, draft
+PR, and proof as they arrive. Use the same `--runner`
+invocation with `--status` for an ordered recap, including skipped or blocked
+phases and any attempt still awaiting evidence.
+At finish, Factory posts a plain-language summary in the session: outcome,
+issue title and link, what changed, and the verified PR link. Batches include
+one entry per issue and distinguish holds and items that did not start.
+The finish report and `--status` show native worker start/end times in runner
+host local time and
+reported AI Credits for each step, with recovery attempts listed separately.
+Live updates start with a whole-second local log timestamp such as
+`[2026-12-06T14:45:51]` and report AI Credits without repeating worker times.
+Worker launches show the requested model and reasoning effort; outcomes show
+what the runtime actually used, or say when it wasn't reported.
+Live phase statuses are capitalized and use catalog model names and readable
+thinking labels. Structured status retains the original IDs and values.
+Structured status retains precision and the local offset for machines. Missing
+measurements are marked unavailable, not zero.
+The finish report links the issue and any verified PR and shows each applicable
+phase's outcome, elapsed time, AIC and model in a Markdown table. The final row
+reports run wall-clock time and combined measured worker AIC, including recovery
+attempts and labeling partial coverage. Parallel phases are not added into elapsed time.
+For guarded merge, [merge-dependent acceptance](skills/factory/references/split-proof.md)
+can be planned for after merge when trusted policy permits. Pre-merge proof
+and all other merge gates still apply. Factory does not report delivery complete
+until it verifies the deferred checks against the actual merge commit.
+The deterministic runner distinguishes required gates from advisory signals.
+Repositories can tailor phase evidence with a root `FACTORY.md` on the trusted
+base. See [required gates and project overrides](skills/factory/references/required-checks.md).
+New runs can [reconcile a rejected receipt read-only or route an actionable
+review finding back to Address](skills/factory/references/runner-feedback.md).
+One bounded correction is followed by fresh review and proof on the new head.
+An explicit runner invocation starts without a second confirmation in
+Interactive or Autopilot mode. Plan mode cannot execute. On a hold, the original
+session shows native **Input Required** with
+the affected issue, phase, reason and next step. Unknown effects can only be
+reconciled read-only; the form does not grant approvals or clear required gates.
+After fixing a terminal Triage blocker, use `--runner --retry` for one new
+attempt in the same session. Keep `--merge` if originally selected. Factory
+preserves the original run and refuses retries once a later phase was reached.
+
 The editable [Factory config](skills/factory/config.json) is the single source
 of model, reasoning-effort, correction-budget and Flight Deck continuation defaults. The
 [read-only selector](skills/factory/scripts/phase-config.mjs) validates/fingerprints

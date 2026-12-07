@@ -32,6 +32,16 @@ the [executor contract](references/executor-contract.md), not another batch.
 ```text
 /factory owner/repo
 /factory owner/repo#123 --mode ready
+/factory owner/repo#123 --runner
+/factory owner/repo#123 --runner --merge
+/factory owner/repo#123 owner/repo#124 --runner
+/factory owner/repo#123 owner/repo#124 --runner --parallel --max-agents 2
+/factory owner/repo#123 --runner --status
+/factory owner/repo#123 --runner --resume
+/factory owner/repo#123 --runner --retry
+/factory owner/repo#123 --runner --retry --merge
+/factory owner/repo#123 --runner --checkpoint
+/factory owner/repo#123 --runner --continue [--merge]
 /factory owner/repo#123 --ship
 /factory owner/repo#123 --merge
 /factory owner/repo#123 owner/repo#124 owner/repo#125 --ship
@@ -49,6 +59,17 @@ the [executor contract](references/executor-contract.md), not another batch.
 
 These are skill-request options, not executable CLI commands. Resolve the exact
 repository, ordered issue references, selected endpoint and explicit finite limits.
+
+The opt-in `--runner` route defaults to verified draft. Follow the
+[deterministic draft runner](references/draft-runner.md) for single issue
+kickoff, `--status`, `--resume` or an explicit pre-write `--retry`. Use the
+[batch runner](references/batch-runner.md) for multiple explicit issues in
+order, sequentially or with `--parallel --max-agents N`. For `--checkpoint`
+or `--continue`, follow the [shared checkpoint contract](references/shared-checkpoint.md).
+The only endpoint override for a single issue is explicit
+`--runner --merge`, which uses the [deterministic merge endpoint](references/merge-runner.md).
+Autopilot does not grant merge consent. Do not combine these controls or also
+enter the model-coordinated path below.
 A repository-only request selects **one issue by default**, through triage in the
 authorized backlog scope. An explicit list authorizes exactly that finite list,
 not an account-wide or continually refilled queue.

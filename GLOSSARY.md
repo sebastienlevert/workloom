@@ -238,6 +238,13 @@ tracked by issue59, not permission to launch or merge work.
 **Status:** Documented.
 **Evidence:** [Executor contract](https://github.com/sebastienlevert/workloom/blob/34b537e87e2b77c45d83e0c21c6fdc46075865ef/skills/factory/references/executor-contract.md).
 
+### Factory draft runner
+**Definition:** The code-owned sequence that dispatches existing Workloom skill workers for one issue and advances only on matching durable receipts, ending at a verified draft.
+**Relationships:** Implements a bounded [Factory batch](#factory-batch) through native workers while retaining the existing [plan comment](#plan-comment) and [draft PR](#draft-pr) contracts.
+**Distinctions:** It is not a second implementation or merge policy. An interrupted dispatch is reconciled read-only, not automatically replayed; a journal receipt does not grant [authority](#authority).
+**Status:** Proposed.
+**Evidence:** [Draft runner issue](https://github.com/sebastienlevert/workloom/issues/78).
+
 ### Phase worker
 **Definition:** A fresh child agent executing one explicitly started, candidate-bound delivery phase for a persistent feature coordinator.
 **Relationships:** Belongs to a [feature executor](#feature-executor), uses a [phase profile](#phase-profile), returns [verification evidence](#verification-evidence) and preserves [authority](#authority).

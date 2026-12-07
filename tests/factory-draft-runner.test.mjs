@@ -1,0 +1,962 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createController, defineDraftWorkflow, pinProfile } from '../extensions/factory-draft-runner/adapter.mjs';
+import { digest, openJournal } from '../extensions/factory-draft-runner/journal.mjs';
+import { localTimestamp } from '../extensions/factory-draft-runner/progress.mjs';
+import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
+
+const scope = {
+  repository: 'test-owner/project', issue: 7, actor: 'maintainer', authorityRef: 'user-turn-1',
+  base: 'main', baseSha: 'a'.repeat(40), branch: 'feat/7-example', worktree: 'E:\\project\\7-example',
+  endpoint: 'draft', backend: 'subagent',
+};
+const select = { repository: scope.repository, issue: scope.issue };
+const invoker = { sessionId: 'parent' };
+const target = { baseSha: scope.baseSha, pr: 12, head: 'b'.repeat(40) };
+const planHash = 'c'.repeat(64);
+const mergeScope = { ...scope, endpoint: 'merge', mergeConsent: '--runner --merge' };
+const mergeCommit = 'd'.repeat(40);
+
+function passed(attempt, risky) {
+  const { scope } = attempt;
+  const pr = scope.issue + 5;
+  const candidate = { ...target, baseSha: scope.baseSha, pr };
+  const current = { ...candidate, head: attempt.inputs.correct?.head ?? candidate.head };
+  const receipts = {
+    triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices` },
+    plan: { commentId: 9, url: `https://github.com/${scope.repository}/issues/${scope.issue}#issuecomment-9`,
+      fingerprint: planHash, riskSignals: risky ? ['lifecycle'] : [] },
+    critique: { planFingerprint: planHash, accepted: true, source: 'observed plan review' },
+    implement: { ...candidate, planFingerprint: planHash, branch: scope.branch, draft: true,
+      url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'bound check receipt',
+      summary: 'Added a README table to help readers choose the right workflow.' },
+    review: { ...candidate, clean: true, source: 'observed diff review' },
+    correct: { ...candidate, head: 'e'.repeat(40), previousHead: candidate.head, branch: scope.branch,
+      draft: true, url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'correction checks passed' },
+    're-review': { ...current, clean: true, source: 'corrected diff review' },
+    proof: { ...current, commentId: 19, url: `https://github.com/${scope.repository}/pull/${pr}#issuecomment-19`, result: 'proven' },
+    assess: { ...current, draft: true, planFingerprint: planHash, proofCommentId: 19, closingIssue: scope.issue, verified: true },
+    'merge-check': { ...candidate, checksPassed: true, reviewVerified: true, proofCommentId: 19,
+      policyVerified: true, source: 'bound merge-readiness receipt' },
+    ship: { ...candidate, mergeCommit, merged: true },
+    'verify-merge': { ...candidate, mergeCommit, merged: true, closedIssue: 7, issueClosed: true },
+  };
+  return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed',
+    receipt: { baseSha: scope.baseSha, ...receipts[attempt.phase] } };
+}
+
+async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
+  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp } = {}) {
+  const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  let journal = openJournal(path);
+  let workflow = defineDraftWorkflow(journal);
+  const config = readFactoryConfig();
+  const models = [...new Set(Object.values(config.phases).map((phase) => phase.model))].map((modelId) => ({
+    modelId, needsEnablement: false, reasoningEfforts: Object.values(config.phases)
+      .filter((phase) => phase.model === modelId).flatMap(({ reasoningEffort, escalationEffort }) =>
+        [reasoningEffort, escalationEffort].filter(Boolean)),
+  }));
+  const model = {
+    list: async () => ({ list: models.map(({ modelId: id }) => ({
+      id, name: ({ 'gpt-6.2-astra': 'GPT-6.2 Astra', 'gpt-6.2-sol': 'GPT-6.2 Sol' })[id],
+    })) }),
+    getSelectionPolicy: async () => ({ ready: true, models }),
+  };
+  const profile = await pinProfile(model, config);
+  const calls = [], logs = [], finishReports = [], publications = new Map();
+  const questions = [];
+  const human = { capabilities: { ui: { elicitation: supportsInput } }, ui: {
+    async elicitation(form) {
+      questions.push(form);
+      return answer ? answer(form) : { action: 'accept', content: { decision: 'hold' } };
+    },
+  } };
+  const agents = [];
+  const getRunDetail = async (runId) => ({ runId, agents: projectUsage(agents) });
+  let ctx, native, limits, starts = 0;
+  const nativeRuns = new Map();
+  const nativePhases = [];
+  async function settle() {
+    try {
+      native = { runId: ctx.runId, status: 'completed', result: await workflow.run(ctx) };
+    } catch (error) {
+      native = { runId: ctx.runId, status: error.code === 'paused' ? 'paused' : 'halted' };
+    }
+    nativeRuns.set(native.runId, native);
+    return native;
+  }
+  const session = {
+    ...human, sessionId: invoker.sessionId, rpc: { model, mode: { get: async () => mode } },
+    workflow: {
+      start: async (definition, options) => {
+        assert.equal(definition, workflow);
+        assert.equal(options.logPhaseNames, false);
+        starts++;
+        limits = options.limits;
+        if (failAdmission === true || failAdmission?.(starts)) throw new Error('SDK admission reply lost');
+        ctx = {
+          args: options.args, runId: starts === 1 ? 'native-run' : `native-run-${starts}`,
+          phase(title) {
+            assert(workflow.meta.phases.some((phase) => phase.title === title));
+            nativePhases.push(title);
+          },
+          log(line) { logs.push(line); },
+          session: { ...human, workflow: { getRunDetail }, send: sendFollowUp,
+            log: async (message) => { finishReports.push(message); } },
+          pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
+          agent: async (prompt, opts) => {
+            if (opts.label.endsWith(':checkpoint-recovery')) return recoverCheckpoint(prompt);
+            const attempt = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound input (data): '))
+              .slice('Bound input (data): '.length));
+            const mode = opts.label.split(':').at(-1);
+            assert.equal(journal.read(`${attempt.attemptId}:intent`), attempt.binding);
+            const start = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Read-only start receipt (data): '))
+              .slice('Read-only start receipt (data): '.length));
+            const entry = JSON.parse(readFileSync(start.path, 'utf8'));
+            assert.deepEqual(entry, { version: 1, key: start.key, hash: start.sha256, value: attempt.binding });
+            assert.equal(start.key, `${attempt.attemptId}:${mode === 'execute' ? 'intent' : 'reconcile'}`);
+            const profileKey = { triage: 'planning', plan: 'planning', critique: 'review',
+              implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery',
+              correct: 'implementation', 're-review': 'review',
+              'merge-check': 'review', ship: 'delivery', 'verify-merge': 'proof' }[attempt.phase];
+            assert.equal(opts.model, profile.selections[profileKey].model);
+            assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
+            calls.push({ attempt, mode, prompt });
+            const result = passed(attempt, risky);
+            const observation = { label: opts.label, runId: ctx.runId,
+              startedAt: Date.UTC(2026, 11, 6, 18, 0, calls.length),
+              model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort },
+              consumedNanoAiu: attempt.phase === 'triage' ? 0 : attempt.scope.issue * 100_000_000 };
+            agents.push(observation);
+            try { return respond ? await respond({ attempt, mode, prompt, result, publications }) : result; }
+            finally { observation.completedAt = observation.startedAt + 500; }
+          },
+        };
+        native = { runId: ctx.runId, status: 'running' };
+        nativeRuns.set(native.runId, native);
+        return native;
+      },
+      getRun: async (id) => { assert(nativeRuns.has(id)); return nativeRuns.get(id); },
+      getRunDetail,
+      resume: async (id, options) => {
+        assert.equal(id, native.runId);
+        assert.equal(options.logPhaseNames, false);
+        return settle();
+      },
+    },
+  };
+  let controller;
+  const connect = () => {
+    journal = openJournal(path);
+    workflow = defineDraftWorkflow(journal);
+    controller = createController({ session, journal, workflow });
+  };
+  connect();
+  return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
+    setMode: (next) => { mode = next; },
+    recordLegacyContinuation(binding, result, status = 'completed') {
+      const key = `kickoff:${binding.scope.repository}#${binding.scope.issue}:continue`;
+      const fingerprint = digest(binding);
+      const runId = 'legacy-continuation';
+      journal.claim(key, { version: 1, fingerprint, binding });
+      journal.claim(`${key}:native`, { fingerprint, runId });
+      nativeRuns.set(runId, { runId, status, result });
+    },
+    calls, logs, nativePhases, finishReports, questions, publications, workflow: () => workflow,
+    get starts() { return starts; }, get limits() { return limits; } };
+}
+
+test('one kickoff runs all skills in order, critiques risk and independently verifies a draft', async (t) => {
+  const h = await harness(t, { risky: true });
+  assert.equal((await h.invoke({ action: 'start', scope })).nativeStatus, 'running');
+  assert.equal((await h.invoke({ action: 'start', scope })).runId, 'native-run');
+  assert.equal(h.starts, 1);
+  const outcome = await h.settle();
+  assert.equal(outcome.result.status, 'verified-draft');
+  assert.deepEqual(h.finishReports, [outcome.result.report]);
+  assert.match(outcome.result.report, /Factory summary: Verified draft PR/);
+  assert(outcome.result.report.includes('[Issue #7](https://github.com/test-owner/project/issues/7): Clarify issue 7 workflow choices'));
+  assert.match(outcome.result.report, /Implemented: Added a README table/);
+  assert(outcome.result.report.includes('[PR #12](https://github.com/test-owner/project/pull/12)'));
+  assert(outcome.result.report.includes('[Proof](https://github.com/test-owner/project/pull/12#issuecomment-19)'));
+  assert.match(outcome.result.report, /\| Phase \| Status \| Summary \| Elapsed \| AIC \| Model \| Thinking \|/);
+  assert.match(outcome.result.report, /\| Triage \| Passed \| .+ \| 500ms \| 0 \|/);
+  assert.match(outcome.result.report, /\| Implement \| Passed \| .+ \| 500ms \| 0\.7 \|/);
+  assert.match(outcome.result.report, /\| Correct the draft \| Skipped \|/);
+  assert.match(outcome.result.report, /\| \*\*Total\*\* \| .+ \| \d+(?:ms|s) \| 4\.2 \| — \| — \|$/);
+  const triageLog = h.logs.find((line) => line.includes('Triage: Passed'));
+  assert.match(h.logs[0], /Issue #7.*Factory: Starting\. Endpoint: draft\. Next: Triage/);
+  assert.match(triageLog, /Usage: 0 AI Credits\./);
+  assert.match(triageLog, /Model \/ thinking used: GPT-6\.2 Astra \/ High/);
+  assert.match(h.logs.find((line) => line.includes('Triage: Started')),
+    /Model \/ thinking requested: GPT-6\.2 Astra \/ High/);
+  assert.doesNotMatch(triageLog, /\b(?:start|end) \d{4}-/);
+  assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
+    ['triage', 'plan', 'critique', 'implement', 'review', 'proof', 'assess']);
+  assert.deepEqual(h.nativePhases, ['Triage', 'Plan', 'Plan critique', 'Implement', 'Review', 'Prove', 'Verify draft']);
+  assert(h.calls[3].prompt.includes('registered Workloom implement skill'));
+  assert(h.calls.every(({ prompt }) => prompt.includes('At every Factory phase, separate the evidence')));
+  assert(h.calls.every(({ prompt }) => prompt.includes('optional root `FACTORY.md` from')));
+  assert.match(h.calls[3].prompt, /Owning skill from the installed Workloom package:\n---\r?\nname: implement/);
+  assert.equal(h.calls[3].attempt.inputs.critique.planFingerprint, planHash);
+  assert.equal(h.calls[6].attempt.inputs.proof.commentId, 19);
+  const report = await h.invoke({ action: 'status', ...select });
+  assert.equal(report.result.url, outcome.result.url);
+  assert.equal(report.issue, 'https://github.com/test-owner/project/issues/7');
+  assert.equal(report.current, null);
+  assert.deepEqual(report.timeline.flatMap(({ links }) => links?.map(({ label }) => label) ?? []),
+    ['Plan comment', 'Draft PR', 'Proof comment', 'Verified draft']);
+  assert(h.logs.some((line) => line.includes('[Plan comment](https://github.com/test-owner/project/issues/7#issuecomment-9)')));
+  assert(h.logs.some((line) => line.includes('Review and proof are still required.')));
+  assert(h.logs.every((line) =>
+    /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\] \[Issue #7\]\(https:\/\/github\.com\/test-owner\/project\/issues\/7\) \| /.test(line)));
+  assert.match(outcome.result.report, /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\] Factory summary:/);
+  assert.match(report.asOf, /[+-]\d\d:\d\d$/);
+  assert.match(h.logs.find((line) => line.includes('Plan: Started')), /PR not yet published/);
+  assert.match(h.logs.find((line) => line.includes('Review: Started')),
+    /\[PR #12\]\(https:\/\/github\.com\/test-owner\/project\/pull\/12\) \(`bbbbbbb`\) \| Review: Started.*Review the exact draft candidate/);
+  assert.match(h.logs.find((line) => line.includes('Verify draft: Started')),
+    /Issue #7.*PR #12.*Verify draft: Started.*Independently verify the draft state/);
+  assert.equal(report.timeline.find(({ phase }) => phase === 'Review').pr.head, target.head);
+  await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
+});
+
+test('parent restart after draft creation recovers read-only without dispatching a second writer', async (t) => {
+  const h = await harness(t, {
+    respond({ attempt, mode, prompt, result, publications }) {
+      if (attempt.phase !== 'implement') return result;
+      if (mode === 'execute') {
+        publications.set(attempt.attemptId, result);
+        throw new Error('Lost result after publication');
+      }
+      assert.match(prompt, /Read-only recovery/);
+      assert.match(prompt, /do not rerun, write, post, push/);
+      return publications.get(attempt.attemptId);
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).status, 'halted');
+  h.connect();
+  h.setMode('plan');
+  assert.equal((await h.invoke({ action: 'status', ...select })).nativeStatus, 'halted');
+  assert.equal((await h.invoke({ action: 'resume', ...select })).status, 'blocked');
+  assert.equal(h.calls.length, 3);
+  h.setMode('interactive');
+  const resumed = await h.invoke({ action: 'resume', ...select });
+  assert.equal(resumed.result.status, 'verified-draft');
+  assert.deepEqual(h.nativePhases.slice(2, 4), ['Implement', 'Implement']);
+  assert(h.logs.some((line) => /Factory: Resuming\. Endpoint: draft\. Next: Implement/.test(line)));
+  assert.match(resumed.result.report, /\| Implement \(recovery\) \| Passed \| .+ \| 500ms \| 0\.7 \|/);
+  assert.match(resumed.result.report, /\| \*\*Total\*\* \| .+ \| 4\.2 \| — \| — \|$/);
+  assert.deepEqual(resumed.timeline.find(({ phase }) => phase === 'Implement').usage.map(({ attempt }) => attempt),
+    ['execute', 'reconcile']);
+  assert.match(resumed.timeline.find((event) => event.phase === 'Implement').detail, /Recovered existing evidence/);
+  assert(h.logs.some((line) => line.includes('previous dispatch has no verified result')));
+  assert(h.logs.some((line) => line.includes('No recorded plan risk triggered')));
+  assert.deepEqual(h.calls.map(({ attempt, mode }) => [attempt.phase, mode]), [
+    ['triage', 'execute'], ['plan', 'execute'], ['implement', 'execute'], ['implement', 'reconcile'],
+    ['review', 'execute'], ['proof', 'execute'], ['assess', 'execute'],
+  ]);
+  assert.equal(h.publications.size, 1);
+  assert.equal(h.starts, 1);
+  assert.equal(h.questions.length, 0);
+});
+
+test('explicit interactive draft and guarded merge start without a native form', async (t) => {
+  for (const [selected, supportsInput] of [[scope, false], [mergeScope, true]]) {
+    const h = await harness(t, { mode: 'interactive', supportsInput });
+    assert.equal((await h.invoke({ action: 'start', scope: selected })).nativeStatus, 'running');
+    assert.equal(h.starts, 1);
+    assert.equal(h.questions.length, 0);
+  }
+});
+
+test('merge-dependent acceptance needs matching pre-merge proof and exact post-merge evidence', async (t) => {
+  const check = 'Verify the first Pages deployment serves the merged revision';
+  for (const scenario of ['verified', 'missing proof scope', 'site pending', 'foreign merge', 'draft']) {
+    const h = await harness(t, {
+      respond({ attempt, prompt, result }) {
+        const { phase, inputs } = attempt;
+        if (phase === 'plan') result.receipt.postMergeChecks = [check];
+        if (phase === 'proof') {
+          assert.match(prompt, /pending, not passed/);
+          if (scenario !== 'missing proof scope') result.receipt.postMergeChecks = [check];
+        }
+        if (phase === 'verify-merge') {
+          assert.deepEqual(inputs.proof.postMergeChecks, [check]);
+          assert.equal(inputs.ship.mergeCommit, mergeCommit);
+          if (scenario === 'site pending') return {
+            attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Pages deployment pending',
+          };
+          if (scenario === 'foreign merge') result.receipt.mergeCommit = 'f'.repeat(40);
+          result.receipt.postMergeEvidence = [{ check, source: 'Verified deployment and public revision' }];
+        }
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope: scenario === 'draft' ? scope : mergeScope });
+    const { result } = await h.settle();
+    const dispatchedShip = h.calls.filter(({ attempt }) => attempt.phase === 'ship').length;
+    if (scenario === 'verified') {
+      assert.equal(result.status, 'verified-merge');
+      assert.deepEqual(result.postMergeEvidence, [{ check, source: 'Verified deployment and public revision' }]);
+      assert.equal(dispatchedShip, 1);
+    } else {
+      assert.equal(result.status, 'blocked');
+      assert.equal(dispatchedShip, ['site pending', 'foreign merge'].includes(scenario) ? 1 : 0);
+      if (dispatchedShip) assert.match(result.report, /merge; final acceptance is not verified/);
+    }
+  }
+});
+
+test('a second session can checkpoint a settled draft and continue without replaying implementation', async (t) => {
+  const origin = await harness(t, { respond({ attempt, result }) {
+    return attempt.phase === 'proof'
+      ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Deployment needs merge' }
+      : result;
+  } });
+  await origin.invoke({ action: 'start', scope: mergeScope });
+  assert.equal((await origin.settle()).result.phase, 'proof');
+  const checkpoint = await origin.invoke({ action: 'checkpoint', ...select });
+  assert.equal(checkpoint.pr, 12);
+  assert.equal(checkpoint.nanoAiu, 2_800_000_000);
+  assert(!JSON.stringify(checkpoint).includes(scope.worktree));
+  const local = { ...mergeScope, authorityRef: 'handoff', worktree: 'F:\\different\\checkout' };
+  for (const verified of [false, true]) {
+    const other = await harness(t, { recoverCheckpoint(prompt) {
+      assert.match(prompt, /only read-only gh and git commands/);
+      assert.match(prompt, /checkpoint comment author, and the original plan comment author/);
+      const receipts = Object.fromEntries(['triage', 'plan', 'implement'].map((phase) =>
+        [phase, passed({ phase, scope: local, inputs: {} }, false).receipt]));
+      return { owner: verified ? 'MAINTAINER' : 'other-maintainer', receipts };
+    } });
+    const admitted = await other.invoke({ action: 'continue', scope: local, checkpoint });
+    assert.equal(admitted.continuedFrom, checkpoint.runId);
+    assert.equal(admitted.current.phase, 'Recover shared checkpoint');
+    assert.equal(admitted.current.pr.number, 12);
+    const { result } = await other.settle();
+    assert.match(other.logs[0], /PR #12.*Factory: Continuing\. Endpoint: merge\. Current: Recover shared checkpoint; next: Review/);
+    assert.equal(result.status, verified ? 'verified-merge' : 'blocked');
+    assert.equal(other.calls[0]?.attempt.phase, verified ? 'review' : undefined);
+    assert(!other.calls.some(({ attempt }) => ['triage', 'plan', 'implement'].includes(attempt.phase)));
+    await assert.rejects(other.invoke({ action: 'continue', scope: local, checkpoint }), /uncertain or recovery already succeeded/);
+    assert.equal(other.starts, 1);
+  }
+  const legacy = await harness(t);
+  const previous = { scope: { ...local, authorityRef: 'old-handoff' }, checkpoint };
+  const blocked = { status: 'blocked', phase: 'checkpoint' };
+  legacy.recordLegacyContinuation(previous, blocked);
+  legacy.connect();
+  assert.equal((await legacy.invoke({ action: 'status', ...select })).runId, 'legacy-continuation');
+  assert.equal((await legacy.invoke({ action: 'continue', scope: local, checkpoint })).nativeStatus, 'running');
+  const active = await harness(t);
+  active.recordLegacyContinuation(previous, blocked, 'running');
+  await assert.rejects(active.invoke({ action: 'continue', scope: local, checkpoint }), /did not settle/);
+  assert.equal(active.starts, 0);
+});
+
+test('same-session continuation reuses original receipts after a settled read-only recovery failure', async (t) => {
+  let recoveryCalls = 0;
+  const check = 'Verify the live site at the merged revision';
+  const h = await harness(t, {
+    risky: true,
+    recoverCheckpoint(prompt) {
+      assert.match(prompt, /Do not reconstruct them/);
+      assert.match(prompt, /At every Factory phase, separate the evidence/);
+      return ++recoveryCalls === 1 ? { blocker: 'checkout' } : { owner: scope.actor, postMergeChecks: [check] };
+    },
+    respond({ attempt, result }) {
+      if (attempt.phase === 'proof' && attempt.scope.authorityRef === scope.authorityRef) {
+        return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Deployment needs merge' };
+      }
+      if (attempt.phase === 'proof') result.receipt.postMergeChecks = [check];
+      if (attempt.phase === 'verify-merge') result.receipt.postMergeEvidence = [{ check, source: 'Verified live revision' }];
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  assert.equal((await h.settle()).result.phase, 'proof');
+  const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
+  const continuation = { ...mergeScope, authorityRef: 'first-handoff' };
+  await h.invoke({ action: 'continue', scope: continuation, checkpoint });
+  const retry = { ...continuation, authorityRef: 'second-handoff' };
+  await assert.rejects(h.invoke({ action: 'continue', scope: retry, checkpoint }), /did not settle/);
+  assert.match((await h.settle()).result.reason, /clean checkout/);
+  await assert.rejects(h.invoke({ action: 'continue', scope: { ...retry, worktree: 'F:\\other' }, checkpoint }),
+    /scope differs/);
+  h.connect();
+  const admitted = await h.invoke({ action: 'continue', scope: retry, checkpoint });
+  assert.equal((await h.settle()).result.status, 'verified-merge');
+  assert.equal((await h.invoke({ action: 'status', ...select })).runId, admitted.runId);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.scope.authorityRef === retry.authorityRef)
+    .map(({ attempt }) => attempt.phase), ['review', 'proof', 'assess', 'merge-check', 'ship', 'verify-merge']);
+  await assert.rejects(h.invoke({ action: 'continue', scope: retry, checkpoint }), /uncertain or recovery already succeeded/);
+});
+
+test('a settled merge-readiness hold reuses verified proof without replaying earlier phases', async (t) => {
+  for (const validProof of [true, false]) {
+    let recoveryCount = 0;
+    const check = 'Verify the live site against the merge commit';
+    const proofUrl = `https://github.com/${scope.repository}/pull/12#issuecomment-19`;
+    const h = await harness(t, {
+      recoverCheckpoint(prompt) {
+        if (++recoveryCount === 1) return { owner: scope.actor, postMergeChecks: [check] };
+        assert.match(prompt, /Do not reconstruct them or republish proof/);
+        assert.match(prompt, /#issuecomment-19/);
+        return { owner: scope.actor, proofUrl: validProof ? proofUrl : `${proofUrl}0` };
+      },
+      respond({ attempt, prompt, result }) {
+        if (attempt.phase === 'proof' && attempt.scope.authorityRef === scope.authorityRef ||
+            attempt.phase === 'merge-check' && attempt.scope.authorityRef === 'first-continuation') {
+          return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Prerequisite pending' };
+        }
+        if (attempt.phase === 'proof') result.receipt.postMergeChecks = [check];
+        if (attempt.phase === 'merge-check') {
+          assert.match(prompt, /check-suite state or overall rollup color/);
+          assert.equal(attempt.inputs.proof.url, proofUrl);
+          assert.deepEqual(attempt.inputs.proof.postMergeChecks, [check]);
+        }
+        if (attempt.phase === 'verify-merge') result.receipt.postMergeEvidence = [{ check, source: 'Verified deployment' }];
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope: mergeScope });
+    assert.equal((await h.settle()).result.phase, 'proof');
+    const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
+    await h.invoke({ action: 'continue', scope: { ...mergeScope, authorityRef: 'first-continuation' }, checkpoint });
+    assert.equal((await h.settle()).result.phase, 'merge-check');
+    assert(!h.calls.some(({ attempt }) => attempt.phase === 'ship'));
+    h.connect();
+    const retry = { ...mergeScope, authorityRef: 'retry-readiness' };
+    const admitted = await h.invoke({ action: 'continue', scope: retry, checkpoint });
+    const { result } = await h.settle();
+    assert.equal(result.status, validProof ? 'verified-merge' : 'blocked');
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.scope.authorityRef === retry.authorityRef)
+      .map(({ attempt }) => attempt.phase), validProof ? ['merge-check', 'ship', 'verify-merge'] : []);
+    assert.equal((await h.invoke({ action: 'status', ...select })).runId, admitted.runId);
+    await assert.rejects(h.invoke({ action: 'continue', scope: retry, checkpoint }), /uncertain or recovery already succeeded/);
+  }
+});
+
+test('a settled Ship hold reruns readiness only after matching no-effect reconciliation', async (t) => {
+  for (const shipUnchanged of [true, false]) {
+    let priorRun;
+    const previous = { ...mergeScope, authorityRef: 'first-ship' };
+    const next = { ...mergeScope, authorityRef: 'retry-ship' };
+    const final = { ...mergeScope, authorityRef: 'next-retry-ship' };
+    const h = await harness(t, {
+      recoverCheckpoint(prompt) {
+        if (!priorRun) return { owner: scope.actor };
+        assert.match(prompt, /native merge queue and auto-merge state/);
+        return { owner: scope.actor, shipUnchanged, shipRetryOf: priorRun,
+          proofUrl: `https://github.com/${scope.repository}/pull/12#issuecomment-19` };
+      },
+      respond({ attempt, result }) {
+        if ((attempt.phase === 'proof' && attempt.scope.authorityRef === scope.authorityRef) ||
+            (attempt.phase === 'ship' && [previous.authorityRef, next.authorityRef].includes(attempt.scope.authorityRef))) {
+          return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Preflight hold' };
+        }
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope: mergeScope });
+    await h.settle();
+    const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
+    const first = await h.invoke({ action: 'continue', scope: previous, checkpoint });
+    await assert.rejects(h.invoke({ action: 'continue', scope: next, checkpoint }), /did not settle/);
+    assert.equal((await h.settle()).result.phase, 'ship');
+    priorRun = first.runId;
+    const resumed = await h.invoke({ action: 'continue', scope: next, checkpoint });
+    const settled = (await h.settle()).result;
+    assert.equal(settled.phase, shipUnchanged ? 'ship' : 'checkpoint');
+    assert.equal((await h.invoke({ action: 'status', ...select })).runId, resumed.runId);
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.scope.authorityRef === next.authorityRef)
+      .map(({ attempt }) => attempt.phase), shipUnchanged ? ['merge-check', 'ship'] : []);
+    await assert.rejects(h.invoke({ action: 'continue', scope: next, checkpoint }), /ownership is uncertain/);
+    if (shipUnchanged) {
+      priorRun = resumed.runId;
+      h.connect();
+      const attempts = await Promise.allSettled([1, 2].map(() => h.invoke({ action: 'continue', scope: final, checkpoint })));
+      const admitted = attempts.filter(({ status }) => status === 'fulfilled');
+      assert.equal(admitted.length, 1);
+      assert.equal(h.starts, 4);
+      assert.equal((await h.settle()).result.status, 'verified-merge');
+      assert.equal((await h.invoke({ action: 'status', ...select })).runId, admitted[0].value.runId);
+    } else {
+      await assert.rejects(h.invoke({ action: 'continue', scope: final, checkpoint }), /ownership is uncertain/);
+      assert.equal(h.starts, 3);
+    }
+  }
+});
+
+test('Plan and unknown modes cannot admit a run', async (t) => {
+  for (const mode of ['plan', null]) {
+    const h = await harness(t, { mode });
+    assert.equal((await h.invoke({ action: 'start', scope })).status, 'blocked');
+    assert.equal(h.starts, 0);
+    assert.equal(h.questions.length, 0);
+  }
+});
+
+test('a terminal Triage hold permits one fresh same-scope retry and preserves the original', async (t) => {
+  const retryScope = { ...mergeScope, authorityRef: 'user-turn-2', baseSha: 'f'.repeat(40) };
+  const h = await harness(t, {
+    respond: ({ attempt, result }) => attempt.phase === 'triage' && attempt.scope.authorityRef === scope.authorityRef
+      ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Enable Pages first' }
+      : result,
+  });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  const original = await h.settle();
+  assert.equal(original.result.phase, 'triage');
+  assert.equal(h.calls.length, 1);
+  h.connect();
+  for (const rejected of [
+    { ...retryScope, authorityRef: scope.authorityRef }, { ...scope, authorityRef: 'user-turn-2' },
+  ]) {
+    assert.equal((await h.invoke({ action: 'retry', scope: rejected })).status, 'blocked');
+  }
+  assert.equal((await h.invoke({ action: 'start', scope: mergeScope })).runId, original.runId);
+  const concurrent = await Promise.allSettled(
+    [1, 2].map(() => h.invoke({ action: 'retry', scope: retryScope })),
+  );
+  assert(concurrent.some(({ value }) => value?.nativeStatus === 'running'));
+  assert.equal(h.starts, 2);
+  const status = await h.invoke({ action: 'status', ...select });
+  assert.equal(status.retryOf, original.runId);
+  assert.notEqual(status.runId, original.runId);
+  assert.equal((await h.settle()).result.status, 'verified-merge');
+  assert.deepEqual((await h.invoke({ action: 'retry', scope: retryScope })).result,
+    (await h.invoke({ action: 'status', ...select })).result);
+  assert.equal((await h.invoke({ action: 'retry', scope: { ...retryScope, authorityRef: 'user-turn-3' } })).status, 'blocked');
+  assert.equal(original.result.reason, 'Enable Pages first');
+  assert.equal(h.starts, 2);
+});
+
+test('retry refuses later holds and never replays unknown replacement admission', async (t) => {
+  const retryScope = { ...scope, authorityRef: 'user-turn-2' };
+  for (const phase of ['triage', 'implement']) {
+    const h = await harness(t, {
+      failAdmission: (starts) => starts === 2,
+      respond: ({ attempt, result }) => attempt.phase === phase
+        ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Required prerequisite' }
+        : result,
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.invoke({ action: 'retry', scope: retryScope })).status, 'blocked');
+    assert.equal((await h.settle()).result.phase, phase);
+    if (phase === 'implement') {
+      assert.equal((await h.invoke({ action: 'retry', scope: retryScope })).status, 'blocked');
+      assert.equal(h.starts, 1);
+    } else {
+      await assert.rejects(h.invoke({ action: 'retry', scope: retryScope }), /admission reply lost/);
+      h.connect();
+      assert.equal((await h.invoke({ action: 'retry', scope: retryScope })).status, 'admission-unknown');
+      assert.equal((await h.invoke({ action: 'status', ...select })).status, 'admission-unknown');
+      assert.equal(h.starts, 2);
+    }
+  }
+});
+
+test('native input can request read-only recovery without replaying an unknown write', async (t) => {
+  const h = await harness(t, {
+    answer: () => ({ action: 'accept', content: { decision: 'reconcile' } }),
+    respond({ attempt, mode, result, publications }) {
+      if (attempt.phase !== 'implement') return result;
+      if (mode === 'execute') { publications.set(attempt.attemptId, result); return null; }
+      return publications.get(attempt.attemptId);
+    },
+  });
+
+  test('a blocker waits in the original session and reports input required until answered', async (t) => {
+    let arrived, answer;
+    const entered = new Promise((resolve) => { arrived = resolve; });
+    const waiting = new Promise((resolve) => { answer = resolve; });
+    const h = await harness(t, {
+      answer(form) { arrived(form); return waiting; },
+      respond: ({ attempt, result }) => attempt.phase === 'triage'
+        ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Dependency must merge first' }
+        : result,
+    });
+    await h.invoke({ action: 'start', scope });
+    const run = h.settle();
+    try {
+      const form = await entered;
+      assert.match(form.message, /Triage: Dependency must merge first/);
+      assert.equal((await h.invoke({ action: 'status', ...select })).attention, 'input-required');
+      assert.equal(h.calls.length, 1);
+    } finally { answer({ action: 'accept', content: { decision: 'hold' } }); }
+    assert.equal((await run).result.status, 'blocked');
+    assert.equal((await h.invoke({ action: 'status', ...select })).attention, undefined);
+    assert.equal(h.calls.length, 1);
+  });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  assert.equal(h.questions.length, 1);
+  assert.match(h.questions[0].message, /test-owner\/project#7.*Implement:[\s\S]*read-only/);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'implement').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  assert.equal(h.publications.size, 1);
+});
+
+test('hold follow-up is enqueued once on the original session without changing the held result', async (t) => {
+  for (const [action, content, expected, lost] of [
+    ['accept', { decision: 'hold', comment: 'Check the existing review.' }, 'Check the existing review.', false],
+    ['accept', { decision: 'Inspect the existing PR.' }, 'Inspect the existing PR.', true],
+    ['cancel', { decision: 'hold', comment: 'Do not send this.' }, null, false],
+  ]) {
+    const sent = [];
+    const h = await harness(t, {
+      answer(form) {
+        assert.equal(form.requestedSchema.properties.comment.type, 'string');
+        return { action, content };
+      },
+      sendFollowUp(options) {
+        sent.push(options);
+        if (lost) throw new Error('Admission reply unavailable');
+        return 'message-id';
+      },
+      respond: ({ attempt }) => ({ attemptId: attempt.attemptId, binding: attempt.binding,
+        status: 'blocked', reason: 'Required prerequisite' }),
+    });
+    await h.invoke({ action: 'start', scope });
+    const first = await h.settle();
+    assert.equal(first.result.status, 'blocked');
+    await h.settle();
+    assert.equal(h.calls.length, 1);
+    assert.equal(sent.length, expected ? 1 : 0);
+    if (expected) {
+      assert.equal(sent[0].mode, 'enqueue');
+      assert.match(sent[0].prompt, /test-owner\/project#7 \(triage\), run native-run/);
+      assert(sent[0].prompt.endsWith(expected));
+      assert(!first.result.report.includes(expected));
+      assert.match(h.finishReports[0], lost ? /could not confirm.*unknown/ : /queued your hold comment/);
+    }
+  }
+});
+
+test('stale proof triggers one read-only check, then holds without exact evidence', async (t) => {
+  const h = await harness(t, {
+    respond({ attempt, mode, result }) {
+      if (attempt.phase !== 'proof') return result;
+      return mode === 'execute' ? { ...result, receipt: { ...result.receipt, head: 'f'.repeat(40) } } : null;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.status, 'blocked');
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'proof').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  assert(!h.calls.some(({ attempt }) => attempt.phase === 'assess'));
+  const status = await h.invoke({ action: 'status', ...select });
+  assert.equal(status.current.phase, 'Prove');
+  assert.equal(status.current.links, undefined);
+});
+
+test('wrong proof fingerprint recovers published evidence in the same run without replay', async (t) => {
+  const h = await harness(t, {
+    respond({ attempt, mode, result, publications }) {
+      if (attempt.phase !== 'proof') return result;
+      if (mode === 'reconcile') return publications.get(attempt.attemptId);
+      publications.set(attempt.attemptId, result);
+      return { ...result, binding: 'wrong-fingerprint' };
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  const result = (await h.settle()).result;
+  assert.equal(result.status, 'verified-draft');
+  assert.equal(h.publications.size, 1);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'proof').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+});
+
+test('review sends an actionable finding back through Address and proof uses only the corrected head', async (t) => {
+  const h = await harness(t, {
+    respond: ({ attempt, result }) => attempt.phase === 'review'
+      ? { ...result, receipt: { ...result.receipt, clean: false, finding: 'Fix the broken README link.' } } : result,
+  });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await h.settle();
+  assert.equal(result.status, 'verified-draft');
+  assert.equal(result.head, 'e'.repeat(40));
+  assert.deepEqual(h.calls.slice(-5).map(({ attempt }) => attempt.phase),
+    ['review', 'correct', 're-review', 'proof', 'assess']);
+  assert.match(h.calls.find(({ attempt }) => attempt.phase === 'correct').prompt, /registered Workloom address skill/);
+  assert.equal(h.calls.find(({ attempt }) => attempt.phase === 'proof').attempt.inputs.correct.pr, 12);
+});
+
+test('a substantive review blocker stops autonomously before proof or endpoint assessment', async (t) => {
+  const h = await harness(t, { respond: ({ attempt, result }) => attempt.phase === 'review'
+    ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Required correction' }
+    : result });
+  await h.invoke({ action: 'start', scope });
+  const envelope = await h.settle();
+  assert.equal(envelope.result.status, 'blocked');
+  assert.equal(envelope.result.phase, 'review');
+  assert.equal(h.questions.length, 1);
+  assert.match(h.questions[0].message, /Review: Required correction[\s\S]*Next:/);
+  assert.deepEqual(h.questions[0].requestedSchema.properties.decision.oneOf,
+    [{ const: 'hold', title: 'Keep on hold' }]);
+  assert.match(envelope.result.report, /Outcome: On hold \(review\)\nWhy: Required correction[\s\S]*PR #12/);
+  assert.equal(h.calls.at(-1).attempt.phase, 'review');
+  assert.equal((await h.invoke({ action: 'status', ...select })).current.reason, 'Required correction');
+  assert.match(h.logs.at(-1), /PR #12.*Review: Blocked.*No later phase was dispatched.*Reason: Required correction/);
+});
+
+test('read-only status shows a dispatched phase and verified links before that phase settles', async (t) => {
+  let entered, finish;
+  const active = new Promise((resolve) => { entered = resolve; });
+  const hold = new Promise((resolve) => { finish = resolve; });
+  const h = await harness(t, {
+    async respond({ attempt, result }) {
+      if (attempt.phase === 'implement') { entered(); await hold; }
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  const work = h.settle();
+  try {
+    await active;
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.equal(status.current.phase, 'Implement');
+    assert.equal(status.current.status, 'awaiting-evidence');
+    assert.equal(status.current.pr, null);
+    assert.deepEqual(status.current.usage[0], { attempt: 'execute', startedAt: localTimestamp(Date.UTC(2026, 11, 6, 18, 0, 3)),
+      model: { requested: 'gpt-6.2-sol', resolved: 'gpt-6.2-sol' },
+      reasoningEffort: { requested: 'high', resolved: 'high' },
+      endedAt: null, nanoAiu: 700_000_000, aiCredits: 0.7, coverage: 'so-far' });
+    assert.equal(status.timeline[1].links[0].url, 'https://github.com/test-owner/project/issues/7#issuecomment-9');
+    assert.equal(status.timeline[2].status, 'skipped');
+    assert.match(status.report, /\| Model \| Thinking \|/);
+    assert.match(status.report, /\| Implement \| Running \| .* \| 0\.7 so far \| GPT-6\.2 Sol \| High \|/);
+    assert.equal(status.report.split('\n').filter((line) => line.startsWith('|')).length, 3);
+    assert.match(status.report, /\[Issue #7\].*\| Implement \| Running \|/);
+    assert.doesNotMatch(status.report, /\| Review \| Not started \|/);
+    assert.equal(h.calls.length, 3);
+  } finally {
+    finish();
+    await work;
+  }
+});
+
+test('host local timestamps honor the offset at each instant across a daylight-saving fold', () => {
+  const moduleUrl = new URL('../extensions/factory-draft-runner/progress.mjs', import.meta.url).href;
+  const output = execFileSync(process.execPath, ['--input-type', 'module', '-e', `
+    import { localTimestamp } from ${JSON.stringify(moduleUrl)};
+    console.log(localTimestamp(Date.parse('2026-11-01T05:50:00Z')));
+    console.log(localTimestamp(Date.parse('2026-11-01T06:10:00Z')));
+  `], { encoding: 'utf8', env: { ...process.env, TZ: 'America/New_York' } });
+  assert.deepEqual(output.trim().split(/\r?\n/),
+    ['2026-11-01T01:50:00.000-04:00', '2026-11-01T01:10:00.000-05:00']);
+});
+
+test('lost kickoff admission is retained and rejected scope cannot start any workflow', async (t) => {
+  const h = await harness(t, { failAdmission: true });
+  await assert.rejects(h.invoke({ action: 'start', scope }, { ...invoker, agentId: 'worker' }), /root session/);
+  await assert.rejects(h.invoke({ action: 'start', scope: { ...scope, endpoint: 'merge' } }), /explicit endpoint authority/);
+  await assert.rejects(h.workflow().run({ args: { scope }, runId: 'foreign-run' }), /No exact original/);
+  await assert.rejects(h.invoke({ action: 'start', scope }), /reply lost/);
+  h.connect();
+  assert.equal((await h.invoke({ action: 'start', scope })).status, 'admission-unknown');
+  assert.equal((await h.invoke({ action: 'resume', ...select })).status, 'admission-unknown');
+  assert.equal(h.starts, 1);
+});
+
+test('explicit merge selection runs quality and independent closure gates without another kickoff', async (t) => {
+  const h = await harness(t, { respond({ attempt, prompt, result }) {
+    if (attempt.phase === 'merge-check') {
+      assert.match(prompt, /unrelated check runs, statuses, and suites as advisory/);
+      assert.match(prompt, /verified empty set/);
+      result.receipt.source = 'Required package check passed; queued optional integration suite has no runs.';
+    }
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  const result = (await h.settle()).result;
+  assert.equal(result.status, 'verified-merge');
+  assert.equal(result.mergeUrl, `https://github.com/${scope.repository}/commit/${mergeCommit}`);
+  assert.deepEqual(h.calls.slice(-3).map(({ attempt }) => attempt.phase), ['merge-check', 'ship', 'verify-merge']);
+  const shipping = h.calls.at(-2);
+  assert.equal(shipping.attempt.scope.mergeConsent, '--runner --merge');
+  assert.equal(shipping.attempt.inputs['merge-check'].proofCommentId, 19);
+  assert.match(shipping.attempt.inputs['merge-check'].source, /queued optional integration suite/);
+  assert.match(shipping.prompt, /Do not use aggregate check-suite state/);
+  assert.match(shipping.prompt, /not the working tree, PR head, or issue text/);
+  assert.match(shipping.prompt, /Existing Merge owner from the same package/);
+  for (const { prompt } of [h.calls.at(-3), shipping]) {
+    assert.match(prompt, /do not infer an atomic base requirement/);
+    assert.match(prompt, /stronger enforcement or a queue\s+is required, use that native mechanism or hold/);
+  }
+  assert.match(shipping.prompt, /Recheck after any ready transition/);
+  assert.match(shipping.prompt, /Unknown policy or\s+rules are not evidence/);
+  assert.match(shipping.prompt, /# Deterministic draft runner[\s\S]*# Deterministic merge endpoint/);
+  assert.match(h.logs.at(-1), /Issue #7.*PR #12.*Verify merged outcome: Passed.*Verified merge commit/);
+  assert.equal(h.starts, 1);
+});
+
+test('missing merge quality evidence blocks Ship and a draft kickoff cannot be promoted', async (t) => {
+  const h = await harness(t, {
+    respond: ({ attempt, prompt, result }) => {
+      if (attempt.phase !== 'merge-check') return result;
+      assert.match(prompt, /unacceptable required result blocks/);
+      return { ...result, receipt: { ...result.receipt, checksPassed: false } };
+    },
+  });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  assert.equal((await h.settle()).result.status, 'blocked');
+  assert(!h.calls.some(({ attempt }) => attempt.phase === 'ship'));
+  const d = await harness(t);
+  await d.invoke({ action: 'start', scope });
+  await assert.rejects(d.invoke({ action: 'start', scope: mergeScope }), /Original kickoff binding differs/);
+  assert.equal(d.starts, 1);
+});
+
+  const batchScopes = [scope, ...[8, 9].map((issue) => ({
+    ...scope, issue, branch: `feat/${issue}-example`, worktree: `E:\\project\\${issue}-example`,
+  }))];
+
+  test('a sequential batch finishes each draft before starting the next in input order', async (t) => {
+    const h = await harness(t);
+    await h.invoke({ action: 'start', scopes: batchScopes });
+    assert.equal(h.limits.maxConcurrentSubagents, 1);
+    const execution = await h.settle();
+    assert.equal(execution.result.status, 'verified-drafts');
+    assert.deepEqual(h.calls.map(({ attempt }) => attempt.scope.issue), [7, 8, 9].flatMap((issue) => Array(6).fill(issue)));
+    const status = await h.invoke({ action: 'status', repository: scope.repository, issue: 8 });
+    assert.deepEqual(status.result.items.map(({ issue }) => issue), [7, 8, 9]);
+    assert.equal(status.items[1].timeline.find(({ phase }) => phase === 'Review').pr.number, 13);
+    assert.deepEqual(status.items.map((item) =>
+      item.timeline.find(({ phase }) => phase === 'Review').usage[0].aiCredits), [0.7, 0.8, 0.9]);
+    assert.deepEqual((await h.invoke({ action: 'start', scopes: batchScopes })).result, execution.result);
+    assert.equal(h.starts, 1);
+  });
+
+  test('a capped parallel batch refills a completed slot without waiting for a slow earlier issue', async (t) => {
+    let release, refilled;
+    const slow = new Promise((resolve) => { release = resolve; });
+    const third = new Promise((resolve) => { refilled = resolve; });
+    let running = 0, max = 0;
+    const h = await harness(t, {
+      async respond({ attempt, result }) {
+        running++;
+        max = Math.max(running, max);
+        if (attempt.phase === 'triage' && attempt.scope.issue === 7) await slow;
+        if (attempt.phase === 'triage' && attempt.scope.issue === 9) refilled();
+        running--;
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scopes: batchScopes, mode: 'parallel', maxAgents: 2 });
+    assert.equal(h.limits.maxConcurrentSubagents, 2);
+    const work = h.settle();
+    try {
+      await third;
+      assert.equal(max, 2);
+      assert.deepEqual(h.nativePhases, ['Run parallel batch']);
+      assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'triage').map(({ attempt }) => attempt.scope.issue), [7, 8, 9]);
+      assert(!h.calls.some(({ attempt }) => attempt.scope.issue === 7 && attempt.phase !== 'triage'));
+    } finally { release(); }
+    assert.equal((await work).result.status, 'verified-drafts');
+  });
+
+  test('batch reservations prevent overlapping starts and a hold stops new admissions', async (t) => {
+    const h = await harness(t, {
+      respond({ attempt, result }) {
+        return attempt.phase === 'triage' && attempt.scope.issue === 7
+          ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Missing prerequisite' }
+          : result;
+      },
+    });
+    await assert.rejects(h.invoke({ action: 'start', scopes: batchScopes, mode: 'parallel' }), /positive explicit cap/);
+    await assert.rejects(h.invoke({ action: 'start', scopes: [scope, scope] }), /must be distinct/);
+    await assert.rejects(h.invoke({ action: 'start', scopes: [mergeScope, batchScopes[1]] }), /draft endpoint/);
+    await assert.rejects(h.invoke({ action: 'start', scopes: [scope,
+      { ...batchScopes[1], worktree: `${scope.worktree}\\nested` }] }), /cannot be nested/);
+    await h.invoke({ action: 'start', scopes: batchScopes, mode: 'parallel', maxAgents: 2 });
+    await assert.rejects(h.invoke({ action: 'start', scope: batchScopes[1] }), /Original batch kickoff binding differs/);
+    const result = (await h.settle()).result;
+    assert.deepEqual(result.items.map(({ status }) => status), ['blocked', 'verified-draft', 'pending']);
+    assert.match(result.report, /Factory summary: 1 on hold; 1 verified draft pr; 1 not started/i);
+    assert.match(result.report, /\[Issue #9\]\([^\n]+\nOutcome: Not started\nPR: No verified PR receipt/);
+    assert.match(result.report, /\| Implement \| Not started \|/);
+    assert.match(result.report, /\| \*\*Total\*\* \| .+ \| 4 \| — \| — \|$/);
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.equal(status.report.match(/\| Model \| Thinking \|/g).length, 1);
+    assert.equal(status.report.split('\n').filter((line) => line.startsWith('|')).length, 5);
+    assert.match(status.report, /\[Issue #8\].*\[PR #13\]/);
+    assert.equal(h.starts, 1);
+  });
+
+  test('older or ambiguous observations never invent a charge or stop delivery', async (t) => {
+    const h = await harness(t, {
+      projectUsage: (agents) => agents.flatMap((agent) => agent.label.includes(':implement:')
+        ? [agent, { ...agent, consumedNanoAiu: 1 }] : agent.label.includes(':plan:')
+          ? [{ ...agent, consumedNanoAiu: undefined }, { ...agent, runId: 'foreign-run' }] : [agent]),
+      respond({ attempt, result }) {
+        if (attempt.phase === 'triage') delete result.receipt.title;
+        if (attempt.phase === 'implement') result.receipt.summary = 'oversized'.repeat(100);
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result.status, 'verified-draft');
+    assert.match(result.report, /Implemented: A description was not recorded/);
+    assert.match(result.report, /\| Plan \| Passed \| .+ \| 500ms \| Unavailable \|/);
+    assert.match(result.report, /\| Implement \| Passed \| .+ \| Unavailable \| Unavailable \|/);
+    assert.match(result.report, /unreported \(requested: GPT-6\.2 Sol\) \| unreported \(requested: High\) \|/);
+    assert.match(result.report, /\| Plan critique \| Skipped \|/);
+    assert.match(result.report, /\| \*\*Total\*\* \| .+ \| 2\.1 \(partial\) \| — \| — \|$/);
+    assert.doesNotMatch(result.report, /oversized/);
+  });
+
+  test('batch restart reconciles one lost writer and preserves the original order and run', async (t) => {
+    const h = await harness(t, {
+      respond({ attempt, mode, result, publications }) {
+        if (attempt.phase !== 'implement' || attempt.scope.issue !== 8) return result;
+        if (mode === 'execute') { publications.set(attempt.attemptId, result); return null; }
+        return publications.get(attempt.attemptId);
+      },
+    });
+    await h.invoke({ action: 'start', scopes: batchScopes });
+    assert.equal((await h.settle()).status, 'paused');
+    assert(!h.calls.some(({ attempt }) => attempt.scope.issue === 9));
+    h.connect();
+    assert.equal((await h.invoke({ action: 'resume', repository: scope.repository, issue: 8 })).result.status, 'verified-drafts');
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'implement' && attempt.scope.issue === 8)
+      .map(({ mode }) => mode), ['execute', 'reconcile']);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.scope.issue === 7).length, 6);
+    assert.equal(h.starts, 1);
+  });
+test('queued or interrupted Ship reconciles read-only and never fabricates closure', async (t) => {
+  const h = await harness(t, {
+    respond({ attempt, mode, result, prompt }) {
+      if (attempt.phase === 'ship') {
+        if (mode === 'execute') return { attemptId: attempt.attemptId, binding: attempt.binding,
+          status: 'unknown', reason: 'Native queue admitted, not merged' };
+        assert.match(prompt, /Do not resubmit, withdraw, ready or rerun Ship/);
+      }
+      if (attempt.phase === 'verify-merge') return { ...result, receipt: { ...result.receipt, issueClosed: false } };
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  assert.equal((await h.settle()).status, 'paused');
+  assert.match(h.logs.at(-1), /Native queue admitted, not merged/);
+  h.connect();
+  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'blocked');
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'ship').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  assert.equal((await h.invoke({ action: 'status', ...select })).current.phase, 'Verify merged outcome');
+});
+
+test('the shared catalog discovers the opt-in Factory runner and the skill routes to the same tool', () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
+  assert.equal(JSON.parse(read('../plugin.json')).extensions, './extensions');
+  const manifest = JSON.parse(read('../extensions/factory-draft-runner/extension.json'));
+  assert.match(read('../skills/factory/references/draft-runner.md'), new RegExp(manifest.tools[0].name));
+  assert.match(read('../skills/factory/SKILL.md'), /--runner[\s\S]*references\/draft-runner\.md/);
+});

@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import { isAbsolute, win32 } from 'node:path';
+import { evaluateFactoryProcess } from '../../skills/factory/scripts/process-gates.mjs';
+import { digest } from './journal.mjs';
+
+const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const fingerprint = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const bounded = (value, max = 160) => typeof value === 'string' && value.trim().length > 0 &&
+  value.length <= max && !/[\x00-\x1f]/.test(value);
+const positive = (value) => Number.isSafeInteger(value) && value > 0;
+const distinct = (from, to) => from !== to;
+const likelyRef = (value) => bounded(value) && /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(value) &&
+  !value.includes('..') && value.split('/').every((part) => part && !part.startsWith('.') && !part.endsWith('.lock')) &&
+  !value.endsWith('.');
+
+export function bindScope(input) {
+  assert((input?.endpoint === 'draft' && input.mergeConsent === undefined ||
+    input?.endpoint === 'merge' && input.mergeConsent === '--runner --merge') && input.backend === 'subagent' &&
+    bounded(input.repository) && /^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(input.repository) &&
+    positive(input.issue) && bounded(input.actor) && /^[a-zA-Z0-9-]+$/.test(input.actor) &&
+    bounded(input.authorityRef) && likelyRef(input.base) && sha(input.baseSha) &&
+    likelyRef(input.branch) && distinct(input.branch, input.base) &&
+    bounded(input.worktree, 1024) && (isAbsolute(input.worktree) || /^[a-zA-Z]:[\\/]/.test(input.worktree) &&
+      win32.isAbsolute(input.worktree)), 'One bound GitHub issue, base, isolated checkout and explicit endpoint authority are required');
+  const { repository, issue, actor, authorityRef, base, baseSha, branch, worktree, endpoint, backend } = input;
+  return { repository, issue, actor, authorityRef, base, baseSha, branch, worktree, endpoint, backend,
+    ...(endpoint === 'merge' ? { mergeConsent: input.mergeConsent } : {}) };
+}
+
+export const issueKey = ({ repository, issue }) => `kickoff:${repository}#${issue}`;
+export const phases = [
+  { id: 'triage', title: 'Triage', profile: 'planning', skill: 'triage',
+    work: 'Assess this exact issue for readiness; read GitHub and verify actor/base/acceptance, ownership and checkout prereqs. Do not select another issue or mutate anything.' },
+  { id: 'plan', title: 'Plan', profile: 'planning', skill: 'plan-issue',
+    work: 'Publish and verify the full plan on the original issue with planId equal to attemptId. Return its canonical comment URL, ID, SHA-256 body fingerprint and explicit list of process risk signals.' },
+  { id: 'critique', title: 'Plan critique', profile: 'review', skill: 'review',
+    work: 'Read the exact plan and challenge its invariants and coverage using the Factory process contract. No GitHub writes. Pass only if accepted; otherwise return blocked.' },
+  { id: 'implement', title: 'Implement', profile: 'implementation', skill: 'implement',
+    work: 'Use the exact prepared branch/worktree destination, verified original plan and any accepted critique. Create or recover only this worktree, implement, validate, push and publish one draft. Return its canonical number, head and complete validation receipt reference; return blocked if a prerequisite changed. Do not repair via another attempt.' },
+  { id: 'review', title: 'Review', profile: 'review', skill: 'review',
+    work: 'Review the bound draft and required checks at the exact head/base. Advisory only; pass only when no actionable findings remain. Return the stable review evidence reference.' },
+  { id: 'correct', title: 'Correct the draft', profile: 'implementation', skill: 'address',
+    work: 'Address exactly the attached Review finding in one correction batch. Verify the existing plan covers it, preserve the same PR, draft state, branch and base, validate and push normally. No reply to a nonexistent thread, no unrelated changes, no new attempt.' },
+  { id: 're-review', title: 'Re-review the corrected draft', profile: 'review', skill: 'review',
+    work: 'Review the corrected candidate and verify the finding no longer applies and the fix introduced no consequential regressions. Return blocked if more work is needed; do not edit.' },
+  { id: 'proof', title: 'Prove', profile: 'proof', skill: 'prove',
+    work: 'Run Prove on the exact candidate and verify its published delivery proof with the existing checker. Proof marker uses attemptId. Return the canonical verified proof comment and result proven. No source changes.' },
+  { id: 'assess', title: 'Verify draft', profile: 'delivery', skill: 'pr',
+    work: 'Use PR assessment only. Independently re-read GitHub for the exact draft, head/base, original issue closing link and actual validation and current proof receipts. Verify review evidence and no pending owned effects; no writes or readying. Pass only for the verified draft checkpoint.' },
+  { id: 'merge-check', title: 'Check merge readiness', profile: 'review', skill: 'review',
+    work: 'Read the exact draft, current target, trusted base policy, required CI, review discussions, proof and native requirements. Return passed only if current checks, review and proof are positive and the candidate is eligible for the existing Ship policy gate. Do not ready, approve, repair or merge. If an independent approval, check or policy decision is outstanding, name the hold.' },
+  { id: 'ship', title: 'Ship the verified candidate', profile: 'delivery', skill: 'ship',
+    work: 'Run the existing Ship --merge owner with the recorded original --runner --merge consent. Reuse the exact review, proof and merge-readiness evidence. Recheck actual head and base immediately before any ready, approval or merge action. Use normal Ship and Merge policy/native gates, including exact-head guard and native queue where required. No source repairs, target integration, nested workers or scheduled watch in this runner version; changed head or target is a hold. Return passed only on verified merged state. If admitted to a queue but not merged, or the result is uncertain, return unknown with precise reason; never report a queue entry as merged.' },
+  { id: 'verify-merge', title: 'Verify merged outcome', profile: 'proof', skill: 'pr',
+    work: 'Read-only final delivery verification. Re-read GitHub to verify this exact PR was merged with the recorded commit and candidate, and that it closed the original issue. Do not close it yourself or make any other writes.' },
+];
+
+const finalDraftPhase = phases.findIndex(({ id }) => id === 'assess');
+export const phasesFor = (scope) => scope.endpoint === 'merge' ? phases : phases.slice(0, finalDraftPhase + 1);
+const repairPhase = (id) => id === 'correct' || id === 're-review';
+const candidate = (inputs) => inputs.correct ?? inputs.implement;
+const repairAllowed = (binding, config, inputs) =>
+  binding.feedback === true && config.limits?.correctionCycles > 0 && inputs.review?.clean === false;
+
+const commentLink = (scope, path, receipt) =>
+  positive(receipt.commentId) &&
+  receipt.url === `https://github.com/${scope.repository}/${path}#issuecomment-${receipt.commentId}`;
+const keysAre = (value, keys) => Object.keys(value).every((key) => keys.includes(key));
+const postMergeChecks = (value) => Array.isArray(value) && value.length > 0 && value.length <= 5 &&
+  value.every((check) => bounded(check, 300)) && new Set(value).size === value.length;
+
+function validateReceipt(attempt, result) {
+  const { phase, scope, inputs } = attempt;
+  assert(result && result.attemptId === attempt.attemptId && result.binding === attempt.binding &&
+    ['passed', 'blocked', 'unknown'].includes(result.status) &&
+    keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt']), 'Missing or foreign worker result');
+  if (result.status !== 'passed') {
+    assert(bounded(result.reason, 1024), 'A bounded blocker is required');
+    return { status: result.status, reason: result.reason };
+  }
+  const r = result.receipt;
+  assert(r && typeof r === 'object' && !Array.isArray(r) && r.baseSha === scope.baseSha,
+    'Receipt is stale, incomplete or has a different base');
+  const exact = (keys) => keysAre(r, ['baseSha', ...keys]);
+  const current = () => r.pr === candidate(inputs).pr && r.head === candidate(inputs).head;
+  const deferred = inputs.plan?.postMergeChecks;
+  const checks = {
+    triage: () => exact(['ready', 'title']) && r.ready === true,
+    plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals', 'postMergeChecks']) &&
+      (r.postMergeChecks === undefined || attempt.splitProof === true && scope.endpoint === 'merge' && postMergeChecks(r.postMergeChecks)) &&
+      commentLink(scope, `issues/${scope.issue}`, r) && fingerprint(r.fingerprint) && Array.isArray(r.riskSignals) &&
+      r.riskSignals.length <= 3 && r.riskSignals.every((value) => ['concurrency', 'lifecycle', 'process-boundary'].includes(value)) &&
+      new Set(r.riskSignals).size === r.riskSignals.length,
+    critique: () => exact(['planFingerprint', 'source', 'accepted']) &&
+      r.planFingerprint === inputs.plan.fingerprint && bounded(r.source, 512) && r.accepted === true,
+    implement: () => exact(['pr', 'url', 'head', 'planFingerprint', 'branch', 'draft', 'validation', 'summary']) &&
+      positive(r.pr) && r.url === `https://github.com/${scope.repository}/pull/${r.pr}` &&
+      sha(r.head) && r.planFingerprint === inputs.plan.fingerprint && r.branch === scope.branch &&
+      r.draft === true && bounded(r.validation, 512),
+    review: () => exact(['pr', 'head', 'source', 'clean', 'finding']) && current() && bounded(r.source, 512) &&
+      (r.clean === true && r.finding === undefined || r.clean === false && bounded(r.finding, 1024)),
+    correct: () => exact(['pr', 'url', 'head', 'previousHead', 'branch', 'draft', 'validation', 'summary']) &&
+      r.pr === inputs.implement.pr && r.url === inputs.implement.url &&
+      sha(r.head) && r.head !== inputs.implement.head && r.previousHead === inputs.implement.head &&
+      r.branch === scope.branch && r.draft === true && bounded(r.validation, 512) &&
+      (r.summary === undefined || bounded(r.summary, 500)),
+    're-review': () => exact(['pr', 'head', 'source', 'clean']) && current() && r.clean === true && bounded(r.source, 512),
+    proof: () => exact(['pr', 'head', 'commentId', 'url', 'result', 'postMergeChecks']) && current() &&
+      commentLink(scope, `pull/${r.pr}`, r) && r.result === 'proven' &&
+      (deferred ? digest(r.postMergeChecks ?? null) === digest(deferred) : r.postMergeChecks === undefined),
+    assess: () => exact(['pr', 'head', 'closingIssue', 'draft', 'planFingerprint', 'proofCommentId', 'verified']) &&
+      current() && r.closingIssue === scope.issue && r.draft === true && r.verified === true &&
+      r.planFingerprint === inputs.plan.fingerprint && r.proofCommentId === inputs.proof.commentId,
+    'merge-check': () => exact(['pr', 'head', 'checksPassed', 'reviewVerified', 'proofCommentId', 'policyVerified', 'source']) &&
+      current() && r.checksPassed === true && r.reviewVerified === true && r.policyVerified === true &&
+      r.proofCommentId === inputs.proof.commentId && bounded(r.source, 512),
+    ship: () => exact(['pr', 'head', 'mergeCommit', 'merged']) && current() && r.merged === true && sha(r.mergeCommit),
+    'verify-merge': () => exact(['pr', 'head', 'mergeCommit', 'merged', 'closedIssue', 'issueClosed', 'postMergeEvidence']) &&
+      current() && r.merged === true && r.mergeCommit === inputs.ship.mergeCommit &&
+      r.closedIssue === scope.issue && r.issueClosed === true &&
+      (deferred ? Array.isArray(r.postMergeEvidence) && r.postMergeEvidence.length === deferred.length &&
+        deferred.every((check, index) => {
+          const evidence = r.postMergeEvidence[index];
+          return evidence && keysAre(evidence, ['check', 'source']) && evidence.check === check && bounded(evidence.source, 512);
+        }) : r.postMergeEvidence === undefined),
+  };
+  assert(checks[phase](), `Incomplete or mismatched ${phase} receipt`);
+  if (phase === 'triage' && !bounded(r.title, 180)) {
+    const { title, ...receipt } = r;
+    return { status: 'passed', receipt };
+  }
+  if (phase === 'implement' && !bounded(r.summary, 500)) {
+    const { summary, ...receipt } = r;
+    return { status: 'passed', receipt };
+  }
+  return { status: 'passed', receipt: r };
+}
+
+function planGate(runId, config, inputs) {
+  return evaluateFactoryProcess(config, {
+    stage: 'plan', plannerId: `${runId}:plan`, planFingerprint: inputs.plan.fingerprint,
+    riskSignals: inputs.plan.riskSignals,
+    ...(inputs.critique ? { critique: { planFingerprint: inputs.critique.planFingerprint,
+      reviewerId: `${runId}:critique`, source: inputs.critique.source, outcome: 'accepted' } } : {}),
+  });
+}
+
+function makeAttempt({ runId, scope, configFingerprint, splitProof }, phase, inputs, select) {
+  const attempt = { attemptId: `${runId}:${phase.id}`, phase: phase.id, scope, configFingerprint,
+    inputs: { ...inputs }, selection: select(phase.profile), ...(splitProof ? { splitProof: true } : {}) };
+  attempt.binding = digest(attempt);
+  return attempt;
+}
+
+export function seedCheckpoint({ binding, config, select, journal, receipts, checkpoint }) {
+  const inputs = {};
+  const seeds = [];
+  const through = receipts.assess ? finalDraftPhase : phases.findIndex(({ id }) => id === 'implement');
+  for (const phase of phases.slice(0, through + 1)) {
+    if (phase.id === 'critique' && planGate(binding.runId, config, inputs).action === 'proceed') continue;
+    if (repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
+    const attempt = makeAttempt(binding, phase, inputs, select);
+    const result = { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt: receipts[phase.id] };
+    inputs[phase.id] = validateReceipt(attempt, result).receipt;
+    seeds.push([attempt, result]);
+  }
+  assert(inputs.plan.commentId === checkpoint.plan && inputs.plan.fingerprint === checkpoint.planHash &&
+    inputs.implement.pr === checkpoint.pr &&
+    inputs.implement.head === checkpoint.head, 'Recovery receipts do not match the checkpoint candidate');
+  for (const [attempt, result] of seeds) {
+    for (const [suffix, value] of [['intent', attempt.binding], ['result', result]]) {
+      const key = `${attempt.attemptId}:${suffix}`;
+      if (!journal.claim(key, value)) assert(digest(journal.read(key)) === digest(value), 'Recovered phase already differs');
+    }
+  }
+}
+
+export async function runFactory({ binding, config, select, journal, dispatch, signal, progress = () => {} }) {
+  const { runId, scope } = binding;
+  const inputs = {};
+  for (const phase of phasesFor(scope)) {
+    signal?.throwIfAborted();
+    if (repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
+    if (phase.id === 'proof' && inputs.review?.clean === false && !inputs['re-review']) {
+      return { status: 'blocked', phase: 'review', reason: 'The finding requires correction before proof' };
+    }
+    if (['critique', 'implement'].includes(phase.id)) {
+      const gate = planGate(runId, config, inputs);
+      if (phase.id === 'critique' && gate.action === 'proceed') continue;
+      if (gate.action !== (phase.id === 'critique' ? 'critique' : 'proceed')) {
+        return { status: 'blocked', phase: phase.id, reason: gate.reason };
+      }
+    }
+    const attempt = makeAttempt(binding, phase, inputs, select);
+    const key = attempt.attemptId;
+    const cached = journal.read(`${key}:result`);
+    const existing = journal.read(`${key}:intent`);
+    if (existing !== undefined) assert(existing === attempt.binding, 'Attempt inputs changed');
+    if (cached !== undefined) assert(existing === attempt.binding, 'Result has no original intent');
+    let result = cached;
+    if (cached === undefined) {
+      const isNew = journal.claim(`${key}:intent`, attempt.binding);
+      let mode = isNew ? 'execute' : 'reconcile';
+      const hold = (reason, status = mode === 'execute' ? 'interrupted' : 'blocked') => {
+        progress({ phase, attempt, mode, status, reason });
+        return { status, phase: phase.id, reason };
+      };
+      // Never let a second caller mistake an in-progress write for an absent operation.
+      if (!isNew && existing === undefined) {
+        return hold('An existing dispatch reserved the attempt; no duplicate worker was started.', 'interrupted');
+      }
+      const reconcileKey = `${key}:reconcile`;
+      if (!isNew && !journal.claim(reconcileKey, attempt.binding)) {
+        return hold('Previous reconciliation is unresolved; no write replay');
+      }
+      let response = await dispatch(phase, attempt, mode);
+      signal?.throwIfAborted();
+      if (binding.feedback === true && mode === 'execute' && response != null && phase.id !== 'ship') {
+        let valid;
+        try { valid = validateReceipt(attempt, response); } catch { /* Only a new read can recover this. */ }
+        if (!valid || valid.status === 'unknown') {
+          assert(journal.claim(reconcileKey, attempt.binding), 'Reconciliation already reserved');
+          mode = 'reconcile';
+          response = await dispatch(phase, attempt, mode);
+          signal?.throwIfAborted();
+        }
+      }
+      try {
+        if (response == null) return hold('No verified outcome; original dispatch remains reserved');
+        const checked = validateReceipt(attempt, response);
+        if (checked.status === 'unknown') return hold(checked.reason);
+        result = { attemptId: attempt.attemptId, binding: attempt.binding, ...checked };
+      } catch {
+        return hold('Worker returned invalid or stale evidence; no write replay');
+      }
+      assert(journal.claim(`${key}:result`, result), 'Outcome already recorded; stop concurrent processing');
+      progress({ phase, attempt, ...result, mode });
+      if (phase.id === 'plan' && result.status === 'passed' &&
+        planGate(runId, config, { plan: result.receipt }).action === 'proceed') {
+        progress({ phase: phases.find(({ id }) => id === 'critique'), status: 'skipped' });
+      }
+    }
+
+    const checked = validateReceipt(attempt, result);
+    if (checked.status !== 'passed') return { ...checked, phase: phase.id };
+    inputs[phase.id] = checked.receipt;
+  }
+  const merged = scope.endpoint === 'merge';
+  return { status: merged ? 'verified-merge' : 'verified-draft', repository: scope.repository, issue: scope.issue,
+    url: inputs.implement.url, head: inputs.assess.head, base: scope.baseSha,
+    plan: inputs.plan.url, proof: inputs.proof.url,
+    ...(merged ? { mergeCommit: inputs['verify-merge'].mergeCommit,
+      mergeUrl: `https://github.com/${scope.repository}/commit/${inputs['verify-merge'].mergeCommit}`,
+      ...(inputs['verify-merge'].postMergeEvidence ? { postMergeEvidence: inputs['verify-merge'].postMergeEvidence } : {}) } : {}) };
+}
+
+export function readTimeline({ binding, config, select, journal }) {
+  const inputs = {};
+  const timeline = [];
+  let pastFrontier = false;
+  for (const phase of phasesFor(binding.scope)) {
+    if (repairPhase(phase.id)) {
+      if (binding.feedback !== true) continue;
+      if (!pastFrontier && !repairAllowed(binding, config, inputs)) continue;
+    }
+    if (pastFrontier) {
+      timeline.push({ phase, status: 'pending', candidate: candidate(inputs) });
+      continue;
+    }
+    if (phase.id === 'critique' && planGate(binding.runId, config, inputs).action === 'proceed') {
+      timeline.push({ phase, status: 'skipped' });
+      continue;
+    }
+    const attempt = makeAttempt(binding, phase, inputs, select);
+    const key = attempt.attemptId;
+    const intent = journal.read(`${key}:intent`);
+    const stored = journal.read(`${key}:result`);
+    if (intent !== undefined || stored !== undefined) {
+      assert(intent === attempt.binding, 'Timeline receipt does not match its original attempt');
+    }
+    const mode = journal.read(`${key}:reconcile`) ? 'reconcile' : 'execute';
+    if (stored !== undefined) {
+      const outcome = validateReceipt(attempt, stored);
+      timeline.push({ phase, attempt, ...outcome, mode });
+      if (outcome.status === 'passed') inputs[phase.id] = outcome.receipt;
+      else pastFrontier = true;
+    } else {
+      timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode });
+      pastFrontier = true;
+    }
+  }
+  return timeline;
+}
