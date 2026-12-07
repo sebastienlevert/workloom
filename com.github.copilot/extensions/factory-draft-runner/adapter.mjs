@@ -251,6 +251,8 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff) {
   const recoveredWork = recoveredPlanWork(attempt, mode);
   const privateRecovery = attempt.privateRecovery;
   const { baseMovement, planMarker } = attempt;
+  const needsHistoricalTitle = phase.id === 'revalidate-base' && attempt.inputs.movement?.legacy &&
+    attempt.inputs.triage.title === undefined;
   const readOnlyPlan = attempt.critiqueRecovery && ['plan', 'verify-recovered-plan'].includes(phase.id);
   const loopWork = attempt.feedbackProtocol && ({
     'draft-plan': `${phase.work} Exact publication marker: <!-- workloom:plan:${planMarker ?? (privateRecovery ? `${privateRecovery.runId}:plan` :
@@ -273,7 +275,8 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff) {
   const outputFields = phase.id === 'triage'
     ? `ready: boolean, ${baseMovement ? 'required' : 'optional'} ${issueTitleField}`
     : attempt.feedbackProtocol && phase.id === 're-review'
-      ? 'pr: integer, head: string, source: string, clean: boolean' : fields[phase.id];
+      ? 'pr: integer, head: string, source: string, clean: boolean'
+      : `${fields[phase.id]}${needsHistoricalTitle ? ', historicalIssueTitle: the exact corroborated original title (one line, at most 180 characters)' : ''}`;
   const work = recoveredWork ?? (loopWork || (repairRoute
     ? 'Review the exact draft; return passed with clean: true when no actionable finding remains, or clean: false plus one precise, in-scope corrective finding on that head (one plain-text line, at most 1024 characters). Return a hold for a material scope or authority change. Do not edit or post feedback.'
     : phase.work));
@@ -323,6 +326,9 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff) {
     ...(baseMovement && phase.id === 'revalidate-base' ? [
       'Use the Triage owner, with no writes including Git ref updates. Verify the currently live bound ref equals inputs.movement.observation.observedSha and the exact old commit is its merge base. Recheck the live ref after reading the other evidence. Recheck original provider/issue/base branch, original authority/actor, permissions, dependency readiness, native rules and trusted policies, the original marker across paginated comments and all competing destinations. Do not rely on the proposing worker’s claims. Return a fresh complete Triage receipt at the observed SHA, with inline/separate validation, pinned delivery selection and panel policy when applicable, and privateBase fingerprints. Cite a bounded source; hold precisely on missing, conflicting or changed evidence.',
       ...(attempt.inputs.movement?.legacy ? ['Revalidate the original acceptance hash and native creation/last edit, and corroborate original versus current policy and dependency readiness independently from bounded historical evidence. The legacy native read establishes the observed tip, not unchanged acceptance, permissions or policy. Hold if original requirements cannot be corroborated.'] : []),
+      ...(needsHistoricalTitle ? [
+        'The legacy Triage receipt omitted its title. Read all pages of the exact bound issue’s native GitHub title-rename history (GraphQL timelineItems with RENAMED_TITLE_EVENT). Use inputs.movement.legacy.originalRunStartedAt (Unix milliseconds, rounded down to the provider’s second precision) as the cutoff. A complete history with no rename at or after the cutoff corroborates the current exact title as the original; re-read the bound issue and title after reading history. Return historicalIssueTitle and cite the history in source. Hold on any rename at or after the cutoff, missing cutoff, incomplete or inconsistent history, or unavailable access. Do not substitute a current title read alone, an issue comment, or the legacy hold reason for this evidence.',
+      ] : []),
     ] : []),
     ...(baseMovement && ['draft-plan', 'draft-critique', 'plan'].includes(phase.id) && mode === 'execute' ? [
       'Read the current SHA of the exact bound base ref from the original provider before evaluation, and check again immediately before POST for publication. If the bound ref differs and you positively verified no write was attempted and no plan marker, competing effect or destination exists, return blocked with receipt {version:1, disposition:"base-moved", baseSha, observedSha, noWriteAttempted:true, source}. Otherwise hold normally; if POST was attempted or its outcome is ambiguous return unknown and reconcile the original marker read-only. Never signal movement in reconciliation.',
@@ -926,7 +932,8 @@ async function bindMovementRetry(session, native, kickoff, journal, requested, e
     const edited = issueLastEditedAt === null ? created : timestamp(issueLastEditedAt);
     assert(/^[a-f0-9]{64}$/.test(issueBodySha256) && Number.isSafeInteger(observed.startedAt) &&
       created <= edited && edited < observed.startedAt, 'Original issue acceptance is not corroborated by native timestamps and full body hash.');
-    legacy = { issueBodySha256, issueCreatedAt, issueLastEditedAt };
+    legacy = { issueBodySha256, issueCreatedAt, issueLastEditedAt,
+      ...(prior.history[0].receipt.title === undefined ? { originalRunStartedAt: observed.startedAt } : {}) };
   }
   const predecessor = { attemptId: trigger.attempt.attemptId, binding: trigger.attempt.binding, phase: trigger.phase.id };
   const observation = typed ? trigger.receipt : { version: baseMovementVersion, disposition: 'base-moved',

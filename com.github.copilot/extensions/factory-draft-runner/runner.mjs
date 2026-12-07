@@ -150,12 +150,19 @@ function validateReceipt(attempt, result) {
   if (phase === 'revalidate-base') {
     const { movement, triage } = inputs;
     const observedSha = movement.observation.observedSha;
-    assert(baseMovement && exact(['observedSha', 'mergeBaseSha', 'triage', 'source']) &&
+    const needsHistoricalTitle = Boolean(movement.legacy) && triage.title === undefined;
+    assert(baseMovement && exact(['observedSha', 'mergeBaseSha', 'triage', 'source',
+      ...(needsHistoricalTitle ? ['historicalIssueTitle'] : [])]) &&
       sha(r.observedSha) && sha(r.mergeBaseSha) && bounded(r.source, 512) && r.triage, 'Invalid base revalidation receipt');
     const hold = (reason) => ({ status: 'blocked', reason });
     if (r.observedSha !== observedSha) return hold('The independently observed target tip no longer matches the proposed advance.');
     if (r.mergeBaseSha !== scope.baseSha) return hold('The proposed target tip is not a verified fast-forward of the bound base.');
-    if (triage.title !== r.triage.title) return hold('The original issue title changed or could not be verified.');
+    if (needsHistoricalTitle && (!positive(movement.legacy.originalRunStartedAt) || !bounded(r.historicalIssueTitle, 180))) {
+      return hold('The original issue title is missing from legacy Triage and could not be corroborated by native history.');
+    }
+    if ((needsHistoricalTitle ? r.historicalIssueTitle : triage.title) !== r.triage.title) {
+      return hold('The original issue title changed or could not be verified.');
+    }
     if (Boolean(r.triage.deliveryPolicy) !== Boolean(scope.deliveryPolicy) || !sameTriageRequirements(triage, r.triage)) {
       return hold('The target advance changed effective delivery, validation or panel requirements.');
     }

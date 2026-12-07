@@ -192,6 +192,14 @@ native history is unavailable or does not prove the read, hold. The
 Triage owner must also corroborate original acceptance, dependency and
 policy evidence and the current free destination before a new draft.
 
+If legacy Triage omitted the issue title, the independent Triage worker
+must verify the original title from the bound issue's complete native
+rename history. The history corroborates the live title only if it shows
+no rename at or after the original native run's start second. Return the
+verified historical title separately from the fresh Triage receipt. Hold
+on a rename at or after that cutoff, missing or inconsistent history, or
+a title mismatch. A live title alone is not historical evidence.
+
 Reserve one successor in the normal retry slot. Keep the original
 authority, start scope, marker, plan, findings and consumed/pending
 charges; bind the retry authority separately. Do not replay uncertain

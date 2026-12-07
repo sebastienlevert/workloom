@@ -779,6 +779,7 @@ test('independent base checks reject diverged, stale and changed requirements be
   const changes = {
     'not-fast-forward': (r) => { r.mergeBaseSha = baseC; },
     'stale-observation': (r) => { r.observedSha = baseC; },
+    'changed-title': (r) => { r.triage.title = 'A different issue title'; },
     ...Object.fromEntries(Object.keys(baseBaseline).map((key) => [key, (r) => { r.triage.privateBase[key] = 'f'.repeat(64); }])),
   };
   for (const [name, alter] of Object.entries(changes)) {
@@ -792,7 +793,7 @@ test('independent base checks reject diverged, stale and changed requirements be
       const { result } = await h.settle();
       assert.equal(result.status, 'blocked');
       assert.equal(result.phase, 'revalidate-base');
-      assert.match(result.reason, /fast-forward|observed target tip|changed verified private-planning evidence/);
+      assert.match(result.reason, /fast-forward|observed target tip|original issue title changed|changed verified private-planning evidence/);
       assert.equal(h.keys('native-run:base-transition:').length, 0);
       assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage', 'draft-plan', 'revalidate-base']);
     });
@@ -843,16 +844,28 @@ test('base transition reservations reconcile exact records and hold on conflicti
 });
 
 test('one explicit retry recovers a native legacy Draft Plan hold without replenishing its charge', async (t) => {
-  for (const scenario of ['eligible', 'unverified-ref', 'later-effect', 'live', 'lost-admission']) {
+  for (const scenario of ['eligible', 'eligible-without-title', 'unproven-title', 'changed-title',
+    'unverified-ref', 'later-effect', 'live', 'lost-admission']) {
     await t.test(scenario, async (t) => {
+      const missingTitle = ['eligible-without-title', 'unproven-title', 'changed-title'].includes(scenario);
       const proposed = scopeAtBase({ ...scope, authorityRef: 'base-retry-consent' }, baseB);
       const retry = { action: 'retry', scope: proposed, movementEvidence: privateEvidence };
       const h = await harness(t, { loop: true, risky: true, correctionLimit: 1, legacyDrift: baseB,
         failAdmission: (number) => scenario === 'lost-admission' && number === 2,
         legacyEvents: (events) => scenario === 'unverified-ref' ? events.filter(({ id }) => id !== 'finish-read-base') : events,
-        respond({ attempt, result }) {
+        respond({ attempt, prompt, result }) {
+          if (attempt.phase === 'triage' && missingTitle) delete result.receipt.title;
           if (attempt.attemptId === 'native-run:draft-critique') return privateRejection(result);
           if (attempt.attemptId === 'native-run:draft-plan-2') return privateBlock(attempt, 'Base moved before authoring.');
+          if (attempt.phase === 'revalidate-base' && missingTitle) {
+            assert.equal(attempt.inputs.triage.title, undefined);
+            assert.equal(attempt.inputs.movement.legacy.originalRunStartedAt, Date.UTC(2026, 11, 6, 18));
+            assert.match(prompt, /RENAMED_TITLE_EVENT/);
+            assert.match(prompt, /historicalIssueTitle: the exact corroborated original title/);
+            if (scenario !== 'unproven-title') {
+              result.receipt.historicalIssueTitle = scenario === 'changed-title' ? 'The different original title' : result.receipt.triage.title;
+            }
+          }
           if (attempt.phase === 'draft-plan' && attempt.baseMovement) {
             assert.equal(attempt.planMarker, 'native-run:plan');
             assert.equal(attempt.scope.authorityRef, scope.authorityRef);
@@ -868,12 +881,22 @@ test('one explicit retry recovers a native legacy Draft Plan hold without replen
       assert.equal((await h.settle()).result.status, 'blocked');
       if (scenario === 'later-effect') h.claim('native-run:implement:intent', 'later');
       if (scenario === 'live') h.reviseNative('native-run', (run) => ({ ...run, status: 'running' }));
-      if (scenario === 'eligible') {
+      if (scenario === 'eligible' || missingTitle) {
         const admitted = await h.invoke(retry);
         assert.equal(admitted.retryOf, 'native-run');
         assert.equal(admitted.retryKind, 'private-base-movement');
-        assert.equal((await h.settle()).result.status, 'verified-draft');
-        assert.equal((await h.invoke({ action: 'status', ...select })).baseSha, baseB);
+        const { result } = await h.settle();
+        const eligible = ['eligible', 'eligible-without-title'].includes(scenario);
+        if (eligible) {
+          assert.equal(result.status, 'verified-draft');
+          assert.equal((await h.invoke({ action: 'status', ...select })).baseSha, baseB);
+        } else {
+          assert.equal(result.status, 'blocked');
+          assert.equal(result.phase, 'revalidate-base');
+          assert.match(result.reason, scenario === 'unproven-title' ? /could not be corroborated/ : /title changed/);
+          assert.equal(h.keys('native-run-2:base-transition:').length, 0);
+          assert.equal(h.calls.some(({ attempt }) => ['plan', 'implement'].includes(attempt.phase)), false);
+        }
         await h.invoke(retry);
         assert.equal(h.starts, 2);
       } else if (scenario === 'lost-admission') {
