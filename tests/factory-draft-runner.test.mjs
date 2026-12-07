@@ -100,7 +100,7 @@ function passed(attempt, risky) {
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
   mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
   panel = false, lensResponse, loop = false, correctionLimit, privateCritique = false, legacyReadFailure, rejectHandoff,
-  typedEvents = (final) => [final], journalReads } = {}) {
+  typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -130,9 +130,12 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   const getRunDetail = async (runId) => ({ runId, status: nativeRuns.get(runId)?.status,
     startedAt: Date.UTC(2026, 11, 6, 18), liveAgentCount: 0,
     agents: projectUsage(agents.filter((agent) => agent.runId === runId)) });
-  const eventLog = { async read({ agentIds, includeEphemeral }) {
-    return { cursorStatus: 'ok', hasMore: false, events: agentEvents.filter(({ agentId, ephemeral }) =>
-      agentIds.includes(agentId) && (includeEphemeral || !ephemeral)) };
+  const eventLog = { async read({ agentIds, includeEphemeral, types, cursor }) {
+    const matching = agentEvents.filter(({ agentId, ephemeral, type }) =>
+      agentIds.includes(agentId) && (includeEphemeral || !ephemeral) && (!types || types.includes(type)));
+    const offset = Number(cursor ?? 0);
+    const next = offset + eventPageSize;
+    return { cursorStatus: 'ok', hasMore: next < matching.length, cursor: String(next), events: matching.slice(offset, next) };
   } };
   const getRun = async (id) => { assert(nativeRuns.has(id)); return nativeRuns.get(id); };
   let ctx, native, limits, starts = 0;
@@ -305,7 +308,15 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     });
 
     await suite.test('explicit private retry reuses a proven legacy revision and never redrafts or publishes before fresh acceptance', async (t) => {
-      const h = await harness(t, { loop: true, risky: true, legacyReadFailure: 'ENOENT',
+      const h = await harness(t, { loop: true, risky: true, legacyReadFailure: 'ENOENT', eventPageSize: 2,
+        legacyEvents: ([request, start, failed, final]) => [
+          { ...final, id: 'reviewer-started', type: 'subagent.started', data: { toolCallId: final.agentId } },
+          ...reviewSkillLoad(final), { ...final, id: 'skill-invoked', type: 'skill.invoked', data: { name: 'review' } },
+          request, start, failed,
+          { ...final, id: 'streamed-reply', type: 'assistant.message_delta', ephemeral: true,
+            data: { messageId: 'reply-stream', deltaContent: final.data.content } }, final,
+          { ...final, id: 'reviewer-completed', type: 'subagent.completed', data: { toolCallId: final.agentId } },
+        ],
         respond({ attempt, mode, result, publications }) {
           if (attempt.attemptId === 'native-run:draft-critique') return privateRejection(result);
           if (attempt.attemptId === 'native-run:draft-plan-2') result.receipt.riskSignals = [];
@@ -345,6 +356,42 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       assert.equal(h.read('native-run:plan:intent'), undefined);
       assert.equal(h.publications.size, 1);
       assert.equal((await h.invoke({ action: 'status', ...select })).retryKind, 'private-critique');
+    });
+
+    await suite.test('legacy private retry requires an ordered native transcript that stops before evaluation', async (t) => {
+      const cases = {
+        'earlier assessment': ([request, ...rest]) => [
+          { ...request, id: 'assessment', data: { content: 'I assessed the plan.' } }, request, ...rest,
+        ],
+        'assessment alongside the read request': ([request, ...rest]) => [
+          { ...request, data: { ...request.data, content: 'I assessed the plan.' } }, ...rest,
+        ],
+        'unmatched streamed output': ([request, ...rest]) => [
+          { ...request, id: 'assessment-delta', type: 'assistant.message_delta', ephemeral: true,
+            data: { messageId: 'assessment', deltaContent: 'I assessed the plan.' } }, request, ...rest,
+        ],
+        'unmatched ephemeral activity': ([request, ...rest]) => [
+          { ...request, id: 'other-start', type: 'tool.execution_start', ephemeral: true,
+            data: { toolCallId: 'unmatched', toolName: 'skill', arguments: { skill: 'review' } } }, request, ...rest,
+        ],
+        'ephemeral permission event': ([request, ...rest]) => [
+          { ...request, id: 'permission', type: 'permission.completed', ephemeral: true,
+            data: { requestId: 'denied', result: { kind: 'denied' } } }, request, ...rest,
+        ],
+        'failed read before the request': ([request, start, failed, final]) => [start, failed, request, final],
+        'additional activity in the blocked reply': ([request, start, failed, final]) => [
+          request, start, failed, { ...final, data: { ...final.data, toolRequests: request.data.toolRequests } },
+        ],
+      };
+      for (const [name, legacyEvents] of Object.entries(cases)) await t.test(name, async (t) => {
+        const h = await harness(t, { loop: true, risky: true, legacyReadFailure: 'ENOENT', legacyEvents,
+          respond: ({ attempt, result }) => attempt.phase === 'draft-critique'
+            ? privateBlock(attempt, 'Could not verify the start entry.') : result });
+        await h.invoke({ action: 'start', scope });
+        await h.settle();
+        assert.equal((await h.invoke(freshPrivateRetry)).status, 'blocked');
+        assert(!h.calls.some(({ attempt }) => attempt.attemptId.startsWith('native-run-2:')));
+      });
     });
 
     await suite.test('legacy private retry holds without native proof, unchanged acceptance, fresh authority or a clean frontier', async (t) => {
@@ -466,10 +513,15 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               if (!handoff && start && attempt.phase === 'draft-critique' && response?.status === 'blocked' && legacyReadFailure) {
                 const { agentId } = observation;
                 const data = { toolCallId: 'view-start', toolName: 'view', readOnly: true, arguments: { path: start.path } };
-                agentEvents.push({ agentId, type: 'tool.execution_start', data },
-                  { agentId, type: 'tool.execution_complete', id: `failed-${agentId}`, data: {
+                agentEvents.push(...legacyEvents([
+                  { agentId, id: `request-${agentId}`, type: 'assistant.message', data: { content: '', toolRequests: [
+                    { toolCallId: data.toolCallId, name: 'view', type: 'function', arguments: data.arguments },
+                  ] } },
+                  { agentId, id: `start-${agentId}`, type: 'tool.execution_start', data },
+                  { agentId, id: `failed-${agentId}`, type: 'tool.execution_complete', data: {
                     toolCallId: data.toolCallId, success: false, error: { code: legacyReadFailure } } },
-                  { agentId, type: 'assistant.message', data: { content: JSON.stringify(response) } });
+                  { agentId, id: `reply-${agentId}`, type: 'assistant.message', data: { content: JSON.stringify(response) } },
+                ]));
               }
               if (!handoff || !response) return response;
               const reply = { handoffFingerprint: rejectHandoff?.(handoff) ?? handoff.fingerprint, ...response };
