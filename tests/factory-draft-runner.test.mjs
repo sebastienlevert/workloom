@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { createController, defineDraftWorkflow, pinProfile, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
-import { localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
+import { describeProgress, localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
 import { issueKey } from '../com.github.copilot/extensions/factory-draft-runner/runner.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 import { readDeliveryPolicy } from '../skills/factory/scripts/delivery-policy.mjs';
@@ -192,6 +192,13 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       const revised = h.read('native-run:draft-plan-2:result').receipt;
       assert.equal(h.read('native-run:plan:result').receipt.fingerprint, revised.fingerprint);
       assert.equal(h.read('native-run:implement:result').receipt.planFingerprint, revised.fingerprint);
+      const status = await h.invoke({ action: 'status', ...select });
+      for (const output of [h.logs.join('\n'), h.finishReports[0], JSON.stringify(status)]) {
+        assert.match(output, /Actionable critique returned the private plan/);
+        assert.match(output, new RegExp(`Published and verified plan revision ${revised.fingerprint.slice(0, 7)}`));
+        assert(!output.includes(privateFinding.observation));
+        assert(!output.includes('## Full plan'));
+      }
     });
 
     await suite.test('one settled handoff retry keeps the revision and correction budget; a second failure holds', async (t) => {
@@ -228,6 +235,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
         const retries = h.calls.filter(({ attempt }) => attempt.attemptId.includes(':draft-critique-retry-'));
         assert.equal(retries.length, ['generic', 'wrong-native', 'typed-denial'].includes(outcome) ? 0 : 1);
         if (retries.length) {
+          assert(h.logs.some((line) => line.includes('Private plan handoff could not be used')));
+          assert(h.logs.some((line) => line.includes('Retry the same private plan revision after an unusable handoff')));
           assert.equal(retries[0].handoff.planFingerprint, h.read('native-run:draft-plan-2:result').receipt.fingerprint);
           assert.equal((await h.invoke({ action: 'status', ...select })).timeline
             .filter(({ status }) => status === 'retrying').length, 1);
@@ -472,6 +481,10 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                 .slice('Bound review lens: '.length));
               assert.equal(opts.model, profile.selections.review.model);
               lenses.push({ subject, prompt, label: opts.label });
+              agents.push({ runId: ctx.runId, label: opts.label, agentId: `lens-${agents.length}`,
+                startedAt: Date.UTC(2026, 11, 6, 18, 0), completedAt: Date.UTC(2026, 11, 6, 18, 0, 0, 500),
+                consumedNanoAiu: 200_000_000, model: { resolved: opts.model },
+                reasoningEffort: { resolved: opts.reasoningEffort } });
               const result = { version: 1, lens: subject.lens.id, binding: subject.binding, candidate: subject.candidate,
                 summary: 'The trace covered restart and state ownership.' };
               return lensResponse ? lensResponse(subject, result) : result;
@@ -660,10 +673,12 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.equal(outcome.result.status, 'verified-draft');
   assert.deepEqual(h.finishReports, [outcome.result.report]);
   assert.match(outcome.result.report, /Factory summary: Verified draft PR/);
-  assert(outcome.result.report.includes('[Issue #7](https://github.com/test-owner/project/issues/7): Clarify issue 7 workflow choices'));
-  assert.match(outcome.result.report, /Implemented: Added a README table/);
+  assert(outcome.result.report.includes('[Issue #7](https://github.com/test-owner/project/issues/7)'));
+  const implemented = 'Published a draft on bbbbbbb. Candidate validated; review and proof still required.';
+  assert(outcome.result.report.includes(implemented));
+  assert(h.logs.some((line) => line.includes(implemented)));
   assert(outcome.result.report.includes('[PR #12](https://github.com/test-owner/project/pull/12)'));
-  assert(outcome.result.report.includes('[Proof](https://github.com/test-owner/project/pull/12#issuecomment-19)'));
+  assert(outcome.result.report.includes('[Proof comment](https://github.com/test-owner/project/pull/12#issuecomment-19)'));
   assert.match(outcome.result.report, /\| Phase \| Status \| Summary \| Elapsed \| AIC \| Model \| Thinking \|/);
   assert.match(outcome.result.report, /\| Triage \| Passed \| .+ \| 500ms \| 0 \|/);
   assert.match(outcome.result.report, /\| Implement \| Passed \| .+ \| 500ms \| 0\.7 \|/);
@@ -692,7 +707,6 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.deepEqual(report.timeline.flatMap(({ links }) => links?.map(({ label }) => label) ?? []),
     ['Plan comment', 'Draft PR', 'Proof comment', 'Verified draft']);
   assert(h.logs.some((line) => line.includes('[Plan comment](https://github.com/test-owner/project/issues/7#issuecomment-9)')));
-  assert(h.logs.some((line) => line.includes('Review and proof are still required.')));
   assert(h.logs.every((line) =>
     /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\] \[Issue #7\]\(https:\/\/github\.com\/test-owner\/project\/issues\/7\) \| /.test(line)));
   assert.match(outcome.result.report, /^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\] Factory summary:/);
@@ -779,8 +793,8 @@ test('parent restart after draft creation recovers read-only without dispatching
   assert.equal(resumed.result.status, 'verified-draft');
   assert.deepEqual(h.nativePhases.slice(2, 4), ['Implement', 'Implement']);
   assert(h.logs.some((line) => /Factory: Resuming\. Endpoint: draft\. Next: Implement/.test(line)));
-  assert.match(resumed.result.report, /\| Implement \(recovery\) \| Passed \| .+ \| 500ms \| 0\.7 \|/);
-  assert.match(resumed.result.report, /\| \*\*Total\*\* \| .+ \| 4\.2 \| — \| — \|$/);
+  assert.match(h.finishReports.at(-1), /\| Implement \(recovery\) \| Passed \| .+ \| 500ms \| 0\.7 \|/);
+  assert.match(h.finishReports.at(-1), /\| \*\*Total\*\* \| .+ \| 4\.2 \| — \| — \|$/);
   assert.deepEqual(resumed.timeline.find(({ phase }) => phase === 'Implement').usage.map(({ attempt }) => attempt),
     ['execute', 'reconcile']);
   assert.match(resumed.timeline.find((event) => event.phase === 'Implement').detail, /Recovered existing evidence/);
@@ -840,6 +854,36 @@ test('merge-dependent acceptance needs matching pre-merge proof and exact post-m
       if (dispatchedShip) assert.match(result.report, /merge; final acceptance is not verified/);
     }
   }
+});
+
+test('verified merge status preserves scoped evidence links without exposing worker prose', async (t) => {
+  const evidence = [
+    { check: 'Verify the deployed revision', source: 'The deployment phrase is seven blue birds' },
+    { check: 'Verify the production workflow', source: `https://github.com/${scope.repository}/actions/runs/123/job/456` },
+    { check: 'Verify the public site', source: 'The password was example-value' },
+    { check: 'Verify the config at E:\\private\\settings', source: 'Verified the deployed configuration' },
+    { check: 'Verify the public report', source: `https://github.com/${scope.repository}/actions/runs/789?detail=private` },
+  ];
+  const h = await harness(t, { respond({ attempt, result }) {
+    if (['plan', 'proof'].includes(attempt.phase)) result.receipt.postMergeChecks = evidence.map(({ check }) => check);
+    if (attempt.phase === 'verify-merge') result.receipt.postMergeEvidence = evidence;
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  const completed = await h.settle();
+  assert.equal(completed.result.status, 'verified-merge');
+  assert.deepEqual(completed.result.postMergeEvidence, evidence);
+
+  const calls = h.calls.length;
+  const { result } = await h.invoke({ action: 'status', ...select });
+  assert.equal(result.mergeUrl, `https://github.com/${scope.repository}/commit/${mergeCommit}`);
+  assert.equal(result.plan, completed.result.plan);
+  assert.deepEqual(result.postMergeEvidence, [
+    { ...evidence[0], source: null }, evidence[1], { ...evidence[2], source: null }, { check: null, source: null },
+    { ...evidence[4], source: null },
+  ]);
+  assert.deepEqual(completed.result.postMergeEvidence, evidence);
+  assert.equal(h.calls.length, calls);
 });
 
 test('a second session can checkpoint a settled draft and continue without replaying implementation', async (t) => {
@@ -1407,7 +1451,7 @@ test('native input can request read-only recovery without replaying an unknown w
     const run = h.settle();
     try {
       const form = await entered;
-      assert.match(form.message, /Triage: Dependency must merge first/);
+      assert.match(form.message, /Triage: No safe blocker detail is available/);
       assert.equal((await h.invoke({ action: 'status', ...select })).attention, 'input-required');
       assert.equal(h.calls.length, 1);
     } finally { answer({ action: 'accept', content: { decision: 'hold' } }); }
@@ -1518,13 +1562,67 @@ test('a substantive review blocker stops autonomously before proof or endpoint a
   assert.equal(envelope.result.status, 'blocked');
   assert.equal(envelope.result.phase, 'review');
   assert.equal(h.questions.length, 1);
-  assert.match(h.questions[0].message, /Review: Required correction[\s\S]*Next:/);
+  assert.match(h.questions[0].message, /Review: No safe blocker detail is available[\s\S]*Next:/);
   assert.deepEqual(h.questions[0].requestedSchema.properties.decision.oneOf,
     [{ const: 'hold', title: 'Keep on hold' }]);
-  assert.match(envelope.result.report, /Outcome: On hold \(review\)\nWhy: Required correction[\s\S]*PR #12/);
+  assert.match(envelope.result.report, /Outcome: On hold \(review\)[\s\S]*PR #12[\s\S]*Review \| Blocked \| On hold\. No safe blocker detail is available/);
+  assert.equal(envelope.result.report.match(/No safe blocker detail is available/g).length, 1);
   assert.equal(h.calls.at(-1).attempt.phase, 'review');
-  assert.equal((await h.invoke({ action: 'status', ...select })).current.reason, 'Required correction');
-  assert.match(h.logs.at(-1), /PR #12.*Review: Blocked.*No later phase was dispatched.*Reason: Required correction/);
+  assert.equal((await h.invoke({ action: 'status', ...select })).current.reason, 'No safe blocker detail is available.');
+  assert.match(h.logs.at(-1), /PR #12.*Review: Blocked\. On hold\. No safe blocker detail is available/);
+});
+
+test('developer reports omit worker receipt prose even when secrets look like ordinary sentences', async (t) => {
+  const title = 'The temporary passcode is kiwititle.';
+  const summary = 'The password is kiwifeat.';
+  const finding = 'The shared login uses kiwifind.';
+  const correction = 'Please sign in with kiwifix.';
+  const hold = 'The recovery phrase is kiwihold.';
+  const h = await harness(t, { respond({ attempt, result }) {
+    if (attempt.phase === 'triage') result.receipt.title = title;
+    if (attempt.phase === 'implement') result.receipt.summary = summary;
+    if (attempt.phase === 'review') Object.assign(result.receipt, { clean: false, finding });
+    if (attempt.phase === 'correct') result.receipt.summary = correction;
+    if (attempt.phase === 'proof') {
+      return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: hold };
+    }
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await h.settle();
+  const current = await h.invoke({ action: 'status', ...select });
+  h.reviseNative('native-run', (original) => ({ ...original, result: {
+    ...original.result, reason: `${hold}\r\n| forged row | https://example.test/forged`,
+    report: 'legacy C:\\Users\\private-file-sentinel',
+  } }));
+  const status = await h.invoke({ action: 'status', ...select });
+  const outputs = [h.logs.join('\n'), result.report, JSON.stringify(current), JSON.stringify(status), h.questions[0].message];
+  for (const output of outputs) {
+    assert.doesNotMatch(output, /kiwi(?:title|feat|find|fix|hold)|private-file-sentinel|forged row|https:\/\/example\.test/);
+  }
+  for (const output of outputs.slice(0, 2)) {
+    assert.match(output, /Published a draft on bbbbbbb\. Candidate validated/);
+    assert.match(output, /Review found a defect on bbbbbbb; correction is required/);
+    assert.match(output, /Updated the same draft \(bbbbbbb → eeeeeee\)/);
+    assert.match(output, /No safe blocker detail is available/);
+  }
+  assert.equal(result.reason, hold);
+  assert.equal(h.read('native-run:implement:result').receipt.summary, summary);
+  assert.equal(h.read('native-run:review:result').receipt.finding, finding);
+  assert.equal(h.read('native-run:correct:result').receipt.summary, correction);
+  assert.equal(h.read('native-run:proof:result').reason, hold);
+  assert.equal(status.result.reason, 'No safe blocker detail is available.');
+  assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'proof').length, 1);
+});
+
+test('older or unfamiliar history never discloses private draft data or invents a skip reason', () => {
+  const history = describeProgress({ phase: { id: 'draft-critique', title: 'Critique the plan draft' },
+    status: 'passed', historical: true, receipt: { accepted: false, feedback: privateFinding } }, scope);
+  assert.match(history.detail, /Reused predecessor evidence\. Actionable critique returned the private plan/);
+  assert.equal(history.reason, undefined);
+  const unfamiliar = describeProgress({ phase: { id: 'base-recheck', title: 'Base recheck' },
+    status: 'skipped' }, scope);
+  assert.equal(unfamiliar.detail, 'This phase was not dispatched.');
 });
 
 test('read-only status shows a dispatched phase and verified links before that phase settles', async (t) => {
@@ -2107,20 +2205,30 @@ test('only required panel findings trigger correction and all lenses review its 
       return { ...result, receipt: { ...result.receipt, panelPolicy: reviewPanelPolicy(scope.baseSha, Buffer.from(text)) } };
     }, lensResponse(subject, result) {
       return subject.candidate.head === target.head && (subject.lens.id === 'security' ||
-        actionable && subject.lens.id === 'architecture') ? { ...result, finding: panelFinding } : result;
+        actionable && subject.lens.id === 'engineering') ? { ...result, finding: panelFinding } : result;
     } });
     await h.invoke({ action: 'start', scope });
-    assert.equal((await h.settle()).result.status, 'verified-draft');
+    const { result } = await h.settle();
+    assert.equal(result.status, 'verified-draft');
     const publications = h.calls.filter(({ attempt }) => attempt.phase.startsWith('publish-'));
     assert.equal(publications.length, actionable ? 2 : 1);
     const body = publications[0].attempt.inputs.review.panel.body;
-    assert.match(body, actionable ? /Actionable.*architecture, security/ : /Advisory.*security/);
+    assert.match(body, actionable ? /Actionable.*engineering, security/ : /Advisory.*security/);
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, actionable ? 1 : 0);
     assert.equal(h.lenses.filter(({ subject }) => subject.candidate.head === 'e'.repeat(40)).length, actionable ? 3 : 0);
     if (actionable) {
+      assert(!result.report.includes(panelFinding.trigger));
+      assert(!h.logs.some((line) => line.includes(panelFinding.trigger)));
+      assert.match(result.report, /\[Panel review\]\(https:\/\/github\.com\/test-owner\/project\/pull\/12#pullrequestreview-\d+\)/);
+      assert.match(result.report, /Review \| Passed \| Review found a defect on bbbbbbb/);
+      assert.match(result.report, /Review \(architecture lens\) \| — \| Worker usage only/);
+      assert.match(result.report, /Review \(security lens\) \| — \| Worker usage only; see the panel outcome above\. \| 500ms \| 0\.2/);
+      assert.match(result.report, /Updated the same draft \(bbbbbbb → eeeeeee\)/);
+      assert.match(result.report, /Verified published delivery proof for the exact candidate on eeeeeee/);
       const proof = h.calls.find(({ attempt }) => attempt.phase === 'proof').attempt;
       assert.equal(proof.inputs['publish-re-review'].publication.candidate.head, 'e'.repeat(40));
       if (loop) {
+        assert.match(result.report, /Repair followed a review finding/);
         assert.equal(proof.inputs['publish-review'], undefined);
         assert.equal(h.calls.find(({ attempt }) => attempt.phase === 'correct').attempt.inputs.correction.from, 'review');
         await h.invoke(promoteDraft);
@@ -2322,6 +2430,7 @@ test('validation, re-review and proof defects each repair the same candidate and
   const h = await harness(t, { loop: true, respond({ attempt, result }) {
     const { phase, attemptId } = attempt;
     if (phase === 'triage') return { ...result, receipt: { ...result.receipt, ...separateGate } };
+    if (phase === 'correct') result.receipt.summary = 'Bound the saved evidence to its source candidate.';
     if (phase === 'validate' || attemptId === 'native-run:proof-3') {
       return { ...result, receipt: { baseSha: scope.baseSha, pr: target.pr, head: result.receipt.head,
         ...(phase === 'validate' ? { validationPolicySha256: separateGate.validationPolicySha256 } : {}),
@@ -2350,6 +2459,11 @@ test('validation, re-review and proof defects each repair the same candidate and
     prior = receipt.head;
   }
   assert.equal(result.head, prior);
+  assert.match(result.report, /Published a draft on bbbbbbb\. Repository gate pending/);
+  assert.match(result.report, /The repository gate found a defect on bbbbbbb; correction is required/);
+  assert.match(result.report, /Updated the same draft \(bbbbbbb → eeeeeee\)\. Repository gate pending/);
+  assert.match(result.report, /The exact candidate on eeeeeee passed the repository gate/);
+  assert.doesNotMatch(result.report, /Verified corrected terminal receipt|Exact candidate fixture comparison/);
   assert.equal(h.calls.find(({ attempt }) => attempt.phase === 'assess').attempt.inputs.proof.head, prior);
   await h.invoke(promoteDraft);
   assert.equal((await h.settle()).result.status, 'verified-merge');
@@ -2376,6 +2490,10 @@ test('feedback cannot bypass the same-cause guard, shared budget, or external bl
     assert.equal(result.status, 'blocked');
     assert.match(result.reason, variant === 'same cause' ? /no verified atomic update guard/
       : variant === 'budget' ? /shared correction budget/ : /Approval/);
+    if (variant === 'same cause') {
+      assert.match(result.report, /Replan required\. The published plan has no verified atomic update guard/);
+      assert.doesNotMatch(result.report, /same-invariant/);
+    }
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, variant === 'same cause' ? 2 : 0);
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'plan').length, 1);
     assert(!h.calls.some(({ attempt }) => ['assess', 'ship'].includes(attempt.phase)));
@@ -2655,7 +2773,8 @@ test('promotion does not dispatch Ship on stale readiness or report merged befor
     assert.equal(status.items[1].timeline.find(({ phase }) => phase === 'Review').pr.number, 13);
     assert.deepEqual(status.items.map((item) =>
       item.timeline.find(({ phase }) => phase === 'Review').usage[0].aiCredits), [0.7, 0.8, 0.9]);
-    assert.deepEqual((await h.invoke({ action: 'start', scopes: batchScopes })).result, execution.result);
+    const { report, ...nativeResult } = execution.result;
+    assert.deepEqual((await h.invoke({ action: 'start', scopes: batchScopes })).result, nativeResult);
     assert.equal(h.starts, 1);
   });
 
@@ -2729,7 +2848,7 @@ test('promotion does not dispatch Ship on stale readiness or report merged befor
     await h.invoke({ action: 'start', scope });
     const { result } = await h.settle();
     assert.equal(result.status, 'verified-draft');
-    assert.match(result.report, /Implemented: A description was not recorded/);
+    assert.match(result.report, /Published a draft on bbbbbbb\. Candidate validated; review and proof still required/);
     assert.match(result.report, /\| Plan \| Passed \| .+ \| 500ms \| Unavailable \|/);
     assert.match(result.report, /\| Implement \| Passed \| .+ \| Unavailable \| Unavailable \|/);
     assert.match(result.report, /unreported \(requested: GPT-6\.2 Sol\) \| unreported \(requested: High\) \|/);
@@ -2770,7 +2889,8 @@ test('queued or interrupted Ship reconciles read-only and never fabricates closu
   });
   await h.invoke({ action: 'start', scope: mergeScope });
   assert.equal((await h.settle()).status, 'paused');
-  assert.match(h.logs.at(-1), /Native queue admitted, not merged/);
+  assert.match(h.logs.at(-1), /Interrupted\. No verified outcome; reconcile read-only/);
+  assert.doesNotMatch(h.logs.at(-1), /Native queue admitted/);
   h.connect();
   assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'blocked');
   assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'ship').map(({ mode }) => mode),

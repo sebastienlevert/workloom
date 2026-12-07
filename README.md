@@ -180,7 +180,7 @@ PR, and proof as they arrive. Use the same `--runner`
 invocation with `--status` for an ordered recap, including skipped or blocked
 phases and any attempt still awaiting evidence.
 At finish, Factory posts a plain-language summary in the session: outcome,
-issue title and link, what changed, and the verified PR link. Batches include
+issue link, and the verified PR link. Batches include
 one entry per issue and distinguish holds and items that did not start.
 The finish report and `--status` show native worker start/end times in runner
 host local time and
@@ -194,13 +194,25 @@ thinking labels. Structured status retains the original IDs and values.
 Structured status retains precision and the local offset for machines. Missing
 measurements are marked unavailable, not zero.
 The finish report links the issue and any verified PR and shows each applicable
-phase's outcome, elapsed time, AIC and model in a Markdown table. The final row
+phase's outcome, elapsed time, AIC and model in a Markdown table. Live updates
+and the table use the same attempt evidence. They distinguish worker handoffs,
+pending checks and verified outcomes, and link to published evidence when
+available. Secondary review lens rows show their own measurements without
+repeating the finding. Reports omit arbitrary receipt prose, including worker
+summaries, findings and hold reasons, and use a fixed fallback when there is no
+safe detail to display.
+The final row
 reports run wall-clock time and combined measured worker AIC, including recovery
 attempts and labeling partial coverage. Parallel phases are not added into elapsed time.
 For guarded merge, [merge-dependent acceptance](skills/factory/references/split-proof.md)
 can be planned for after merge when trusted policy permits. Pre-merge proof
 and all other merge gates still apply. Factory does not report delivery complete
 until it verifies the deferred checks against the actual merge commit.
+Structured status lists those checks and their verified sources in plan order.
+A `null` check or source means the field was withheld from display, not that
+verification was skipped. To locate the evidence, find the check at the same
+position in the linked plan and follow its read-only verification steps for the
+linked merge commit.
 The deterministic runner distinguishes required gates from advisory signals.
 Repositories can tailor phase evidence with a root `FACTORY.md` on the trusted
 base. See [required gates and project overrides](skills/factory/references/required-checks.md).
