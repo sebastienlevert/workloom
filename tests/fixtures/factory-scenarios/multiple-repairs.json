@@ -1,0 +1,40 @@
+{
+  "name": "multiple-repairs",
+  "scope": {
+    "repository": "test-owner/project", "issue": 7, "actor": "maintainer", "authorityRef": "fixture-multiple-repairs",
+    "base": "main", "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "branch": "feat/7-example",
+    "worktree": "E:\\project\\7-example", "endpoint": "draft", "backend": "subagent"
+  },
+  "protocols": { "panelProtocol": 1, "feedbackProtocol": 1, "validationProtocol": 1 },
+  "limits": { "correctionCycles": 3, "dispatches": 32, "resumes": 0 },
+  "responses": [
+    ["triage", "separate-validation"], ["draft-plan"], ["plan"], ["implement"], ["validate"],
+    ["review:lens:architecture", "lens-finding", "frozen-validation"], ["review:lens:engineering"], ["review:lens:security"],
+    ["publish-review"], ["correct"], ["revalidate-2"],
+    ["re-review-2:lens:architecture"], ["re-review-2:lens:engineering"], ["re-review-2:lens:security"],
+    ["publish-re-review-2"], ["proof-2", "proof-finding", "observed-result"], ["correct-2"], ["revalidate-3"],
+    ["re-review-3:lens:architecture"], ["re-review-3:lens:engineering"], ["re-review-3:lens:security"],
+    ["publish-re-review-3"], ["proof-3"], ["assess"]
+  ],
+  "events": [],
+  "expect": {
+    "terminal": { "status": "verified-draft", "head": "H3" },
+    "pr": 12,
+    "heads": {
+      "H1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "H2": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "H3": "e1c05f8e49a880b484de1dcf3808ae93e7875081"
+    },
+    "plans": { "P1": "0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42" },
+    "trace": [
+      "triage - -", "draft-plan P1 -", "plan P1 plan-comment", "implement H1 draft-create", "validate H1 -",
+      "review:lens:architecture H1 -", "review:lens:engineering H1 -", "review:lens:security H1 -",
+      "publish-review H1 review-comment", "correct H1>H2 draft-update", "revalidate-2 H2 -",
+      "re-review-2:lens:architecture H2 -", "re-review-2:lens:engineering H2 -", "re-review-2:lens:security H2 -",
+      "publish-re-review-2 H2 review-comment", "proof-2 H2 -", "correct-2 H2>H3 draft-update", "revalidate-3 H3 -",
+      "re-review-3:lens:architecture H3 -", "re-review-3:lens:engineering H3 -", "re-review-3:lens:security H3 -",
+      "publish-re-review-3 H3 review-comment", "proof-3 H3 proof-comment", "assess H3 -"
+    ],
+    "effects": { "plan-comment": 1, "draft-create": 1, "draft-update": 2, "review-comment": 3, "proof-comment": 1 }
+  }
+}

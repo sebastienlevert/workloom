@@ -128,3 +128,44 @@ the previous state is unknown.
 
 See the [Factory skill](../skills/factory/SKILL.md), [Ship skill](../skills/ship/SKILL.md),
 and [Workloom glossary](../GLOSSARY.md) for the precise contracts and terminology.
+
+## Replay draft runner scenarios offline
+
+From the repository root with Node 22 or newer:
+
+```text
+node scripts/factory-scenarios.mjs clean-draft
+node scripts/factory-scenarios.mjs --all
+```
+
+The [Factory draft runner](../GLOSSARY.md#factory-draft-runner) uses its real
+controller, workflow and journal. The test harness supplies a fake host and
+worker outcomes. Each invocation uses a disposable journal; a simulated
+restart reopens the same journal and keeps the same simulated publications.
+The runner makes no GitHub or model requests and needs no credentials.
+
+To add a scenario, copy [clean-draft.json](../tests/fixtures/factory-scenarios/clean-draft.json)
+to a new JSON file in the same catalog. Match `name` to the filename without
+`.json`. Keep the scope synthetic and draft-only. Pin the three protocols and
+set finite correction, dispatch and resume limits.
+
+A response row such as `["triage"]` supplies the ordinary passing receipt.
+`["review:lens:architecture", "lens-finding", "current-evidence"]` supplies
+a finding for that exact lens. Other variants are `risky-plan`, `revised-plan`,
+`revise` (with a cause), `separate-validation`, `proof-finding` (with a cause),
+and `recover` for an `@reconcile` attempt. An event such as
+`{"after":"implement","action":"lose-reply-and-restart"}` loses the reply
+after a simulated write. Add a separate `["implement@reconcile", "recover"]`
+response. The runner returns the observation from that write without replaying it.
+
+Declare the terminal result, effect counts and ordered trace separately from the
+responses. A trace row is `attempt identity effect`: for example,
+`publish-review H1 review-comment`. `H1` names an exact head, `P1` an exact
+plan fingerprint, and `H1>H2` marks a draft update. `-` means no identity or
+effect in that column. The printed trace includes the full candidate or plan
+identity and the lens binding. A mismatch exits nonzero and names the first
+expected and actual dispatch. Replay just that scenario by name to diagnose it.
+
+These scenarios check orchestration and journal behavior. A simulated write or
+`verified-draft` is not evidence of model quality, worker file access, or a live
+GitHub result.

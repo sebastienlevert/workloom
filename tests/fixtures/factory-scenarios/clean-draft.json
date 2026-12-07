@@ -1,0 +1,28 @@
+{
+  "name": "clean-draft",
+  "scope": {
+    "repository": "test-owner/project", "issue": 7, "actor": "maintainer", "authorityRef": "fixture-clean-draft",
+    "base": "main", "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "branch": "feat/7-example",
+    "worktree": "E:\\project\\7-example", "endpoint": "draft", "backend": "subagent"
+  },
+  "protocols": { "panelProtocol": 1, "feedbackProtocol": 1, "validationProtocol": 1 },
+  "limits": { "correctionCycles": 3, "dispatches": 16, "resumes": 0 },
+  "responses": [
+    ["triage"], ["draft-plan"], ["plan"], ["implement"],
+    ["review:lens:architecture"], ["review:lens:engineering"], ["review:lens:security"],
+    ["publish-review"], ["proof"], ["assess"]
+  ],
+  "events": [],
+  "expect": {
+    "terminal": { "status": "verified-draft", "head": "H1" },
+    "pr": 12,
+    "heads": { "H1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+    "plans": { "P1": "0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42" },
+    "trace": [
+      "triage - -", "draft-plan P1 -", "plan P1 plan-comment", "implement H1 draft-create",
+      "review:lens:architecture H1 -", "review:lens:engineering H1 -", "review:lens:security H1 -",
+      "publish-review H1 review-comment", "proof H1 proof-comment", "assess H1 -"
+    ],
+    "effects": { "plan-comment": 1, "draft-create": 1, "draft-update": 0, "review-comment": 1, "proof-comment": 1 }
+  }
+}
