@@ -3,6 +3,7 @@ import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs
 import { digest } from './journal.mjs';
 import { checkpointAcceptance } from './checkpoint.mjs';
 import { pendingInput } from './human-input.mjs';
+import { logEntry } from './progress.mjs';
 import { issueKey, phases, readPrivateRecovery, readTimeline, selectPinnedPhase } from './runner.mjs';
 
 export const promotionKey = (scope) => `${issueKey(scope)}:promote-v1`;
@@ -84,13 +85,17 @@ export async function revalidatePromotion(ctx, journal, kickoff, instructions, c
       'Saved promotion verification differs from its reservation');
     return saved;
   }
+  const unsettled = 'Prior draft revalidation did not settle; no delivery was started.';
   const selection = selectPinnedPhase(profile, 'planning');
-  const reason = await checkSelection(selection);
-  ctx.signal?.throwIfAborted();
-  if (reason) return block(reason);
-  if (!journal.claim(key, binding)) {
-    return block('Prior draft revalidation did not settle; no delivery was started.');
+  for (;;) {
+    if (promotionIntent(journal, ctx.runId) !== undefined) return block(unsettled);
+    const reason = await checkSelection(selection);
+    ctx.signal?.throwIfAborted();
+    if (!reason) break;
+    logEntry(ctx, scope, 'Pausing promotion', `${reason} Resume when the pinned pair returns`, promotion.candidate.pr);
+    await ctx.pause(`capability-v1:${scope.issue}:promotion`);
   }
+  if (!journal.claim(key, binding)) return block(unsettled);
   ctx.phase(promotionPhase);
   const { model, reasoningEffort } = selection;
   const response = await ctx.agent([

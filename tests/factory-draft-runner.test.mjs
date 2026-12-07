@@ -483,7 +483,9 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               const { scope, promotion, binding, recovery } = data;
               assert.deepEqual(JSON.parse(readFileSync(recovery.path, 'utf8')),
                 { version: 1, key: recovery.key, hash: recovery.hash, value: binding });
-              assert.equal(opts.model, profile.selections.planning.model);
+              const selection = data.selection ?? profile.selections.planning;
+              assert.equal(opts.model, selection.model);
+              assert.equal(opts.reasoningEffort, selection.reasoningEffort);
               promotions.push({ data, prompt });
               const receipt = { binding, actor: scope.actor, issue: scope.issue, baseSha: scope.baseSha, branch: scope.branch,
                 pr: promotion.candidate.pr, head: promotion.candidate.head, planCommentId: promotion.plan.commentId,
@@ -2132,6 +2134,63 @@ test('the promotion action reserves one merge successor without replaying a sett
   assert.match(status.report, /Merge and original issue closure verified/);
   assert.equal((await h.invoke(promoteDraft)).status, 'blocked');
   assert.equal(h.starts, 2);
+});
+
+test('promotion pauses before revalidation and resumes with the same pinned planning selection', async (t) => {
+  for (const missing of ['model', 'effort']) await t.test(missing, async (t) => {
+    const pinned = { model: 'gpt-6.2-astra', reasoningEffort: 'xhigh' };
+    const routing = (planning) => routingGit(scope, JSON.stringify({ version: 1, phases: { planning } }));
+    const initial = routing(pinned);
+    const changed = routing({ model: 'gpt-6.2-sol', reasoningEffort: 'low' });
+    let source = initial;
+    const h = await harness(t, { profileReaders: { readGit: (args) => source.readGit(args) } });
+    await h.invoke({ action: 'start', scope });
+    const draft = await h.settle();
+    assert.equal(draft.result.status, 'verified-draft');
+    const admitted = await h.invoke(promoteDraft);
+    const readCount = initial.calls.length;
+    source = changed;
+    h.setUnavailable(pinned.model, missing === 'effort' ? pinned.reasoningEffort : undefined);
+    const recovery = `${admitted.runId}:promotion-recovery-v1`;
+    assert.equal((await h.settle()).status, 'paused');
+    assert.equal((await h.invoke({ action: 'resume', ...select })).nativeStatus, 'paused');
+    assert.equal(h.read(recovery), undefined);
+    assert.equal(h.promotions.length, 0);
+    assert.deepEqual(phasesAfterDraft(h), []);
+    assert.equal((await h.invoke(promoteDraft)).status, 'blocked');
+
+    h.setUnavailable(undefined);
+    const resumed = await h.invoke({ action: 'resume', ...select });
+    assert.equal(resumed.runId, admitted.runId);
+    assert.equal(resumed.result.status, 'verified-merge');
+    assert.equal(h.starts, 2);
+    assert.equal(h.promotions.length, 1);
+    const { data } = h.promotions[0];
+    assert.equal(data.recovery.key, recovery);
+    assert.equal(data.promotion.candidate.head, draft.result.head);
+    assert.deepEqual({ model: data.selection.model, reasoningEffort: data.selection.reasoningEffort }, pinned);
+    assert.equal(h.read(recovery), data.binding);
+    assert.equal(initial.calls.length, readCount);
+    assert.equal(changed.calls.length, 0);
+  });
+});
+
+test('an existing unsettled promotion revalidation is not replayed', async (t) => {
+  const recovery = 'native-run-2:promotion-recovery-v1';
+  const h = await harness(t, { afterClaim(key) {
+    if (key === recovery) throw new Error('Interrupted after reservation');
+  } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  await h.invoke(promoteDraft);
+  assert.equal((await h.settle()).status, 'halted');
+  assert(h.read(recovery));
+  h.setUnavailable('gpt-6.2-astra');
+  const resumed = await h.invoke({ action: 'resume', ...select });
+  assert.equal(resumed.result.status, 'blocked');
+  assert.match(resumed.result.reason, /Prior draft revalidation did not settle/);
+  assert.equal(h.promotions.length, 0);
+  assert.deepEqual(phasesAfterDraft(h), []);
 });
 
 test('promotion uses the corrected head and its validation, and preserves both reviews', async (t) => {

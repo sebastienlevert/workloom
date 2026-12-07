@@ -37,6 +37,9 @@ operation and cannot supply promotion authority.
    or insufficient for merge acceptance, it holds. It never republishes
    proof, replans, implements, or creates another PR. It then runs fresh merge
    readiness, guarded Ship, and independent final verification.
+   If the pinned planning model or reasoning level is unavailable before
+   revalidation starts, the successor pauses without reserving a worker. Use
+   `--runner --resume` after that pair returns; resume keeps the same selection.
 4. Use `--status` or `--resume` for that successor; never promote again after
    an uncertain admission or submission. Status distinguishes not submitted by
    this continuation, observed submission or queue admission without verified
