@@ -154,7 +154,7 @@ export function displayPostMergeEvidence(result) {
     source: typeof source === 'string' && source === source.trim() &&
       (source === merge || source.startsWith(actions) &&
         /^[1-9]\d{0,19}(?:\/job\/[1-9]\d{0,19})?$/.test(source.slice(actions.length)))
-      ? source : evidenceText(source),
+      ? source : null,
   }));
 }
 

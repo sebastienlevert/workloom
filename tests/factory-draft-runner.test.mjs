@@ -856,9 +856,9 @@ test('merge-dependent acceptance needs matching pre-merge proof and exact post-m
   }
 });
 
-test('verified merge status preserves safe deferred evidence and marks unsafe fields', async (t) => {
+test('verified merge status preserves scoped evidence links without exposing worker prose', async (t) => {
   const evidence = [
-    { check: 'Verify the deployed revision', source: 'Verified the deployment against the merged revision' },
+    { check: 'Verify the deployed revision', source: 'The deployment phrase is seven blue birds' },
     { check: 'Verify the production workflow', source: `https://github.com/${scope.repository}/actions/runs/123/job/456` },
     { check: 'Verify the public site', source: 'The password was example-value' },
     { check: 'Verify the config at E:\\private\\settings', source: 'Verified the deployed configuration' },
@@ -879,7 +879,7 @@ test('verified merge status preserves safe deferred evidence and marks unsafe fi
   assert.equal(result.mergeUrl, `https://github.com/${scope.repository}/commit/${mergeCommit}`);
   assert.equal(result.plan, completed.result.plan);
   assert.deepEqual(result.postMergeEvidence, [
-    evidence[0], evidence[1], { ...evidence[2], source: null }, { ...evidence[3], check: null },
+    { ...evidence[0], source: null }, evidence[1], { ...evidence[2], source: null }, { check: null, source: null },
     { ...evidence[4], source: null },
   ]);
   assert.deepEqual(completed.result.postMergeEvidence, evidence);
