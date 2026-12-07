@@ -195,6 +195,10 @@ until it verifies the deferred checks against the actual merge commit.
 The deterministic runner distinguishes required gates from advisory signals.
 Repositories can tailor phase evidence with a root `FACTORY.md` on the trusted
 base. See [required gates and project overrides](skills/factory/references/required-checks.md).
+If a repository requires a separate visible validator and allows a draft
+before the full gate, Factory delegates
+[repository-owned validation](skills/factory/references/candidate-validation.md)
+before review, and repeats it on a corrected head.
 New runs can [reconcile a rejected receipt read-only or route an actionable
 review finding back to Address](skills/factory/references/runner-feedback.md).
 One bounded correction is followed by fresh review and proof on the new head.

@@ -27,13 +27,16 @@ function passed(attempt, risky) {
   const candidate = { ...target, baseSha: scope.baseSha, pr };
   const current = { ...candidate, head: attempt.inputs.correct?.head ?? candidate.head };
   const receipts = {
-    triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices` },
+    triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices`,
+      ...(attempt.validationProtocol ? { validationMode: 'inline' } : {}) },
     plan: { commentId: 9, url: `https://github.com/${scope.repository}/issues/${scope.issue}#issuecomment-9`,
       fingerprint: planHash, riskSignals: risky ? ['lifecycle'] : [] },
     critique: { planFingerprint: planHash, accepted: true, source: 'observed plan review' },
     implement: { ...candidate, planFingerprint: planHash, branch: scope.branch, draft: true,
       url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'bound check receipt',
       summary: 'Added a README table to help readers choose the right workflow.' },
+    validate: { ...current, exitCode: 0, terminalReceipt: 'Verified initial terminal receipt' },
+    revalidate: { ...current, exitCode: 0, terminalReceipt: 'Verified corrected terminal receipt' },
     review: { ...candidate, clean: true, source: 'observed diff review' },
     correct: { ...candidate, head: 'e'.repeat(40), previousHead: candidate.head, branch: scope.branch,
       draft: true, url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'correction checks passed' },
@@ -46,7 +49,9 @@ function passed(attempt, risky) {
     'verify-merge': { ...candidate, mergeCommit, merged: true, closedIssue: 7, issueClosed: true },
   };
   return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed',
-    receipt: { baseSha: scope.baseSha, ...receipts[attempt.phase] } };
+    receipt: { baseSha: scope.baseSha, ...receipts[attempt.phase],
+      ...(['implement', 'correct'].includes(attempt.phase) && attempt.inputs.triage?.validationMode === 'separate'
+        ? { validationState: 'pending' } : {}) } };
 }
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
@@ -123,6 +128,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             const profileKey = { triage: 'planning', plan: 'planning', critique: 'review',
               implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery',
               correct: 'implementation', 're-review': 'review',
+              validate: 'delivery', revalidate: 'delivery',
               'merge-check': 'review', ship: 'delivery', 'verify-merge': 'proof' }[attempt.phase];
             assert.equal(opts.model, profile.selections[profileKey].model);
             assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
@@ -224,6 +230,45 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
     /Issue #7.*PR #12.*Verify draft: Started.*Independently verify the draft state/);
   assert.equal(report.timeline.find(({ phase }) => phase === 'Review').pr.head, target.head);
   await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
+});
+
+test('repository gate validates each frozen candidate before review and proof', async (t) => {
+  const h = await harness(t, { respond({ attempt, prompt, result }) {
+    if (attempt.phase === 'triage') result.receipt.validationMode = 'separate';
+    if (['validate', 'revalidate'].includes(attempt.phase)) {
+      assert.match(prompt, /npm run validate:pr -- --pr <number>/);
+      assert.equal(attempt.inputs[attempt.phase === 'validate' ? 'implement' : 'correct'].validationState, 'pending');
+    }
+    if (attempt.phase === 'review') {
+      assert.equal(attempt.inputs.validate.head, target.head);
+      Object.assign(result.receipt, { clean: false, finding: 'Correct one issue on the existing draft.' });
+    }
+    if (['re-review', 'proof'].includes(attempt.phase)) assert.equal(attempt.inputs.revalidate.head, 'e'.repeat(40));
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
+    ['triage', 'plan', 'implement', 'validate', 'review', 'correct', 'revalidate', 're-review', 'proof', 'assess']);
+});
+
+test('a failed, stale or missing separate validation receipt does not admit Review', async (t) => {
+  for (const invalid of ['failed', 'stale', 'missing']) {
+    const h = await harness(t, { respond({ attempt, mode, result }) {
+      if (attempt.phase === 'triage') result.receipt.validationMode = 'separate';
+      if (attempt.phase !== 'validate') return result;
+      if (mode === 'reconcile') return null;
+      if (invalid === 'missing') return null;
+      if (invalid === 'failed') result.receipt.exitCode = 1;
+      else result.receipt.head = 'f'.repeat(40);
+      return result;
+    } });
+    await h.invoke({ action: 'start', scope });
+    const first = await h.settle();
+    if (first.status === 'paused') await h.invoke({ action: 'resume', ...select });
+    assert(!h.calls.some(({ attempt }) => attempt.phase === 'review'));
+    assert.equal(h.calls.filter(({ attempt, mode }) => attempt.phase === 'validate' && mode === 'execute').length, 1);
+  }
 });
 
 test('parent restart after draft creation recovers read-only without dispatching a second writer', async (t) => {
@@ -332,7 +377,7 @@ test('a second session can checkpoint a settled draft and continue without repla
       assert.match(prompt, /only read-only gh and git commands/);
       assert.match(prompt, /checkpoint comment author, and the original plan comment author/);
       const receipts = Object.fromEntries(['triage', 'plan', 'implement'].map((phase) =>
-        [phase, passed({ phase, scope: local, inputs: {} }, false).receipt]));
+        [phase, passed({ phase, scope: local, inputs: {}, validationProtocol: 1 }, false).receipt]));
       return { owner: verified ? 'MAINTAINER' : 'other-maintainer', receipts };
     } });
     const admitted = await other.invoke({ action: 'continue', scope: local, checkpoint });
