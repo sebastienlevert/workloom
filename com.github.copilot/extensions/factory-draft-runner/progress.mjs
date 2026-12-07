@@ -119,11 +119,14 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
         merge: ' Next: merge-readiness checks.', ready: ' Next: ready eligibility.', draft: ' The runner stops at draft.',
       })[scope.endpoint] : ''}`,
     blocked: 'This step is on hold. No later phase was dispatched.',
+    'capability-hold': 'Pausing. Resume this run after the pinned model and thinking level become available.',
     retrying: 'A settled handoff failure permits one fresh critique of the same private revision.',
     interrupted: 'No verified result. Pausing for read-only reconciliation; no write was replayed.',
     skipped: 'No recorded plan risk triggered a separate critique under the pinned policy.',
     pending: purpose,
-    'awaiting-evidence': mode === 'reconcile' ? 'Read-only recovery intent recorded; no verified result is recorded yet.'
+    'awaiting-evidence': attempt?.panelProtocol && ['review', 're-review'].includes(id)
+      ? 'Panel intent recorded. Resume uses verified lens receipts and recovers or starts only unfinished lenses.'
+      : mode === 'reconcile' ? 'Read-only recovery intent recorded; no verified result is recorded yet.'
       : ['paused', 'halted', 'error'].includes(nativeStatus)
         ? 'Original intent has no verified outcome. On explicit resume, reconcile the existing effect without replay.'
         : 'Dispatch intent recorded; no verified result is recorded yet.',

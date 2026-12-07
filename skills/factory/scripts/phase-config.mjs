@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { profileByteLimit, profileTarget, readPersonalProfile, readRepositoryProfile } from './profile-source.mjs';
 
 export const phases = Object.freeze([
   'coordinator', 'planning', 'implementation', 'review', 'proof', 'delivery',
@@ -97,10 +98,14 @@ export function resolveCorrectionBudget(config, state = {}) {
   };
 }
 
-export function readFactoryConfig(path = defaultPath) {
+function readConfigBytes(path) {
   const entry = lstatSync(path);
   assert(entry.isFile() && !entry.isSymbolicLink(), 'Factory config must be a regular file');
-  return validateFactoryConfig(JSON.parse(readFileSync(path, 'utf8')));
+  return readFileSync(path);
+}
+
+export function readFactoryConfig(path = defaultPath) {
+  return validateFactoryConfig(JSON.parse(readConfigBytes(path).toString('utf8')));
 }
 
 function fingerprint(config) {
@@ -123,6 +128,52 @@ export function resolveFactoryProfile(config, capabilities) {
   return { ...normalized, configFingerprint: fingerprint(normalized), capabilitiesChecked: true };
 }
 
+function parseRouting(bytes) {
+  assert(Buffer.isBuffer(bytes) && bytes.length <= profileByteLimit);
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  const routing = JSON.parse(text);
+  const containers = [];
+  // JSON.parse validates the grammar but discards duplicate keys, including escaped aliases.
+  for (const match of text.matchAll(/("(?:[^"\\]|\\[\s\S])*")(?=\s*:)|"(?:[^"\\]|\\[\s\S])*"|[{}\[\]]/g)) {
+    if (match[1]) {
+      const key = JSON.parse(match[1]);
+      const current = containers.at(-1);
+      assert(!current.has(key));
+      current.add(key);
+    } else if (match[0] === '{') containers.push(new Set());
+    else if (match[0] === '[') containers.push(null);
+    else if (match[0] === '}' || match[0] === ']') containers.pop();
+  }
+  keys(routing, ['version', 'phases'], 'Factory routing');
+  assert.equal(routing.version, 1);
+  keys(routing.phases, phases, 'Factory routing phases');
+  return routing.phases;
+}
+
+export function resolveTargetFactoryProfile(scope, capabilities, { readGit, homeDirectory } = {}) {
+  const target = profileTarget(scope);
+  const repository = readRepositoryProfile(target, readGit);
+  const personal = repository === undefined ? readPersonalProfile(target, homeDirectory) : undefined;
+  const source = repository !== undefined ? 'repository' : personal !== undefined ? 'personal' : 'bundled';
+  try {
+    const bundled = readConfigBytes(defaultPath);
+    const selected = repository ?? personal ?? bundled;
+    const config = validateFactoryConfig(JSON.parse(bundled.toString('utf8')));
+    if (source !== 'bundled') {
+      const overrides = parseRouting(selected);
+      for (const phase of phases) {
+        if (Object.hasOwn(overrides, phase)) config.phases[phase] = overrides[phase];
+      }
+    }
+    const resolved = resolveFactoryProfile(config, capabilities);
+    return { ...resolved, profileSource: {
+      version: 1, ...target, source, sha256: createHash('sha256').update(selected).digest('hex'),
+    } };
+  } catch {
+    throw new Error(`Invalid or unsupported ${source} Factory routing; verify the routing schema and advertised model/effort pairs`);
+  }
+}
+
 export function selectFactoryPhase(config, phase, { capabilities, escalate = false } = {}) {
   assert(phases.includes(phase), 'Unknown Factory phase');
   assert.equal(typeof escalate, 'boolean', 'Escalation must be explicit');
@@ -139,7 +190,14 @@ export function selectFactoryPhase(config, phase, { capabilities, escalate = fal
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   try {
     const [path = defaultPath, capabilitiesPath, phase, escalation, ...extra] = process.argv.slice(2);
-    if (capabilitiesPath === '--budget') {
+    if (path === '--target') {
+      assert(capabilitiesPath && phase && escalation && extra.length === 1,
+        'Usage: phase-config.mjs --target <host> <owner/repo> <base-sha> <capabilities.json>');
+      const capabilities = JSON.parse(readFileSync(extra[0], 'utf8'));
+      console.log(JSON.stringify(resolveTargetFactoryProfile({
+        host: capabilitiesPath, repository: phase, baseSha: escalation,
+      }, capabilities)));
+    } else if (capabilitiesPath === '--budget') {
       assert(phase && !escalation && !extra.length,
         'Usage: phase-config.mjs <config> --budget <bounded-budget.json>');
       const state = JSON.parse(readFileSync(phase, 'utf8'));
