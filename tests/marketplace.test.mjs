@@ -66,6 +66,17 @@ test('marketplace validation rejects a malformed bundled phase profile', (t) => 
   assert.throws(() => validateMarketplace(directory), /invalid reasoning effort/);
 });
 
+test('marketplace validation rejects the old Factory tool alone or as an alias', (t) => {
+  const directory = fixture(t);
+  const path = 'com.github.copilot/extensions/factory-draft-runner/extension.json';
+  const [current] = JSON.parse(readFileSync(join(directory, path), 'utf8')).tools;
+  const old = { ...current, name: 'workloom_factory_draft_runner' };
+  for (const tools of [[old], [current, old]]) {
+    editJson(directory, path, (extension) => { extension.tools = tools; });
+    assert.throws(() => validateMarketplace(directory), /Factory extension must advertise exactly one runner tool/);
+  }
+});
+
 test('clarify researches facts and gates dependent questions on actual user answers', () => {
   const text = readFileSync(join(root, 'skills', 'clarify', 'SKILL.md'), 'utf8');
   assert.match(text, /Research discoverable facts yourself/);

@@ -18,7 +18,7 @@ worktree or post the plan here. Pass a bounded stable reference to this actual
 user request, not a transcript or credentials. Reject mixed options, another
 repository, or a claimed existing branch whose ownership cannot be established.
 
-Discover the packaged `workloom_factory_draft_runner` tool and call `start`:
+Use the tool named in the [Factory skill](../SKILL.md) and call `start`:
 
 ```text
 scope: { repository, issue, actor, authorityRef, base, baseSha,
