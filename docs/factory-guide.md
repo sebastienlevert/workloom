@@ -166,6 +166,34 @@ and required independent reviews remain separate from delivery intent.
 
 ## Check status, recover, or stop
 
+Use `/workloom:factory --status` with no issue or batch ID to check what is
+active in this Copilot CLI session. The read-only snapshot shows one row per
+verified native Factory run, including one row for a [Factory batch](../GLOSSARY.md#factory-batch):
+
+| Issue | PR | Current step | Status | AI credits used so far | Elapsed |
+| --- | --- | --- | --- | --- | --- |
+| #123 | — | Implement | Running | 1.2 (native total) | 1m 30s |
+| #124; #125 | #42; — | #124: Review; #125: Plan | Waiting for input | Unavailable | 2m 4s |
+
+The snapshot includes running runs, runs waiting for input or launch approval,
+and paused, halted or error runs that the host says can resume. It excludes
+completed runs (even those that completed with a blocker), cancelled and
+nonresumable runs, superseded attempts, other sessions, and legacy coordinators
+without a native run. A batch shows a bounded sample of its active or held
+items and a queued count, not one row per issue. If no active or held items
+are verified, the Issue column shows up to three queued issue links. If there
+are no queued items, it shows up to three verified batch member links instead.
+In either case, it counts any additional issues. If the list is incomplete,
+the report says so and keeps the rows it could verify.
+
+Elapsed time is measured from the recorded run start to observation. AI
+credits use the exact native run total or measured direct-worker usage when
+the total is unavailable. Partial coverage and unmeasured values are labeled.
+The command never starts, resumes or watches work.
+
+Use `/factory owner/repo#123 --runner --status` for one issue's details. The
+legacy batch controls below are unchanged.
+
 ```text
 /factory status <batch-id>
 /factory resume <batch-id>

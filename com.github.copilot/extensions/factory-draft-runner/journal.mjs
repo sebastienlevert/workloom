@@ -9,9 +9,17 @@ const limit = 64 * 1024;
 export function openJournal(workspacePath) {
   const files = join(workspacePath, 'files');
   const directory = join(files, 'workloom-draft-runner-v1');
-  for (const path of [workspacePath, files, directory]) {
-    try { mkdirSync(path); } catch (error) { if (error.code !== 'EEXIST') throw error; }
-    assert(lstatSync(path).isDirectory(), 'Journal directory must be a real directory');
+  function checkDirectory(create = false) {
+    for (const path of [workspacePath, files, directory]) {
+      let stat = lstatSync(path, { throwIfNoEntry: false });
+      if (!stat) {
+        if (!create) return false;
+        try { mkdirSync(path); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+        stat = lstatSync(path);
+      }
+      assert(stat.isDirectory(), 'Journal directory must be a real directory');
+    }
+    return true;
   }
   const file = (key) => join(directory, `${digest(key)}.json`);
   function readFile(path) {
@@ -21,31 +29,58 @@ export function openJournal(workspacePath) {
     return JSON.parse(readFileSync(path, 'utf8'));
   }
   function readEntry(key) {
+    if (!checkDirectory()) return;
     const entry = readFile(file(key));
     if (!entry) return;
     assert(entry.version === 1 && entry.key === key && entry.hash === digest(entry.value),
       'Journal entry is corrupt or does not match its key');
     return entry;
   }
+  function entryNames() {
+    if (!checkDirectory()) return [];
+    const names = readdirSync(directory);
+    assert(names.length <= 10_000, 'Journal exceeds the bounded recovery scan');
+    return names.filter((name) => /^[a-f0-9]{64}\.json$/.test(name));
+  }
+  function identifiedEntry(name) {
+    const path = join(directory, name);
+    const entry = readFile(path);
+    assert(entry && typeof entry.key === 'string' && path === file(entry.key), 'Journal record identity is unknown');
+    return entry;
+  }
+  function verify(entry) {
+    assert(entry.version === 1 && entry.hash === digest(entry.value), 'Journal record is corrupt');
+  }
   return {
     pathFor: file,
     readEntry,
     read: (key) => readEntry(key)?.value,
     keysWithPrefix(prefix) {
-      const names = readdirSync(directory);
-      assert(names.length <= 10_000, 'Journal exceeds the bounded recovery scan');
-      return names.filter((name) => /^[a-f0-9]{64}\.json$/.test(name)).flatMap((name) => {
-        const path = join(directory, name);
-        const entry = readFile(path);
-        assert(entry && typeof entry.key === 'string' && path === file(entry.key), 'Journal record identity is unknown');
+      return entryNames().flatMap((name) => {
+        const entry = identifiedEntry(name);
         if (!entry.key.startsWith(prefix)) return [];
-        assert(entry.version === 1 && entry.hash === digest(entry.value), 'Journal record is corrupt');
+        verify(entry);
         return [entry.key];
       });
+    },
+    scanEntries(matches) {
+      const entries = [];
+      let incomplete = false;
+      for (const name of entryNames()) {
+        try {
+          const entry = identifiedEntry(name);
+          if (matches(entry.key)) {
+            verify(entry);
+            entries.push(entry);
+          }
+        } catch { incomplete = true; }
+      }
+      return { entries, incomplete };
     },
     claim(key, value) {
       const bytes = JSON.stringify({ version: 1, key, hash: digest(value), value });
       assert(Buffer.byteLength(bytes) <= limit, 'Journal entry exceeds its bound');
+      checkDirectory(true);
       let fd;
       try { fd = openSync(file(key), 'wx', 0o600); }
       catch (error) { if (error.code === 'EEXIST') return false; throw error; }
