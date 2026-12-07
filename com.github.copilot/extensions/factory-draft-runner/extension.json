@@ -4,7 +4,7 @@
   "tools": [
     {
       "name": "workloom_factory_draft_runner",
-      "description": "Start, inspect or resume a Workloom run, retry a pre-write hold, or export/adopt a settled single-issue proof checkpoint.",
+      "description": "Start, inspect or resume a Workloom run, retry a settled Triage or Plan Critique hold, or export/adopt a single-issue proof checkpoint.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,

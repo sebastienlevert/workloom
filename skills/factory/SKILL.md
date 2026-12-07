@@ -62,7 +62,8 @@ repository, ordered issue references, selected endpoint and explicit finite limi
 
 The opt-in `--runner` route defaults to verified draft. Follow the
 [deterministic draft runner](references/draft-runner.md) for single issue
-kickoff, `--status`, `--resume` or an explicit pre-write `--retry`. Use the
+kickoff, `--status`, `--resume` or an explicit `--retry` of a settled Triage or
+Plan Critique hold. Use the
 [batch runner](references/batch-runner.md) for multiple explicit issues in
 order, sequentially or with `--parallel --max-agents N`. For `--checkpoint`
 or `--continue`, follow the [shared checkpoint contract](references/shared-checkpoint.md).

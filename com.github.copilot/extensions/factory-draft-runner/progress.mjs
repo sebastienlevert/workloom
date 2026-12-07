@@ -5,6 +5,8 @@ const narrative = {
     'The planning worker published and read back the original-issue plan.'],
   critique: ['The pinned process policy requires a separate plan review for the recorded risks.',
     'A separate reviewer accepted the exact plan and its verification coverage.'],
+  'verify-recovered-plan': ['Recheck the recovered plan, issue and destination before Implement.',
+    'The plan, issue and destination still match the accepted recovery.'],
   implement: ['Implement only the bound plan in the reserved worktree; validate and push one draft.',
     'The implementation worker validated the candidate and published a draft. Review and proof are still required.'],
   validate: ['Run the repository gate on the frozen draft.', 'The exact draft passed the repository gate.'],
@@ -71,7 +73,11 @@ function stepUsage({ attempt, mode, status }, labels) {
 
 export function describeProgress({ phase, attempt, candidate, status, receipt, reason, mode }, scope, nativeStatus, labels) {
   const { id, title } = phase;
-  const [purpose, passed] = narrative[id];
+  const [purpose, passed] = attempt?.critiqueRecovery && id === 'plan'
+    ? ['Read the revised original plan without publishing.', 'Recovered the revised original plan without publishing.']
+    : attempt?.critiqueRecovery && id === 'critique'
+      ? ['Independently review the recovered plan, regardless of its risk signals.', narrative.critique[1]]
+      : narrative[id];
   const draft = ['implement', 'correct'].includes(id) && status === 'passed'
     ? receipt : attempt?.inputs.correct ?? attempt?.inputs.implement ?? candidate;
   const links = [];
