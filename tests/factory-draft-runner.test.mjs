@@ -4,9 +4,9 @@ import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createController, defineDraftWorkflow, pinProfile } from '../extensions/factory-draft-runner/adapter.mjs';
-import { digest, openJournal } from '../extensions/factory-draft-runner/journal.mjs';
-import { localTimestamp } from '../extensions/factory-draft-runner/progress.mjs';
+import { createController, defineDraftWorkflow, pinProfile } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
+import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
+import { localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 
 const scope = {
@@ -743,7 +743,7 @@ test('read-only status shows a dispatched phase and verified links before that p
 });
 
 test('host local timestamps honor the offset at each instant across a daylight-saving fold', () => {
-  const moduleUrl = new URL('../extensions/factory-draft-runner/progress.mjs', import.meta.url).href;
+  const moduleUrl = new URL('../com.github.copilot/extensions/factory-draft-runner/progress.mjs', import.meta.url).href;
   const output = execFileSync(process.execPath, ['--input-type', 'module', '-e', `
     import { localTimestamp } from ${JSON.stringify(moduleUrl)};
     console.log(localTimestamp(Date.parse('2026-11-01T05:50:00Z')));
@@ -955,8 +955,7 @@ test('queued or interrupted Ship reconciles read-only and never fabricates closu
 
 test('the shared catalog discovers the opt-in Factory runner and the skill routes to the same tool', () => {
   const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
-  assert.equal(JSON.parse(read('../plugin.json')).extensions, './extensions');
-  const manifest = JSON.parse(read('../extensions/factory-draft-runner/extension.json'));
+  const manifest = JSON.parse(read('../com.github.copilot/extensions/factory-draft-runner/extension.json'));
   assert.match(read('../skills/factory/references/draft-runner.md'), new RegExp(manifest.tools[0].name));
   assert.match(read('../skills/factory/SKILL.md'), /--runner[\s\S]*references\/draft-runner\.md/);
 });

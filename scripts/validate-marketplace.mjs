@@ -7,6 +7,7 @@ import { readSkillInventory } from './skill-inventory.mjs';
 
 const schema = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function readJson(root, path) {
   const file = join(root, path);
@@ -29,6 +30,14 @@ export function validateMarketplace(root = defaultRoot) {
   assert.match(manifest.name, /^[a-z0-9]+(?:-[a-z0-9]+)*$/);
   assert.match(manifest.version, /^\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.+-]+)?$/);
   assert(manifest.description?.trim(), 'plugin description is required');
+  assert(manifest.extensions === undefined || isObject(manifest.extensions) &&
+    Object.values(manifest.extensions).every(isObject), 'portable extensions must map namespaces to objects');
+
+  const extension = 'com.github.copilot/extensions/factory-draft-runner';
+  assert(lstatSync(join(root, extension, 'extension.mjs'), { throwIfNoEntry: false })?.isFile(),
+    'Factory extension entry is required in the Copilot namespace');
+  assert(readJson(root, `${extension}/extension.json`).tools?.some(
+    ({ name }) => name === 'workloom_factory_draft_runner'), 'Factory extension must advertise the runner tool');
 
   for (const path of ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json']) {
     const compatibility = readJson(root, path);

@@ -8,6 +8,5 @@
     "email": "sebastienlevert@users.noreply.github.com"
   },
   "repository": "https://github.com/sebastienlevert/skills",
-  "extensions": "./extensions",
   "keywords": ["skills", "productivity", "planning", "development", "review"]
 }

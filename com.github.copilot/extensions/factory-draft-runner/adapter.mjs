@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { lstatSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { readFactoryConfig, resolveFactoryProfile } from '../../skills/factory/scripts/phase-config.mjs';
+import { readFactoryConfig, resolveFactoryProfile } from '../../../skills/factory/scripts/phase-config.mjs';
 import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, phasesFor, runFactory, readTimeline, seedCheckpoint } from './runner.mjs';
 import { bindCheckpoint } from './checkpoint.mjs';
@@ -12,7 +12,7 @@ import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs
 export const workflowName = 'workloom-factory-draft-v1';
 const parallelPhase = 'Run parallel batch';
 const recoveryPhase = 'Recover shared checkpoint';
-const configPath = new URL('../../skills/factory/config.json', import.meta.url);
+const configPath = new URL('../../../skills/factory/config.json', import.meta.url);
 const owners = [...new Set(phases.filter(({ skill }) => !['ship', 'address'].includes(skill)).map(({ skill }) => skill))];
 const fields = {
   triage: 'ready: boolean, optional title: the exact issue title (one line, at most 180 characters)',
@@ -51,7 +51,7 @@ function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly) {
     ...(requiredChecksOnly ? ['required-checks'] : []),
     ...(feedback ? ['address', 'runner-feedback'] : [])].map((owner) => {
     const path = new URL(['draft-runner', 'merge-runner', 'runner-feedback', 'split-proof', 'required-checks'].includes(owner)
-      ? `../../skills/factory/references/${owner}.md` : `../../skills/${owner}/SKILL.md`, import.meta.url);
+      ? `../../../skills/factory/references/${owner}.md` : `../../../skills/${owner}/SKILL.md`, import.meta.url);
     const file = lstatSync(path);
     assert(file.isFile() && file.size <= (owner === 'ship' ? 49152 : 32768),
       `Bundled ${owner} instructions unavailable`);
