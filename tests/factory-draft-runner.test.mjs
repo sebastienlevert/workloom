@@ -1835,7 +1835,7 @@ test('the native runner pins the winning bytes and exact dispatch through reconc
   assert.notEqual(fresh.read(issueKey(scope)).binding.profile.profileSource.sha256, source.sha256);
 });
 
-test('a denied source or unavailable pinned model does not launch a worker', async (t) => {
+test('a denied source blocks admission while an unavailable recovery model pauses the original run', async (t) => {
   const fixture = routingGit(scope, JSON.stringify({ version: 1, phases: {} }));
   let deny = true;
   const h = await harness(t, {
@@ -1853,12 +1853,17 @@ test('a denied source or unavailable pinned model does not launch a worker', asy
   assert.equal((await h.settle()).status, 'paused');
   h.setUnavailable('gpt-6.2-astra');
   const resumed = await h.invoke({ action: 'resume', ...select });
-  assert.equal(resumed.result.status, 'blocked');
+  assert.equal(resumed.nativeStatus, 'paused');
+  assert.equal(h.read('native-run:triage:reconcile'), undefined);
   assert.equal(h.calls.length, 1);
+  h.setUnavailable(undefined);
+  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+  assert.deepEqual(h.calls.slice(0, 2).map(({ attempt, mode }) => [attempt.phase, mode]),
+    [['triage', 'execute'], ['triage', 'reconcile']]);
   assert.equal(fixture.calls.length, 4);
 });
 
-test('a phase holds without a dispatch intent when its pinned model or effort disappears mid-run', async (t) => {
+test('a phase pauses without a dispatch intent and resumes with its pinned model and effort', async (t) => {
   for (const effort of [undefined, 'high']) await t.test(effort ?? 'model', async (t) => {
     const fixture = routingGit(scope, '{"version":1,"phases":{}}');
     const h = await harness(t, { profileReaders: { readGit: fixture.readGit }, respond({ attempt, result }) {
@@ -1866,34 +1871,69 @@ test('a phase holds without a dispatch intent when its pinned model or effort di
       return result;
     } });
     await h.invoke({ action: 'start', scope });
-    const done = await h.settle();
-    assert.equal(done.status, 'completed');
-    assert.equal(done.result.status, 'blocked');
-    assert.equal(done.result.phase, 'implement');
-    assert.match(done.result.reason, /pinned model\/effort/);
+    assert.equal((await h.settle()).status, 'paused');
+    assert.equal((await h.invoke({ action: 'resume', ...select })).nativeStatus, 'paused');
+    assert(h.logs.some((line) => /pinned model\/effort/.test(line)));
     assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage', 'plan']);
     assert.equal(h.read('native-run:implement:intent'), undefined);
     assert.equal(h.read('native-run:implement:reconcile'), undefined);
+    h.setUnavailable('gpt-6.2-astra');
+    const done = await h.invoke({ action: 'resume', ...select });
+    assert.equal(done.result.status, 'verified-draft');
+    assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage', 'plan', 'implement', 'review', 'proof', 'assess']);
+    const { attempt, mode } = h.calls[2];
+    assert.equal(mode, 'execute');
+    assert.equal(attempt.selection.model, 'gpt-6.2-sol');
+    assert.equal(attempt.selection.reasoningEffort, 'high');
+    assert.equal(h.starts, 1);
     assert.equal(fixture.calls.length, 4);
   });
 });
 
-test('the review panel checks the pinned pair again before reserving its next lens', async (t) => {
+test('a review panel resumes unfinished lenses without replaying verified lens receipts', async (t) => {
   const fixture = routingGit(scope, '{"version":1,"phases":{}}');
   const h = await harness(t, { panel: true, profileReaders: { readGit: fixture.readGit }, lensResponse(subject, result) {
-    if (subject.lens.id === 'architecture') h.setUnavailable('gpt-6.1-terra', 'high');
+    if (subject.lens.id !== 'security') h.setUnavailable('gpt-6.1-terra', 'high');
     return result;
   } });
   await h.invoke({ action: 'start', scope });
-  const done = await h.settle();
-  assert.equal(done.status, 'completed');
-  assert.equal(done.result.status, 'blocked');
-  assert.equal(done.result.phase, 'review');
+  assert.equal((await h.settle()).status, 'paused');
   assert.deepEqual(h.lenses.map(({ subject }) => subject.lens.id), ['architecture']);
-  assert.equal(h.read('native-run:review:lens:architecture:result').lens, 'architecture');
+  const architecture = h.read('native-run:review:lens:architecture:result');
+  assert.equal(architecture.lens, 'architecture');
   assert.equal(h.read('native-run:review:lens:engineering:intent'), undefined);
-  assert.equal(h.read('native-run:review:result').status, 'blocked');
+  assert.equal(h.read('native-run:review:result'), undefined);
   assert(!h.calls.some(({ attempt }) => attempt.phase === 'publish-review'));
+  h.setUnavailable(undefined);
+  assert.equal((await h.invoke({ action: 'resume', ...select })).nativeStatus, 'paused');
+  assert.deepEqual(h.lenses.map(({ subject }) => subject.lens.id), ['architecture', 'engineering']);
+  assert.equal(h.read('native-run:review:lens:security:intent'), undefined);
+  assert.equal(h.read('native-run:review:reconcile'), undefined);
+  assert.equal(h.read('native-run:review:result'), undefined);
+  h.setUnavailable(undefined);
+  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+  assert.deepEqual(h.lenses.map(({ subject }) => subject.lens.id), ['architecture', 'engineering', 'security']);
+  assert(h.lenses.every(({ label }) => label.endsWith(':execute')));
+  assert.deepEqual(h.read('native-run:review:lens:architecture:result'), architecture);
+  assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').length, 1);
+  assert.equal(fixture.calls.length, 4);
+});
+
+test('a batch with an unavailable phase pauses without redoing completed items', async (t) => {
+  const second = { ...scope, issue: 8, branch: 'feat/8-example', worktree: 'E:\\project\\8-example' };
+  const h = await harness(t, { respond({ attempt, result }) {
+    if (attempt.phase === 'assess' && attempt.scope.issue === scope.issue) h.setUnavailable('gpt-6.2-astra');
+    return result;
+  } });
+  await h.invoke({ action: 'start', scopes: [scope, second] });
+  assert.equal((await h.settle()).status, 'paused');
+  assert(h.calls.every(({ attempt }) => attempt.scope.issue === scope.issue));
+  h.setUnavailable(undefined);
+  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-drafts');
+  for (const issue of [scope.issue, second.issue]) {
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.scope.issue === issue).map(({ attempt }) => attempt.phase),
+      ['triage', 'plan', 'implement', 'review', 'proof', 'assess']);
+  }
 });
 
 test('an unavailable recovery worker does not consume reconciliation of an uncertain dispatch', async (t) => {

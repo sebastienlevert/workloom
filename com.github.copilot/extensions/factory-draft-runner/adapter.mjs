@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { lstatSync, readFileSync } from 'node:fs';
-import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile } from '../../../skills/factory/scripts/phase-config.mjs';
+import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile, validateFactoryConfig } from '../../../skills/factory/scripts/phase-config.mjs';
 import { githubHost, githubRoot, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyLens, consolidatePanel } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
 import { bindScope, issueKey, phases, phasesFor, feedbackPhases, runFactory, readSubmission, readTimeline, seedCheckpoint,
-  privatePredecessor, readPrivateRecovery, selectPinnedPhase } from './runner.mjs';
+  privatePredecessor, readPrivateRecovery, selectPinnedPhase, dispatchCapabilityHold } from './runner.mjs';
 import { bindCheckpoint, checkpointAcceptance, privateRecoveryCheckpointVersion } from './checkpoint.mjs';
 import { describeProgress, formatFinish, formatStatus, localTimestamp, logEntry, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
@@ -124,7 +124,7 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection)
     if (receipt === undefined) {
       const reason = await checkSelection(attempt.selection);
       ctx.signal?.throwIfAborted();
-      if (reason) return block(reason);
+      if (reason) return { [dispatchCapabilityHold]: reason };
       const fresh = journal.claim(`${key}:intent`, subject.binding);
       if (!fresh && (journal.read(`${key}:intent`) !== subject.binding ||
         !journal.claim(`${key}:reconcile`, subject.binding))) {
@@ -426,11 +426,10 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
           const item = scope ?? batch.issues[0];
           assert(host === githubHost(item.host) && repository === item.repository && baseSha === item.baseSha &&
             ['repository', 'personal', 'bundled'].includes(source) && /^[a-f0-9]{64}$/.test(sha256) && version === 1);
-          const { models } = await selectableModels(getModelApi(ctx));
-          const verified = resolveFactoryProfile(config, { models });
-          assert(verified.configFingerprint === configFingerprint && digest(verified.phases) === digest(selections));
+          const verified = validateFactoryConfig(config);
+          assert(digest(verified) === configFingerprint && digest(verified.phases) === digest(selections));
         } catch {
-          return { status: 'blocked', reason: 'The original Factory routing pin or its exact native model/effort selections are unavailable.' };
+          return { status: 'blocked', reason: 'The original Factory routing pin does not match the reserved scope and selections.' };
         }
       }
       const select = (phase) => selectPinnedPhase(profile, phase);
@@ -607,7 +606,16 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
           },
         });
       };
-      const work = () => batch ? runBatch(batch, runItem, ctx.signal) : runItem(scope);
+      const runItems = () => batch ? runBatch(batch, runItem, ctx.signal) : runItem(scope);
+      const work = async () => {
+        let outcome = await runItems();
+        while (outcome.status === 'capability-hold') {
+          const hold = batch ? outcome.items.find((item) => item.status === 'capability-hold') : outcome;
+          await ctx.pause(`capability-v1:${hold.issue ?? scope.issue}:${hold.phase}`);
+          outcome = await runItems();
+        }
+        return outcome;
+      };
       if (concurrent) ctx.phase(parallelPhase);
       let result = await work();
       const inputEnabled = kickoff.binding.humanInput === true;

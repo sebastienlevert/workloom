@@ -83,6 +83,12 @@ are not additional configuration keys. The file configures routing only, not
 permissions, delivery, process policies or budgets. Factory pins the chosen
 profile before launch. Edits affect new runs, not a resumed run's selections.
 
+If the deterministic runner cannot launch a worker with its pinned model and
+reasoning level, it pauses instead of substituting another pair. Once the pair
+is available again, use `--runner --resume` on the original issue in the same
+session. The runner keeps its original profile and reuses completed phase and
+review lens results. It does not replay an uncertain write.
+
 ## Choose the endpoint and execution mode separately
 
 | Request | Endpoint |

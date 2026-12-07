@@ -7,6 +7,8 @@ import { reviewPanelAttempts, verifyPanelPublication } from '../../../skills/fac
 import { digest } from './journal.mjs';
 import { handoffFailure, privateRetryKey, verifyPrivateOutcome } from './private-critique.mjs';
 
+export const dispatchCapabilityHold = Symbol('dispatch capability hold');
+
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const fingerprint = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const bounded = (value, max = 160) => typeof value === 'string' && value.trim().length > 0 &&
@@ -597,6 +599,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     const key = attempt.attemptId;
     const cached = journal.read(`${key}:result`);
     const existing = journal.read(`${key}:intent`);
+    const panel = binding.panelProtocol && ['review', 're-review'].includes(phase.id);
     if (phase.id === 'implement' && critiqueRecovery && existing === undefined && cached === undefined &&
       (!inputs.critique?.accepted || !verifiedBeforeDispatch)) {
       return { status: 'blocked', phase: phase.id, reason: 'No current recovered-plan verification before a new Implement dispatch.' };
@@ -606,14 +609,15 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     if (promotion && phase.id === 'ship' && !checkedReadiness && existing === undefined) {
       return { status: 'blocked', phase: phase.id, reason: 'Merge readiness did not pass in this activation; no Ship dispatch.' };
     }
-    if (cached === undefined && checkDispatch) {
+    const pauseForCapability = (reason, mode) => {
+      progress({ phase, attempt, mode, status: 'capability-hold', reason });
+      return { status: 'capability-hold', phase: phase.id, reason };
+    };
+    if (cached === undefined && checkDispatch && !(panel && existing !== undefined)) {
       const mode = existing === undefined ? 'execute' : 'reconcile';
       const reason = await checkDispatch(attempt, mode);
       signal?.throwIfAborted();
-      if (reason) {
-        progress({ phase, attempt, mode, status: 'blocked', reason });
-        return { status: 'blocked', phase: phase.id, reason };
-      }
+      if (reason) return pauseForCapability(reason, mode);
     }
     if (!reservePrivateRetry(binding, journal, phase, privateState, existing)) {
       return { status: 'blocked', phase: phase.id, reason: 'The private critique retry is already reserved or its predecessor evidence changed.' };
@@ -621,7 +625,8 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     let result = cached;
     if (cached === undefined) {
       const isNew = journal.claim(`${key}:intent`, attempt.binding);
-      let mode = isNew ? 'execute' : 'reconcile';
+      // A panel recovers its read-only workers one lens at a time from their own journal entries.
+      let mode = isNew || panel ? 'execute' : 'reconcile';
       const hold = (reason, status = mode === 'execute' ? 'interrupted' : 'blocked') => {
         progress({ phase, attempt, mode, status, reason });
         return { status, phase: phase.id, reason };
@@ -631,19 +636,20 @@ export async function runFactory({ binding, config, select, journal, checkDispat
         return hold('An existing dispatch reserved the attempt; no duplicate worker was started.', 'interrupted');
       }
       const reconcileKey = `${key}:reconcile`;
-      if (!isNew && !journal.claim(reconcileKey, attempt.binding)) {
+      if (!isNew && !panel && !journal.claim(reconcileKey, attempt.binding)) {
         return hold('Previous reconciliation is unresolved; no write replay');
       }
       let response = await dispatch(phase, attempt, mode, privateState.draftAttempt);
       signal?.throwIfAborted();
-      if (binding.feedback === true && mode === 'execute' && response != null && phase.id !== 'ship') {
+      if (panel && response?.[dispatchCapabilityHold]) return pauseForCapability(response[dispatchCapabilityHold], mode);
+      if (binding.feedback === true && !panel && mode === 'execute' && response != null && phase.id !== 'ship') {
         let valid;
         try { valid = validateReceipt(attempt, response); } catch { /* Only a new read can recover this. */ }
         if (!valid || valid.status === 'unknown') {
           if (checkDispatch) {
             const reason = await checkDispatch(attempt, 'reconcile');
             signal?.throwIfAborted();
-            if (reason) return hold(reason);
+            if (reason) return pauseForCapability(reason, 'reconcile');
           }
           assert(journal.claim(reconcileKey, attempt.binding), 'Reconciliation already reserved');
           mode = 'reconcile';
