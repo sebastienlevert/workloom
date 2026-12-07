@@ -1103,6 +1103,41 @@ test('Critique successor reconciles an interrupted boundary read and preserves t
   assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'implement').length, 1);
 });
 
+test('a private Critique successor continues a proof checkpoint under the original plan owner', async (t) => {
+  const h = await harness(t, {
+    loop: true, risky: true, legacyReadFailure: 'ENOENT',
+    recoverCheckpoint(prompt) {
+      assert.match(prompt, /"planRunId":"native-run"/);
+      return { owner: scope.actor };
+    },
+    respond({ attempt, result }) {
+      if (attempt.attemptId === 'native-run:draft-critique') {
+        return privateBlock(attempt, 'Could not verify the start entry.');
+      }
+      if (attempt.attemptId === 'native-run-2:proof') {
+        return privateBlock(attempt, 'Proof prerequisite unavailable');
+      }
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.phase, 'draft-critique');
+  await h.invoke(freshPrivateRetry);
+  assert.equal((await h.settle()).result.phase, 'proof');
+
+  const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
+  assert.equal(checkpoint.planRunId, 'native-run');
+  assert.equal(checkpoint.planHash, h.read('native-run:draft-plan:result').receipt.fingerprint);
+  const continuation = { action: 'continue', scope: { ...scope, authorityRef: 'user-turn-3' }, checkpoint };
+  await assert.rejects(h.invoke({ ...continuation, checkpoint: { ...checkpoint, planRunId: 'unrelated-run' } }),
+    /Checkpoint does not match the original plan owner/);
+  await h.invoke(continuation);
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  for (const phase of ['plan', 'implement']) {
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === phase).length, 1);
+  }
+});
+
 test('native input can request read-only recovery without replaying an unknown write', async (t) => {
   const h = await harness(t, {
     answer: () => ({ action: 'accept', content: { decision: 'reconcile' } }),

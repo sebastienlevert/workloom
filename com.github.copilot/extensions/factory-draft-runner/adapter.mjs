@@ -697,6 +697,8 @@ function latestShipAttempt(scope, journal, firstKey) {
   return { key, kickoff };
 }
 
+const checkpointPlanRunId = (binding) => binding.critiqueRecovery?.runId ?? binding.privateRecovery?.runId;
+
 function checkpointTimeline(native, kickoff, journal) {
   const { scope, profile, privateRecovery } = kickoff.binding;
   return readTimeline({
@@ -958,7 +960,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
             localReceipts.critique = { baseSha, planFingerprint, source, accepted: true };
           }
         }
-        const planRunId = predecessor.binding.critiqueRecovery?.runId;
+        const planRunId = checkpointPlanRunId(predecessor.binding);
         assert(checkpoint.planRunId === planRunId, 'Checkpoint does not match the original plan owner');
         assert(!pendingInput(journal, native.runId) && proof?.status === 'blocked' && proof.reason === native.result.reason &&
           !timeline.some(({ phase, receipt }) => phase.id === 'correct' && receipt) &&
@@ -1021,7 +1023,7 @@ export function createController({ session, journal, workflow, resolveProfile = 
         const view = await statusView(native, existing, journal, session.workflow);
         const steps = view.timeline.flatMap(({ usage }) => usage);
         const credits = steps.reduce((sum, entry) => sum + (entry.nanoAiu ?? 0), 0);
-        const planRunId = existing.binding.critiqueRecovery?.runId ?? existing.binding.privateRecovery?.runId;
+        const planRunId = checkpointPlanRunId(existing.binding);
         return bindCheckpoint({ version: scope.host ? 3 : planRunId ? 2 : 1,
           ...(scope.host ? { host: scope.host } : {}), repository: scope.repository, issue: scope.issue, runId: native.runId,
           plan: plan.commentId, planHash: plan.fingerprint, pr: draft.pr, head: draft.head, base: scope.baseSha,
