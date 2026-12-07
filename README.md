@@ -5,6 +5,10 @@
 Workloom weaves focused skills into workflows for building, reviewing, researching,
 and writing with **GitHub Copilot CLI**, **Claude Code**, and **Codex**.
 
+Browse the [Workloom documentation site](https://sebastienlevert.github.io/workloom/)
+for the full skill catalog and Factory walkthrough. You don't need to install
+Workloom to read the site.
+
 ## Skills
 
 | Skill | What it does |
@@ -335,3 +339,35 @@ All twelve themes keep a wide, left-aligned reading frame, native linked
 subsections and light/dark switching. Finished papers have no persona/theme
 dropdowns, collapsibles or footer. The shared runtime handles saved copies,
 embedded-preview anchors and responsive diagrams without external assets.
+
+## Local validation
+
+From the repository root, use Node.js 22 or later and keep Python available
+for Node tests that invoke it. Before opening a PR:
+
+| Command | What it does |
+|---|---|
+| `npm ci` | Installs dependencies from the lockfile. This is setup, not a check. |
+| `npm run validate` | Checks marketplace manifests, skill discovery, and README catalog links. |
+| `npm run pages:build` | Generates the documentation site in `.pages/workloom/`. |
+| `npm run pages:validate` | Checks generated inventory coverage, revision, internal links, fragments and assets at `/workloom/`. |
+| `npm test` | Runs the Node test suite. |
+| `git diff --check` | Checks the unstaged patch for whitespace errors. Use `git diff --cached --check` after staging. |
+
+The [Validate marketplace workflow](.github/workflows/validate-marketplace.yml)
+also runs checks outside that local sequence. Its Linux packaging job installs
+Chromium and runs `npm run test:paper:browser` with `PAPER_BROWSER=chromium`.
+Its Windows video job installs Python dependencies, checks the toolchain, and
+runs `npm run test:video`. Those checks do not run as part of the default local
+sequence above.
+
+For a local site preview, run `npm run pages:build` and `npm run pages:validate`,
+then run `python -m http.server 8000 --bind 127.0.0.1 --directory .pages` and open
+`http://127.0.0.1:8000/workloom/`. Use a committed checkout to preview the exact
+revision shown on the pages.
+
+The [Workloom Pages workflow](.github/workflows/pages.yml) validates PRs without
+publishing. It builds every push to `main`, publishes only a validated artifact
+for the current tip, and links each page to its source revision. When behavior
+changes, update the authoritative `SKILL.md` or [Factory guide](docs/factory-guide.md)
+in the same PR, even when the behavior changed outside `skills/`.
