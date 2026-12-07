@@ -39,6 +39,12 @@ The deterministic runner also accepts `--mode draft` and explicit `--merge`.
 With neither option, it uses the [trusted-base `FACTORY.md` default](../skills/factory/references/ready-runner.md),
 or draft when no default is set. A repository default cannot authorize a merge.
 
+New runs use a [review panel](../skills/factory/references/review-panel.md):
+Architecture challenges the design, Engineering checks correctness, and
+Security reviews trust boundaries defensively. Factory publishes one combined
+COMMENT on the exact candidate. The repository can configure lenses; advisory
+feedback does not block a passing delivery gate.
+
 New deterministic runs [loop back on actionable feedback](../skills/factory/references/feedback-loop.md).
 The planning owner corrects private drafts before publication. After draft PR
 publication, a demonstrated defect goes back to the same authoring owner and

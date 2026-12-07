@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { isAbsolute, win32 } from 'node:path';
 import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-gates.mjs';
+import { reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
 
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
@@ -57,12 +58,16 @@ export const phases = [
     work: 'As a separate visible validation-only worker, run the trusted repository gate attached on the exact frozen draft. Verify the completed receipt and recheck the candidate.' },
   { id: 'review', title: 'Review', profile: 'review', skill: 'review',
     work: 'Review the bound draft and required checks at the exact head/base. Advisory only; pass only when no actionable findings remain. Return the stable review evidence reference.' },
+  { id: 'publish-review', title: 'Publish panel review', profile: 'delivery', skill: 'post',
+    work: 'Publish the exact consolidated panel as one revision-bound COMMENT. Do not approve or edit source.' },
   { id: 'correct', title: 'Correct the draft', profile: 'implementation', skill: 'address',
     work: 'Address exactly the attached Review finding in one correction batch. Verify the existing plan covers it, preserve the same PR, draft state, branch and base, validate and push normally. No reply to a nonexistent thread, no unrelated changes, no new attempt.' },
   { id: 'revalidate', title: 'Validate corrected PR', profile: 'delivery', skill: 'candidate-validation',
     work: 'Run the same attached repository gate on the corrected exact draft. Never reuse old-head validation.' },
   { id: 're-review', title: 'Re-review the corrected draft', profile: 'review', skill: 'review',
     work: 'Review the corrected candidate and verify the finding no longer applies and the fix introduced no consequential regressions. Return blocked if more work is needed; do not edit.' },
+  { id: 'publish-re-review', title: 'Publish corrected panel review', profile: 'delivery', skill: 'post',
+    work: 'Publish the exact corrected-head panel as one revision-bound COMMENT. Do not approve or edit source.' },
   { id: 'proof', title: 'Prove', profile: 'proof', skill: 'prove',
     work: 'Run Prove on the exact candidate and verify its published delivery proof with the existing checker. Proof marker uses attemptId. Return the canonical verified proof comment and result proven. No source changes.' },
   { id: 'assess', title: 'Verify draft', profile: 'delivery', skill: 'pr',
@@ -91,11 +96,13 @@ export const feedbackPhases = [
 ];
 const shipPhase = phases.find(({ id }) => id === 'ship');
 const validationPhase = (id) => id === 'validate' || id === 'revalidate';
-export const phasesFor = (scope, separateValidation, critiqueRecovery) =>
+const publicationPhase = (id) => id === 'publish-review' || id === 'publish-re-review';
+export const phasesFor = (scope, separateValidation, critiqueRecovery, panelProtocol) =>
   (scope.endpoint === 'merge' ? phases.slice(0, -readyPhases.length)
     : [...phases.slice(0, finalDraftPhase + 1), ...(scope.endpoint === 'ready' ? readyPhases : [])])
-    .filter(({ id }) => (separateValidation || !validationPhase(id)) && (critiqueRecovery || id !== 'verify-recovered-plan'));
-const repairPhase = (id) => id === 'correct' || id === 're-review' || id === 'revalidate';
+    .filter(({ id }) => (separateValidation || !validationPhase(id)) && (critiqueRecovery || id !== 'verify-recovered-plan') &&
+      (panelProtocol || !publicationPhase(id)));
+const repairPhase = (id) => id === 'correct' || id === 're-review' || id === 'revalidate' || id === 'publish-re-review';
 const candidate = (inputs) => inputs.correct ?? inputs.implement;
 const repairAllowed = (binding, config, inputs) =>
   binding.feedback === true && config.limits?.correctionCycles > 0 && inputs.review?.clean === false;
@@ -113,7 +120,7 @@ const actionable = (value) => value && typeof value === 'object' && !Array.isArr
   ['observation', 'expected', 'correction', 'source'].every((key) => bounded(value[key], 512));
 
 function validateReceipt(attempt, result) {
-  const { phase, scope, inputs, critiqueRecovery, feedbackProtocol } = attempt;
+  const { phase, scope, inputs, critiqueRecovery, feedbackProtocol, panelProtocol } = attempt;
   assert(result && result.attemptId === attempt.attemptId && result.binding === attempt.binding &&
     ['passed', 'blocked', 'unknown'].includes(result.status) &&
     keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt']), 'Missing or foreign worker result');
@@ -128,17 +135,36 @@ function validateReceipt(attempt, result) {
   const current = () => r.pr === candidate(inputs).pr && r.head === candidate(inputs).head;
   const deferred = inputs.plan?.postMergeChecks;
   const validationState = inputs.triage?.validationMode === 'separate' ? 'pending' : undefined;
+  const verifyPanelPolicy = () => {
+    if (!panelProtocol) return r.panelPolicy === undefined;
+    reviewPanelAttempts({ panel: r.panelPolicy, candidate: { repository: scope.repository, pr: 1,
+      head: scope.baseSha, baseSha: scope.baseSha }, attempt: attempt.attemptId });
+    return true;
+  };
+  const panelCandidate = { repository: scope.repository, pr: r.pr, head: r.head, baseSha: r.baseSha };
+  const reviewState = () => panelProtocol
+    ? r.panel?.version === panelProtocol && fingerprint(r.panel.bodySha256) && typeof r.panel.body === 'string' &&
+      Buffer.byteLength(r.panel.body) <= 12000 && digest(r.panel.candidate) === digest(panelCandidate)
+    : r.panel === undefined;
+  const publication = (evaluation) => exact(['pr', 'head', 'publication']) && current() &&
+    Boolean(verifyPanelPublication(evaluation.panel, r.publication, scope.actor));
   const advisory = () => r.advisory === undefined || feedbackProtocol && bounded(r.advisory, 512);
   const defect = () => feedbackProtocol && current() && actionable(r.feedback) &&
     (validationPhase(phase)
       ? exact(['pr', 'head', 'feedback', 'validationPolicySha256']) &&
         r.validationPolicySha256 === inputs.triage.validationPolicySha256
       : exact(['pr', 'head', 'feedback']));
+  const reviewResult = () => current() && bounded(r.source, 512) && advisory() && reviewState() &&
+    (feedbackProtocol ? r.finding === undefined &&
+      (r.clean === true && r.feedback === undefined || r.clean === false && actionable(r.feedback))
+      : r.feedback === undefined && (r.clean === true && r.finding === undefined ||
+        (phase === 'review' || panelProtocol) && r.clean === false && bounded(r.finding, 1024)));
   const validated = () => exact(['pr', 'head', 'exitCode', 'terminalReceipt', 'validationPolicySha256']) && current() &&
     r.exitCode === 0 && bounded(r.terminalReceipt, 512) &&
     fingerprint(r.validationPolicySha256) && r.validationPolicySha256 === inputs.triage.validationPolicySha256;
   const checks = {
-    triage: () => exact(['ready', 'title', 'validationMode', 'validationPolicySha256', 'validationInvocation', 'deliveryPolicy']) && r.ready === true &&
+    triage: () => exact(['ready', 'title', 'validationMode', 'validationPolicySha256', 'validationInvocation', 'deliveryPolicy', 'panelPolicy']) &&
+      r.ready === true && verifyPanelPolicy() &&
       (scope.deliveryPolicy
         ? digest(r.deliveryPolicy ?? null) === digest(scope.deliveryPolicy)
         : r.deliveryPolicy === undefined) &&
@@ -179,19 +205,16 @@ function validateReceipt(attempt, result) {
       sha(r.head) && r.planFingerprint === inputs.plan.fingerprint && r.branch === scope.branch &&
       r.draft === true && bounded(r.validation, 512) && r.validationState === validationState,
     validate: () => validated() || defect(),
-    review: () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory']) && current() &&
-      bounded(r.source, 512) && advisory() && (feedbackProtocol
-        ? r.finding === undefined && (r.clean === true && r.feedback === undefined || r.clean === false && actionable(r.feedback))
-        : r.feedback === undefined && (r.clean === true && r.finding === undefined || r.clean === false && bounded(r.finding, 1024))),
+    review: () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel']) && reviewResult(),
+    'publish-review': () => publication(inputs.review),
     correct: () => exact(['pr', 'url', 'head', 'previousHead', 'branch', 'draft', 'validation', 'validationState', 'summary']) &&
       r.pr === inputs.implement.pr && r.url === inputs.implement.url &&
       sha(r.head) && r.head !== candidate(inputs).head && r.previousHead === candidate(inputs).head &&
       r.branch === scope.branch && r.draft === true && bounded(r.validation, 512) && r.validationState === validationState &&
       (r.summary === undefined || bounded(r.summary, 500)),
     revalidate: () => validated() || defect(),
-    're-review': () => exact(['pr', 'head', 'source', 'clean', 'feedback', 'advisory']) && current() &&
-      bounded(r.source, 512) && advisory() && (r.clean === true && r.feedback === undefined ||
-        feedbackProtocol && r.clean === false && actionable(r.feedback)),
+    're-review': () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel']) && reviewResult(),
+    'publish-re-review': () => publication(inputs['re-review']),
     proof: () => defect() || exact(['pr', 'head', 'commentId', 'url', 'result', 'postMergeChecks']) && current() &&
       commentLink(scope, `pull/${r.pr}`, r) && r.result === 'proven' &&
       (deferred ? digest(r.postMergeChecks ?? null) === digest(deferred) : r.postMergeChecks === undefined),
@@ -243,12 +266,13 @@ function planGate({ runId, critiqueRecovery }, config, inputs) {
 const skipCritique = (binding, config, inputs) =>
   !binding.critiqueRecovery && planGate(binding, config, inputs).action === 'proceed';
 
-function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol }, phase, inputs, select,
+function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol, panelProtocol },
+  phase, inputs, select,
   id = phase.attemptName ?? phase.id) {
   const attempt = { attemptId: `${runId}:${id}`, phase: phase.id, scope, configFingerprint,
     inputs: { ...inputs }, selection: select(phase.profile), ...(splitProof ? { splitProof: true } : {}),
     ...(validationProtocol ? { validationProtocol } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}),
-    ...(feedbackProtocol ? { feedbackProtocol } : {}) };
+    ...(feedbackProtocol ? { feedbackProtocol } : {}), ...(panelProtocol ? { panelProtocol } : {}) };
   attempt.binding = digest(attempt);
   return attempt;
 }
@@ -258,7 +282,7 @@ export function seedCheckpoint({ binding, config, select, journal, receipts, che
   const seeds = [];
   const through = receipts.assess ? finalDraftPhase : phases.findIndex(({ id }) => id === 'validate');
   for (const phase of phases.slice(0, through + 1)) {
-    if (phase.id === 'verify-recovered-plan') continue;
+    if (phase.id === 'verify-recovered-plan' || publicationPhase(phase.id)) continue;
     if (validationPhase(phase.id) && inputs.triage?.validationMode !== 'separate') continue;
     if (phase.id === 'critique' && skipCritique(binding, config, inputs)) continue;
     if (repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
@@ -350,6 +374,7 @@ function* feedbackSequence(binding, config, inputs) {
     if (!feedback) {
       from = ordinal === 1 ? 'review' : 're-review';
       yield pass(from, ordinal);
+      if (binding.panelProtocol) yield pass(ordinal === 1 ? 'publish-review' : 'publish-re-review', ordinal);
       feedback = inputs[from].feedback;
     }
     if (!feedback) {
@@ -374,7 +399,7 @@ function* feedbackSequence(binding, config, inputs) {
     inputs.correction = { feedback, from, cycle: consumed, maximum, candidate: candidate(inputs).head };
     yield pass('correct', ordinal);
     delete inputs.correction;
-    for (const key of ['validate', 'revalidate', 'review', 're-review', 'proof']) delete inputs[key];
+    for (const key of ['validate', 'revalidate', 'review', 're-review', 'publish-review', 'publish-re-review', 'proof']) delete inputs[key];
   }
   yield* phasesFor(binding.scope, binding.validationProtocol).filter((phase) => phases.indexOf(phase) >= finalDraftPhase);
 }
@@ -426,14 +451,14 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
   let checkedReadiness = false;
   let verifiedBeforeDispatch = false;
   for (const phase of looping ? feedbackSequence(binding, config, inputs)
-    : phasesFor(scope, binding.validationProtocol, critiqueRecovery)) {
+    : phasesFor(scope, binding.validationProtocol, critiqueRecovery, binding.panelProtocol)) {
     if (phase.holdReason) return { status: 'blocked', phase: phase.id, reason: phase.holdReason };
     if (promotion && phases.indexOf(phase) <= finalDraftPhase) continue;
     if (validationPhase(phase.id) && inputs.triage?.validationMode !== 'separate') continue;
     signal?.throwIfAborted();
     if (!looping && repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
-    if (!looping && phase.id === 'proof' && inputs.review?.clean === false && !inputs['re-review']) {
-      return { status: 'blocked', phase: 'review', reason: 'The finding requires correction before proof' };
+    if (!looping && phase.id === 'proof' && (inputs['re-review'] ?? inputs.review)?.clean === false) {
+      return { status: 'blocked', phase: inputs['re-review'] ? 're-review' : 'review', reason: 'The finding requires correction before proof' };
     }
     if (!looping && ['critique', 'implement'].includes(phase.id)) {
       const gate = planGate(binding, config, inputs);
@@ -532,7 +557,7 @@ export function readTimeline({ binding, config, select, journal, history = [], p
   const looping = binding.feedbackProtocol === 1;
   let pastFrontier = false;
   for (const phase of looping ? feedbackSequence(binding, config, inputs)
-    : phasesFor(binding.scope, binding.validationProtocol, binding.critiqueRecovery)) {
+    : phasesFor(binding.scope, binding.validationProtocol, binding.critiqueRecovery, binding.panelProtocol)) {
     if (looping && pastFrontier) break;
     if (phase.holdReason) {
       timeline.push({ phase, status: 'blocked', reason: phase.holdReason, candidate: candidate(inputs) });
