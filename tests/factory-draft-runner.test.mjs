@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { createController, defineDraftWorkflow, pinProfile, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
+import { phaseStartFailure, phaseResultFailure, workerStartFailure } from '../com.github.copilot/extensions/factory-draft-runner/phase-start.mjs';
 import { localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
 import { issueKey } from '../com.github.copilot/extensions/factory-draft-runner/runner.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
@@ -101,7 +102,8 @@ function passed(attempt, risky) {
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
   mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
   panel = false, lensResponse, loop = false, correctionLimit, privateCritique = false, legacyReadFailure, rejectHandoff,
-  typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads } = {}) {
+  typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
+  phaseStart = false, rejectPhaseStart } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -474,8 +476,17 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               const data = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound promotion data: '))
                 .slice('Bound promotion data: '.length));
               const { scope, promotion, binding, recovery } = data;
-              assert.deepEqual(JSON.parse(readFileSync(recovery.path, 'utf8')),
+              if (recovery.path) assert.deepEqual(JSON.parse(readFileSync(recovery.path, 'utf8')),
                 { version: 1, key: recovery.key, hash: recovery.hash, value: binding });
+              else {
+                assert(!prompt.includes(path));
+                const { fingerprint, ...payload } = recovery;
+                assert.equal(fingerprint, digest(payload));
+                assert.equal(payload.mode, 'observe');
+                assert.equal(payload.label, opts.label);
+                assert.equal(payload.runId, ctx.runId);
+                assert.equal(payload.predecessorFingerprint, digest(promotion));
+              }
               assert.equal(opts.model, profile.selections.planning.model);
               promotions.push({ data, prompt });
               const receipt = { binding, actor: scope.actor, issue: scope.issue, baseSha: scope.baseSha, branch: scope.branch,
@@ -483,15 +494,18 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                 planFingerprint: promotion.plan.fingerprint, proofCommentId: promotion.proof.commentId,
                 ...(promotion.plan.acceptanceSha256 && { acceptanceSha256: promotion.plan.acceptanceSha256 }),
                 proofFingerprint: 'f'.repeat(64), verified: true };
-              return recoverPromotion ? recoverPromotion(receipt) : receipt;
+              const result = recoverPromotion ? await recoverPromotion(receipt) : receipt;
+              return result && recovery.fingerprint ? { phaseStartFingerprint: recovery.fingerprint, ...result } : result;
             }
             const attempt = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound input (data): '))
               .slice('Bound input (data): '.length));
             const mode = opts.label.split(':').at(-1);
             const inline = 'Controller-verified private critique start (data): ';
             const startLine = prompt.split('\n').find((line) => line.startsWith(inline));
+            const phaseStartLabel = 'Controller-verified phase start (data): ';
+            const packetLine = prompt.split('\n').find((line) => line.startsWith(phaseStartLabel));
             const startLabel = 'Read-only start receipt (data): ';
-            let handoff, start;
+            let handoff, start, packet;
             if (startLine) {
               assert.equal(attempt.phase, 'draft-critique');
               assert(!prompt.includes(startLabel));
@@ -502,6 +516,19 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                 attemptId: attempt.attemptId, binding: attempt.binding, baseSha: attempt.scope.baseSha,
                 planFingerprint: hashBody(attempt.inputs['draft-plan'].body),
                 start: { version: 1, key: `${attempt.attemptId}:intent`, hash: digest(attempt.binding), value: attempt.binding } });
+            } else if (packetLine) {
+              assert(!prompt.includes(startLabel));
+              assert(!prompt.includes(path));
+              packet = JSON.parse(packetLine.slice(phaseStartLabel.length));
+              const { fingerprint, ...payload } = packet;
+              assert.equal(fingerprint, digest(payload));
+              assert.equal(payload.runId, ctx.runId);
+              assert.equal(payload.attemptId, attempt.attemptId);
+              assert.equal(payload.label, opts.label);
+              assert.equal(payload.mode, mode);
+              assert.equal(payload.inputsFingerprint, digest(attempt.inputs));
+              assert.equal(payload.intentHash, digest(attempt.binding));
+              assert.equal(payload.reservationHash, digest(attempt.binding));
             } else {
               assert.equal(journal.read(`${attempt.attemptId}:intent`), attempt.binding);
               start = JSON.parse(prompt.split('\n').find((line) => line.startsWith(startLabel)).slice(startLabel.length));
@@ -520,7 +547,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               'merge-check': 'review', ship: 'delivery', 'verify-merge': 'proof' }[attempt.phase];
             assert.equal(opts.model, profile.selections[profileKey].model);
             assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
-            calls.push({ attempt, mode, prompt, handoff });
+            calls.push({ attempt, mode, prompt, handoff, packet });
             const result = passed(attempt, risky);
             const observation = { label: opts.label, runId: ctx.runId, agentId: `agent-${calls.length}`,
               toolCallId: `native-tool-${calls.length}`, status: 'running',
@@ -529,8 +556,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               consumedNanoAiu: attempt.phase === 'triage' ? 0 : attempt.scope.issue * 100_000_000 };
             agents.push(observation);
             try {
-              const response = respond ? await respond({ attempt, mode, prompt, result, publications, handoff }) : result;
-              if (!handoff && start && attempt.phase === 'draft-critique' && response?.status === 'blocked' && legacyReadFailure) {
+              const response = respond ? await respond({ attempt, mode, prompt, result, publications, handoff, packet }) : result;
+              if (start && ['draft-critique', 'implement'].includes(attempt.phase) && response?.status === 'blocked' && legacyReadFailure) {
                 const { agentId } = observation;
                 const data = { toolCallId: 'view-start', toolName: 'view', readOnly: true, arguments: { path: start.path } };
                 agentEvents.push(...legacyEvents([
@@ -542,6 +569,14 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                     toolCallId: data.toolCallId, success: false, error: { code: legacyReadFailure } } },
                   { agentId, id: `reply-${agentId}`, type: 'assistant.message', data: { content: JSON.stringify(response) } },
                 ]));
+              }
+              if (packet && response) {
+                const reply = { phaseStartFingerprint: rejectPhaseStart?.(packet) ?? packet.fingerprint, ...response };
+                if (reply.disposition === 'start-unusable') {
+                  agentEvents.push(...typedEvents({ agentId: observation.agentId, type: 'assistant.message',
+                    id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }));
+                }
+                return reply;
               }
               if (!handoff || !response) return response;
               const reply = { handoffFingerprint: rejectHandoff?.(handoff) ?? handoff.fingerprint, ...response };
@@ -576,7 +611,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     } } : storage;
     workflow = defineDraftWorkflow(journal);
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
-      privateCritiqueProtocol: privateCritique ? 1 : 0,
+      privateCritiqueProtocol: privateCritique ? 1 : 0, phaseStartProtocol: phaseStart ? 1 : 0,
       ...(correctionLimit === undefined ? {} : { resolveProfile: async () => profile }) });
   };
   connect();
@@ -637,6 +672,165 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
 test('private Plan Critique handoff and recovery', async (t) => {
   const { testPrivateCritique } = await harness(t);
   await testPrivateCritique(t);
+});
+
+test('controller-verified starts let isolated workers publish the accepted bytes and deliver once', async (t) => {
+  const reads = [], effects = [];
+  let draft;
+  const h = await harness(t, { phaseStart: true, loop: true, risky: true, panel: true, privateCritique: true, journalReads: reads,
+    respond({ attempt, result }) {
+      if (attempt.phase === 'draft-plan') {
+        draft = `${result.receipt.body}\n\nDéploiement 🚀\n  `;
+        Object.assign(result.receipt, { body: draft, fingerprint: hashBody(draft) });
+      }
+      if (attempt.phase === 'plan') {
+        assert.equal(attempt.inputs['draft-plan'].body, draft);
+        effects.push(['plan', Buffer.from(draft)]);
+      }
+      if (['implement', 'publish-review', 'proof'].includes(attempt.phase)) effects.push([attempt.phase]);
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  assert.deepEqual(reads, []);
+  assert.deepEqual(effects, [['plan', Buffer.from(draft)], ['implement'], ['publish-review'], ['proof']]);
+  assert(h.calls.find(({ attempt }) => attempt.phase === 'draft-critique').handoff);
+  const publish = h.calls.find(({ attempt }) => attempt.phase === 'plan');
+  const stored = h.read(`${publish.attempt.attemptId}:result`);
+  assert.equal(stored.phaseStartFingerprint, publish.packet.fingerprint);
+  assert.equal((await h.invoke({ action: 'status', ...select })).current, null);
+});
+
+test('phase packets reject changed reservations and only reconcile an uncertain writer read-only', async (t) => {
+  for (const variant of ['wrong-key', 'changed-producer', 'wrong-mode', 'live-preflight', 'reconciled', 'foreign-result', 'changed-final']) {
+    await t.test(variant, async (t) => {
+      let effects = 0, producingPath;
+      const h = await harness(t, { phaseStart: true, loop: true,
+        afterClaim(key, value, path) {
+          if (key.endsWith(':plan:result')) producingPath = path;
+          if (key.endsWith(':assess:result') && variant === 'changed-final') writeFileSync(path, '{}');
+          if (key !== 'native-run:implement:phase-start:execute') return;
+          if (variant === 'wrong-key') writeFileSync(path,
+            JSON.stringify({ version: 1, key: `${key}-different`, hash: digest(value), value }));
+          if (variant === 'wrong-mode') {
+            const { fingerprint, ...original } = value;
+            const payload = { ...original, mode: 'reconcile' };
+            const changed = { ...payload, fingerprint: digest(payload) };
+            writeFileSync(path, JSON.stringify({ version: 1, key, hash: digest(changed), value: changed }));
+          }
+          if (variant === 'changed-producer') {
+            const { key, value } = JSON.parse(readFileSync(producingPath, 'utf8'));
+            value.receipt.commentId++;
+            writeFileSync(producingPath, JSON.stringify({ version: 1, key, hash: digest(value), value }));
+          }
+        },
+        rejectPhaseStart: (packet) => packet.phase === 'implement' &&
+          (['reconciled', 'foreign-result'].includes(variant) && packet.mode === 'execute' || variant === 'foreign-result')
+          ? 'c'.repeat(64) : undefined,
+        respond({ attempt, mode, prompt, result }) {
+          if (attempt.phase === 'implement') {
+            if (variant === 'live-preflight') return {
+              attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked',
+              reason: 'Cannot match E:\\private\\workspace', disposition: 'scope-changed',
+            };
+            if (mode === 'execute') effects++;
+            else assert.match(prompt, /do not rerun, write, post, push/);
+          }
+          return result;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      const outcome = await h.settle();
+      if (['wrong-key', 'wrong-mode', 'changed-producer'].includes(variant)) {
+        assert.equal(outcome.result.reason, phaseStartFailure);
+        assert.equal(effects, 0);
+        assert(!h.calls.some(({ attempt }) => attempt.phase === 'implement'));
+      } else if (variant === 'live-preflight') {
+        assert.match(outcome.result.reason, /^phase-scope-changed:/);
+        assert(!outcome.result.report.includes('E:\\private'));
+        assert.equal(effects, 0);
+        assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'implement').length, 1);
+      } else if (variant === 'changed-final') {
+        assert.equal(effects, 1);
+        assert.equal(outcome.result.reason, phaseResultFailure);
+        assert.equal(outcome.result.phase, 'assess');
+      } else {
+        assert.equal(effects, 1);
+        const starts = h.calls.filter(({ attempt }) => attempt.phase === 'implement');
+        assert.deepEqual(starts.map(({ mode }) => mode), ['execute', 'reconcile']);
+        assert.notEqual(starts[0].packet.fingerprint, starts[1].packet.fingerprint);
+        if (variant === 'reconciled') assert.equal(outcome.result.status, 'verified-draft');
+        else {
+          assert.equal(outcome.result.reason, phaseResultFailure);
+          assert(!h.calls.some(({ attempt }) => attempt.phase === 'review'));
+        }
+      }
+    });
+  }
+});
+
+test('explicit Implement preflight retry keeps the original plan and has at most one writer', async (t) => {
+  for (const variant of ['legacy', 'inline', 'permission', 'extra-activity', 'competing-work', 'later-intent', 'lost-admission']) {
+    await t.test(variant, async (t) => {
+      let writes = 0;
+      const h = await harness(t, { phaseStart: variant === 'inline', loop: true, privateCritique: true, risky: true,
+        failAdmission: (count) => variant === 'lost-admission' && count === 2,
+        legacyReadFailure: variant === 'permission' ? 'EACCES' : 'ENOENT',
+        legacyEvents: (events) => variant === 'extra-activity' ? [
+          ...events.slice(0, -1), { ...events[0], id: 'unexpected', type: 'tool.execution_start',
+            data: { ...events[0].data, toolName: 'powershell' } }, events.at(-1),
+        ] : events,
+        respond({ attempt, result, packet, prompt }) {
+          if (attempt.phase === 'plan') writes++;
+          if (attempt.phase !== 'implement') return result;
+          if (!attempt.implementRecovery) return {
+            attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked',
+            reason: packet ? workerStartFailure : 'The original intent was not visible.',
+            ...(packet ? { disposition: 'start-unusable' } : {}),
+          };
+          assert(packet && /workloom:plan:native-run:plan/.test(prompt));
+          assert.equal(attempt.inputs.plan.commentId, 9);
+          writes++;
+          return result;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      assert.equal((await h.settle()).result.phase, 'implement');
+      const plan = h.read('native-run:plan:result').receipt;
+      if (variant === 'later-intent') h.claim('native-run:proof:intent', plan.fingerprint);
+      const retry = { ...structuredClone(freshPrivateRetry), retryEvidence: { ...privateEvidence, implement: {
+        issueUrl: 'https://github.com/test-owner/project/issues/7', issueOpen: true, actor: scope.actor, actorCanWrite: true,
+        baseSha: scope.baseSha, pushRepository: 'https://github.com/test-owner/project',
+        planUrl: plan.url, planFingerprint: plan.fingerprint, planMarker: 'native-run:plan',
+        destinationFingerprint: digest([scope.branch, scope.worktree]), localBranchAbsent: true,
+        remoteBranchAbsent: variant !== 'competing-work', worktreeAbsent: true, branchPullsAbsent: true, issuePullsAbsent: true,
+      } } };
+      if (variant === 'lost-admission') {
+        await assert.rejects(h.invoke(retry), /admission reply lost/);
+        assert.equal((await h.invoke(retry)).status, 'admission-unknown');
+        assert.equal(h.starts, 2);
+        assert.equal(writes, 1);
+        return;
+      }
+      const admission = await h.invoke(retry);
+      if (!['legacy', 'inline'].includes(variant)) {
+        assert.equal(admission.status, 'blocked');
+        assert.equal(h.starts, 1);
+        assert.equal(writes, 1);
+        return;
+      }
+      assert.equal(admission.retryOf, 'native-run');
+      assert.equal(admission.retryKind, 'implement-preflight');
+      const outcome = await h.settle();
+      assert.equal(outcome.result.status, 'verified-draft');
+      assert.equal((await h.invoke(retry)).runId, 'native-run-2');
+      assert.equal(h.starts, 2);
+      assert.equal(writes, 2);
+      assert.deepEqual(h.calls.filter(({ attempt }) => attempt.attemptId.startsWith('native-run-2:'))
+        .map(({ attempt }) => attempt.phase), ['implement', 'review', 'proof', 'assess']);
+    });
+  }
 });
 
 test('one kickoff runs all skills in order, critiques risk and independently verifies a draft', async (t) => {
@@ -844,7 +1038,7 @@ test('a second session can checkpoint a settled draft and continue without repla
   assert(!JSON.stringify(checkpoint).includes(scope.worktree));
   const local = { ...mergeScope, authorityRef: 'handoff', worktree: 'F:\\different\\checkout' };
   for (const verified of [false, true]) {
-    const other = await harness(t, { recoverCheckpoint(prompt) {
+    const other = await harness(t, { phaseStart: true, recoverCheckpoint(prompt) {
       assert.match(prompt, /only read-only gh and git commands/);
       assert.match(prompt, /checkpoint comment author, and the original plan comment author/);
       const receipts = Object.fromEntries(['triage', 'plan', 'implement'].map((phase) =>
@@ -859,6 +1053,7 @@ test('a second session can checkpoint a settled draft and continue without repla
     assert.match(other.logs[0], /PR #12.*Factory: Continuing\. Endpoint: merge\. Current: Recover shared checkpoint; next: Review/);
     assert.equal(result.status, verified ? 'verified-merge' : 'blocked');
     assert.equal(other.calls[0]?.attempt.phase, verified ? 'review' : undefined);
+    assert(other.calls.every(({ packet }) => packet));
     assert(!other.calls.some(({ attempt }) => ['triage', 'plan', 'implement'].includes(attempt.phase)));
     await assert.rejects(other.invoke({ action: 'continue', scope: local, checkpoint }), /uncertain or recovery already succeeded/);
     assert.equal(other.starts, 1);
@@ -1657,7 +1852,7 @@ test('ready requires passing exact evidence and independent open, unmerged readb
 });
 
 test('ready resumes with pinned policy and reconciles an uncertain ready attempt without replay', async (t) => {
-  const h = await harness(t, { respond({ attempt, mode, result }) {
+  const h = await harness(t, { phaseStart: true, respond({ attempt, mode, result }) {
     if (attempt.phase === 'ready' && mode === 'execute') return undefined;
     return result;
   } });
@@ -1672,6 +1867,7 @@ test('ready resumes with pinned policy and reconciles an uncertain ready attempt
   const ready = h.calls.filter(({ attempt }) => attempt.phase === 'ready');
   assert.deepEqual(ready.map(({ mode }) => mode), ['execute', 'reconcile']);
   assert.equal(ready[0].attempt.binding, ready[1].attempt.binding);
+  assert.notEqual(ready[0].packet.fingerprint, ready[1].packet.fingerprint);
   assert.match(ready[1].prompt, /Never call ready again/);
   assert.equal(h.starts, 1);
 });
@@ -1931,7 +2127,7 @@ test('required lens skew or foreign publication cannot release proof', async (t)
 });
 
 test('the promotion action reserves one merge successor without replaying a settled draft', async (t) => {
-  const h = await harness(t, { risky: true });
+  const h = await harness(t, { risky: true, phaseStart: true });
   await h.invoke({ action: 'start', scope });
   const original = (await h.settle()).result;
   assert.equal(original.status, 'verified-draft');
@@ -1948,6 +2144,8 @@ test('the promotion action reserves one merge successor without replaying a sett
   assert.equal(result.status, 'verified-merge');
   for (const key of ['repository', 'issue', 'url', 'head', 'base', 'plan', 'proof']) assert.equal(result[key], original[key]);
   assert.deepEqual(phasesAfterDraft(h).map(({ attempt }) => attempt.phase), ['merge-check', 'ship', 'verify-merge']);
+  assert(phasesAfterDraft(h).every(({ packet }) => packet));
+  assert(h.promotions[0].data.recovery.fingerprint);
   assert.deepEqual(h.promotions.map(({ data }) => [data.promotion.planAttemptId, data.promotion.proofAttemptId]),
     [['native-run:plan', 'native-run:proof']]);
   assert.match(h.promotions[0].prompt, /original Prove record.*published body SHA-256/);
@@ -2227,7 +2425,7 @@ test('unknown promotion admission, unknown Ship effects, and known queue admissi
   }
   assert.equal(lost.starts, 2);
   for (const queued of [false, true]) {
-    const h = await harness(t, { respond({ attempt, mode, result }) {
+    const h = await harness(t, { phaseStart: queued, respond({ attempt, mode, result }) {
       if (attempt.phase === 'ship' && mode === 'execute') {
         if (!queued) return undefined;
         return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'unknown', reason: 'Queue admission observed',
@@ -2242,6 +2440,8 @@ test('unknown promotion admission, unknown Ship effects, and known queue admissi
     h.connect();
     const status = await h.invoke({ action: 'status', ...select });
     assert.equal(status.mergeState, queued ? 'queued-unverified' : 'unknown');
+    if (queued) assert.equal(h.read('native-run-2:ship:submission').phaseStartFingerprint,
+      phasesAfterDraft(h).find(({ attempt }) => attempt.phase === 'ship').packet.fingerprint);
     assert.equal((await h.invoke({ action: 'resume', ...select })).mergeState, 'verified-merged');
     assert.deepEqual(phasesAfterDraft(h).filter(({ attempt }) => attempt.phase === 'ship').map(({ mode }) => mode),
       ['execute', 'reconcile']);
