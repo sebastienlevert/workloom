@@ -888,6 +888,49 @@ test('a second session can checkpoint a settled draft and continue without repla
   assert.equal(active.starts, 0);
 });
 
+test('checkpoint continuation pauses before dispatch and resumes on the original pinned planning pair', async (t) => {
+  const origin = await harness(t, { respond({ attempt, result }) {
+    return attempt.phase === 'proof'
+      ? { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Waiting for proof' }
+      : result;
+  } });
+  await origin.invoke({ action: 'start', scope });
+  assert.equal((await origin.settle()).result.phase, 'proof');
+  const checkpoint = await origin.invoke({ action: 'checkpoint', ...select });
+  const local = { ...scope, authorityRef: 'checkpoint-consent', worktree: 'F:\\different\\checkout' };
+  const planning = { model: 'gpt-6.2-astra', reasoningEffort: 'xhigh' };
+  let configuration = routingGit(local, JSON.stringify({ version: 1, phases: { planning } }));
+  let recoveryCalls = 0;
+  const other = await harness(t, {
+    profileReaders: { readGit: (args) => configuration.readGit(args) },
+    recoverCheckpoint(prompt) {
+      recoveryCalls++;
+      const { selection } = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound data: ')).slice(12));
+      assert.equal(selection.model, planning.model);
+      assert.equal(selection.reasoningEffort, planning.reasoningEffort);
+      return { owner: local.actor, receipts: Object.fromEntries(['triage', 'plan', 'implement'].map((phase) =>
+        [phase, passed({ phase, scope: local, inputs: {}, validationProtocol: 1 }, false).receipt])) };
+    },
+  });
+  const admitted = await other.invoke({ action: 'continue', scope: local, checkpoint });
+  const key = `${admitted.runId}:checkpoint-recovery`;
+  other.setUnavailable(planning.model, planning.reasoningEffort);
+  assert.equal((await other.settle()).status, 'paused');
+  assert.equal((await other.invoke({ action: 'resume', ...select })).nativeStatus, 'paused');
+  assert.equal(other.read(key), undefined);
+  assert.equal(recoveryCalls, 0);
+  configuration = routingGit(local, JSON.stringify({ version: 1, phases: {
+    planning: { model: 'gpt-6.2-sol', reasoningEffort: 'low' },
+  } }));
+  other.setUnavailable(undefined);
+  const resumed = await other.invoke({ action: 'resume', ...select });
+  assert.equal(resumed.runId, admitted.runId);
+  assert.equal(resumed.result.status, 'verified-draft');
+  assert.equal(recoveryCalls, 1);
+  assert.equal(other.starts, 1);
+  assert.equal(configuration.calls.length, 0);
+});
+
 test('same-session continuation reuses original receipts after a settled read-only recovery failure', async (t) => {
   let recoveryCalls = 0;
   const check = 'Verify the live site at the merged revision';

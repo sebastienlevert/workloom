@@ -506,9 +506,16 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         let receipts = journal.read(`${recoveryKey}:result`);
         if (!receipts) {
           const selection = select('planning');
-          const reason = await checkSelection(selection);
-          ctx.signal?.throwIfAborted();
-          if (reason) return { status: 'blocked', phase: 'checkpoint', reason };
+          for (;;) {
+            if (journal.read(recoveryKey) !== undefined) {
+              return { status: 'blocked', phase: 'checkpoint', reason: 'Checkpoint recovery is uncertain; do not replay' };
+            }
+            const reason = await checkSelection(selection);
+            ctx.signal?.throwIfAborted();
+            if (!reason) break;
+            logEntry(ctx, scope, 'Pausing checkpoint recovery', `${reason} Resume when the pinned pair returns`, checkpoint.pr);
+            await ctx.pause(`capability-v1:${scope.issue}:checkpoint`);
+          }
           assert(journal.claim(recoveryKey, kickoff.fingerprint), 'Checkpoint recovery is uncertain; do not replay');
           ctx.phase(recoveryPhase);
           const response = await ctx.agent([
