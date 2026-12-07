@@ -185,6 +185,10 @@ function selectOutcome(entry, scope, nativeStatus, draft) {
       const revision = previous && head ? ` (${previous} → ${head})` : at;
       detail = id === 'correct' ? `Updated the same draft${revision}.` : `Published a draft${revision}.`;
       detail += receipt.validationState === 'pending' ? ' Repository gate pending.' : ' Candidate validated; review and proof still required.';
+      const from = attempt?.inputs.correction?.from;
+      const origin = id === 'correct' && (['review', 're-review'].includes(from) ? 'review'
+        : ['validate', 'revalidate'].includes(from) ? 'repository validation' : from === 'proof' ? 'proof' : null);
+      if (origin) detail += ` Repair followed a ${origin} finding.`;
     } else if (['validate', 'revalidate', 'review', 're-review', 'proof'].includes(id) &&
       (receipt?.feedback || receipt?.clean === false)) {
       const source = ['validate', 'revalidate'].includes(id) ? 'The repository gate'
@@ -356,6 +360,18 @@ function phaseRows(item, names, { reconciled = false, asOf, prefix = [] } = {}) 
     : status === 'awaiting-evidence' && item.nativeStatus === 'running' ? 'Running'
       : capitalize(status.replaceAll('-', ' '));
   if (!usage.length) return [row(...prefix, phase, label, description, missing, missing, missing, missing)];
+  if (usage.every((step) => step.lens)) {
+    return [
+      row(...prefix, phase, label, description, missing, missing, missing, missing),
+      ...usage.map((step) => row(...prefix,
+        `${phase} (${step.lens} lens${step.attempt === 'reconcile' ? ', recovery' : ''})`, missing,
+        'Worker usage only; see the panel outcome above.',
+        duration(Date.parse(step.endedAt ?? (label === 'Running' ? asOf : null)) - Date.parse(step.startedAt)),
+        step.aiCredits === null ? 'Unavailable' : `${step.aiCredits}${step.coverage === 'so-far' ? ' so far' : ''}`,
+        setting(step.model.requested, step.model.resolved, (id) => modelName(id, names)),
+        setting(step.reasoningEffort.requested, step.reasoningEffort.resolved, thinkingName))),
+    ];
+  }
   const outcomeIndex = reconciled ? Math.max(0, usage.findIndex((step) => step.attempt === 'reconcile' && !step.lens)) : 0;
   return usage.map((step, index) => {
     const recovery = step.attempt === 'reconcile';

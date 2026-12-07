@@ -1988,7 +1988,7 @@ test('only required panel findings trigger correction and all lenses review its 
       return { ...result, receipt: { ...result.receipt, panelPolicy: reviewPanelPolicy(scope.baseSha, Buffer.from(text)) } };
     }, lensResponse(subject, result) {
       return subject.candidate.head === target.head && (subject.lens.id === 'security' ||
-        actionable && subject.lens.id === 'architecture') ? { ...result, finding: panelFinding } : result;
+        actionable && subject.lens.id === 'engineering') ? { ...result, finding: panelFinding } : result;
     } });
     await h.invoke({ action: 'start', scope });
     const { result } = await h.settle();
@@ -1996,20 +1996,22 @@ test('only required panel findings trigger correction and all lenses review its 
     const publications = h.calls.filter(({ attempt }) => attempt.phase.startsWith('publish-'));
     assert.equal(publications.length, actionable ? 2 : 1);
     const body = publications[0].attempt.inputs.review.panel.body;
-    assert.match(body, actionable ? /Actionable.*architecture, security/ : /Advisory.*security/);
+    assert.match(body, actionable ? /Actionable.*engineering, security/ : /Advisory.*security/);
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, actionable ? 1 : 0);
     assert.equal(h.lenses.filter(({ subject }) => subject.candidate.head === 'e'.repeat(40)).length, actionable ? 3 : 0);
     if (actionable) {
       assert(!result.report.includes(panelFinding.trigger));
       assert(!h.logs.some((line) => line.includes(panelFinding.trigger)));
       assert.match(result.report, /\[Panel review\]\(https:\/\/github\.com\/test-owner\/project\/pull\/12#pullrequestreview-\d+\)/);
-      assert.match(result.report, /Review \(architecture lens\) \| Passed \| Review found a defect on bbbbbbb/);
-      assert.match(result.report, /Review \(security lens\) \| Passed \| See the phase outcome above\. \| 500ms \| 0\.2/);
+      assert.match(result.report, /Review \| Passed \| Review found a defect on bbbbbbb/);
+      assert.match(result.report, /Review \(architecture lens\) \| — \| Worker usage only/);
+      assert.match(result.report, /Review \(security lens\) \| — \| Worker usage only; see the panel outcome above\. \| 500ms \| 0\.2/);
       assert.match(result.report, /Updated the same draft \(bbbbbbb → eeeeeee\)/);
       assert.match(result.report, /Verified published delivery proof for the exact candidate on eeeeeee/);
       const proof = h.calls.find(({ attempt }) => attempt.phase === 'proof').attempt;
       assert.equal(proof.inputs['publish-re-review'].publication.candidate.head, 'e'.repeat(40));
       if (loop) {
+        assert.match(result.report, /Repair followed a review finding/);
         assert.equal(proof.inputs['publish-review'], undefined);
         assert.equal(h.calls.find(({ attempt }) => attempt.phase === 'correct').attempt.inputs.correction.from, 'review');
         await h.invoke(promoteDraft);
