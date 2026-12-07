@@ -20,7 +20,7 @@
           "scope": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["repository", "issue", "actor", "authorityRef", "base", "baseSha", "branch", "worktree", "endpoint", "backend"],
+            "required": ["repository", "issue", "actor", "authorityRef", "base", "baseSha", "branch", "worktree", "backend"],
             "properties": {
               "repository": { "type": "string" },
               "issue": { "type": "integer", "minimum": 1 },
@@ -30,7 +30,18 @@
               "baseSha": { "type": "string" },
               "branch": { "type": "string" },
               "worktree": { "type": "string" },
-              "endpoint": { "type": "string", "enum": ["draft", "merge"] },
+              "endpoint": { "type": "string", "enum": ["draft", "ready", "merge"] },
+              "deliveryPolicy": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["baseSha", "sha256", "defaultEndpoint"],
+                "properties": {
+                  "baseSha": { "type": "string" },
+                  "sha256": { "type": ["string", "null"] },
+                  "defaultEndpoint": { "type": "string", "enum": ["draft", "ready"] },
+                  "selection": { "type": "string", "enum": ["explicit", "default"] }
+                }
+              },
               "mergeConsent": { "type": "string", "const": "--runner --merge" },
               "backend": { "const": "subagent" }
             }

@@ -33,6 +33,8 @@ the [executor contract](references/executor-contract.md), not another batch.
 /factory owner/repo
 /factory owner/repo#123 --mode ready
 /factory owner/repo#123 --runner
+/factory owner/repo#123 --runner --mode draft
+/factory owner/repo#123 --runner --mode ready
 /factory owner/repo#123 --runner --merge
 /factory owner/repo#123 owner/repo#124 --runner
 /factory owner/repo#123 owner/repo#124 --runner --parallel --max-agents 2
@@ -61,7 +63,8 @@ the [executor contract](references/executor-contract.md), not another batch.
 These are skill-request options, not executable CLI commands. Resolve the exact
 repository, ordered issue references, selected endpoint and explicit finite limits.
 
-The opt-in `--runner` route defaults to verified draft. Follow the
+The opt-in `--runner` route uses the [trusted-base delivery default](references/ready-runner.md)
+for new starts, falling back to draft when no default is declared. Follow the
 [deterministic draft runner](references/draft-runner.md) for single issue
 kickoff, `--status`, `--resume` or an explicit `--retry` of a settled Triage or
 Plan Critique hold. Use the
@@ -70,8 +73,8 @@ order, sequentially or with `--parallel --max-agents N`. For `--checkpoint`
 or `--continue`, follow the [shared checkpoint contract](references/shared-checkpoint.md).
 To continue a verified draft from this same session, follow the
 [promotion contract](references/merge-runner.md#promote-a-verified-draft).
-The only endpoint override for a single issue is explicit
-`--runner --merge`, which uses the [deterministic merge endpoint](references/merge-runner.md).
+Use `--mode draft` or `--mode ready` for an explicit non-merge endpoint.
+Only `--runner --merge` uses the [deterministic merge endpoint](references/merge-runner.md).
 Autopilot does not grant merge consent. Do not combine these controls or also
 enter the model-coordinated path below.
 A repository-only request selects **one issue by default**, through triage in the

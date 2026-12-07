@@ -33,6 +33,11 @@ executor or a pushed branch alone is not a completed item.
 | `/factory owner/repo#123 --ship --mode draft` | Draft after [Ship](../skills/ship/SKILL.md) review and proof; no readying or merge. |
 | `/factory owner/repo#123 --ship --mode ready` | Ready for review, not merged. `--mode ready` without Ship also selects ready, through Factory's own path. |
 | `/factory owner/repo#123 --ship` | Guarded merge through Ship. `--merge` implies `--ship --merge`; legacy `--mode merge` selects the same endpoint. Native and repository gates still apply. |
+| `/factory owner/repo#123 --runner --mode ready` | The deterministic runner verifies the same PR, then marks it ready for review without approving or merging it. |
+
+The deterministic runner also accepts `--mode draft` and explicit `--merge`.
+With neither option, it uses the [trusted-base `FACTORY.md` default](../skills/factory/references/ready-runner.md),
+or draft when no default is set. A repository default cannot authorize a merge.
 
 Use an explicit ordered list to run a batch. Sequential is the default; adding
 `--sequential` is equivalent. An unfinished item pauses the next admission.

@@ -14,17 +14,30 @@ const likelyRef = (value) => bounded(value) && /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.t
   !value.endsWith('.');
 
 export function bindScope(input) {
-  assert((input?.endpoint === 'draft' && input.mergeConsent === undefined ||
-    input?.endpoint === 'merge' && input.mergeConsent === '--runner --merge') && input.backend === 'subagent' &&
+  const { deliveryPolicy: policy, endpoint: requested } = input ?? {};
+  const endpoint = requested ?? policy?.defaultEndpoint;
+  const selection = policy?.selection ?? (requested === undefined ? 'default' : 'explicit');
+  const deliveryPolicy = policy && { baseSha: policy.baseSha, sha256: policy.sha256,
+    defaultEndpoint: policy.defaultEndpoint, selection };
+  assert(policy === undefined || policy && typeof policy === 'object' && !Array.isArray(policy) &&
+    Object.keys(policy).every((key) => ['baseSha', 'sha256', 'defaultEndpoint', 'selection'].includes(key)) &&
+    policy.baseSha === input.baseSha && ['draft', 'ready'].includes(policy.defaultEndpoint) &&
+    (fingerprint(policy.sha256) || policy.sha256 === null && policy.defaultEndpoint === 'draft') &&
+    (selection === 'explicit' && requested !== undefined || selection === 'default' && endpoint === policy.defaultEndpoint),
+  'Delivery policy must bind a valid non-merge default to the exact base');
+  assert((requested === undefined || requested === endpoint) &&
+    (['draft', 'ready'].includes(endpoint) && input.mergeConsent === undefined ||
+    endpoint === 'merge' && requested === 'merge' && input.mergeConsent === '--runner --merge') &&
+    (endpoint !== 'ready' || deliveryPolicy) && input.backend === 'subagent' &&
     bounded(input.repository) && /^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(input.repository) &&
     positive(input.issue) && bounded(input.actor) && /^[a-zA-Z0-9-]+$/.test(input.actor) &&
     bounded(input.authorityRef) && likelyRef(input.base) && sha(input.baseSha) &&
     likelyRef(input.branch) && distinct(input.branch, input.base) &&
     bounded(input.worktree, 1024) && (isAbsolute(input.worktree) || /^[a-zA-Z]:[\\/]/.test(input.worktree) &&
       win32.isAbsolute(input.worktree)), 'One bound GitHub issue, base, isolated checkout and explicit endpoint authority are required');
-  const { repository, issue, actor, authorityRef, base, baseSha, branch, worktree, endpoint, backend } = input;
+  const { repository, issue, actor, authorityRef, base, baseSha, branch, worktree, backend } = input;
   return { repository, issue, actor, authorityRef, base, baseSha, branch, worktree, endpoint, backend,
-    ...(endpoint === 'merge' ? { mergeConsent: input.mergeConsent } : {}) };
+    ...(endpoint === 'merge' ? { mergeConsent: input.mergeConsent } : {}), ...(deliveryPolicy ? { deliveryPolicy } : {}) };
 }
 
 export const issueKey = ({ repository, issue }) => `kickoff:${repository}#${issue}`;
@@ -59,13 +72,21 @@ export const phases = [
     work: 'Run the existing Ship --merge owner with the recorded original --runner --merge consent. Reuse the exact review, proof and merge-readiness evidence. Recheck actual head and base immediately before any ready, approval or merge action. Use normal Ship and Merge policy/native gates, including exact-head guard and native queue where required. No source repairs, target integration, nested workers or scheduled watch in this runner version; changed head or target is a hold. Return passed only on verified merged state. If admitted to a queue but not merged, or the result is uncertain, return unknown with precise reason; never report a queue entry as merged.' },
   { id: 'verify-merge', title: 'Verify merged outcome', profile: 'proof', skill: 'pr',
     work: 'Read-only final delivery verification. Re-read GitHub to verify this exact PR was merged with the recorded commit and candidate, and that it closed the original issue. Do not close it yourself or make any other writes.' },
+  { id: 'ready-check', title: 'Check ready eligibility', profile: 'review', skill: 'review',
+    work: 'Read-only: verify the exact open draft, current target and ancestry, trusted base policy, validated and reviewed head, required checks, open issue linkage, proof and every applicable ready transition requirement. Hold on drift, unresolved actionable feedback or competing effects. Do not require merge-only approvals, and do not publish, ready, approve, repair or merge.' },
+  { id: 'ready', title: 'Mark PR ready for review', profile: 'delivery', skill: 'pr',
+    work: 'Run the PR owner in ready-only mode using the verified ready-check and original pinned scope/authority. Immediately recheck original actor, exact PR/head/base, current target, policy, validation and published proof before transitioning this draft. Do not publish source, approve, merge, queue, close the issue or create jobs. Return passed only after verifying the exact PR is open and non-draft.' },
+  { id: 'verify-ready', title: 'Verify ready outcome', profile: 'proof', skill: 'pr',
+    work: 'Read-only final delivery verification: independently re-read the exact head/base and canonical PR, confirm it is open, non-draft, unmerged and not queued or set to auto-merge, and verify the same original issue linkage and that the issue is open. No writes.' },
 ];
 
 const finalDraftPhase = phases.findIndex(({ id }) => id === 'assess');
+const readyPhases = phases.slice(phases.findIndex(({ id }) => id === 'ready-check'));
 const shipPhase = phases.find(({ id }) => id === 'ship');
 const validationPhase = (id) => id === 'validate' || id === 'revalidate';
 export const phasesFor = (scope, separateValidation, critiqueRecovery) =>
-  (scope.endpoint === 'merge' ? phases : phases.slice(0, finalDraftPhase + 1))
+  (scope.endpoint === 'merge' ? phases.slice(0, -readyPhases.length)
+    : [...phases.slice(0, finalDraftPhase + 1), ...(scope.endpoint === 'ready' ? readyPhases : [])])
     .filter(({ id }) => (separateValidation || !validationPhase(id)) && (critiqueRecovery || id !== 'verify-recovered-plan'));
 const repairPhase = (id) => id === 'correct' || id === 're-review' || id === 'revalidate';
 const candidate = (inputs) => inputs.correct ?? inputs.implement;
@@ -99,7 +120,10 @@ function validateReceipt(attempt, result) {
     r.exitCode === 0 && bounded(r.terminalReceipt, 512) &&
     fingerprint(r.validationPolicySha256) && r.validationPolicySha256 === inputs.triage.validationPolicySha256;
   const checks = {
-    triage: () => exact(['ready', 'title', 'validationMode', 'validationPolicySha256', 'validationInvocation']) && r.ready === true &&
+    triage: () => exact(['ready', 'title', 'validationMode', 'validationPolicySha256', 'validationInvocation', 'deliveryPolicy']) && r.ready === true &&
+      (scope.deliveryPolicy
+        ? digest(r.deliveryPolicy ?? null) === digest(scope.deliveryPolicy)
+        : r.deliveryPolicy === undefined) &&
       (attempt.validationProtocol && r.validationMode === 'separate'
         ? fingerprint(r.validationPolicySha256) && bounded(r.validationInvocation, 512)
         : r.validationMode === (attempt.validationProtocol ? 'inline' : undefined) &&
@@ -138,6 +162,14 @@ function validateReceipt(attempt, result) {
     assess: () => exact(['pr', 'head', 'closingIssue', 'draft', 'planFingerprint', 'proofCommentId', 'verified']) &&
       current() && r.closingIssue === scope.issue && r.draft === true && r.verified === true &&
       r.planFingerprint === inputs.plan.fingerprint && r.proofCommentId === inputs.proof.commentId,
+    'ready-check': () => exact(['pr', 'head', 'checksPassed', 'reviewVerified', 'proofCommentId', 'policyVerified', 'source']) &&
+      current() && r.checksPassed === true && r.reviewVerified === true && r.policyVerified === true &&
+      r.proofCommentId === inputs.proof.commentId && bounded(r.source, 512),
+    ready: () => exact(['pr', 'head', 'open', 'draft', 'merged']) && current() &&
+      r.open === true && r.draft === false && r.merged === false,
+    'verify-ready': () => exact(['pr', 'head', 'open', 'draft', 'merged', 'closingIssue', 'issueOpen', 'queued', 'autoMerge']) &&
+      current() && r.open === true && r.draft === false && r.merged === false && r.queued === false && r.autoMerge === false &&
+      r.closingIssue === scope.issue && r.issueOpen === true,
     'merge-check': () => exact(['pr', 'head', 'checksPassed', 'reviewVerified', 'proofCommentId', 'policyVerified', 'source']) &&
       current() && r.checksPassed === true && r.reviewVerified === true && r.policyVerified === true &&
       r.proofCommentId === inputs.proof.commentId && bounded(r.source, 512),
@@ -358,7 +390,7 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     acceptReceipt(inputs, attempt, checked.receipt);
   }
   const merged = scope.endpoint === 'merge';
-  return { status: merged ? 'verified-merge' : 'verified-draft', repository: scope.repository, issue: scope.issue,
+  return { status: `verified-${scope.endpoint}`, repository: scope.repository, issue: scope.issue,
     url: inputs.implement.url, head: inputs.assess.head, base: scope.baseSha,
     plan: inputs.plan.url, proof: inputs.proof.url,
     ...(merged ? { mergeCommit: inputs['verify-merge'].mergeCommit,

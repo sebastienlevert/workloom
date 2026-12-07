@@ -157,8 +157,10 @@ silently fixed by reinstalling the plugin or restarting a session.
 [deterministic draft runner](skills/factory/references/draft-runner.md). Code
 dispatches existing Workloom skill workers in order and persists the intent
 and receipt for each stage. A restart reconciles unknown work without
-replaying it. This first route uses Copilot's native workflow workers for one
-issue and defaults to a verified draft; no Flight Deck child sessions.
+replaying it. This route uses Copilot's native workflow workers for one
+issue; no Flight Deck child sessions. Choose `--mode draft` or `--mode ready`,
+or use the [trusted-base default](skills/factory/references/ready-runner.md).
+Without a declaration, it stops at a verified draft.
 Use [an ordered draft batch](skills/factory/references/batch-runner.md) for multiple
 issues, sequential by default or with an explicit `--parallel --max-agents N`.
 Explicit [`--runner --merge`](skills/factory/references/merge-runner.md) adds
