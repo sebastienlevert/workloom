@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -14,17 +14,34 @@ export function openJournal(workspacePath) {
     assert(lstatSync(path).isDirectory(), 'Journal directory must be a real directory');
   }
   const file = (key) => join(directory, `${digest(key)}.json`);
+  function readFile(path) {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return undefined;
+    assert(stat.isFile() && stat.size <= limit, 'Journal entry is not a bounded regular file');
+    return JSON.parse(readFileSync(path, 'utf8'));
+  }
+  function readEntry(key) {
+    const entry = readFile(file(key));
+    if (!entry) return;
+    assert(entry.version === 1 && entry.key === key && entry.hash === digest(entry.value),
+      'Journal entry is corrupt or does not match its key');
+    return entry;
+  }
   return {
     pathFor: file,
-    read(key) {
-      const path = file(key);
-      const stat = lstatSync(path, { throwIfNoEntry: false });
-      if (!stat) return undefined;
-      assert(stat.isFile() && stat.size <= limit, 'Journal entry is not a bounded regular file');
-      const entry = JSON.parse(readFileSync(path, 'utf8'));
-      assert(entry.version === 1 && entry.key === key && entry.hash === digest(entry.value),
-        'Journal entry is corrupt or does not match its key');
-      return entry.value;
+    readEntry,
+    read: (key) => readEntry(key)?.value,
+    keysWithPrefix(prefix) {
+      const names = readdirSync(directory);
+      assert(names.length <= 10_000, 'Journal exceeds the bounded recovery scan');
+      return names.filter((name) => /^[a-f0-9]{64}\.json$/.test(name)).flatMap((name) => {
+        const path = join(directory, name);
+        const entry = readFile(path);
+        assert(entry && typeof entry.key === 'string' && path === file(entry.key), 'Journal record identity is unknown');
+        if (!entry.key.startsWith(prefix)) return [];
+        assert(entry.version === 1 && entry.hash === digest(entry.value), 'Journal record is corrupt');
+        return [entry.key];
+      });
     },
     claim(key, value) {
       const bytes = JSON.stringify({ version: 1, key, hash: digest(value), value });

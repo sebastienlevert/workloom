@@ -21,10 +21,13 @@ HTML comment containing the exported JSON. Hidden does not mean private.
 Never publish paths, credentials, consent, or raw worker results. A null metric
 means unavailable.
 
-The JSON uses version 2 only when a Plan Critique retry retained an earlier
-run's plan marker. In that case `runId` identifies the settled proof hold
-and `planRunId` identifies the original plan marker. For version 1, use `runId`
-for both. Keep the exported version and IDs unchanged.
+The JSON uses version 1 for an ordinary GitHub.com hold, version 2 for a
+published-plan Critique retry on GitHub.com, and version 3 for legacy
+Enterprise holds with a bound `host`. Version 4 uses the same fields to identify
+a private Plan Critique recovery, with `host` only on Enterprise. If
+`planRunId` is present, it identifies the original plan marker and `runId`
+identifies the settled proof hold. Otherwise `runId` identifies both. Keep the
+exported version and IDs unchanged.
 
 ## Continue
 
@@ -51,8 +54,14 @@ cannot be replaced.
 
 If the original run is in the current journal, the continuation reuses its
 verified planning and implementation receipts after read-only live verification.
-Otherwise the worker reconstructs those receipts from current evidence. Both
-paths re-review the existing candidate before Proof and the selected delivery gates.
+For legacy checkpoints (versions 1–3), the worker can also reconstruct those
+receipts from current evidence in another session. For version 4, continue in
+the original session with the verified private recovery binding. Factory
+requires the complete live issue body's SHA-256 to match the acceptance
+fingerprint in that binding. A changed body or missing evidence blocks
+continuation. The public checkpoint does not carry the fingerprint. These
+paths re-review the existing candidate before Proof and the selected delivery
+gates.
 If that continuation later ends on hold at Check merge readiness, the same
 session can use the same checkpoint with a fresh `--runner --continue --merge`
 invocation once. Factory requires an unchanged candidate, saved receipts

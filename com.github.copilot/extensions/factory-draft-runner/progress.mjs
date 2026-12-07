@@ -105,6 +105,8 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
   if (receipt?.publication) links.push({ label: 'Panel review', url: receipt.publication.url });
   if (id === 'verify-merge' && receipt) links.push({ label: 'Verified merge commit',
     url: `${githubRoot(scope)}/commit/${receipt.mergeCommit}` });
+  const reportedReason = reason ?? receipt?.finding ??
+    (attempt?.privateCritiqueProtocol || historical && id === 'draft-critique' ? undefined : receipt?.feedback?.observation);
   const detail = {
     started: mode === 'reconcile'
       ? 'The previous dispatch has no verified result. Check existing evidence read-only; do not repeat the write.'
@@ -117,6 +119,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
         merge: ' Next: merge-readiness checks.', ready: ' Next: ready eligibility.', draft: ' The runner stops at draft.',
       })[scope.endpoint] : ''}`,
     blocked: 'This step is on hold. No later phase was dispatched.',
+    retrying: 'A settled handoff failure permits one fresh critique of the same private revision.',
     interrupted: 'No verified result. Pausing for read-only reconciliation; no write was replayed.',
     skipped: 'No recorded plan risk triggered a separate critique under the pinned policy.',
     pending: purpose,
@@ -129,7 +132,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
     issue: { number: scope.issue, url: `${githubRoot(scope)}/issues/${scope.issue}` },
     pr: draft ? { number: draft.pr, url: draft.url, head: draft.head } : null,
     phase: title, status, detail: historical && status === 'passed' ? `Reused predecessor evidence. ${detail}` : detail,
-    ...(reason || receipt?.finding || receipt?.feedback ? { reason: reason ?? receipt.finding ?? receipt.feedback.observation } : {}),
+    ...(reportedReason ? { reason: reportedReason } : {}),
     ...(links.length ? { links } : {}),
     ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)
       ? { requestedModel: attempt.selection.model, requestedEffort: attempt.selection.reasoningEffort } : {}),
@@ -194,6 +197,7 @@ const outcomeLabel = {
   'verified-ready': 'Verified ready PR',
   'verified-merge': 'Merged and issue closure verified',
   blocked: 'On hold',
+  retrying: 'Handoff failed',
   pending: 'Not started',
   interrupted: 'Interrupted; awaiting reconciliation',
 };

@@ -5,6 +5,7 @@ import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-
 import { githubRoot, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
+import { handoffFailure, privateRetryKey, verifyPrivateOutcome } from './private-critique.mjs';
 
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const fingerprint = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -126,13 +127,18 @@ const actionable = (value) => value && typeof value === 'object' && !Array.isArr
   ['observation', 'expected', 'correction', 'source'].every((key) => bounded(value[key], 512));
 
 function validateReceipt(attempt, result) {
-  const { phase, scope, inputs, critiqueRecovery, feedbackProtocol, panelProtocol } = attempt;
+  const { phase, scope, inputs, critiqueRecovery, feedbackProtocol, panelProtocol, privateRecovery, privateCritiqueProtocol,
+    checkpointAcceptanceSha256 } = attempt;
   assert(result && result.attemptId === attempt.attemptId && result.binding === attempt.binding &&
     ['passed', 'blocked', 'unknown'].includes(result.status) &&
     keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt']), 'Missing or foreign worker result');
   if (result.status !== 'passed') {
     assert(bounded(result.reason, 1024), 'A bounded blocker is required');
-    return { status: result.status, reason: result.reason };
+    const typed = phase === 'draft-critique' && privateCritiqueProtocol && result.status === 'blocked' &&
+      result.reason === handoffFailure && result.receipt?.version === 1 &&
+      result.receipt.disposition === 'handoff-unusable' && fingerprint(result.receipt.handoffFingerprint) &&
+      keysAre(result.receipt, ['version', 'disposition', 'handoffFingerprint']);
+    return { status: result.status, reason: result.reason, ...(typed ? { receipt: result.receipt } : {}) };
   }
   const r = result.receipt;
   assert(r && typeof r === 'object' && !Array.isArray(r) && r.baseSha === scope.baseSha,
@@ -181,20 +187,22 @@ function validateReceipt(attempt, result) {
           r.validationPolicySha256 === undefined && r.validationInvocation === undefined),
     'draft-plan': () => exact(['body', 'fingerprint', 'riskSignals', 'postMergeChecks']) && feedbackProtocol &&
       typeof r.body === 'string' && Buffer.byteLength(r.body) <= 24000 && r.body.trim().length > 0 &&
-      r.body.split(`<!-- workloom:plan:${attempt.attemptId.replace(/:draft-plan(?:-\d+)?$/, ':plan')} -->`).length === 2 &&
+      r.body.split(`<!-- workloom:plan:${privateRecovery ? `${privateRecovery.runId}:plan` :
+        attempt.attemptId.replace(/:draft-plan(?:-\d+)?$/, ':plan')} -->`).length === 2 &&
       bodyHash(r.body) === r.fingerprint &&
       r.fingerprint !== inputs['draft-plan']?.fingerprint &&
       (r.postMergeChecks === undefined || attempt.splitProof && scope.endpoint === 'merge' && postMergeChecks(r.postMergeChecks)) &&
       Array.isArray(r.riskSignals) && new Set(r.riskSignals).size === r.riskSignals.length &&
       r.riskSignals.every((value) => ['concurrency', 'lifecycle', 'process-boundary'].includes(value)),
-    'draft-critique': () => exact(['planFingerprint', 'source', 'accepted', 'feedback', 'advisory']) &&
+    'draft-critique': () => exact(['planFingerprint', 'source', 'accepted', 'feedback', 'advisory', 'acceptanceSha256']) &&
       feedbackProtocol && r.planFingerprint === inputs['draft-plan'].fingerprint && bounded(r.source, 512) && advisory() &&
+      r.acceptanceSha256 === privateRecovery?.issueBodySha256 &&
       (r.accepted === true && r.feedback === undefined || r.accepted === false && actionable(r.feedback)),
     plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals', 'postMergeChecks', 'acceptanceSha256']) &&
       (critiqueRecovery
         ? r.commentId === critiqueRecovery.plan.commentId && r.url === critiqueRecovery.plan.url &&
           r.fingerprint !== critiqueRecovery.plan.fingerprint && fingerprint(r.acceptanceSha256)
-        : r.acceptanceSha256 === undefined) &&
+        : r.acceptanceSha256 === checkpointAcceptanceSha256) &&
       (!feedbackProtocol || r.fingerprint === inputs['draft-plan'].fingerprint &&
         digest(r.riskSignals) === digest(inputs['draft-plan'].riskSignals) &&
         digest(r.postMergeChecks ?? null) === digest(inputs['draft-plan'].postMergeChecks ?? null)) &&
@@ -273,13 +281,17 @@ function planGate({ runId, critiqueRecovery }, config, inputs) {
 const skipCritique = (binding, config, inputs) =>
   !binding.critiqueRecovery && planGate(binding, config, inputs).action === 'proceed';
 
-function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol, panelProtocol },
+function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol,
+  panelProtocol, privateCritiqueProtocol, privateRecovery, checkpointAcceptanceSha256 },
   phase, inputs, select,
   id = phase.attemptName ?? phase.id) {
   const attempt = { attemptId: `${runId}:${id}`, phase: phase.id, scope, configFingerprint,
     inputs: { ...inputs }, selection: select(phase.profile), ...(splitProof ? { splitProof: true } : {}),
     ...(validationProtocol ? { validationProtocol } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}),
-    ...(feedbackProtocol ? { feedbackProtocol } : {}), ...(panelProtocol ? { panelProtocol } : {}) };
+    ...(feedbackProtocol ? { feedbackProtocol } : {}), ...(panelProtocol ? { panelProtocol } : {}),
+    ...(privateCritiqueProtocol && phase.id === 'draft-critique' ? { privateCritiqueProtocol } : {}),
+    ...(privateRecovery ? { privateRecovery } : {}),
+    ...(checkpointAcceptanceSha256 && phase.id === 'plan' ? { checkpointAcceptanceSha256 } : {}) };
   attempt.binding = digest(attempt);
   return attempt;
 }
@@ -328,28 +340,44 @@ const pass = (id, ordinal = 1) => ({ ...loopPhase(id), ...(ordinal > 1 ? { attem
 const loopHold = (id, holdReason) => ({ ...loopPhase(id), holdReason });
 const substantialChange = (feedback) => digest([feedback.cause, feedback.observation, feedback.expected, feedback.correction]);
 
-function* feedbackSequence(binding, config, inputs) {
+function* feedbackSequence(binding, config, inputs, privateState) {
   const maximum = config.limits.correctionCycles;
   let consumed = 0;
   const planFindings = new Set();
   const planGroups = new Map();
-  yield pass('triage');
-  for (let revision = 1; ; revision++) {
-    yield pass('draft-plan', revision);
+  const recovery = binding.privateRecovery;
+  const recordFinding = (feedback) => {
+    const finding = substantialChange(feedback);
+    const count = planGroups.get(feedback.cause) ?? 0;
+    if (planFindings.has(finding) || consumed >= maximum || count >= config.process.replanAfterRelatedCorrections) return false;
+    planFindings.add(finding);
+    planGroups.set(feedback.cause, count + 1);
+    consumed++;
+    return true;
+  };
+  if (recovery) {
+    for (const { phase, receipt } of privateState.history) {
+      if (phase.id === 'draft-critique' && receipt?.feedback) {
+        assert(recordFinding(receipt.feedback), 'Prior private plan feedback exceeded the pinned policy');
+      }
+    }
+  } else yield pass('triage');
+  for (let revision = recovery?.revision ?? 1; ; revision++) {
+    if (revision !== recovery?.revision) yield pass('draft-plan', revision);
     const draft = inputs['draft-plan'];
-    if (revision === 1 && planGate(binding, config, { plan: draft }).action === 'proceed') break;
+    if (!recovery && revision === 1 && planGate(binding, config, { plan: draft }).action === 'proceed') break;
     yield pass('draft-critique', revision);
+    if (privateState.failed) {
+      yield { ...pass('draft-critique', revision), attemptName: `draft-critique-retry-${revision}`, privateRetry: true };
+      privateState.failed = undefined;
+    }
     const critique = inputs['draft-critique'];
     if (critique.accepted) break;
-    const finding = substantialChange(critique.feedback);
-    const count = planGroups.get(critique.feedback.cause) ?? 0;
-    if (planFindings.has(finding) || consumed >= maximum || count >= config.process.replanAfterRelatedCorrections) {
+    if (!recordFinding(critique.feedback)) {
       return yield loopHold('draft-critique', 'Plan feedback did not converge or the shared correction budget is exhausted.');
     }
-    planFindings.add(finding);
-    planGroups.set(critique.feedback.cause, count + 1);
-    consumed++;
   }
+
   yield pass('plan');
   delete inputs['draft-plan'];
   yield pass('implement');
@@ -411,6 +439,45 @@ function* feedbackSequence(binding, config, inputs) {
   yield* phasesFor(binding.scope, binding.validationProtocol).filter((phase) => phases.indexOf(phase) >= finalDraftPhase);
 }
 
+function privateSequenceState(binding, inputs, history) {
+  const original = binding.privateRecovery && history.findLast(({ phase }) => phase.id === 'draft-plan');
+  if (binding.privateRecovery) {
+    assert(original?.receipt.fingerprint === binding.privateRecovery.planFingerprint, 'Recovered private plan revision differs');
+    inputs['draft-plan'] = original.receipt;
+    delete inputs['draft-critique'];
+  }
+  return { history, draftAttempt: original?.attempt };
+}
+
+function privateFailureCanRetry(binding, journal, phase, attempt, result, state) {
+  if (!binding.privateCritiqueProtocol || binding.privateRecovery || phase.privateRetry ||
+    phase.id !== 'draft-critique' || result.receipt?.disposition !== 'handoff-unusable') return false;
+  const failed = verifyPrivateOutcome(journal, attempt, result);
+  if (!failed) return false;
+  const reserved = journal.read(privateRetryKey(binding.runId));
+  if (reserved !== undefined && digest(reserved) !== digest(failed)) return false;
+  state.failed = failed;
+  return true;
+}
+
+function reservePrivateRetry(binding, journal, phase, state, existing) {
+  if (!phase.privateRetry) return true;
+  const key = privateRetryKey(binding.runId);
+  const reserved = journal.read(key);
+  const retry = state.failed;
+  if (reserved !== undefined && digest(reserved) !== digest(retry) || reserved === undefined && existing !== undefined) return false;
+  if (reserved !== undefined) return true;
+  const predecessorKeys = new Set(state.historyKeys);
+  predecessorKeys.add(`${retry.attemptId}:handoff`);
+  predecessorKeys.add(`${retry.attemptId}:handoff-result`);
+  try {
+    const runKeys = journal.keysWithPrefix(`${binding.runId}:`);
+    if (runKeys.some((record) => !predecessorKeys.has(record) &&
+      ![`${binding.runId}:entered`, `${binding.runId}:report-start`].includes(record))) return false;
+    return journal.claim(key, retry);
+  } catch { return false; }
+}
+
 function phaseAttempt(binding, phase, inputs, select, journal, refresh = false) {
   let attempt = makeAttempt(binding, phase, inputs, select);
   if (!inputs.promotion || phase.id !== 'merge-check') return attempt;
@@ -450,14 +517,61 @@ export function readSubmission(journal, attemptId) {
   return saved.receipt;
 }
 
+export function privatePredecessor(journal, scope, runId, kickoffFingerprint) {
+  const key = issueKey(scope);
+  const original = journal.read(key);
+  const native = journal.read(`${key}:native`);
+  assert(original?.version === 1 && original.fingerprint === kickoffFingerprint &&
+    digest(original.binding) === kickoffFingerprint && native?.runId === runId && native.fingerprint === kickoffFingerprint,
+  'Private critique recovery predecessor no longer matches');
+  const { scope: originalScope, profile, feedback, splitProof, validationProtocol, panelProtocol, feedbackProtocol,
+    privateCritiqueProtocol } = original.binding;
+  assert(feedback && feedbackProtocol === 1 && !original.binding.batch && !original.binding.retryOf &&
+    !original.binding.privateRecovery && !original.binding.checkpoint && !original.binding.promotion &&
+    digest({ ...originalScope, authorityRef: scope.authorityRef }) === digest(scope) &&
+    originalScope.authorityRef !== scope.authorityRef && typeof runId === 'string' && /^[a-zA-Z0-9_-]{1,160}$/.test(runId),
+  'Private critique recovery does not match the exact original scope and new authority');
+  const timeline = readTimeline({
+    binding: { runId, scope: originalScope, configFingerprint: profile.configFingerprint, feedback, splitProof,
+      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol },
+    config: profile.config, select: (phase) => profile.selections[phase], journal,
+  });
+  const hold = timeline.at(-1);
+  const history = timeline.slice(0, -1);
+  const draft = history.at(-1);
+  assert(history[0]?.phase.id === 'triage' && history.every(({ status }) => status === 'passed') &&
+    draft?.phase.id === 'draft-plan' && hold?.phase.id === 'draft-critique' && hold.status === 'blocked' &&
+    hold.mode === 'execute' && hold.attempt?.inputs['draft-plan'].fingerprint === draft.receipt.fingerprint &&
+    journal.read(privateRetryKey(runId)) === undefined, 'No eligible settled private critique on the current revision');
+  const expected = new Set([`${runId}:entered`, `${runId}:report-start`,
+    `${runId}:human-input:blocked`, `${runId}:human-input:blocked:settled`]);
+  for (const { attempt, mode } of [...history, hold]) {
+    for (const suffix of ['intent', 'result', 'handoff', 'handoff-result', ...(mode === 'reconcile' ? ['reconcile'] : [])]) {
+      expected.add(`${attempt.attemptId}:${suffix}`);
+    }
+  }
+  assert(journal.keysWithPrefix(`${runId}:`).every((key) => expected.has(key)), 'A downstream or unexplained journal record exists');
+  return { original, timeline, history, draft, hold };
+}
+
+export function readPrivateRecovery(journal, scope, recovery) {
+  const predecessor = privatePredecessor(journal, scope, recovery.runId, recovery.kickoffFingerprint);
+  assert(digest(predecessor.timeline) === recovery.timelineFingerprint &&
+    predecessor.hold.attempt.attemptId === recovery.attemptId &&
+    predecessor.draft.receipt.fingerprint === recovery.planFingerprint,
+  'Private critique predecessor history changed');
+  return predecessor;
+}
+
 export async function runFactory({ binding, config, select, journal, dispatch, signal, progress = () => {},
   history = [], promotion }) {
   const { runId, scope, critiqueRecovery } = binding;
   const inputs = historyInputs(history, promotion);
+  const privateState = { ...privateSequenceState(binding, inputs, history), historyKeys: [] };
   const looping = binding.feedbackProtocol === 1;
   let checkedReadiness = false;
   let verifiedBeforeDispatch = false;
-  for (const phase of looping ? feedbackSequence(binding, config, inputs)
+  for (const phase of looping ? feedbackSequence(binding, config, inputs, privateState)
     : phasesFor(scope, binding.validationProtocol, critiqueRecovery, binding.panelProtocol)) {
     if (phase.holdReason) return { status: 'blocked', phase: phase.id, reason: phase.holdReason };
     if (promotion && phases.indexOf(phase) <= finalDraftPhase) continue;
@@ -479,6 +593,9 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     const key = attempt.attemptId;
     const cached = journal.read(`${key}:result`);
     const existing = journal.read(`${key}:intent`);
+    if (!reservePrivateRetry(binding, journal, phase, privateState, existing)) {
+      return { status: 'blocked', phase: phase.id, reason: 'The private critique retry is already reserved or its predecessor evidence changed.' };
+    }
     if (phase.id === 'implement' && critiqueRecovery && existing === undefined && cached === undefined &&
       (!inputs.critique?.accepted || !verifiedBeforeDispatch)) {
       return { status: 'blocked', phase: phase.id, reason: 'No current recovered-plan verification before a new Implement dispatch.' };
@@ -504,7 +621,7 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
       if (!isNew && !journal.claim(reconcileKey, attempt.binding)) {
         return hold('Previous reconciliation is unresolved; no write replay');
       }
-      let response = await dispatch(phase, attempt, mode);
+      let response = await dispatch(phase, attempt, mode, privateState.draftAttempt);
       signal?.throwIfAborted();
       if (binding.feedback === true && mode === 'execute' && response != null && phase.id !== 'ship') {
         let valid;
@@ -512,7 +629,7 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
         if (!valid || valid.status === 'unknown') {
           assert(journal.claim(reconcileKey, attempt.binding), 'Reconciliation already reserved');
           mode = 'reconcile';
-          response = await dispatch(phase, attempt, mode);
+          response = await dispatch(phase, attempt, mode, privateState.draftAttempt);
           signal?.throwIfAborted();
         }
       }
@@ -546,7 +663,21 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     }
 
     const checked = validateReceipt(attempt, result);
-    if (checked.status !== 'passed') return { ...checked, phase: phase.id };
+    if (binding.privateCritiqueProtocol && !inputs.plan &&
+      (checked.status === 'passed' || checked.receipt?.disposition === 'handoff-unusable')) {
+      for (const suffix of ['intent', 'result', 'reconcile', 'handoff', 'handoff-result']) {
+        if (journal.read(`${key}:${suffix}`) !== undefined) privateState.historyKeys.push(`${key}:${suffix}`);
+      }
+    }
+    if (checked.status !== 'passed') {
+      if (privateFailureCanRetry(binding, journal, phase, attempt, result, privateState)) continue;
+      return { status: checked.status, reason: checked.reason, phase: phase.id };
+    }
+    if (attempt.privateCritiqueProtocol) {
+      try { verifyPrivateOutcome(journal, attempt, result); }
+      catch { return { status: 'blocked', phase: phase.id, reason: 'The private critique result lacks its verified handoff receipt.' }; }
+    }
+    if (phase.id === 'draft-plan') privateState.draftAttempt = attempt;
     acceptReceipt(inputs, attempt, checked.receipt);
   }
   const merged = scope.endpoint === 'merge';
@@ -560,17 +691,18 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
 
 export function readTimeline({ binding, config, select, journal, history = [], promotion }) {
   const inputs = historyInputs(history, promotion);
+  const privateState = privateSequenceState(binding, inputs, history);
   const timeline = history.map((entry) => ({ ...entry, historical: true }));
   const looping = binding.feedbackProtocol === 1;
   let pastFrontier = false;
-  for (const phase of looping ? feedbackSequence(binding, config, inputs)
+  for (const phase of looping ? feedbackSequence(binding, config, inputs, privateState)
     : phasesFor(binding.scope, binding.validationProtocol, binding.critiqueRecovery, binding.panelProtocol)) {
     if (looping && pastFrontier) break;
     if (phase.holdReason) {
       timeline.push({ phase, status: 'blocked', reason: phase.holdReason, candidate: candidate(inputs) });
       break;
     }
-    if (history.length > 0 && phases.indexOf(phase) <= finalDraftPhase) continue;
+    if (!looping && history.length > 0 && phases.indexOf(phase) <= finalDraftPhase) continue;
     if (validationPhase(phase.id) && !pastFrontier && inputs.triage?.validationMode !== 'separate') continue;
     if (!looping && repairPhase(phase.id)) {
       if (binding.feedback !== true) continue;
@@ -594,8 +726,13 @@ export function readTimeline({ binding, config, select, journal, history = [], p
     const mode = journal.read(`${key}:reconcile`) ? 'reconcile' : 'execute';
     if (stored !== undefined) {
       const outcome = validateReceipt(attempt, stored);
-      timeline.push({ phase, attempt, ...outcome, mode });
-      if (outcome.status === 'passed') acceptReceipt(inputs, attempt, outcome.receipt);
+      if (attempt.privateCritiqueProtocol && outcome.status === 'passed') verifyPrivateOutcome(journal, attempt, stored);
+      const retrying = outcome.status === 'blocked' && privateFailureCanRetry(binding, journal, phase, attempt, stored, privateState);
+      timeline.push({ phase, attempt, ...outcome, ...(retrying ? { status: 'retrying' } : {}), mode });
+      if (outcome.status === 'passed') {
+        if (phase.id === 'draft-plan') privateState.draftAttempt = attempt;
+        acceptReceipt(inputs, attempt, outcome.receipt);
+      } else if (retrying) continue;
       else if (looping) break;
       else pastFrontier = true;
     } else {
