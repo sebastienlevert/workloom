@@ -45,3 +45,13 @@ checkpoints retain their legacy contract: the exact original published plan,
 one uncorrected draft and a verified proof hold. A checkpoint must not drop
 recorded candidate repairs or represent a completed draft. A completed eligible
 draft can still be promoted locally under fresh explicit merge authority.
+
+<!-- workloom:base-movement:v1 -->
+For bindings that pin [private base movement v1](draft-runner.md#private-base-movement-v1),
+the limit on verified advances is separate from the shared correction spend.
+Every new noninitial plan revision spends one shared unit, including an
+unchanged revision caused solely by movement. If a critique already reserved
+that unit and the revision did not finish, carry its charge to the replacement.
+A finished revision's charge cannot be reused. Keep existing findings,
+invariant limits and spend when replaying a transition or admitting explicit
+recovery. No remaining movement allowance can override exhausted shared spend.

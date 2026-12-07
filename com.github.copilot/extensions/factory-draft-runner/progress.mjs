@@ -10,6 +10,8 @@ const narrative = {
     'The private plan revision was recorded.'],
   'draft-critique': ['Challenge the exact private plan revision independently.',
     'A separate reviewer accepted this exact plan revision.'],
+  'revalidate-base': ['Independently verify the target advance and unchanged planning requirements.',
+    'Triage verified the exact fast-forward and unchanged requirements.'],
   critique: ['The pinned process policy requires a separate plan review for the recorded risks.',
     'A separate reviewer accepted the exact plan and its verification coverage.'],
   'verify-recovered-plan': ['Recheck the recovered plan, issue and destination before Implement.',
@@ -126,9 +128,18 @@ const displayableHoldReasons = new Set([
   'No verified outcome; original dispatch remains reserved',
   'Worker returned invalid or stale evidence; no write replay',
   'Prior draft revalidation did not settle; no delivery was started.',
+  'Private base movement or shared correction budget is exhausted; no new revision was started.',
+  'The private base transition journal is missing, corrupt or conflicts with this attempt.',
+  'The independently observed target tip no longer matches the proposed advance.',
+  'The proposed target tip is not a verified fast-forward of the bound base.',
+  'The original issue title is missing from legacy Triage and could not be corroborated by native history.',
+  'The original issue title changed or could not be verified.',
+  'The target advance changed effective delivery, validation or panel requirements.',
 ]);
 function holdReason(id, reason) {
   if (displayableHoldReasons.has(reason)) return reason;
+  if (id === 'revalidate-base' && typeof reason === 'string' &&
+    /^The proposed advance changed verified private-planning evidence \((?:acceptance|dependencies|access|destination|policy)(?:, (?:acceptance|dependencies|access|destination|policy))*\)\.$/.test(reason)) return reason;
   if (['validate', 'revalidate', 'review', 're-review', 'proof'].includes(id) &&
     typeof reason === 'string' &&
     /^Replan required for [a-z0-9-]+\. The published plan has no verified atomic update guard; no further source write was started\.$/.test(reason)) {
@@ -210,6 +221,8 @@ function selectOutcome(entry, scope, nativeStatus, draft) {
     } else {
       detail = passed;
     }
+  } else if (status === 'retrying' && receipt?.disposition === 'base-moved') {
+    detail = 'An observed target advance requires independent verification before a new private revision.';
   } else if (receipt?.disposition === 'handoff-unusable' && ['blocked', 'retrying'].includes(status)) {
     detail = 'Private plan handoff could not be used. No substantive critique was recorded; a fresh handoff is needed.';
   } else if (id === 'ship' && ['queued', 'submitted'].includes(submission?.state)) {
@@ -275,6 +288,7 @@ export function describeProgress(entry, scope, nativeStatus, labels) {
   return {
     issue: { number: scope.issue, url: `${root}/issues/${scope.issue}` },
     pr: draft, phase: title, status, ...selectOutcome(entry, scope, nativeStatus, draft),
+    ...(attempt?.baseMovement ? { baseSha: attempt.scope.baseSha } : {}),
     ...(links.length ? { links } : {}),
     ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)
       ? { requestedModel: attempt.selection.model, requestedEffort: attempt.selection.reasoningEffort } : {}),

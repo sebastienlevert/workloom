@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { digest } from './journal.mjs';
+import { baseObservation } from './private-base.mjs';
 
 export const phaseStartFailure = 'phase-start-controller: The reserved phase or its producing evidence could not be verified.';
 export const phaseResultFailure = 'phase-start-result: The exact native phase outcome could not be verified.';
@@ -38,7 +39,7 @@ export function phaseStart(journal, attempt, mode, itemId, producing) {
   if (mode === 'execute') assert(journal.readEntry(`${attemptId}:reconcile`) === undefined);
   const receipts = Object.entries(inputs).flatMap(([name, receipt]) => {
     // These values are computed by the same controller, not returned by a worker.
-    if (name === 'correction' || name === 'mergeReadinessAttemptId') return [];
+    if (name === 'correction' || name === 'mergeReadinessAttemptId' || name === 'privatePlanning') return [];
     const source = producing.get(name);
     assert(source && source.receiptHash === digest(receipt));
     for (const record of source.entries) {
@@ -66,8 +67,8 @@ export function verifyPhaseStart(journal, attempt, mode, itemId, producing) {
   return packet;
 }
 
-export function rememberProducer(producing, attempt, stored, receipt, mode) {
-  producing.set(attempt.phase, { receiptHash: digest(receipt), entries: [
+export function rememberProducer(producing, attempt, stored, receipt, mode, name = attempt.phase) {
+  producing.set(name, { receiptHash: digest(receipt), entries: [
     { key: `${attempt.attemptId}:intent`, hash: digest(attempt.binding) },
     { key: `${attempt.attemptId}:result`, hash: digest(stored) },
     ...(stored.phaseStartFingerprint ? [{ key: phaseStartKey(attempt.attemptId, mode), fingerprint: stored.phaseStartFingerprint }] : []),
@@ -85,9 +86,10 @@ export function checkPhaseReply(attempt, packet, response) {
   if (result.status === 'blocked' || result.status === 'unknown') {
     const shipSubmission = attempt.phase === 'ship' && attempt.inputs.promotion && packet.mode === 'execute' &&
       result.status === 'unknown';
-    if (!shipSubmission && result.receipt !== undefined || typeof result.reason !== 'string') return;
-    // Publish stable diagnostics rather than raw replies that can contain private inputs.
-    result.reason = phaseHolds[disposition] ?? (result.status === 'unknown' ? phaseResultFailure : ownerHold);
+    const movement = packet.mode === 'execute' && result.status === 'blocked' && baseObservation(attempt, result.receipt);
+    if (!shipSubmission && !movement && result.receipt !== undefined || typeof result.reason !== 'string') return;
+    result.reason = movement ? 'The target moved before any write; independently verify the new base.'
+      : phaseHolds[disposition] ?? (result.status === 'unknown' ? phaseResultFailure : ownerHold);
   }
   return result;
 }

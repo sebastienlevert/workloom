@@ -125,6 +125,89 @@ a lost admission reply. A second retry, batch, checkpoint adoption, later hold
 or unknown state cannot start another run. Use resume, not retry, for interrupted
 attempts that may have made changes.
 
+<!-- workloom:base-movement:v1 -->
+## Private base movement v1
+
+New feedback-loop bindings pin this protocol. Their kickoff scope remains
+immutable. The original GitHub provider, repository, issue, actor, target
+branch, reservation, endpoint and consent remain bound. The effective **base**
+includes the verified exact revision on that branch; see the
+[project glossary](../../../GLOSSARY.md#base).
+
+Triage records five fingerprints in `privateBase`. Use exact UTF-8 bytes for
+the issue body (`acceptance`). For other fields, hash UTF-8 JSON with object
+keys sorted recursively and unordered sets sorted by stable identity; retain
+array order wherever it affects a requirement. Check the issue's identity,
+open state and title separately. Both the initial Triage receipt and the
+nested Triage receipt from base revalidation require `title`: the exact issue
+title on one line, at most 180 characters.
+
+| Field | Verified input |
+| --- | --- |
+| `dependencies` | Blocking issue identities and readiness, and applicable source or dependency requirements. An unavailable relationship read is not an empty list. |
+| `access` | Canonical host, repository and actor, original authority and effective scoped write access. |
+| `destination` | Canonical fetch and push identities, bound branch and checkout, and verified absence of competing refs, checkouts, issue-linked or branch PRs and the original plan marker. |
+| `policy` | Applicable project instructions and effective delivery, validation, panel, approval and active native rules and branch protection, including check sources. Do not hash observations' changing SHA stamps, clocks or URLs. Verified policy absence is distinct from unavailable evidence. |
+
+Draft Plan or Critique can report a typed `base-moved` observation for its
+exact attempt, not change the base. Plan Issue can report it at the final
+pre-POST fence only if it verified no write was attempted and no publication
+or competing effect exists. Factory uses a new read-only Triage attempt to
+read the same provider, compare exact revisions, and verify a strict
+fast-forward. Triage independently rechecks the original requirements and
+the free destination on the observed tip. Re-read that live ref before
+returning. Another tip, changed requirements, a rewind or divergence, or
+unknown evidence holds. The revalidated receipt pins current policy
+provenance without changing effective policy or authority.
+
+An exclusive journal claim ties a transition to the exact predecessor and
+observation, verifying attempt, old and new SHA, next private revision,
+and correction charge. Status and execution replay the same chain. They
+never replace an in-progress attempt or an incomplete record. Retain the
+last draft and ordered findings, and require fresh independent critique of
+the new base even when the plan bytes and marker are unchanged. Recheck
+the live ref before publication and before Implement's first effect and
+first source edit. A move after POST is published-plan drift: retain the
+one comment and stop this stale source route. Reconcile uncertain writes
+read-only; finding no comment after an uncertain POST is not permission to
+send another.
+
+### Explicit recovery of pre-publication base drift
+
+Use the original session's `--retry` with fresh retry authority, retaining
+the exact original scope and endpoint. Pass the verified current tip in
+`scope.baseSha`. For legacy, untyped holds, pass `movementEvidence` with
+`issueBodySha256`, `issueCreatedAt` and `issueLastEditedAt` (including a
+verified null for an unedited issue). Read these values from the original
+provider. Do not change the issue, comment, branch, checkout or PR. The
+operator's SHA or old worker's blocker text does not establish drift.
+
+Require a completed native run and exact settled Draft Plan or Critique
+worker, matching journal frontier, no pending input or unknown outcome
+and no later dispatch or effect. For an older untyped hold, the exact
+ordered native worker history must corroborate the original intent read
+and a successful read of the changed, bound provider ref. The worker
+reply, start and observed tip must agree with the immutable records. If
+native history is unavailable or does not prove the read, hold. The
+Triage owner must also corroborate original acceptance, dependency and
+policy evidence and the current free destination before a new draft.
+
+If legacy Triage omitted the issue title, the independent Triage worker
+must verify the original title from the bound issue's complete native
+rename history. The history corroborates the live title only if it shows
+no rename at or after the original native run's start second. Return the
+verified historical title separately from the fresh Triage receipt. Hold
+on a rename at or after that cutoff, missing or inconsistent history, or
+a title mismatch. A live title alone is not historical evidence.
+
+Reserve one successor in the normal retry slot. Keep the original
+authority, start scope, marker, plan, findings and consumed/pending
+charges; bind the retry authority separately. Do not replay uncertain
+admission. Status and resume follow that reservation. Shared proof
+checkpoint export/adoption and draft promotion do not carry a moved
+private-planning chain in this version. Older journals keep their
+original execution semantics.
+
 <!-- workloom:repository-routing:v1 -->
 ## Repository phase routing
 
