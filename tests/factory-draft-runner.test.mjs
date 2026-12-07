@@ -28,12 +28,17 @@ function passed(attempt, risky) {
   const pr = scope.issue + 5;
   const candidate = { ...target, baseSha: scope.baseSha, pr };
   const current = { ...candidate, head: attempt.inputs.correct?.head ?? candidate.head };
+  const id = attempt.attemptId ?? attempt.phase;
+  const body = `<!-- workloom:plan:${id.replace(/:draft-plan(?:-\d+)?$/, ':plan')} -->\n## Full plan\nRevision ${id}`;
+  const draftPlan = attempt.inputs['draft-plan'];
   const receipts = {
     triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices`,
       ...(attempt.validationProtocol ? { validationMode: 'inline' } : {}),
       ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) },
+    'draft-plan': { body, fingerprint: hashBody(body), riskSignals: risky ? ['lifecycle'] : [] },
+    'draft-critique': { planFingerprint: draftPlan?.fingerprint, accepted: true, source: 'observed draft critique' },
     plan: { commentId: 9, url: `https://github.com/${scope.repository}/issues/${scope.issue}#issuecomment-9`,
-      fingerprint: planHash, riskSignals: risky ? ['lifecycle'] : [] },
+      fingerprint: draftPlan?.fingerprint ?? planHash, riskSignals: draftPlan?.riskSignals ?? (risky ? ['lifecycle'] : []) },
     critique: { planFingerprint: planHash, accepted: true, source: 'observed plan review' },
     implement: { ...candidate, planFingerprint: attempt.inputs.plan?.fingerprint ?? planHash, branch: scope.branch, draft: true,
       url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'bound check receipt',
@@ -43,7 +48,8 @@ function passed(attempt, risky) {
     revalidate: { ...current, exitCode: 0, terminalReceipt: 'Verified corrected terminal receipt',
       validationPolicySha256: attempt.inputs.triage?.validationPolicySha256 },
     review: { ...candidate, clean: true, source: 'observed diff review' },
-    correct: { ...candidate, head: 'e'.repeat(40), previousHead: candidate.head, branch: scope.branch,
+    correct: { ...candidate, head: id.endsWith(':correct') ? 'e'.repeat(40) : hashBody(id).slice(0, 40),
+      previousHead: current.head, branch: scope.branch,
       draft: true, url: `https://github.com/${scope.repository}/pull/${pr}`, validation: 'correction checks passed' },
     're-review': { ...current, clean: true, source: 'corrected diff review' },
     proof: { ...current, commentId: 19, url: `https://github.com/${scope.repository}/pull/${pr}#issuecomment-19`, result: 'proven' },
@@ -66,11 +72,13 @@ function passed(attempt, risky) {
 }
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
-  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim } = {}) {
+  mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
+  loop = false, correctionLimit } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
   const config = readFactoryConfig();
+  if (correctionLimit !== undefined) config.limits.correctionCycles = correctionLimit;
   const models = [...new Set(Object.values(config.phases).map((phase) => phase.model))].map((modelId) => ({
     modelId, needsEnablement: false, reasoningEfforts: Object.values(config.phases)
       .filter((phase) => phase.model === modelId).flatMap(({ reasoningEffort, escalationEffort }) =>
@@ -149,7 +157,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             const entry = JSON.parse(readFileSync(start.path, 'utf8'));
             assert.deepEqual(entry, { version: 1, key: start.key, hash: start.sha256, value: attempt.binding });
             assert.equal(start.key, `${attempt.attemptId}:${mode === 'execute' ? 'intent' : 'reconcile'}`);
-            const profileKey = { triage: 'planning', plan: 'planning', critique: 'review',
+            const profileKey = { triage: 'planning', plan: 'planning', critique: 'review', 'draft-plan': 'planning', 'draft-critique': 'review',
               'verify-recovered-plan': 'planning',
               implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery',
               correct: 'implementation', 're-review': 'review',
@@ -191,7 +199,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       return claimed;
     } } : storage;
     workflow = defineDraftWorkflow(journal);
-    controller = createController({ session, journal, workflow });
+    controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0,
+      ...(correctionLimit === undefined ? {} : { resolveProfile: async () => profile }) });
   };
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect,
@@ -1289,6 +1298,125 @@ test('promotion discovers the current single-issue owner and retains the origina
   assert.equal((await h.settle()).result.status, 'verified-merge');
   assert.deepEqual(h.promotions.map(({ data }) => [data.promotion.planAttemptId, data.promotion.proofAttemptId]),
     [['native-run-2:plan', 'native-run-3:proof']]);
+});
+
+const actionableFinding = (cause, observation = 'The fixture returned a stale result.') => ({
+  cause, observation, expected: 'Return the result tied to the current snapshot.',
+  correction: 'Bind the receipt to the originating operation.', source: 'Exact candidate fixture comparison.',
+});
+
+test('actionable private critique revises the exact plan before the only plan publication', async (t) => {
+  const h = await harness(t, { loop: true, risky: true, respond({ attempt, result, mode }) {
+    if (attempt.attemptId === 'native-run:draft-critique') {
+      return { ...result, receipt: { ...result.receipt, accepted: false, feedback: actionableFinding('receipt-owner') } };
+    }
+    if (attempt.attemptId === 'native-run:draft-plan-2') {
+      assert.equal(attempt.inputs['draft-critique'].feedback.cause, 'receipt-owner');
+      return { ...result, receipt: { ...result.receipt, riskSignals: [] } };
+    }
+    if (attempt.phase === 'plan' && mode === 'execute') return undefined;
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).status, 'paused');
+  assert.deepEqual(h.calls.map(({ attempt }) => attempt.attemptId), [
+    'native-run:triage', 'native-run:draft-plan', 'native-run:draft-critique', 'native-run:draft-plan-2',
+    'native-run:draft-critique-2', 'native-run:plan',
+  ]);
+  h.connect();
+  const outcome = await h.invoke({ action: 'resume', ...select });
+  assert.equal(outcome.result.status, 'verified-draft');
+  assert.equal(h.read('native-run:plan:result').receipt.fingerprint,
+    h.read('native-run:draft-critique-2:result').receipt.planFingerprint);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'plan').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'implement').length, 1);
+  assert.equal(outcome.timeline.filter(({ phase }) => phase === 'Critique the plan draft').length, 2);
+});
+
+test('validation, re-review and proof defects each repair the same candidate and renew evidence', async (t) => {
+  const h = await harness(t, { loop: true, respond({ attempt, result }) {
+    const { phase, attemptId } = attempt;
+    if (phase === 'triage') return { ...result, receipt: { ...result.receipt, ...separateGate } };
+    if (phase === 'validate' || attemptId === 'native-run:proof-3') {
+      return { ...result, receipt: { baseSha: scope.baseSha, pr: target.pr, head: result.receipt.head,
+        ...(phase === 'validate' ? { validationPolicySha256: separateGate.validationPolicySha256 } : {}),
+        feedback: actionableFinding(phase === 'validate' ? 'required-gate' : 'proof-result') } };
+    }
+    if (attemptId === 'native-run:re-review-2') {
+      return { ...result, receipt: { ...result.receipt, clean: false, feedback: actionableFinding('persisted-scope') } };
+    }
+    if (phase === 're-review') return { ...result, receipt: { ...result.receipt, advisory: 'Consider refining terminology.' } };
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await h.settle();
+  assert.equal(result.status, 'verified-draft');
+  const ids = h.calls.map(({ attempt }) => attempt.attemptId.replace('native-run:', ''));
+  assert.deepEqual(ids, ['triage', 'draft-plan', 'plan', 'implement', 'validate', 'correct', 'revalidate-2',
+    're-review-2', 'correct-2', 'revalidate-3', 're-review-3', 'proof-3', 'correct-3',
+    'revalidate-4', 're-review-4', 'proof-4', 'assess']);
+  const repairs = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
+  let prior = target.head;
+  for (const [{ attempt }, index] of repairs.map((call, index) => [call, index])) {
+    const receipt = h.read(`${attempt.attemptId}:result`).receipt;
+    assert.equal(attempt.inputs.correction.cycle, index + 1);
+    assert.equal(receipt.previousHead, prior);
+    assert.equal(receipt.pr, target.pr);
+    prior = receipt.head;
+  }
+  assert.equal(result.head, prior);
+  assert.equal(h.calls.find(({ attempt }) => attempt.phase === 'assess').attempt.inputs.proof.head, prior);
+  await h.invoke(promoteDraft);
+  assert.equal((await h.settle()).result.status, 'verified-merge');
+  assert.equal(h.promotions[0].data.promotion.proofAttemptId, 'native-run:proof-4');
+});
+
+test('feedback cannot bypass the same-cause guard, shared budget, or external blockers', async (t) => {
+  for (const variant of ['same cause', 'budget', 'external']) {
+    const h = await harness(t, { loop: true, risky: variant === 'budget',
+      ...(variant === 'budget' ? { correctionLimit: 1 } : {}),
+      respond({ attempt, result }) {
+        if (attempt.attemptId === 'native-run:draft-critique' && variant === 'budget') {
+          return { ...result, receipt: { ...result.receipt, accepted: false, feedback: actionableFinding('first-plan') } };
+        }
+        if (!['review', 're-review'].includes(attempt.phase)) return result;
+        if (variant === 'external') return { attemptId: attempt.attemptId, binding: attempt.binding,
+          status: 'blocked', reason: 'Approval must be provided by the owner.' };
+        return { ...result, receipt: { ...result.receipt, clean: false,
+          feedback: actionableFinding('same-invariant', `Observation on ${attempt.attemptId}`) } };
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result.status, 'blocked');
+    assert.match(result.reason, variant === 'same cause' ? /no verified atomic update guard/
+      : variant === 'budget' ? /shared correction budget/ : /Approval/);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, variant === 'same cause' ? 2 : 0);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'plan').length, 1);
+    assert(!h.calls.some(({ attempt }) => ['assess', 'ship'].includes(attempt.phase)));
+  }
+});
+
+test('an interrupted correction reconciles once and stale proof on the old head cannot release delivery', async (t) => {
+  const h = await harness(t, { loop: true, respond({ attempt, mode, result }) {
+    if (attempt.phase === 'review') {
+      return { ...result, receipt: { ...result.receipt, clean: false, feedback: actionableFinding('frozen-receipt') } };
+    }
+    if (attempt.phase === 'correct' && mode === 'execute') return undefined;
+    if (attempt.phase === 'proof') return { ...result, receipt: { ...result.receipt, head: target.head } };
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).status, 'paused');
+  h.connect();
+  const status = await h.invoke({ action: 'resume', ...select });
+  assert.equal(status.result.phase, 'proof');
+  assert.equal(status.result.status, 'blocked');
+  const repairs = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
+  assert.deepEqual(repairs.map(({ mode }) => mode), ['execute', 'reconcile']);
+  assert.equal(repairs[0].attempt.binding, repairs[1].attempt.binding);
+  assert(!h.calls.some(({ attempt }) => ['assess', 'ship'].includes(attempt.phase)));
 });
 
 test('promotion retains the original plan owner after a settled Critique retry', async (t) => {

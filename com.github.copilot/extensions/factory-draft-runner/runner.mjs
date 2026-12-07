@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { isAbsolute, win32 } from 'node:path';
 import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-gates.mjs';
 import { digest } from './journal.mjs';
@@ -82,6 +83,12 @@ export const phases = [
 
 const finalDraftPhase = phases.findIndex(({ id }) => id === 'assess');
 const readyPhases = phases.slice(phases.findIndex(({ id }) => id === 'ready-check'));
+export const feedbackPhases = [
+  { id: 'draft-plan', title: 'Draft the plan', profile: 'planning', skill: 'plan-issue',
+    work: 'Draft or revise the complete original-issue plan in memory only. Do not post or edit any comment. Address only the bound critique, if present. Keep the original authority and acceptance. Include the exact stable plan marker for the future publication.' },
+  { id: 'draft-critique', title: 'Critique the plan draft', profile: 'review', skill: 'review',
+    work: 'Independently critique the exact bound private plan draft. Do not write to GitHub. Accept only the exact revision, or return evidenced correctable feedback; hold on a material decision, changed scope or inaccessible evidence.' },
+];
 const shipPhase = phases.find(({ id }) => id === 'ship');
 const validationPhase = (id) => id === 'validate' || id === 'revalidate';
 export const phasesFor = (scope, separateValidation, critiqueRecovery) =>
@@ -99,9 +106,14 @@ const commentLink = (scope, path, receipt) =>
 const keysAre = (value, keys) => Object.keys(value).every((key) => keys.includes(key));
 const postMergeChecks = (value) => Array.isArray(value) && value.length > 0 && value.length <= 5 &&
   value.every((check) => bounded(check, 300)) && new Set(value).size === value.length;
+const bodyHash = (body) => createHash('sha256').update(body).digest('hex');
+const actionable = (value) => value && typeof value === 'object' && !Array.isArray(value) &&
+  keysAre(value, ['cause', 'observation', 'expected', 'correction', 'source']) &&
+  typeof value.cause === 'string' && /^[a-z0-9][a-z0-9.-]{0,79}$/.test(value.cause) &&
+  ['observation', 'expected', 'correction', 'source'].every((key) => bounded(value[key], 512));
 
 function validateReceipt(attempt, result) {
-  const { phase, scope, inputs, critiqueRecovery } = attempt;
+  const { phase, scope, inputs, critiqueRecovery, feedbackProtocol } = attempt;
   assert(result && result.attemptId === attempt.attemptId && result.binding === attempt.binding &&
     ['passed', 'blocked', 'unknown'].includes(result.status) &&
     keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt']), 'Missing or foreign worker result');
@@ -116,6 +128,12 @@ function validateReceipt(attempt, result) {
   const current = () => r.pr === candidate(inputs).pr && r.head === candidate(inputs).head;
   const deferred = inputs.plan?.postMergeChecks;
   const validationState = inputs.triage?.validationMode === 'separate' ? 'pending' : undefined;
+  const advisory = () => r.advisory === undefined || feedbackProtocol && bounded(r.advisory, 512);
+  const defect = () => feedbackProtocol && current() && actionable(r.feedback) &&
+    (validationPhase(phase)
+      ? exact(['pr', 'head', 'feedback', 'validationPolicySha256']) &&
+        r.validationPolicySha256 === inputs.triage.validationPolicySha256
+      : exact(['pr', 'head', 'feedback']));
   const validated = () => exact(['pr', 'head', 'exitCode', 'terminalReceipt', 'validationPolicySha256']) && current() &&
     r.exitCode === 0 && bounded(r.terminalReceipt, 512) &&
     fingerprint(r.validationPolicySha256) && r.validationPolicySha256 === inputs.triage.validationPolicySha256;
@@ -128,11 +146,25 @@ function validateReceipt(attempt, result) {
         ? fingerprint(r.validationPolicySha256) && bounded(r.validationInvocation, 512)
         : r.validationMode === (attempt.validationProtocol ? 'inline' : undefined) &&
           r.validationPolicySha256 === undefined && r.validationInvocation === undefined),
+    'draft-plan': () => exact(['body', 'fingerprint', 'riskSignals', 'postMergeChecks']) && feedbackProtocol &&
+      typeof r.body === 'string' && Buffer.byteLength(r.body) <= 24000 && r.body.trim().length > 0 &&
+      r.body.split(`<!-- workloom:plan:${attempt.attemptId.replace(/:draft-plan(?:-\d+)?$/, ':plan')} -->`).length === 2 &&
+      bodyHash(r.body) === r.fingerprint &&
+      r.fingerprint !== inputs['draft-plan']?.fingerprint &&
+      (r.postMergeChecks === undefined || attempt.splitProof && scope.endpoint === 'merge' && postMergeChecks(r.postMergeChecks)) &&
+      Array.isArray(r.riskSignals) && new Set(r.riskSignals).size === r.riskSignals.length &&
+      r.riskSignals.every((value) => ['concurrency', 'lifecycle', 'process-boundary'].includes(value)),
+    'draft-critique': () => exact(['planFingerprint', 'source', 'accepted', 'feedback', 'advisory']) &&
+      feedbackProtocol && r.planFingerprint === inputs['draft-plan'].fingerprint && bounded(r.source, 512) && advisory() &&
+      (r.accepted === true && r.feedback === undefined || r.accepted === false && actionable(r.feedback)),
     plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals', 'postMergeChecks', 'acceptanceSha256']) &&
       (critiqueRecovery
         ? r.commentId === critiqueRecovery.plan.commentId && r.url === critiqueRecovery.plan.url &&
           r.fingerprint !== critiqueRecovery.plan.fingerprint && fingerprint(r.acceptanceSha256)
         : r.acceptanceSha256 === undefined) &&
+      (!feedbackProtocol || r.fingerprint === inputs['draft-plan'].fingerprint &&
+        digest(r.riskSignals) === digest(inputs['draft-plan'].riskSignals) &&
+        digest(r.postMergeChecks ?? null) === digest(inputs['draft-plan'].postMergeChecks ?? null)) &&
       (r.postMergeChecks === undefined || attempt.splitProof === true && scope.endpoint === 'merge' && postMergeChecks(r.postMergeChecks)) &&
       commentLink(scope, `issues/${scope.issue}`, r) && fingerprint(r.fingerprint) && Array.isArray(r.riskSignals) &&
       r.riskSignals.length <= 3 && r.riskSignals.every((value) => ['concurrency', 'lifecycle', 'process-boundary'].includes(value)) &&
@@ -146,17 +178,21 @@ function validateReceipt(attempt, result) {
       positive(r.pr) && r.url === `https://github.com/${scope.repository}/pull/${r.pr}` &&
       sha(r.head) && r.planFingerprint === inputs.plan.fingerprint && r.branch === scope.branch &&
       r.draft === true && bounded(r.validation, 512) && r.validationState === validationState,
-    validate: validated,
-    review: () => exact(['pr', 'head', 'source', 'clean', 'finding']) && current() && bounded(r.source, 512) &&
-      (r.clean === true && r.finding === undefined || r.clean === false && bounded(r.finding, 1024)),
+    validate: () => validated() || defect(),
+    review: () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory']) && current() &&
+      bounded(r.source, 512) && advisory() && (feedbackProtocol
+        ? r.finding === undefined && (r.clean === true && r.feedback === undefined || r.clean === false && actionable(r.feedback))
+        : r.feedback === undefined && (r.clean === true && r.finding === undefined || r.clean === false && bounded(r.finding, 1024))),
     correct: () => exact(['pr', 'url', 'head', 'previousHead', 'branch', 'draft', 'validation', 'validationState', 'summary']) &&
       r.pr === inputs.implement.pr && r.url === inputs.implement.url &&
-      sha(r.head) && r.head !== inputs.implement.head && r.previousHead === inputs.implement.head &&
+      sha(r.head) && r.head !== candidate(inputs).head && r.previousHead === candidate(inputs).head &&
       r.branch === scope.branch && r.draft === true && bounded(r.validation, 512) && r.validationState === validationState &&
       (r.summary === undefined || bounded(r.summary, 500)),
-    revalidate: validated,
-    're-review': () => exact(['pr', 'head', 'source', 'clean']) && current() && r.clean === true && bounded(r.source, 512),
-    proof: () => exact(['pr', 'head', 'commentId', 'url', 'result', 'postMergeChecks']) && current() &&
+    revalidate: () => validated() || defect(),
+    're-review': () => exact(['pr', 'head', 'source', 'clean', 'feedback', 'advisory']) && current() &&
+      bounded(r.source, 512) && advisory() && (r.clean === true && r.feedback === undefined ||
+        feedbackProtocol && r.clean === false && actionable(r.feedback)),
+    proof: () => defect() || exact(['pr', 'head', 'commentId', 'url', 'result', 'postMergeChecks']) && current() &&
       commentLink(scope, `pull/${r.pr}`, r) && r.result === 'proven' &&
       (deferred ? digest(r.postMergeChecks ?? null) === digest(deferred) : r.postMergeChecks === undefined),
     assess: () => exact(['pr', 'head', 'closingIssue', 'draft', 'planFingerprint', 'proofCommentId', 'verified']) &&
@@ -207,11 +243,12 @@ function planGate({ runId, critiqueRecovery }, config, inputs) {
 const skipCritique = (binding, config, inputs) =>
   !binding.critiqueRecovery && planGate(binding, config, inputs).action === 'proceed';
 
-function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery }, phase, inputs, select,
-  id = phase.id) {
+function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol }, phase, inputs, select,
+  id = phase.attemptName ?? phase.id) {
   const attempt = { attemptId: `${runId}:${id}`, phase: phase.id, scope, configFingerprint,
     inputs: { ...inputs }, selection: select(phase.profile), ...(splitProof ? { splitProof: true } : {}),
-    ...(validationProtocol ? { validationProtocol } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}) };
+    ...(validationProtocol ? { validationProtocol } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}),
+    ...(feedbackProtocol ? { feedbackProtocol } : {}) };
   attempt.binding = digest(attempt);
   return attempt;
 }
@@ -242,7 +279,8 @@ export function seedCheckpoint({ binding, config, select, journal, receipts, che
 }
 
 const historyInputs = (history, promotion) => ({
-  ...Object.fromEntries(history.filter(({ status }) => status === 'passed').map(({ phase, receipt }) => [phase.id, receipt])),
+  ...Object.fromEntries(history.filter(({ phase, status }) => status === 'passed' && phase.id !== 'draft-plan')
+    .map(({ phase, receipt }) => [phase.id, receipt])),
   ...(promotion ? { promotion } : {}),
 });
 
@@ -252,6 +290,93 @@ function acceptReceipt(inputs, attempt, receipt) {
     inputs.mergeReadinessAttemptId = attempt.attemptId;
   }
   return inputs;
+}
+
+const loopPhase = (id) => phases.find((phase) => phase.id === id) ?? feedbackPhases.find((phase) => phase.id === id);
+const pass = (id, ordinal = 1) => ({ ...loopPhase(id), ...(ordinal > 1 ? { attemptName: `${id}-${ordinal}` } : {}) });
+const loopHold = (id, holdReason) => ({ ...loopPhase(id), holdReason });
+const substantialChange = (feedback) => digest([feedback.cause, feedback.observation, feedback.expected, feedback.correction]);
+
+function* feedbackSequence(binding, config, inputs) {
+  const maximum = config.limits.correctionCycles;
+  let consumed = 0;
+  const planFindings = new Set();
+  const planGroups = new Map();
+  yield pass('triage');
+  for (let revision = 1; ; revision++) {
+    yield pass('draft-plan', revision);
+    const draft = inputs['draft-plan'];
+    if (revision === 1 && planGate(binding, config, { plan: draft }).action === 'proceed') break;
+    yield pass('draft-critique', revision);
+    const critique = inputs['draft-critique'];
+    if (critique.accepted) break;
+    const finding = substantialChange(critique.feedback);
+    const count = planGroups.get(critique.feedback.cause) ?? 0;
+    if (planFindings.has(finding) || consumed >= maximum || count >= config.process.replanAfterRelatedCorrections) {
+      return yield loopHold('draft-critique', 'Plan feedback did not converge or the shared correction budget is exhausted.');
+    }
+    planFindings.add(finding);
+    planGroups.set(critique.feedback.cause, count + 1);
+    consumed++;
+  }
+  yield pass('plan');
+  delete inputs['draft-plan'];
+  yield pass('implement');
+
+  // The same iterator drives execution and status; only journaled outcomes advance it.
+  const groups = new Map();
+  const findings = new Set();
+  const separate = inputs.triage.validationMode === 'separate';
+  const groupGate = (cause) => {
+    const plan = inputs.plan;
+    const critique = inputs['draft-critique'];
+    return evaluateFactoryProcess(config, {
+      stage: 'correction', plannerId: `${binding.runId}:plan`, planFingerprint: plan.fingerprint, riskSignals: plan.riskSignals,
+      ...(critique ? { critique: { reviewerId: `${binding.runId}:draft-critique`, planFingerprint: plan.fingerprint,
+        source: critique.source, outcome: 'accepted' } } : {}),
+      budget: { maximum, consumed },
+      invariants: [...new Set([...groups.keys(), cause])].map((id) => ({
+        id, corrections: groups.get(id) ?? 0, unresolved: id === cause,
+      })),
+    });
+  };
+  for (let ordinal = 1; ; ordinal++) {
+    let feedback, from;
+    if (separate) {
+      from = ordinal === 1 ? 'validate' : 'revalidate';
+      yield pass(from, ordinal);
+      feedback = inputs[from].feedback;
+    }
+    if (!feedback) {
+      from = ordinal === 1 ? 'review' : 're-review';
+      yield pass(from, ordinal);
+      feedback = inputs[from].feedback;
+    }
+    if (!feedback) {
+      from = 'proof';
+      yield pass(from, ordinal);
+      feedback = inputs[from].feedback;
+    }
+    if (!feedback) break;
+    const finding = substantialChange(feedback);
+    if (findings.has(finding) || consumed >= maximum) {
+      return yield loopHold(from, 'Candidate feedback did not converge or the shared correction budget is exhausted.');
+    }
+    const gate = groupGate(feedback.cause);
+    if (gate.action !== 'proceed') {
+      return yield loopHold(from, gate.action === 'replan'
+        ? `Replan required for ${feedback.cause}. The published plan has no verified atomic update guard; no further source write was started.`
+        : gate.reason);
+    }
+    consumed++;
+    findings.add(finding);
+    groups.set(feedback.cause, (groups.get(feedback.cause) ?? 0) + 1);
+    inputs.correction = { feedback, from, cycle: consumed, maximum, candidate: candidate(inputs).head };
+    yield pass('correct', ordinal);
+    delete inputs.correction;
+    for (const key of ['validate', 'revalidate', 'review', 're-review', 'proof']) delete inputs[key];
+  }
+  yield* phasesFor(binding.scope, binding.validationProtocol).filter((phase) => phases.indexOf(phase) >= finalDraftPhase);
 }
 
 function phaseAttempt(binding, phase, inputs, select, journal, refresh = false) {
@@ -297,17 +422,20 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
   history = [], promotion }) {
   const { runId, scope, critiqueRecovery } = binding;
   const inputs = historyInputs(history, promotion);
+  const looping = binding.feedbackProtocol === 1;
   let checkedReadiness = false;
   let verifiedBeforeDispatch = false;
-  for (const phase of phasesFor(scope, binding.validationProtocol, critiqueRecovery)) {
+  for (const phase of looping ? feedbackSequence(binding, config, inputs)
+    : phasesFor(scope, binding.validationProtocol, critiqueRecovery)) {
+    if (phase.holdReason) return { status: 'blocked', phase: phase.id, reason: phase.holdReason };
     if (promotion && phases.indexOf(phase) <= finalDraftPhase) continue;
     if (validationPhase(phase.id) && inputs.triage?.validationMode !== 'separate') continue;
     signal?.throwIfAborted();
-    if (repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
-    if (phase.id === 'proof' && inputs.review?.clean === false && !inputs['re-review']) {
+    if (!looping && repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
+    if (!looping && phase.id === 'proof' && inputs.review?.clean === false && !inputs['re-review']) {
       return { status: 'blocked', phase: 'review', reason: 'The finding requires correction before proof' };
     }
-    if (['critique', 'implement'].includes(phase.id)) {
+    if (!looping && ['critique', 'implement'].includes(phase.id)) {
       const gate = planGate(binding, config, inputs);
       const reviewing = phase.id === 'critique';
       if (reviewing && gate.action === 'proceed' && !critiqueRecovery) continue;
@@ -377,7 +505,7 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
       assert(journal.claim(`${key}:result`, result), 'Outcome already recorded; stop concurrent processing');
       if (phase.id === 'merge-check' && result.status === 'passed') checkedReadiness = true;
       progress({ phase, attempt, ...result, mode });
-      if (phase.id === 'plan' && result.status === 'passed' &&
+      if (!looping && phase.id === 'plan' && result.status === 'passed' &&
         skipCritique(binding, config, { plan: result.receipt })) {
         progress({ phase: phases.find(({ id }) => id === 'critique'), status: 'skipped' });
       }
@@ -401,11 +529,18 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
 export function readTimeline({ binding, config, select, journal, history = [], promotion }) {
   const inputs = historyInputs(history, promotion);
   const timeline = history.map((entry) => ({ ...entry, historical: true }));
+  const looping = binding.feedbackProtocol === 1;
   let pastFrontier = false;
-  for (const phase of phasesFor(binding.scope, binding.validationProtocol, binding.critiqueRecovery)) {
+  for (const phase of looping ? feedbackSequence(binding, config, inputs)
+    : phasesFor(binding.scope, binding.validationProtocol, binding.critiqueRecovery)) {
+    if (looping && pastFrontier) break;
+    if (phase.holdReason) {
+      timeline.push({ phase, status: 'blocked', reason: phase.holdReason, candidate: candidate(inputs) });
+      break;
+    }
     if (history.length > 0 && phases.indexOf(phase) <= finalDraftPhase) continue;
     if (validationPhase(phase.id) && !pastFrontier && inputs.triage?.validationMode !== 'separate') continue;
-    if (repairPhase(phase.id)) {
+    if (!looping && repairPhase(phase.id)) {
       if (binding.feedback !== true) continue;
       if (!pastFrontier && !repairAllowed(binding, config, inputs)) continue;
     }
@@ -429,9 +564,11 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       const outcome = validateReceipt(attempt, stored);
       timeline.push({ phase, attempt, ...outcome, mode });
       if (outcome.status === 'passed') acceptReceipt(inputs, attempt, outcome.receipt);
+      else if (looping) break;
       else pastFrontier = true;
     } else {
       timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode });
+      if (looping) break;
       pastFrontier = true;
     }
   }
