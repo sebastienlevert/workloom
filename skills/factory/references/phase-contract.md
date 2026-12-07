@@ -47,7 +47,9 @@ report alone is not proof of native selection.
 Use the same resolved pin for the run's whole lifecycle. Resume and
 reconciliation do not reread sources, select alternatives or rewrite old
 attempts. Verify that the host still supports the original pair before a
-worker launch; unavailable selection is a hold. New, authorized invocations
+worker launch. The deterministic runner checks before reserving the dispatch
+for each worker, including each review-panel lens. If the pair is unavailable,
+hold without reserving that worker's intent. New, authorized invocations
 resolve current sources. No-profile legacy runs stay on their original direct
 executor path until an explicit, quiescent migration.
 

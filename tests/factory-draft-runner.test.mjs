@@ -119,7 +119,11 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     list: async () => ({ list: models.map(({ modelId: id }) => ({
       id, name: ({ 'gpt-6.2-astra': 'GPT-6.2 Astra', 'gpt-6.2-sol': 'GPT-6.2 Sol' })[id],
     })) }),
-    getSelectionPolicy: async () => ({ ready: true, models: models.filter(({ modelId }) => modelId !== unavailable) }),
+    getSelectionPolicy: async () => ({ ready: true, models: models.flatMap((entry) => {
+      if (entry.modelId !== unavailable?.modelId) return [entry];
+      return unavailable.effort === undefined ? [] : [{ ...entry,
+        reasoningEfforts: entry.reasoningEfforts.filter((effort) => effort !== unavailable.effort) }];
+    }) }),
   };
   const profile = await pinProfile(model, config);
   const calls = [], logs = [], finishReports = [], promotions = [], publications = new Map(), lenses = [];
@@ -586,7 +590,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   };
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, testPrivateCritique,
-    setUnavailable: (modelId) => { unavailable = modelId; },
+    setUnavailable: (modelId, effort) => { unavailable = { modelId, effort }; },
     setMode: (next) => { mode = next; },
     async recordPinnedKickoff(item, owners) {
       const key = issueKey(item);
@@ -1852,6 +1856,61 @@ test('a denied source or unavailable pinned model does not launch a worker', asy
   assert.equal(resumed.result.status, 'blocked');
   assert.equal(h.calls.length, 1);
   assert.equal(fixture.calls.length, 4);
+});
+
+test('a phase holds without a dispatch intent when its pinned model or effort disappears mid-run', async (t) => {
+  for (const effort of [undefined, 'high']) await t.test(effort ?? 'model', async (t) => {
+    const fixture = routingGit(scope, '{"version":1,"phases":{}}');
+    const h = await harness(t, { profileReaders: { readGit: fixture.readGit }, respond({ attempt, result }) {
+      if (attempt.phase === 'plan') h.setUnavailable('gpt-6.2-sol', effort);
+      return result;
+    } });
+    await h.invoke({ action: 'start', scope });
+    const done = await h.settle();
+    assert.equal(done.status, 'completed');
+    assert.equal(done.result.status, 'blocked');
+    assert.equal(done.result.phase, 'implement');
+    assert.match(done.result.reason, /pinned model\/effort/);
+    assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage', 'plan']);
+    assert.equal(h.read('native-run:implement:intent'), undefined);
+    assert.equal(h.read('native-run:implement:reconcile'), undefined);
+    assert.equal(fixture.calls.length, 4);
+  });
+});
+
+test('the review panel checks the pinned pair again before reserving its next lens', async (t) => {
+  const fixture = routingGit(scope, '{"version":1,"phases":{}}');
+  const h = await harness(t, { panel: true, profileReaders: { readGit: fixture.readGit }, lensResponse(subject, result) {
+    if (subject.lens.id === 'architecture') h.setUnavailable('gpt-6.1-terra', 'high');
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  const done = await h.settle();
+  assert.equal(done.status, 'completed');
+  assert.equal(done.result.status, 'blocked');
+  assert.equal(done.result.phase, 'review');
+  assert.deepEqual(h.lenses.map(({ subject }) => subject.lens.id), ['architecture']);
+  assert.equal(h.read('native-run:review:lens:architecture:result').lens, 'architecture');
+  assert.equal(h.read('native-run:review:lens:engineering:intent'), undefined);
+  assert.equal(h.read('native-run:review:result').status, 'blocked');
+  assert(!h.calls.some(({ attempt }) => attempt.phase === 'publish-review'));
+});
+
+test('an unavailable recovery worker does not consume reconciliation of an uncertain dispatch', async (t) => {
+  const h = await harness(t, { loop: true, respond({ attempt, mode, result }) {
+    if (attempt.phase !== 'implement' || mode !== 'execute') return result;
+    h.setUnavailable(attempt.selection.model, attempt.selection.reasoningEffort);
+    return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'unknown', reason: 'Lost draft result' };
+  } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).status, 'paused');
+  assert(h.read('native-run:implement:intent'));
+  assert.equal(h.read('native-run:implement:reconcile'), undefined);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'implement').map(({ mode }) => mode), ['execute']);
+  h.setUnavailable(undefined);
+  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'implement').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
 });
 
 test('pre-rename public and Enterprise runs resume the original candidate with their pinned owners', async (t) => {

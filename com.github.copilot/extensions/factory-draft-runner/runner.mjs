@@ -567,7 +567,7 @@ export function readPrivateRecovery(journal, scope, recovery) {
   return predecessor;
 }
 
-export async function runFactory({ binding, config, select, journal, dispatch, signal, progress = () => {},
+export async function runFactory({ binding, config, select, journal, checkDispatch, dispatch, signal, progress = () => {},
   history = [], promotion }) {
   const { runId, scope, critiqueRecovery } = binding;
   const inputs = historyInputs(history, promotion);
@@ -597,9 +597,6 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     const key = attempt.attemptId;
     const cached = journal.read(`${key}:result`);
     const existing = journal.read(`${key}:intent`);
-    if (!reservePrivateRetry(binding, journal, phase, privateState, existing)) {
-      return { status: 'blocked', phase: phase.id, reason: 'The private critique retry is already reserved or its predecessor evidence changed.' };
-    }
     if (phase.id === 'implement' && critiqueRecovery && existing === undefined && cached === undefined &&
       (!inputs.critique?.accepted || !verifiedBeforeDispatch)) {
       return { status: 'blocked', phase: phase.id, reason: 'No current recovered-plan verification before a new Implement dispatch.' };
@@ -608,6 +605,18 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     if (cached !== undefined) assert(existing === attempt.binding, 'Result has no original intent');
     if (promotion && phase.id === 'ship' && !checkedReadiness && existing === undefined) {
       return { status: 'blocked', phase: phase.id, reason: 'Merge readiness did not pass in this activation; no Ship dispatch.' };
+    }
+    if (cached === undefined && checkDispatch) {
+      const mode = existing === undefined ? 'execute' : 'reconcile';
+      const reason = await checkDispatch(attempt, mode);
+      signal?.throwIfAborted();
+      if (reason) {
+        progress({ phase, attempt, mode, status: 'blocked', reason });
+        return { status: 'blocked', phase: phase.id, reason };
+      }
+    }
+    if (!reservePrivateRetry(binding, journal, phase, privateState, existing)) {
+      return { status: 'blocked', phase: phase.id, reason: 'The private critique retry is already reserved or its predecessor evidence changed.' };
     }
     let result = cached;
     if (cached === undefined) {
@@ -631,6 +640,11 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
         let valid;
         try { valid = validateReceipt(attempt, response); } catch { /* Only a new read can recover this. */ }
         if (!valid || valid.status === 'unknown') {
+          if (checkDispatch) {
+            const reason = await checkDispatch(attempt, 'reconcile');
+            signal?.throwIfAborted();
+            if (reason) return hold(reason);
+          }
           assert(journal.claim(reconcileKey, attempt.binding), 'Reconciliation already reserved');
           mode = 'reconcile';
           response = await dispatch(phase, attempt, mode, privateState.draftAttempt);

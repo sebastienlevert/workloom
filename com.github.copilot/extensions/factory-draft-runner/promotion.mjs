@@ -73,7 +73,7 @@ function matchesRecovery(response, scope, promotion, binding) {
     response.verified === true;
 }
 
-export async function revalidatePromotion(ctx, journal, kickoff, instructions) {
+export async function revalidatePromotion(ctx, journal, kickoff, instructions, checkSelection) {
   const { scope, promotion, profile } = kickoff.binding;
   const key = recoveryKey(ctx.runId);
   const binding = kickoff.fingerprint;
@@ -84,11 +84,14 @@ export async function revalidatePromotion(ctx, journal, kickoff, instructions) {
       'Saved promotion verification differs from its reservation');
     return saved;
   }
+  const selection = selectPinnedPhase(profile, 'planning');
+  const reason = await checkSelection(selection);
+  ctx.signal?.throwIfAborted();
+  if (reason) return block(reason);
   if (!journal.claim(key, binding)) {
     return block('Prior draft revalidation did not settle; no delivery was started.');
   }
   ctx.phase(promotionPhase);
-  const selection = selectPinnedPhase(profile, 'planning');
   const { model, reasoningEffort } = selection;
   const response = await ctx.agent([
     'Revalidate this Factory promotion in PR assessment and Prove published-check mode. This worker is strictly read-only. Do not write to GitHub, source, refs, worktrees, evidence records or the journal. Do not ready, approve, merge, create or correct anything. Do not launch an agent.',

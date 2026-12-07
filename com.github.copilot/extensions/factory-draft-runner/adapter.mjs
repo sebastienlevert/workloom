@@ -110,7 +110,7 @@ export function pinnedOwnerInstructions(instructions, expected, legacyPublic) {
   assert.fail('Pinned owning skills changed; hold original run');
 }
 
-async function collectPanel(ctx, journal, attempt, instructions) {
+async function collectPanel(ctx, journal, attempt, instructions, checkSelection) {
   const frozen = attempt.inputs.correct ?? attempt.inputs.implement;
   const { scope } = attempt;
   const candidate = { repository: scope.repository, pr: frozen.pr, head: frozen.head, baseSha: scope.baseSha,
@@ -122,6 +122,9 @@ async function collectPanel(ctx, journal, attempt, instructions) {
     const key = `${attempt.attemptId}:lens:${subject.lens.id}`;
     let receipt = journal.read(`${key}:result`);
     if (receipt === undefined) {
+      const reason = await checkSelection(attempt.selection);
+      ctx.signal?.throwIfAborted();
+      if (reason) return block(reason);
       const fresh = journal.claim(`${key}:intent`, subject.binding);
       if (!fresh && (journal.read(`${key}:intent`) !== subject.binding ||
         !journal.claim(`${key}:reconcile`, subject.binding))) {
@@ -431,6 +434,15 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         }
       }
       const select = (phase) => selectPinnedPhase(profile, phase);
+      const checkSelection = async ({ model, reasoningEffort }) => {
+        try {
+          const { models } = await selectableModels(getModelApi(ctx));
+          const matches = models.filter(({ id }) => id === model);
+          if (matches.length === 1 && Array.isArray(matches[0].reasoningEfforts) &&
+            matches[0].reasoningEfforts.includes(reasoningEffort)) return;
+        } catch { /* Missing or unreadable native capabilities cannot authorize a launch. */ }
+        return 'The pinned model/effort is unavailable in the current native catalog; no worker was launched for this dispatch.';
+      };
       const { checkpoint, localReceipts, readinessRetry, shipRetryOf, promotion, critiqueRecovery } = kickoff.binding;
       let history = promotion ? readPromotion(journal, promotion) : undefined;
       let promotionEvidence;
@@ -484,7 +496,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         }
       }
       if (promotion) {
-        const receipt = await revalidatePromotion(ctx, journal, kickoff, instructions);
+        const receipt = await revalidatePromotion(ctx, journal, kickoff, instructions, checkSelection);
         if (receipt.status === 'blocked') return receipt;
         promotionEvidence = deliveryEvidence(promotion, receipt);
       }
@@ -494,6 +506,10 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         const recoveryKey = `${ctx.runId}:checkpoint-recovery`;
         let receipts = journal.read(`${recoveryKey}:result`);
         if (!receipts) {
+          const selection = select('planning');
+          const reason = await checkSelection(selection);
+          ctx.signal?.throwIfAborted();
+          if (reason) return { status: 'blocked', phase: 'checkpoint', reason };
           assert(journal.claim(recoveryKey, kickoff.fingerprint), 'Checkpoint recovery is uncertain; do not replay');
           ctx.phase(recoveryPhase);
           const response = await ctx.agent([
@@ -513,7 +529,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             `Bound data: ${JSON.stringify({ scope, checkpoint, fields, validationProtocol,
               ...(checkpointAcceptanceSha256 && { acceptanceSha256: checkpointAcceptanceSha256 }),
               ...(readinessRetry && { proof: localReceipts.proof }),
-              ...(profile.profileSource && { selection: select('planning') }),
+              ...(profile.profileSource && { selection }),
               ...(shipRetryOf && { shipRetryOf }) })}`,
           ].filter(Boolean).join('\n'), {
             label: recoveryKey, schema: { type: 'object', properties: {
@@ -524,7 +540,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
               postMergeChecks: { type: 'array', items: { type: 'string' } },
               blocker: { type: 'string', enum: ['ownership', 'candidate', 'checkout', 'validation', 'prior-effects', 'unavailable'] },
             } },
-            model: selections.planning.model, reasoningEffort: selections.planning.reasoningEffort,
+            model: selection.model, reasoningEffort: selection.reasoningEffort,
           });
           if (shipRetryOf && (response?.shipUnchanged !== true || response.shipRetryOf !== shipRetryOf)) {
             return { status: 'blocked', phase: 'checkpoint', reason: 'Prior Ship effects could not be ruled out; no new submission was started.' };
@@ -566,11 +582,14 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
           config, select, journal, signal: ctx.signal,
           history, promotion: promotionEvidence,
           progress: (entry) => logProgress(ctx, item, entry, usage, modelNames),
+          checkDispatch: (attempt, mode) =>
+            // This private reconciliation only reads the saved handoff; it launches no worker.
+            attempt.privateCritiqueProtocol && mode === 'reconcile' ? undefined : checkSelection(attempt.selection),
           async dispatch(phase, attempt, mode, draftAttempt) {
             if (!concurrent) ctx.phase(phase.title);
             logProgress(ctx, item, { phase, attempt, mode, status: 'started' }, undefined, modelNames);
             const result = panelProtocol && ['review', 're-review'].includes(phase.id)
-              ? await collectPanel(ctx, journal, attempt, instructions)
+              ? await collectPanel(ctx, journal, attempt, instructions, checkSelection)
               : phase.id === 'draft-critique' && privateCritiqueProtocol
                 ? await dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode,
                   dispatch: (handoff, label) => ctx.agent(describeWorker(phase, attempt, mode, instructions, journal, handoff), {
