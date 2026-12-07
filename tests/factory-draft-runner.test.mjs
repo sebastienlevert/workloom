@@ -1214,7 +1214,8 @@ test('Critique successor reconciles an interrupted boundary read and preserves t
   const h = await harness(t, {
     recoverCheckpoint(prompt) {
       assert.match(prompt, /"planRunId":"legacy-critique"/);
-      return { owner: scope.actor, acceptanceSha256: hashBody(acceptanceBody) };
+      assert.doesNotMatch(prompt, /"acceptanceSha256":|return the independently observed hash as acceptanceSha256/);
+      return { owner: scope.actor };
     },
     respond(request) {
       const { attempt, mode } = request;
@@ -1238,9 +1239,29 @@ test('Critique successor reconciles an interrupted boundary read and preserves t
   assert.equal(checkpoint.version, 2);
   assert.equal(checkpoint.planRunId, 'legacy-critique');
   assert.equal(checkpoint.planHash, hashBody(revisedPlanBody));
-  await h.invoke({ action: 'continue', scope: { ...scope, authorityRef: 'user-turn-3' }, checkpoint });
+  const continuation = { action: 'continue', scope: { ...scope, authorityRef: 'user-turn-3' }, checkpoint };
+  await assert.rejects(h.invoke({ ...continuation, checkpoint: { ...checkpoint, version: 4 } }),
+    /Checkpoint version does not match the original plan recovery/);
+  await h.invoke(continuation);
   assert.equal((await h.settle()).result.status, 'verified-draft');
   assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'implement').length, 1);
+
+  const otherScope = { ...continuation.scope, worktree: 'F:\\different\\checkout' };
+  const other = await harness(t, { recoverCheckpoint(prompt) {
+    assert.match(prompt, /"planRunId":"legacy-critique"/);
+    assert.match(prompt, /Only after verification return owner/);
+    assert.match(prompt, /complete checkpoint payload, including its version/);
+    assert.doesNotMatch(prompt, /"acceptanceSha256":|return the independently observed hash as acceptanceSha256/);
+    const plan = { ...passed({ phase: 'plan', scope: otherScope, inputs: {} }).receipt, fingerprint: checkpoint.planHash };
+    return { owner: scope.actor, receipts: {
+      triage: passed({ phase: 'triage', scope: otherScope, inputs: {}, validationProtocol: 1 }).receipt,
+      plan,
+      implement: passed({ phase: 'implement', scope: otherScope, inputs: { plan } }).receipt,
+    } };
+  } });
+  await other.invoke({ ...continuation, scope: otherScope });
+  assert.equal((await other.settle()).result.status, 'verified-draft');
+  assert(!other.calls.some(({ attempt }) => ['plan', 'implement'].includes(attempt.phase)));
 });
 
 test('a private Critique proof checkpoint requires the original acceptance before continuing or promoting', async (t) => {
@@ -1271,6 +1292,7 @@ test('a private Critique proof checkpoint requires the original acceptance befor
         assert.equal((await h.settle()).result.phase, 'proof');
 
         const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
+        assert.equal(checkpoint.version, 4);
         assert.equal(checkpoint.planRunId, 'native-run');
         assert.equal(checkpoint.planHash, h.read('native-run:draft-plan:result').receipt.fingerprint);
         assert(!JSON.stringify(checkpoint).includes(privateEvidence.issueBodySha256));
@@ -1279,6 +1301,8 @@ test('a private Critique proof checkpoint requires the original acceptance befor
           const other = await harness(t);
           await assert.rejects(other.invoke(continuation), /requires the original verified acceptance fingerprint in this session/);
           assert.equal(other.starts, 0);
+          await assert.rejects(h.invoke({ ...continuation, checkpoint: { ...checkpoint, version: 2 } }),
+            /Checkpoint version does not match the original plan recovery/);
           await assert.rejects(h.invoke({ ...continuation, checkpoint: { ...checkpoint, planRunId: 'unrelated-run' } }),
             /Checkpoint does not match the original plan owner/);
         }
