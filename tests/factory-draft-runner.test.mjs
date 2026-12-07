@@ -9,6 +9,7 @@ import { createController, defineDraftWorkflow, pinProfile } from '../com.github
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
+import { readDeliveryPolicy } from '../skills/factory/scripts/delivery-policy.mjs';
 
 const scope = {
   repository: 'test-owner/project', issue: 7, actor: 'maintainer', authorityRef: 'user-turn-1',
@@ -29,7 +30,8 @@ function passed(attempt, risky) {
   const current = { ...candidate, head: attempt.inputs.correct?.head ?? candidate.head };
   const receipts = {
     triage: { ready: true, title: `Clarify issue ${scope.issue} workflow choices`,
-      ...(attempt.validationProtocol ? { validationMode: 'inline' } : {}) },
+      ...(attempt.validationProtocol ? { validationMode: 'inline' } : {}),
+      ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) },
     plan: { commentId: 9, url: `https://github.com/${scope.repository}/issues/${scope.issue}#issuecomment-9`,
       fingerprint: planHash, riskSignals: risky ? ['lifecycle'] : [] },
     critique: { planFingerprint: planHash, accepted: true, source: 'observed plan review' },
@@ -47,6 +49,11 @@ function passed(attempt, risky) {
     proof: { ...current, commentId: 19, url: `https://github.com/${scope.repository}/pull/${pr}#issuecomment-19`, result: 'proven' },
     assess: { ...current, draft: true, planFingerprint: attempt.inputs.plan?.fingerprint ?? planHash,
       proofCommentId: 19, closingIssue: scope.issue, verified: true },
+    'ready-check': { ...current, checksPassed: true, reviewVerified: true, proofCommentId: 19,
+      policyVerified: true, source: 'bound ready eligibility' },
+    ready: { ...current, open: true, draft: false, merged: false },
+    'verify-ready': { ...current, open: true, draft: false, merged: false, closingIssue: scope.issue,
+      issueOpen: true, queued: false, autoMerge: false },
     'merge-check': { ...current, checksPassed: true, reviewVerified: true, proofCommentId: 19,
       policyVerified: true, source: 'bound merge-readiness receipt' },
     ship: { ...current, mergeCommit, merged: true },
@@ -147,6 +154,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               implement: 'implementation', review: 'review', proof: 'proof', assess: 'delivery',
               correct: 'implementation', 're-review': 'review',
               validate: 'delivery', revalidate: 'delivery',
+              'ready-check': 'review', ready: 'delivery', 'verify-ready': 'proof',
               'merge-check': 'review', ship: 'delivery', 'verify-merge': 'proof' }[attempt.phase];
             assert.equal(opts.model, profile.selections[profileKey].model);
             assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
@@ -1088,6 +1096,120 @@ test('missing merge quality evidence blocks Ship and a new start cannot upgrade 
 
 const promoteDraft = { action: 'promote', scope: { ...mergeScope, authorityRef: 'user-turn-promote' } };
 const phasesAfterDraft = (h) => h.calls.filter(({ attempt }) => attempt.attemptId.startsWith('native-run-2:'));
+
+const absentPolicy = readDeliveryPolicy(scope.baseSha, null);
+const readyPolicy = readDeliveryPolicy(scope.baseSha, Buffer.from('# Factory\r\nDefault delivery endpoint: ready\r\n'));
+
+test('trusted-base policy selects a non-merge default and explicit options override it', async (t) => {
+  const { endpoint: _endpoint, ...defaults } = scope;
+  for (const [request, policy, result] of [
+    [defaults, absentPolicy, 'draft'],
+    [defaults, readyPolicy, 'ready'],
+    [scope, readyPolicy, 'draft'],
+    [{ ...scope, endpoint: 'ready' }, absentPolicy, 'ready'],
+    [mergeScope, readyPolicy, 'merge'],
+  ]) {
+    const h = await harness(t);
+    await h.invoke({ action: 'start', scope: { ...request, deliveryPolicy: policy } });
+    const { result: finished } = await h.settle();
+    assert.equal(finished.status, `verified-${result}`);
+    const phases = h.calls.map(({ attempt }) => attempt.phase);
+    assert.equal(phases.includes('ship'), result === 'merge');
+    assert.equal(phases.includes('ready'), result === 'ready');
+    assert.match(h.calls[0].prompt, /Independently verify scope.deliveryPolicy/);
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.equal(status.deliveryPolicy.selection, request.endpoint ? 'explicit' : 'default');
+    if (result === 'ready') {
+      assert.deepEqual(phases.slice(-4), ['assess', 'ready-check', 'ready', 'verify-ready']);
+      assert.match(status.report, /Verified ready PR/);
+      const ready = h.calls.find(({ attempt }) => attempt.phase === 'ready');
+      assert.equal(ready.attempt.inputs['ready-check'].proofCommentId, ready.attempt.inputs.proof.commentId);
+      assert.match(ready.prompt, /PR owner in ready-only mode/);
+    }
+  }
+});
+
+test('invalid delivery policy and conflicts do not admit a run; unverified policy cannot dispatch Plan', async (t) => {
+  for (const text of ['Default delivery endpoint: merge', 'Default delivery endpoint: ready\nDefault delivery endpoint: draft']) {
+    assert.throws(() => readDeliveryPolicy(scope.baseSha, Buffer.from(text)), /default delivery endpoint/);
+  }
+  assert.equal(readDeliveryPolicy(scope.baseSha, Buffer.from('# No configuration')).defaultEndpoint, 'draft');
+  const h = await harness(t, { respond({ attempt, result }) {
+    if (attempt.phase === 'triage') return { ...result, receipt: { ...result.receipt, deliveryPolicy: absentPolicy } };
+    return result;
+  } });
+  for (const requested of [
+    { ...scope, endpoint: 'ready' },
+    { ...mergeScope, endpoint: 'ready', deliveryPolicy: readyPolicy },
+    { ...scope, endpoint: 'ready', deliveryPolicy: { ...readyPolicy, baseSha: 'e'.repeat(40) } },
+    { ...scope, endpoint: undefined, deliveryPolicy: { ...readyPolicy, defaultEndpoint: 'merge' } },
+  ]) await assert.rejects(h.invoke({ action: 'start', scope: requested }), /endpoint authority|Delivery policy/);
+  assert.equal(h.starts, 0);
+  await h.invoke({ action: 'start', scope: { ...scope, endpoint: undefined, deliveryPolicy: readyPolicy } });
+  assert.equal((await h.settle()).result.phase, 'triage');
+  assert(h.calls.every(({ attempt }) => attempt.phase === 'triage'));
+});
+
+test('ready requires passing exact evidence and independent open, unmerged readback', async (t) => {
+  for (const [phase, change] of [
+    ['ready-check', { head: 'e'.repeat(40) }],
+    ['ready-check', { checksPassed: false }],
+    ['verify-ready', { issueOpen: false }],
+    ['verify-ready', { queued: true }],
+  ]) {
+    const h = await harness(t, { respond({ attempt, result }) {
+      return attempt.phase === phase ? { ...result, receipt: { ...result.receipt, ...change } } : result;
+    } });
+    await h.invoke({ action: 'start', scope: { ...scope, endpoint: 'ready', deliveryPolicy: readyPolicy } });
+    const { result } = await h.settle();
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.phase, phase);
+    const phases = h.calls.map(({ attempt }) => attempt.phase);
+    assert.equal(phases.includes('ready'), phase === 'verify-ready');
+    assert(!phases.includes('ship'));
+  }
+});
+
+test('ready resumes with pinned policy and reconciles an uncertain ready attempt without replay', async (t) => {
+  const h = await harness(t, { respond({ attempt, mode, result }) {
+    if (attempt.phase === 'ready' && mode === 'execute') return undefined;
+    return result;
+  } });
+  const request = { ...scope, endpoint: undefined, deliveryPolicy: readyPolicy };
+  await h.invoke({ action: 'start', scope: request });
+  assert.equal((await h.settle()).status, 'paused');
+  h.connect();
+  await assert.rejects(h.invoke({ action: 'start', scope: { ...request, deliveryPolicy: absentPolicy } }), /binding differs/);
+  const status = await h.invoke({ action: 'resume', ...select });
+  assert.equal(status.result.status, 'verified-ready');
+  assert.equal(status.deliveryPolicy.sha256, readyPolicy.sha256);
+  const ready = h.calls.filter(({ attempt }) => attempt.phase === 'ready');
+  assert.deepEqual(ready.map(({ mode }) => mode), ['execute', 'reconcile']);
+  assert.equal(ready[0].attempt.binding, ready[1].attempt.binding);
+  assert.match(ready[1].prompt, /Never call ready again/);
+  assert.equal(h.starts, 1);
+});
+
+test('a policy-selected draft keeps promotion and proof checkpoint recovery available', async (t) => {
+  const selected = { ...scope, endpoint: undefined, deliveryPolicy: absentPolicy };
+  const draft = await harness(t);
+  await draft.invoke({ action: 'start', scope: selected });
+  assert.equal((await draft.settle()).result.status, 'verified-draft');
+  await draft.invoke({ ...promoteDraft, scope: { ...promoteDraft.scope, deliveryPolicy: absentPolicy } });
+  assert.equal((await draft.settle()).result.status, 'verified-merge');
+
+  const held = await harness(t, { recoverCheckpoint: () => ({ owner: scope.actor }), respond({ attempt, result }) {
+    if (attempt.attemptId === 'native-run:proof') {
+      return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Waiting for proof' };
+    }
+    return result;
+  } });
+  await held.invoke({ action: 'start', scope: selected });
+  assert.equal((await held.settle()).result.phase, 'proof');
+  const checkpoint = await held.invoke({ action: 'checkpoint', ...select });
+  await held.invoke({ action: 'continue', scope: { ...scope, authorityRef: 'fresh-checkpoint-owner' }, checkpoint });
+  assert.equal((await held.settle()).result.status, 'verified-draft');
+});
 
 test('the promotion action reserves one merge successor without replaying a settled draft', async (t) => {
   const h = await harness(t, { risky: true });

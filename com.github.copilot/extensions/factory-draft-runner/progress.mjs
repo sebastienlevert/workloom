@@ -27,6 +27,12 @@ const narrative = {
     'Ship reported the merge commit. The runner will independently verify the PR and issue closure.'],
   'verify-merge': ['Independently verify the recorded merge and original issue closure on GitHub.',
     'The merged PR and original issue closure were independently verified.'],
+  'ready-check': ['Check current validation, review, proof and policy before readying.',
+    'The bound draft is eligible to be marked ready for review.'],
+  ready: ['Mark this exact PR ready; no approval or merge.',
+    'The PR owner reported the ready transition; final readback is still required.'],
+  'verify-ready': ['Verify the same open, non-draft PR and open original issue.',
+    'The PR is ready for review, not merged. The original issue is still open.'],
 };
 
 export function localTimestamp(value) {
@@ -83,6 +89,7 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
   const links = [];
   if (receipt?.url) links.push({ label: ({ plan: 'Plan comment', implement: 'Draft PR', correct: 'Corrected draft', proof: 'Proof comment' })[id], url: receipt.url });
   if (id === 'assess' && receipt) links.push({ label: 'Verified draft', url: attempt.inputs.implement.url });
+  if (id === 'verify-ready' && receipt) links.push({ label: 'Ready PR', url: attempt.inputs.implement.url });
   if (id === 'verify-merge' && receipt) links.push({ label: 'Verified merge commit',
     url: `https://github.com/${scope.repository}/commit/${receipt.mergeCommit}` });
   const detail = {
@@ -92,7 +99,9 @@ export function describeProgress({ phase, attempt, candidate, status, receipt, r
     passed: `${mode === 'reconcile' ? 'Recovered existing evidence without replaying the work. ' : ''}${
       receipt?.validationState === 'pending' ? 'Frozen draft published; the separate repository gate is still pending.'
         : id === 'review' && receipt?.clean === false ? 'Review identified an actionable finding. Correction is required before proof.' : passed}${
-      id === 'assess' ? (scope.endpoint === 'merge' ? ' Next: merge-readiness checks.' : ' The runner stops at draft.') : ''}`,
+      id === 'assess' ? ({
+        merge: ' Next: merge-readiness checks.', ready: ' Next: ready eligibility.', draft: ' The runner stops at draft.',
+      })[scope.endpoint] : ''}`,
     blocked: 'This step is on hold. No later phase was dispatched.',
     interrupted: 'No verified result. Pausing for read-only reconciliation; no write was replayed.',
     skipped: 'No recorded plan risk triggered a separate critique under the pinned policy.',
@@ -168,6 +177,7 @@ export function logProgress(ctx, scope, entry, usage, modelNames) {
 
 const outcomeLabel = {
   'verified-draft': 'Verified draft PR',
+  'verified-ready': 'Verified ready PR',
   'verified-merge': 'Merged and issue closure verified',
   blocked: 'On hold',
   pending: 'Not started',
