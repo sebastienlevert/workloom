@@ -35,6 +35,8 @@ export const phases = [
     work: 'Publish and verify the full plan on the original issue with planId equal to attemptId. Return its canonical comment URL, ID, SHA-256 body fingerprint and explicit list of process risk signals.' },
   { id: 'critique', title: 'Plan critique', profile: 'review', skill: 'review',
     work: 'Read the exact plan and challenge its invariants and coverage using the Factory process contract. No GitHub writes. Pass only if accepted; otherwise return blocked.' },
+  { id: 'verify-recovered-plan', title: 'Verify recovered plan', profile: 'planning', skill: 'plan-issue',
+    work: 'Recheck the recovered plan and live kickoff prerequisites read-only, immediately before Implement.' },
   { id: 'implement', title: 'Implement', profile: 'implementation', skill: 'implement',
     work: 'Use the exact prepared branch/worktree destination, verified original plan and any accepted critique. Create or recover only this worktree, implement, validate, push and publish one draft. Return its canonical number, head and complete validation receipt reference; return blocked if a prerequisite changed. Do not repair via another attempt.' },
   { id: 'validate', title: 'Validate PR', profile: 'delivery', skill: 'candidate-validation',
@@ -61,9 +63,9 @@ export const phases = [
 
 const finalDraftPhase = phases.findIndex(({ id }) => id === 'assess');
 const validationPhase = (id) => id === 'validate' || id === 'revalidate';
-export const phasesFor = (scope, separateValidation) =>
+export const phasesFor = (scope, separateValidation, critiqueRecovery) =>
   (scope.endpoint === 'merge' ? phases : phases.slice(0, finalDraftPhase + 1))
-    .filter(({ id }) => separateValidation || !validationPhase(id));
+    .filter(({ id }) => (separateValidation || !validationPhase(id)) && (critiqueRecovery || id !== 'verify-recovered-plan'));
 const repairPhase = (id) => id === 'correct' || id === 're-review' || id === 'revalidate';
 const candidate = (inputs) => inputs.correct ?? inputs.implement;
 const repairAllowed = (binding, config, inputs) =>
@@ -77,7 +79,7 @@ const postMergeChecks = (value) => Array.isArray(value) && value.length > 0 && v
   value.every((check) => bounded(check, 300)) && new Set(value).size === value.length;
 
 function validateReceipt(attempt, result) {
-  const { phase, scope, inputs } = attempt;
+  const { phase, scope, inputs, critiqueRecovery } = attempt;
   assert(result && result.attemptId === attempt.attemptId && result.binding === attempt.binding &&
     ['passed', 'blocked', 'unknown'].includes(result.status) &&
     keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt']), 'Missing or foreign worker result');
@@ -101,13 +103,20 @@ function validateReceipt(attempt, result) {
         ? fingerprint(r.validationPolicySha256) && bounded(r.validationInvocation, 512)
         : r.validationMode === (attempt.validationProtocol ? 'inline' : undefined) &&
           r.validationPolicySha256 === undefined && r.validationInvocation === undefined),
-    plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals', 'postMergeChecks']) &&
+    plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals', 'postMergeChecks', 'acceptanceSha256']) &&
+      (critiqueRecovery
+        ? r.commentId === critiqueRecovery.plan.commentId && r.url === critiqueRecovery.plan.url &&
+          r.fingerprint !== critiqueRecovery.plan.fingerprint && fingerprint(r.acceptanceSha256)
+        : r.acceptanceSha256 === undefined) &&
       (r.postMergeChecks === undefined || attempt.splitProof === true && scope.endpoint === 'merge' && postMergeChecks(r.postMergeChecks)) &&
       commentLink(scope, `issues/${scope.issue}`, r) && fingerprint(r.fingerprint) && Array.isArray(r.riskSignals) &&
       r.riskSignals.length <= 3 && r.riskSignals.every((value) => ['concurrency', 'lifecycle', 'process-boundary'].includes(value)) &&
       new Set(r.riskSignals).size === r.riskSignals.length,
     critique: () => exact(['planFingerprint', 'source', 'accepted']) &&
       r.planFingerprint === inputs.plan.fingerprint && bounded(r.source, 512) && r.accepted === true,
+    'verify-recovered-plan': () => exact(['commentId', 'fingerprint', 'acceptanceSha256']) &&
+      r.commentId === inputs.plan.commentId && r.fingerprint === inputs.plan.fingerprint &&
+      r.acceptanceSha256 === inputs.plan.acceptanceSha256,
     implement: () => exact(['pr', 'url', 'head', 'planFingerprint', 'branch', 'draft', 'validation', 'validationState', 'summary']) &&
       positive(r.pr) && r.url === `https://github.com/${scope.repository}/pull/${r.pr}` &&
       sha(r.head) && r.planFingerprint === inputs.plan.fingerprint && r.branch === scope.branch &&
@@ -153,19 +162,22 @@ function validateReceipt(attempt, result) {
   return { status: 'passed', receipt: r };
 }
 
-function planGate(runId, config, inputs) {
+function planGate({ runId, critiqueRecovery }, config, inputs) {
   return evaluateFactoryProcess(config, {
-    stage: 'plan', plannerId: `${runId}:plan`, planFingerprint: inputs.plan.fingerprint,
+    stage: 'plan', plannerId: `${critiqueRecovery?.runId ?? runId}:plan`, planFingerprint: inputs.plan.fingerprint,
     riskSignals: inputs.plan.riskSignals,
     ...(inputs.critique ? { critique: { planFingerprint: inputs.critique.planFingerprint,
       reviewerId: `${runId}:critique`, source: inputs.critique.source, outcome: 'accepted' } } : {}),
   });
 }
 
-function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol }, phase, inputs, select) {
+const skipCritique = (binding, config, inputs) =>
+  !binding.critiqueRecovery && planGate(binding, config, inputs).action === 'proceed';
+
+function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery }, phase, inputs, select) {
   const attempt = { attemptId: `${runId}:${phase.id}`, phase: phase.id, scope, configFingerprint,
     inputs: { ...inputs }, selection: select(phase.profile), ...(splitProof ? { splitProof: true } : {}),
-    ...(validationProtocol ? { validationProtocol } : {}) };
+    ...(validationProtocol ? { validationProtocol } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}) };
   attempt.binding = digest(attempt);
   return attempt;
 }
@@ -175,8 +187,9 @@ export function seedCheckpoint({ binding, config, select, journal, receipts, che
   const seeds = [];
   const through = receipts.assess ? finalDraftPhase : phases.findIndex(({ id }) => id === 'validate');
   for (const phase of phases.slice(0, through + 1)) {
+    if (phase.id === 'verify-recovered-plan') continue;
     if (validationPhase(phase.id) && inputs.triage?.validationMode !== 'separate') continue;
-    if (phase.id === 'critique' && planGate(binding.runId, config, inputs).action === 'proceed') continue;
+    if (phase.id === 'critique' && skipCritique(binding, config, inputs)) continue;
     if (repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
     const attempt = makeAttempt(binding, phase, inputs, select);
     const result = { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt: receipts[phase.id] };
@@ -195,9 +208,10 @@ export function seedCheckpoint({ binding, config, select, journal, receipts, che
 }
 
 export async function runFactory({ binding, config, select, journal, dispatch, signal, progress = () => {} }) {
-  const { runId, scope } = binding;
+  const { scope, critiqueRecovery } = binding;
   const inputs = {};
-  for (const phase of phasesFor(scope, binding.validationProtocol)) {
+  let verifiedBeforeDispatch = false;
+  for (const phase of phasesFor(scope, binding.validationProtocol, critiqueRecovery)) {
     if (validationPhase(phase.id) && inputs.triage?.validationMode !== 'separate') continue;
     signal?.throwIfAborted();
     if (repairPhase(phase.id) && !repairAllowed(binding, config, inputs)) continue;
@@ -205,9 +219,10 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
       return { status: 'blocked', phase: 'review', reason: 'The finding requires correction before proof' };
     }
     if (['critique', 'implement'].includes(phase.id)) {
-      const gate = planGate(runId, config, inputs);
-      if (phase.id === 'critique' && gate.action === 'proceed') continue;
-      if (gate.action !== (phase.id === 'critique' ? 'critique' : 'proceed')) {
+      const gate = planGate(binding, config, inputs);
+      const reviewing = phase.id === 'critique';
+      if (reviewing && gate.action === 'proceed' && !critiqueRecovery) continue;
+      if (gate.action !== 'proceed' && (!reviewing || gate.action !== 'critique')) {
         return { status: 'blocked', phase: phase.id, reason: gate.reason };
       }
     }
@@ -215,6 +230,10 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
     const key = attempt.attemptId;
     const cached = journal.read(`${key}:result`);
     const existing = journal.read(`${key}:intent`);
+    if (phase.id === 'implement' && critiqueRecovery && existing === undefined && cached === undefined &&
+      (!inputs.critique?.accepted || !verifiedBeforeDispatch)) {
+      return { status: 'blocked', phase: phase.id, reason: 'No current recovered-plan verification before a new Implement dispatch.' };
+    }
     if (existing !== undefined) assert(existing === attempt.binding, 'Attempt inputs changed');
     if (cached !== undefined) assert(existing === attempt.binding, 'Result has no original intent');
     let result = cached;
@@ -256,9 +275,11 @@ export async function runFactory({ binding, config, select, journal, dispatch, s
       assert(journal.claim(`${key}:result`, result), 'Outcome already recorded; stop concurrent processing');
       progress({ phase, attempt, ...result, mode });
       if (phase.id === 'plan' && result.status === 'passed' &&
-        planGate(runId, config, { plan: result.receipt }).action === 'proceed') {
+        skipCritique(binding, config, { plan: result.receipt })) {
         progress({ phase: phases.find(({ id }) => id === 'critique'), status: 'skipped' });
       }
+      // A prior boundary read cannot authorize a new writer after a restart.
+      if (phase.id === 'verify-recovered-plan' && result.status === 'passed') verifiedBeforeDispatch = true;
     }
 
     const checked = validateReceipt(attempt, result);
@@ -278,7 +299,7 @@ export function readTimeline({ binding, config, select, journal }) {
   const inputs = {};
   const timeline = [];
   let pastFrontier = false;
-  for (const phase of phasesFor(binding.scope, binding.validationProtocol)) {
+  for (const phase of phasesFor(binding.scope, binding.validationProtocol, binding.critiqueRecovery)) {
     if (validationPhase(phase.id) && !pastFrontier && inputs.triage?.validationMode !== 'separate') continue;
     if (repairPhase(phase.id)) {
       if (binding.feedback !== true) continue;
@@ -288,7 +309,7 @@ export function readTimeline({ binding, config, select, journal }) {
       timeline.push({ phase, status: 'pending', candidate: candidate(inputs) });
       continue;
     }
-    if (phase.id === 'critique' && planGate(binding.runId, config, inputs).action === 'proceed') {
+    if (phase.id === 'critique' && skipCritique(binding, config, inputs)) {
       timeline.push({ phase, status: 'skipped' });
       continue;
     }

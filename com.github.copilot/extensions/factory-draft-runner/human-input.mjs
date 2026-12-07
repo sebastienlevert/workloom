@@ -4,6 +4,7 @@ const nextStep = {
   triage: 'Resolve missing issue details, ownership, or dependencies on the original issue.',
   plan: 'Verify access to the original issue and settle any open planning decision.',
   critique: 'Resolve the reported design or coverage concern before implementation.',
+  'verify-recovered-plan': 'Reconcile the recovered plan and destination; do not start another attempt.',
   implement: 'Resolve the reported permission, checkout, or validation problem. Keep any existing branch or draft.',
   validate: 'Check the repository validator and its terminal receipt for this exact draft before continuing.',
   correct: 'Resolve the reported correction or validation problem on the same draft.',
