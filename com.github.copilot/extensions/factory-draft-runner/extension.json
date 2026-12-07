@@ -3,7 +3,7 @@
   "initialization": "module",
   "tools": [
     {
-      "name": "workloom_factory_draft_runner",
+      "name": "workloom_factory_runner",
       "description": "Start, inspect or resume a Workloom run, retry an eligible settled Triage or Plan Critique hold, export/adopt a proof checkpoint, or promote a verified single-issue draft under fresh explicit merge authority.",
       "parameters": {
         "type": "object",

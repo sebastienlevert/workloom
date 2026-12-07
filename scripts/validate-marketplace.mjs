@@ -36,8 +36,9 @@ export function validateMarketplace(root = defaultRoot) {
   const extension = 'com.github.copilot/extensions/factory-draft-runner';
   assert(lstatSync(join(root, extension, 'extension.mjs'), { throwIfNoEntry: false })?.isFile(),
     'Factory extension entry is required in the Copilot namespace');
-  assert(readJson(root, `${extension}/extension.json`).tools?.some(
-    ({ name }) => name === 'workloom_factory_draft_runner'), 'Factory extension must advertise the runner tool');
+  const { tools } = readJson(root, `${extension}/extension.json`);
+  assert.deepEqual(Array.isArray(tools) ? tools.map((tool) => tool?.name) : tools, ['workloom_factory_runner'],
+    'Factory extension must advertise exactly one runner tool');
 
   for (const path of ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json']) {
     const compatibility = readJson(root, path);

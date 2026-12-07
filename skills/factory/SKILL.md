@@ -64,7 +64,8 @@ These are skill-request options, not executable CLI commands. Resolve the exact
 repository, ordered issue references, selected endpoint and explicit finite limits.
 
 The opt-in `--runner` route uses the [trusted-base delivery default](references/ready-runner.md)
-for new starts, falling back to draft when no default is declared. Follow the
+for new starts, falling back to draft when no default is declared. Discover the
+packaged `workloom_factory_runner` tool to run these operations. Follow the
 [deterministic draft runner](references/draft-runner.md) for single issue
 kickoff, `--status`, `--resume` or an explicit `--retry` of a settled Triage or
 Plan Critique hold. A private Plan Critique handoff failure has its own

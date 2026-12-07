@@ -9,6 +9,7 @@ import { createController, defineDraftWorkflow, pinProfile, pinnedOwnerInstructi
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
 import { localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
+import { issueKey } from '../com.github.copilot/extensions/factory-draft-runner/runner.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 import { readDeliveryPolicy } from '../skills/factory/scripts/delivery-policy.mjs';
 import { reviewPanelPolicy } from '../skills/factory/scripts/review-panel.mjs';
@@ -581,14 +582,14 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, testPrivateCritique,
     setMode: (next) => { mode = next; },
-    async recordPreHostKickoff(owners) {
-      const key = 'kickoff:test-owner/project#7';
-      const binding = { scope, profile, feedback: true, humanInput: true, reportClock: true,
+    async recordPinnedKickoff(item, owners) {
+      const key = issueKey(item);
+      const binding = { scope: item, profile, feedback: true, humanInput: true, reportClock: true,
         validationProtocol: 1, requiredChecksOnly: true, owners };
       const fingerprint = digest(binding);
       assert(journal.claim(key, { version: 1, fingerprint, binding }));
       const run = await session.workflow.start(workflow, {
-        args: { scope, fingerprint }, notifyOnComplete: true, logPhaseNames: false,
+        args: { scope: item, fingerprint }, notifyOnComplete: true, logPhaseNames: false,
       });
       assert(journal.claim(`${key}:native`, { runId: run.runId, fingerprint }));
     },
@@ -1773,19 +1774,53 @@ test('batch admission rejects mixed hosts and held Enterprise items retain their
   }
 });
 
+const crlfOwners = readFileSync(new URL('../skills/triage/SKILL.md', import.meta.url), 'utf8').includes('\r\n');
+// Whole owner packet digests from base b13489d (and the pre-host public fixture), not the candidate package.
+const preRenameOwners = crlfOwners ? '608a11daac22d91f1b6af2198cd340e8a63930b29137a1c16a6c6805973c8f1d'
+  : '87cfb4db5de650d8107e0971b86121c3cb530a7b4602475e73c34e0af2f47079';
+const preHostOwners = crlfOwners ? 'ee079dbce6ecd10da711f7dd539b1b30d26da365ca486c71df84a32c5cf07a9c'
+  : 'a4c341e89ed2d3cc926394787c5fe5ddb85f6561d6c097463af35fd063fdd8cb';
+
+test('pre-rename public and Enterprise runs resume the original candidate with their pinned owners', async (t) => {
+  for (const [item, lookup] of [[scope, { ...select, host: 'github.com' }], [enterpriseScope, enterpriseSelect]]) {
+    const h = await harness(t, { respond({ attempt, mode, result }) {
+      if (attempt.phase === 'proof' && mode === 'execute') return undefined;
+      return result;
+    } });
+    await h.recordPinnedKickoff(item, preRenameOwners);
+    assert.equal((await h.settle()).status, 'paused');
+    h.connect();
+    const status = await h.invoke({ action: 'status', ...lookup });
+    assert.equal(status.runId, 'native-run');
+    assert.equal(status.nativeStatus, 'paused');
+    const resumed = await h.invoke({ action: 'resume', ...lookup });
+    assert.equal(resumed.runId, status.runId);
+    assert.equal(resumed.result.status, 'verified-draft');
+    assert.equal(h.starts, 1);
+    assert.deepEqual(h.calls.map(({ attempt, mode }) => [attempt.phase, mode]),
+      [['triage', 'execute'], ['plan', 'execute'], ['implement', 'execute'], ['review', 'execute'],
+        ['proof', 'execute'], ['proof', 'reconcile'], ['assess', 'execute']]);
+    const { prompt } = h.calls.at(-2);
+    assert.match(prompt, /Discover the packaged `workloom_factory_draft_runner` tool and call `start`:/);
+    assert.match(prompt, /<!-- workloom:github-target:v1 -->/);
+    assert(prompt.includes(`Bound GitHub host: ${lookup.host}.`));
+  }
+});
+
 test('a pre-host kickoff resumes against its exact pinned owners, without loosening the digest', async (t) => {
-  const crlf = readFileSync(new URL('../skills/triage/SKILL.md', import.meta.url), 'utf8').includes('\r\n');
-  const owners = crlf ? 'ee079dbce6ecd10da711f7dd539b1b30d26da365ca486c71df84a32c5cf07a9c'
-    : 'a4c341e89ed2d3cc926394787c5fe5ddb85f6561d6c097463af35fd063fdd8cb';
   const h = await harness(t, { respond({ attempt, mode, result }) {
     if (attempt.phase === 'triage' && mode === 'execute') return undefined;
     return result;
   } });
-  await h.recordPreHostKickoff(owners);
+  await h.recordPinnedKickoff(scope, preHostOwners);
   assert.equal((await h.settle()).status, 'paused');
   h.connect();
   assert.equal((await h.invoke({ action: 'resume', host: 'github.com', ...select })).result.status, 'verified-draft');
   assert(!h.calls[0].prompt.includes('<!-- workloom:github-target:v1 -->'));
+  const enterprise = await harness(t);
+  await enterprise.recordPinnedKickoff(enterpriseScope, preHostOwners);
+  assert.equal((await enterprise.settle()).status, 'halted');
+  assert.deepEqual(enterprise.calls, []);
   const prior = { triage: 'original\n' };
   assert.throws(() => pinnedOwnerInstructions({
     triage: 'tampered\n\n<!-- workloom:github-target:v1 -->\nnew instructions',
@@ -1793,6 +1828,19 @@ test('a pre-host kickoff resumes against its exact pinned owners, without loosen
   assert.throws(() => pinnedOwnerInstructions({
     triage: 'original\n\n<!-- workloom:github-target:v1 -->\n<!-- workloom:github-target:v1 -->',
   }, digest(prior), true), /Ambiguous/);
+});
+
+test('the rename projection holds on unrelated owner drift and repeated discovery text', () => {
+  const old = 'Discover the packaged `workloom_factory_draft_runner` tool and call `start`:';
+  const current = 'Use the tool named in the [Factory skill](../SKILL.md) and call `start`:';
+  for (const legacyPublic of [false, true]) {
+    const prior = { 'draft-runner': old, triage: 'original' };
+    assert.throws(() => pinnedOwnerInstructions(
+      { 'draft-runner': current, triage: 'tampered' }, digest(prior), legacyPublic), /Pinned owning skills changed/);
+    assert.throws(() => pinnedOwnerInstructions(
+      { 'draft-runner': `${current}\n${current}` }, digest({ 'draft-runner': `${old}\n${current}` }), legacyPublic),
+      /Ambiguous runner tool discovery/);
+  }
 });
 
 test('an explicit-public batch reuses the historical public reservation and derived run ID', async (t) => {
@@ -2459,7 +2507,12 @@ test('queued or interrupted Ship reconciles read-only and never fabricates closu
 test('the shared catalog discovers the opt-in Factory runner and the skill routes to the same tool', () => {
   const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
   const manifest = JSON.parse(read('../com.github.copilot/extensions/factory-draft-runner/extension.json'));
-  assert.match(read('../skills/factory/references/draft-runner.md'), new RegExp(manifest.tools[0].name));
+  assert.deepEqual(manifest.tools.map(({ name }) => name), ['workloom_factory_runner']);
+  for (const path of ['../skills/factory/SKILL.md', '../skills/factory/references/batch-runner.md']) {
+    assert(read(path).includes(`\`${manifest.tools[0].name}\``), path);
+    assert.doesNotMatch(read(path), /workloom_factory_draft_runner/, path);
+  }
+  assert.match(read('../skills/factory/references/draft-runner.md'), /\[Factory skill\]\(\.\.\/SKILL\.md\).*call `start`:/);
   assert.match(read('../skills/factory/SKILL.md'), /--runner[\s\S]*references\/draft-runner\.md/);
   assert(manifest.tools[0].parameters.properties.action.enum.includes('promote'));
   assert.match(read('../skills/factory/SKILL.md'), /--runner --promote --merge/);

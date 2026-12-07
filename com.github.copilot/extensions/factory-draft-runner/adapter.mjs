@@ -66,6 +66,8 @@ const replySchema = {
 };
 const batchKey = (batch) => `batch:${issueKey(batch.issues[0])}`;
 const hostGuidanceMarker = /\r?\n<!-- workloom:github-target:v1 -->/;
+const runnerDiscovery = 'Use the tool named in the [Factory skill](../SKILL.md) and call `start`:';
+const legacyRunnerDiscovery = 'Discover the packaged `workloom_factory_draft_runner` tool and call `start`:';
 
 function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validationProtocol, panelProtocol) {
   const mergeOwners = endpoint === 'merge' ? ['merge-runner', 'ship', 'merge'] : [];
@@ -85,14 +87,24 @@ function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validati
 
 export function pinnedOwnerInstructions(instructions, expected, legacyPublic) {
   if (digest(instructions) === expected) return instructions;
-  assert(legacyPublic, 'Pinned owning skills changed; hold original run');
-  const original = Object.fromEntries(Object.entries(instructions).map(([name, text]) => {
-    const parts = text.split(hostGuidanceMarker);
-    assert(parts.length <= 2, 'Ambiguous GitHub target guidance; hold original run');
-    return [name, parts[0]];
-  }));
-  assert(digest(original) === expected, 'Pinned owning skills changed; hold original run');
-  return original;
+
+  // Restore only the historical guide sentence; the original complete digest still decides.
+  const parts = instructions['draft-runner']?.split(runnerDiscovery);
+  assert(!parts || parts.length <= 2, 'Ambiguous runner tool discovery; hold original run');
+  const renamed = parts?.length === 2 ? { ...instructions, 'draft-runner': parts.join(legacyRunnerDiscovery) } : undefined;
+  if (renamed && digest(renamed) === expected) return renamed;
+
+  if (legacyPublic) {
+    for (const candidate of renamed ? [instructions, renamed] : [instructions]) {
+      const original = Object.fromEntries(Object.entries(candidate).map(([name, text]) => {
+        const parts = text.split(hostGuidanceMarker);
+        assert(parts.length <= 2, 'Ambiguous GitHub target guidance; hold original run');
+        return [name, parts[0]];
+      }));
+      if (digest(original) === expected) return original;
+    }
+  }
+  assert.fail('Pinned owning skills changed; hold original run');
 }
 
 async function collectPanel(ctx, journal, attempt, instructions) {

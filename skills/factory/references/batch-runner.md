@@ -19,7 +19,7 @@ repository, actor, authority reference, target branch and base SHA. Deduplicate
 references before kickoff by rejecting repeated issues; do not silently change
 the list. Reserve a distinct branch and sibling worktree destination for each
 item, but do not create them before the owning implementation phase.
-Start `workloom_factory_draft_runner` once with `action: "start"` and `scopes`,
+Start `workloom_factory_runner` once with `action: "start"` and `scopes`,
 the ordered array of normal issue `scope` objects (`endpoint: "draft"` and
 `backend: "subagent"` per item). Set `mode: "parallel"` and `maxAgents` only for
 explicit parallel execution; sequential needs neither.
