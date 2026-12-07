@@ -721,6 +721,10 @@ test('private planning revalidates target movement without discarding the draft 
       const { result } = await h.settle();
       assert.equal(result.status, 'verified-draft');
       assert.equal(result.base, baseB);
+      const initial = h.calls.find(({ attempt }) => attempt.phase === 'triage');
+      const revalidation = h.calls.find(({ attempt }) => attempt.phase === 'revalidate-base');
+      assert.match(initial.prompt, /ready: boolean, required title: the exact issue title \(one line, at most 180 characters\)/);
+      assert.match(revalidation.prompt, /triage: fresh complete Triage receipt at observedSha including required title: the exact issue title \(one line, at most 180 characters\)/);
       const observed = h.calls.find(({ attempt }) => attempt.attemptId === 'native-run:draft-critique-4');
       assert.equal(observed.handoff.baseSha, baseB);
       assert.deepEqual(observed.attempt.inputs['draft-plan'].riskSignals, []);
@@ -971,6 +975,7 @@ test('one kickoff runs all skills in order, critiques risk and independently ver
   assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
     ['triage', 'plan', 'critique', 'implement', 'review', 'proof', 'assess']);
   assert.deepEqual(h.nativePhases, ['Triage', 'Plan', 'Plan critique', 'Implement', 'Review', 'Prove', 'Verify draft']);
+  assert.match(h.calls[0].prompt, /ready: boolean, optional title: the exact issue title \(one line, at most 180 characters\)/);
   assert(h.calls[3].prompt.includes('registered Workloom implement skill'));
   assert(h.calls.every(({ prompt }) => prompt.includes('At every Factory phase, separate the evidence')));
   assert(h.calls.every(({ prompt }) => prompt.includes('optional root `FACTORY.md` from')));

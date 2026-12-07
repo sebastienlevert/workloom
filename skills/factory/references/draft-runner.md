@@ -138,7 +138,9 @@ Triage records five fingerprints in `privateBase`. Use exact UTF-8 bytes for
 the issue body (`acceptance`). For other fields, hash UTF-8 JSON with object
 keys sorted recursively and unordered sets sorted by stable identity; retain
 array order wherever it affects a requirement. Check the issue's identity,
-open state and title separately.
+open state and title separately. Both the initial Triage receipt and the
+nested Triage receipt from base revalidation require `title`: the exact issue
+title on one line, at most 180 characters.
 
 | Field | Verified input |
 | --- | --- |

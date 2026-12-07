@@ -21,9 +21,9 @@ const parallelPhase = 'Run parallel batch';
 const recoveryPhase = 'Recover shared checkpoint';
 const configPath = new URL('../../../skills/factory/config.json', import.meta.url);
 const owners = [...new Set(phases.filter(({ skill }) => !['ship', 'address', 'candidate-validation', 'post'].includes(skill)).map(({ skill }) => skill))];
+const issueTitleField = 'title: the exact issue title (one line, at most 180 characters)';
 const fields = {
-  triage: 'ready: boolean, optional title: the exact issue title (one line, at most 180 characters)',
-  'revalidate-base': 'observedSha: exact current tip, mergeBaseSha: independently observed merge base, triage: fresh complete Triage receipt at observedSha, source: bounded evidence reference',
+  'revalidate-base': `observedSha: exact current tip, mergeBaseSha: independently observed merge base, triage: fresh complete Triage receipt at observedSha including required ${issueTitleField}, source: bounded evidence reference`,
   'draft-plan': 'body: complete plan markdown (up to 24,000 UTF-8 bytes), fingerprint: SHA-256 of its exact bytes, riskSignals: string[]',
   'draft-critique': 'planFingerprint: string, source: string, accepted: boolean',
   plan: 'commentId: integer, url: string, fingerprint: string, riskSignals: string[]',
@@ -270,8 +270,10 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff) {
     revalidate: ' OR only baseSha, pr, head, validationPolicySha256, feedback when a demonstrated in-scope source defect prevents success',
     proof: ' OR only baseSha, pr, head, feedback when a demonstrated in-scope source defect prevents success',
   })[phase.id] ?? '';
-  const outputFields = attempt.feedbackProtocol && phase.id === 're-review'
-    ? 'pr: integer, head: string, source: string, clean: boolean' : fields[phase.id];
+  const outputFields = phase.id === 'triage'
+    ? `ready: boolean, ${baseMovement ? 'required' : 'optional'} ${issueTitleField}`
+    : attempt.feedbackProtocol && phase.id === 're-review'
+      ? 'pr: integer, head: string, source: string, clean: boolean' : fields[phase.id];
   const work = recoveredWork ?? (loopWork || (repairRoute
     ? 'Review the exact draft; return passed with clean: true when no actionable finding remains, or clean: false plus one precise, in-scope corrective finding on that head (one plain-text line, at most 1024 characters). Return a hold for a material scope or authority change. Do not edit or post feedback.'
     : phase.work));
