@@ -10,28 +10,33 @@ Standalone owners and legacy no-profile runs keep their direct execution.
 
 ## One editable model profile
 
-[config.json](../config.json) is the single source of model IDs, default reasoning
-effort and optional higher effort. Edit that file to change routing; do not copy
-model names into skill prose, worker frontmatter or global CLI settings.
-
-The dependency-free reader performs no network access, installation or execution:
+[config.json](../config.json) provides all six role defaults and the bundled
+process, continuation and budget settings. A new kickoff selects one optional
+routing source: `.workloom/factory.json` at the verified target's exact trusted
+base, then `~/.workloom/<host>/<owner>/<repo>/factory.json`, then bundled defaults.
+Do not combine the repository and personal files. Invalid, unsafe or
+unreadable input blocks; only verified absence allows fallback.
 
 ```text
-node <toolkit>\skills\factory\scripts\phase-config.mjs
-node <toolkit>\skills\factory\scripts\phase-config.mjs <config.json> <capabilities.json>
-node <toolkit>\skills\factory\scripts\phase-config.mjs <config.json> <capabilities.json> <phase> --escalate
+node <toolkit>\skills\factory\scripts\phase-config.mjs --target <host> <owner/repo> <trusted-base-sha> <capabilities.json>
 ```
 
-Inspection alone returns `capabilitiesChecked: false`, never launch readiness.
-For resolution, supply the host's current advertised model metadata in bounded
+Run the resolver under normal tool permissions. It uses host-qualified `gh`
+reads and, only when applicable, the authenticated user's home. It never reads
+the orchestrator's or candidate's config as the trusted repository file.
+Supply the host's current advertised selectable model metadata in bounded
 session-local JSON: `{"models":[{"id":"<exact ID>","reasoningEfforts":["<supported level>"]}]}`.
 Do not assume model names, aliases or effort support. Missing/ambiguous models
 or unsupported default/escalation efforts block before the first launch; never
 silently choose another model, provider or effort. The canonical fingerprint
-ignores whitespace/key ordering, not changes to effective routing.
+ignores whitespace/key ordering, not changes to effective routing. The source
+SHA-256 covers the exact selected bytes. See the [configuration examples](../../../docs/factory-guide.md#configure-phase-routing).
 
-Bind the actual authorized invocation's model/effort requirements, profile path,
-version, fingerprint and resolved selections before creating the coordinator.
+Bind the actual authorized invocation's model/effort requirements, canonical
+target/base, source kind, byte digest, effective fingerprint and resolved role
+selections before creating either kind of coordinator. Keep the effective
+config and binding private. Never retain a personal source path or raw file
+in worker prompts, logs, GitHub publications or exported checkpoints.
 Use native model/effort parameters only when user/persistent instructions and
 host policy authorize those overrides. Otherwise require verified matching
 native agent/profile settings; an unsupported override is a hold, not permission
@@ -39,10 +44,11 @@ to edit settings or run another CLI. Configuration is routing data, not authorit
 Current native receipts must corroborate the requested model/effort; a child
 report alone is not proof of native selection.
 
-Pin the resolved profile for the run. Resume does not reread an edited file as
-new authority. A routing change requires explicit owner intent, prior quiescence,
-validated capabilities and a newly recorded binding, retaining consumed budgets
-and original scope/consent. No-profile legacy runs stay on their original direct
+Use the same resolved pin for the run's whole lifecycle. Resume and
+reconciliation do not reread sources, select alternatives or rewrite old
+attempts. Verify that the host still supports the original pair before a
+worker launch; unavailable selection is a hold. New, authorized invocations
+resolve current sources. No-profile legacy runs stay on their original direct
 executor path until an explicit, quiescent migration.
 
 The same file also holds `limits.correctionCycles`. New admissions select that
@@ -121,7 +127,7 @@ bounded handoff:
 Phase readiness: batch/item/slot <binding>; coordinator <ID/generation>.
 Phase/attempt <key/ID/generation>; owning skill/operation <bounded scope>.
 Original issue/plan/PR <exact references>; worktree <prepared path>.
-Candidate <head/base>; profile <version/fingerprint>; model/effort <resolved pair>.
+Candidate <head/base>; profile <version/effective fingerprint/source kind/source SHA-256>; role/model/effort <pinned selection>.
 Original request/consent <reference, actor/access, scope and selected endpoint>.
 Remaining/consumed corrections <counts>; usage <original start and native binding>.
 Evidence <receipt references/findings/input hashes>; return route <coordinator>.

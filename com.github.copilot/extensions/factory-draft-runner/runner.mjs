@@ -281,6 +281,10 @@ function planGate({ runId, critiqueRecovery }, config, inputs) {
 const skipCritique = (binding, config, inputs) =>
   !binding.critiqueRecovery && planGate(binding, config, inputs).action === 'proceed';
 
+export const selectPinnedPhase = (profile, phase) => profile.profileSource
+  ? { ...profile.selections[phase], phase, profileSource: profile.profileSource }
+  : profile.selections[phase];
+
 function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol,
   panelProtocol, privateCritiqueProtocol, privateRecovery, checkpointAcceptanceSha256 },
   phase, inputs, select,
@@ -534,7 +538,7 @@ export function privatePredecessor(journal, scope, runId, kickoffFingerprint) {
   const timeline = readTimeline({
     binding: { runId, scope: originalScope, configFingerprint: profile.configFingerprint, feedback, splitProof,
       validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol },
-    config: profile.config, select: (phase) => profile.selections[phase], journal,
+    config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal,
   });
   const hold = timeline.at(-1);
   const history = timeline.slice(0, -1);

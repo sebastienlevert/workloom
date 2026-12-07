@@ -13,6 +13,7 @@ import { issueKey } from '../com.github.copilot/extensions/factory-draft-runner/
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 import { readDeliveryPolicy } from '../skills/factory/scripts/delivery-policy.mjs';
 import { reviewPanelPolicy } from '../skills/factory/scripts/review-panel.mjs';
+import { routingGit } from './helpers/factory-routing.mjs';
 
 const scope = {
   repository: 'test-owner/project', issue: 7, actor: 'maintainer', authorityRef: 'user-turn-1',
@@ -101,7 +102,8 @@ function passed(attempt, risky) {
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
   mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
   panel = false, lensResponse, loop = false, correctionLimit, privateCritique = false, legacyReadFailure, rejectHandoff,
-  typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads } = {}) {
+  typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
+  profileReaders } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -112,11 +114,12 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       .filter((phase) => phase.model === modelId).flatMap(({ reasoningEffort, escalationEffort }) =>
         [reasoningEffort, escalationEffort].filter(Boolean)),
   }));
+  let unavailable;
   const model = {
     list: async () => ({ list: models.map(({ modelId: id }) => ({
       id, name: ({ 'gpt-6.2-astra': 'GPT-6.2 Astra', 'gpt-6.2-sol': 'GPT-6.2 Sol' })[id],
     })) }),
-    getSelectionPolicy: async () => ({ ready: true, models }),
+    getSelectionPolicy: async () => ({ ready: true, models: models.filter(({ modelId }) => modelId !== unavailable) }),
   };
   const profile = await pinProfile(model, config);
   const calls = [], logs = [], finishReports = [], promotions = [], publications = new Map(), lenses = [];
@@ -456,7 +459,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             nativePhases.push(title);
           },
           log(line) { logs.push(line); },
-          session: { ...human, rpc: { eventLog }, workflow: { getRunDetail, getRun }, send: sendFollowUp,
+          session: { ...human, rpc: { eventLog, model }, workflow: { getRunDetail, getRun }, send: sendFollowUp,
             log: async (message) => { finishReports.push(message); } },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
@@ -518,7 +521,9 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               validate: 'delivery', revalidate: 'delivery',
               'ready-check': 'review', ready: 'delivery', 'verify-ready': 'proof',
               'merge-check': 'review', ship: 'delivery', 'verify-merge': 'proof' }[attempt.phase];
-            assert.equal(opts.model, profile.selections[profileKey].model);
+            if (attempt.selection.profileSource) assert.equal(attempt.selection.phase, profileKey);
+            else assert.equal(opts.model, profile.selections[profileKey].model);
+            assert.equal(opts.model, attempt.selection.model);
             assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
             calls.push({ attempt, mode, prompt, handoff });
             const result = passed(attempt, risky);
@@ -577,10 +582,11 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     workflow = defineDraftWorkflow(journal);
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       privateCritiqueProtocol: privateCritique ? 1 : 0,
-      ...(correctionLimit === undefined ? {} : { resolveProfile: async () => profile }) });
+      ...(profileReaders ? { profileReaders } : { resolveProfile: async () => profile }) });
   };
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, testPrivateCritique,
+    setUnavailable: (modelId) => { unavailable = modelId; },
     setMode: (next) => { mode = next; },
     async recordPinnedKickoff(item, owners) {
       const key = issueKey(item);
@@ -1780,6 +1786,73 @@ const preRenameOwners = crlfOwners ? '608a11daac22d91f1b6af2198cd340e8a63930b291
   : '87cfb4db5de650d8107e0971b86121c3cb530a7b4602475e73c34e0af2f47079';
 const preHostOwners = crlfOwners ? 'ee079dbce6ecd10da711f7dd539b1b30d26da365ca486c71df84a32c5cf07a9c'
   : 'a4c341e89ed2d3cc926394787c5fe5ddb85f6561d6c097463af35fd063fdd8cb';
+
+test('the native runner pins the winning bytes and exact dispatch through reconciliation', async (t) => {
+  const first = { model: 'gpt-6.2-sol', reasoningEffort: 'high' };
+  const next = { ...first, reasoningEffort: 'low' };
+  const routing = (planning) => JSON.stringify({ version: 1, phases: { planning } });
+  const initial = routingGit(scope, routing(first));
+  const later = routingGit(scope, routing(next));
+  let current = initial;
+  const profileReaders = {
+    readGit: (args) => current.readGit(args),
+    homeDirectory: () => assert.fail('Repository profile must not probe personal config'),
+  };
+  const interrupted = await harness(t, { profileReaders, respond({ attempt, mode, result }) {
+    if (attempt.phase === 'triage' && mode === 'execute') return undefined;
+    return result;
+  } });
+  const start = { action: 'start', scope };
+  const [a, b] = await Promise.all([interrupted.invoke(start), interrupted.invoke(start)]);
+  assert.equal(interrupted.starts, 1);
+  assert([a, b].some(({ runId }) => runId === 'native-run'));
+  const reads = initial.calls.length;
+  assert(reads >= 4);
+  assert.equal((await interrupted.settle()).status, 'paused');
+  const original = interrupted.read(issueKey(scope));
+  assert.deepEqual(original.binding.profile.selections.planning, first);
+  const source = original.binding.profile.profileSource;
+  assert.deepEqual(source, { version: 1, host: 'github.com', repository: scope.repository,
+    baseSha: scope.baseSha, source: 'repository', sha256: hashBody(routing(first)) });
+  current = later;
+  interrupted.connect();
+  assert.equal((await interrupted.invoke({ action: 'status', ...select })).nativeStatus, 'paused');
+  assert.equal((await interrupted.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+  const [before, after] = interrupted.calls.map(({ attempt }) => attempt);
+  assert.equal(after.binding, before.binding);
+  assert.deepEqual(after.selection, { ...first, phase: 'planning', profileSource: source });
+  assert.equal(later.calls.length, 0);
+  assert.equal(initial.calls.length, reads);
+  assert.equal(interrupted.read(issueKey(scope)).fingerprint, original.fingerprint);
+  const fresh = await harness(t, { profileReaders });
+  await fresh.invoke(start);
+  assert.equal((await fresh.settle()).result.status, 'verified-draft');
+  assert.deepEqual(fresh.read(issueKey(scope)).binding.profile.selections.planning, next);
+  assert.notEqual(fresh.read(issueKey(scope)).binding.profile.profileSource.sha256, source.sha256);
+});
+
+test('a denied source or unavailable pinned model does not launch a worker', async (t) => {
+  const fixture = routingGit(scope, JSON.stringify({ version: 1, phases: {} }));
+  let deny = true;
+  const h = await harness(t, {
+    profileReaders: { readGit: (args) => { if (deny) throw new Error('private path'); return fixture.readGit(args); } },
+    respond({ attempt, mode, result }) { return attempt.phase === 'triage' && mode === 'execute' ? undefined : result; },
+  });
+  const start = { action: 'start', scope };
+  const rejected = await h.invoke(start);
+  assert.equal(rejected.status, 'blocked');
+  assert(!JSON.stringify(rejected).includes('private path'));
+  assert.equal(h.read(issueKey(scope)), undefined);
+  assert.equal(h.starts, 0);
+  deny = false;
+  await h.invoke(start);
+  assert.equal((await h.settle()).status, 'paused');
+  h.setUnavailable('gpt-6.2-astra');
+  const resumed = await h.invoke({ action: 'resume', ...select });
+  assert.equal(resumed.result.status, 'blocked');
+  assert.equal(h.calls.length, 1);
+  assert.equal(fixture.calls.length, 4);
+});
 
 test('pre-rename public and Enterprise runs resume the original candidate with their pinned owners', async (t) => {
   for (const [item, lookup] of [[scope, { ...select, host: 'github.com' }], [enterpriseScope, enterpriseSelect]]) {
