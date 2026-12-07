@@ -312,13 +312,14 @@ function overviewRow({ native, scopes, items, attention, observedAt, workers }) 
     halted: 'Halted (resumable)',
     error: 'Error (resumable)',
   }[native.status];
+  const issueLink = (scope) => link(`#${scope.issue}`, `${githubRoot(scope)}/issues/${scope.issue}`);
   const show = (scope, item, batch) => {
     const root = githubRoot(scope);
     const pr = item.current?.pr ?? item.timeline?.findLast((entry) => entry.pr)?.pr;
     const step = overviewText(native.status === 'pending' && item.current?.status === 'pending'
       ? undefined : item.current?.phase);
     return [
-      link(`#${scope.issue}`, `${root}/issues/${scope.issue}`),
+      issueLink(scope),
       Number.isSafeInteger(pr?.number) && pr.number > 0 ? link(`#${pr.number}`, `${root}/pull/${pr.number}`) : missing,
       batch ? `#${scope.issue}: ${step}` : step,
     ];
@@ -329,18 +330,26 @@ function overviewRow({ native, scopes, items, attention, observedAt, workers }) 
     cells = show(scopes[0], items[0], false);
   } else {
     const running = [];
-    let queued = 0, unknown = 0;
+    const queued = [];
+    let unknown = 0;
     for (const [ordinal, item] of items.entries()) {
       if (item.timelineStatus) unknown++;
       else if (item.current && (item.current.status !== 'pending' || item.timeline?.some(({ status }) => status === 'passed'))) {
         running.push(show(scopes[ordinal], item, true));
-      } else if (item.current?.status === 'pending') queued++;
+      } else if (item.current?.status === 'pending') queued.push(scopes[ordinal]);
     }
-    const visible = running.slice(0, 3);
-    cells = visible.length ? [0, 1, 2].map((index) => visible.map((item) => item[index]).join('; '))
-      : [missing, missing, unknown ? 'No active item verified' : queued === items.length ? 'No item started' : 'No active item'];
+    const limit = 3;
+    const visible = running.slice(0, limit);
+    if (visible.length) {
+      cells = [0, 1, 2].map((index) => visible.map((item) => item[index]).join('; '));
+    } else {
+      const issues = queued.slice(0, limit).map(issueLink);
+      if (queued.length > limit) issues.push(`+${queued.length - limit} more`);
+      cells = [issues.join('; ') || missing, missing,
+        unknown ? 'No active item verified' : queued.length === items.length ? 'No item started' : 'No active item'];
+    }
     if (running.length > visible.length) label += `; +${running.length - visible.length} more active`;
-    label += `; ${queued} queued`;
+    label += `; ${queued.length} queued`;
     if (unknown) label += `; ${unknown} item status unavailable`;
   }
   const startedAt = native.startedAt;
