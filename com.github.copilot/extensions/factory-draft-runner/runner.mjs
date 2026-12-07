@@ -58,6 +58,7 @@ export const issueKey = ({ host, repository, issue }) => {
   const stored = storedGitHubHost(host);
   return `kickoff:${stored ? `host-${digest([stored, repository])}` : repository}#${issue}`;
 };
+export const implementRetryKey = (scope) => `${issueKey(scope)}:retry-implement`;
 export const phases = [
   { id: 'triage', title: 'Triage', profile: 'planning', skill: 'triage',
     work: 'Assess this exact issue for readiness; read GitHub and verify actor/base/acceptance, ownership and checkout prereqs. Do not select another issue or mutate anything.' },
@@ -807,21 +808,29 @@ export function readPrivateRecovery(journal, scope, recovery) {
 }
 
 export function implementPredecessor(journal, scope, runId, kickoffFingerprint) {
-  const key = issueKey(scope);
+  const root = issueKey(scope);
+  const key = journal.read(`${root}:retry:native`)?.runId === runId ? `${root}:retry` : root;
   const original = journal.read(key);
   const admitted = journal.read(`${key}:native`);
   const { binding } = original ?? {};
+  const initial = key === root ? undefined : journal.read(root);
+  const initialAdmission = key === root ? undefined : journal.read(`${root}:native`);
+  const triageReplacement = initial?.version === 1 && initial.fingerprint === digest(initial.binding) &&
+    initialAdmission?.fingerprint === initial.fingerprint && initialAdmission.runId === binding?.retryOf &&
+    !initial.binding.retryOf && !binding?.critiqueRecovery && !binding?.privateRecovery && !binding?.movementRecovery &&
+    digest({ ...initial.binding.scope, authorityRef: scope.authorityRef }) === digest(scope);
   assert(/^[A-Za-z0-9_-]{1,160}$/.test(runId) && original?.version === 1 &&
     original.fingerprint === kickoffFingerprint && admitted?.runId === runId && admitted.fingerprint === kickoffFingerprint &&
-    digest(binding) === kickoffFingerprint && binding.scope && !binding.batch && !binding.retryOf &&
+    digest(binding) === kickoffFingerprint && binding.scope && !binding.batch && !binding.implementRecovery &&
+    (key === root ? !binding.retryOf : triageReplacement) &&
     !binding.checkpoint && !binding.promotion && binding.scope.authorityRef !== scope.authorityRef &&
     digest({ ...binding.scope, authorityRef: scope.authorityRef }) === digest(scope),
   'The original Implement scope, base, authority or admission does not match.');
   const { profile, scope: originalScope, feedback, splitProof, validationProtocol, feedbackProtocol, panelProtocol,
-    privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol } = binding;
+    privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, baseMovement } = binding;
   const timeline = readTimeline({
     binding: { runId, scope: originalScope, configFingerprint: profile.configFingerprint, feedback, splitProof,
-      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol },
+      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, baseMovement },
     config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal,
   });
   const frontier = timeline.findIndex(({ phase }) => phase.id === 'implement');
@@ -847,7 +856,7 @@ export function implementPredecessor(journal, scope, runId, kickoffFingerprint) 
   if (history.some(({ status }) => status === 'retrying')) expected.add(privateRetryKey(runId));
   assert(journal.keysWithPrefix(`${runId}:`).every((record) => expected.has(record)),
     'A later or unexplained operation exists after the original Implement start.');
-  return { original, timeline: [...history, hold], history, hold, plan };
+  return { original, timeline: [...history, hold], history, hold, plan, triageReplacement: key !== root };
 }
 
 export function readImplementRecovery(journal, scope, recovery) {

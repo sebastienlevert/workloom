@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { digest } from './journal.mjs';
+import { verifiedImplementHashProbes } from './implement-start-probes.mjs';
 import { baseObservation } from './private-base.mjs';
 import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { checkPhaseReply, phaseStartKey, usesPhaseStart, workerStartFailure } from './phase-start.mjs';
@@ -228,13 +229,22 @@ export async function verifyImplementStartFailure(session, journal, native, hold
   return verifySettledStartFailure(session, journal, native, hold, 'implement');
 }
 
+function withoutProviderMetadata(event) {
+  const tools = event.data?.serverTools;
+  if (event.type !== 'assistant.message' || tools?.provider !== 'openai-responses' ||
+    Object.keys(tools).length !== 1) return event;
+  const { serverTools, ...data } = event.data;
+  return { ...event, data };
+}
+
 async function verifySettledStartFailure(session, journal, native, hold, skill) {
   const { attempt } = hold;
   const label = `${attempt.attemptId}:execute`;
   const { detail, agent } = await settledCritic(session.workflow, native.runId, label, { completedRun: true });
   assert(detail.agents.every((other) => other === agent || other.runId === native.runId &&
     Number.isSafeInteger(other.completedAt) && other.completedAt <= agent.startedAt));
-  const events = reviewerActivity(await exactAgentEvents(session, agent.agentId), agent.agentId);
+  const activity = reviewerActivity(await exactAgentEvents(session, agent.agentId), agent.agentId);
+  const events = skill === 'implement' && usesPhaseStart(attempt) ? activity.map(withoutProviderMetadata) : activity;
   const final = events.pop();
   assert(final?.type === 'assistant.message' && typeof final.data?.content === 'string' &&
     noTools(final.data.toolRequests) && noTools(final.data.serverTools));
@@ -244,10 +254,16 @@ async function verifySettledStartFailure(session, journal, native, hold, skill) 
   checkedEntry(journal, `${attempt.attemptId}:intent`, attempt.binding);
   if (usesPhaseStart(attempt)) {
     const packet = journal.read(phaseStartKey(attempt.attemptId, 'execute'));
-    assert(skill === 'implement' && onlyOwnerSkillLoad(events, skill) && hold.reason === workerStartFailure &&
+    const checks = events.filter(({ type, data }) => !(type === 'assistant.message' &&
+      data?.content === '' && noTools(data.toolRequests) && noTools(data.serverTools)));
+    const beforeProbes = checks.slice(0, -6);
+    const probes = skill === 'implement' && packet && onlyOwnerSkillLoad(beforeProbes, skill)
+      ? verifiedImplementHashProbes(checks.slice(-6), attempt, packet) : undefined;
+    assert(skill === 'implement' && (onlyOwnerSkillLoad(events, skill) || probes) && hold.reason === workerStartFailure &&
       reply.disposition === 'start-unusable' && reply.phaseStartFingerprint === packet.fingerprint &&
       reply.phaseStartFingerprint === hold.stored.phaseStartFingerprint && Object.keys(reply).length === 6);
-    return { agentId: agent.agentId, toolCallId: agent.toolCallId, startEventId: final.id, startedAt: detail.startedAt };
+    return { agentId: agent.agentId, toolCallId: agent.toolCallId, startEventId: final.id, startedAt: detail.startedAt,
+      ...probes };
   }
   assert(Object.keys(reply).length === 4);
   assert(events.length >= 3);

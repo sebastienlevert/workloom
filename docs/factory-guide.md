@@ -95,6 +95,15 @@ without restarting upstream phases. A corrected review publication requires
 positive native evidence that the original attempt made no write. If a write
 may have happened, Factory only verifies the existing effect.
 
+A settled Triage retry can have one separate Implement-only successor under
+fresh explicit `--runner --retry` authority. Factory requires the unchanged
+accepted plan, current original scope, and exact settled native evidence that
+the worker stopped before any implementation effect. It can verify the bounded
+historical packet-hash checks without running the captured commands; other
+shell activity is not eligible. The new worker receives a checked reply token,
+then verifies the original plan and live gates before writing. No Triage or
+Plan publication repeats, and the selected delivery endpoint does not change.
+
 ## Choose the endpoint and execution mode separately
 
 | Request | Endpoint |

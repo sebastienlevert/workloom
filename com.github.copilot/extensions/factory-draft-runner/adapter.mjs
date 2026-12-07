@@ -4,7 +4,7 @@ import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile, 
 import { githubHost, githubRoot, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyLens, consolidatePanel } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
-import { bindScope, issueKey, phases, phasesFor, feedbackPhases, runFactory, readSubmission, readTimeline, seedCheckpoint,
+import { bindScope, issueKey, implementRetryKey, phases, phasesFor, feedbackPhases, runFactory, readSubmission, readTimeline, seedCheckpoint,
   privatePredecessor, readPrivateRecovery, implementPredecessor, readImplementRecovery, selectPinnedPhase,
   dispatchCapabilityHold } from './runner.mjs';
 import { bindCheckpoint, checkpointAcceptance, privateRecoveryCheckpointVersion } from './checkpoint.mjs';
@@ -273,7 +273,8 @@ function recoveredPlanWork(attempt, mode) {
 }
 
 function describeWorker(phase, attempt, mode, instructions, journal, handoff, packet, correction) {
-  const scoped = packet && attempt.workerRecoveryProtocol === workerRecoveryVersion;
+  const recoveredImplement = attempt.phase === 'implement' && attempt.implementRecovery?.checkedToken === true;
+  const scoped = packet && (attempt.workerRecoveryProtocol === workerRecoveryVersion || recoveredImplement);
   const scope = JSON.stringify(scoped ? projectWorkerTask(attempt, mode) : attempt);
   const verifyDeliveryPolicy = phase.id === 'triage' && attempt.scope.deliveryPolicy;
   const verifyPanelPolicy = phase.id === 'triage' && attempt.panelProtocol;
@@ -448,7 +449,8 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
     async run(ctx) {
       assert(typeof ctx.runId === 'string' && ctx.runId.length > 0, 'Native run identity is missing');
       const scope = ctx.args?.batch ? undefined : bindScope(ctx.args?.scope);
-      const key = scope ? (ctx.args.promotion === true ? promotionKey(scope) : ctx.args.shipPredecessor
+      const key = scope ? (ctx.args.promotion === true ? promotionKey(scope) : ctx.args.implementSuccessor === true
+        ? implementRetryKey(scope) : ctx.args.shipPredecessor
         ? shipSuccessorKey(scope, ctx.args.shipPredecessor)
         : singleKey(scope, ctx.args.retry === true, ctx.args.continuation === true,
         ctx.args.ownerContinuation === true, ctx.args.recoveryRetry === true, ctx.args.readinessRetry === true,
@@ -462,6 +464,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
       if (scope) {
         assert(!batch && Boolean(kickoff.binding.promotion) === (ctx.args.promotion === true) &&
           Boolean(kickoff.binding.retryOf) === (ctx.args.retry === true) &&
+          Boolean(kickoff.binding.implementRecovery?.afterTriageRetry) === (ctx.args.implementSuccessor === true) &&
           Boolean(kickoff.binding.checkpoint) === (ctx.args.continuation === true) &&
           Boolean(kickoff.binding.recoveryRetry) === (ctx.args.recoveryRetry === true) &&
           Boolean(kickoff.binding.readinessRetry) === (ctx.args.readinessRetry === true) &&
@@ -989,7 +992,8 @@ function verifyOverviewOwner(journal, key, runId, receipt) {
     ownerAdoption, continuationKey, legacyAdoption, legacyKey } = continuation;
   const ownerKey = promotionOwner ? promotionKey(target) :
     ship?.kickoff ? ship.key : readinessAdoption ? readinessRetryKey : recoveryAdoption ? recoveryRetryKey :
-      ownerAdoption ? continuationKey : legacyAdoption ? legacyKey : journal.read(retryKey) ? retryKey : originalKey;
+      ownerAdoption ? continuationKey : legacyAdoption ? legacyKey : journal.read(implementRetryKey(target))
+        ? implementRetryKey(target) : journal.read(retryKey) ? retryKey : originalKey;
   const owner = ownerKey === key ? kickoff : journal.read(ownerKey);
   const ownerRun = ownerKey === key ? current : journal.read(`${ownerKey}:native`);
   assert(owner?.version === 1 && owner.fingerprint === digest(owner.binding) &&
@@ -998,6 +1002,7 @@ function verifyOverviewOwner(journal, key, runId, receipt) {
   'Current Factory admission could not be verified');
   const { binding } = owner;
   const expectedKey = binding.promotion ? promotionKey(target) :
+    binding.implementRecovery?.afterTriageRetry ? implementRetryKey(target) :
     binding.shipRetryOf && ownerKey !== shipRetryKey ? shipSuccessorKey(target, binding.shipRetryOf) :
       singleKey(target, Boolean(binding.retryOf), Boolean(binding.checkpoint), Boolean(binding.ownerContinuation),
         Boolean(binding.recoveryRetry), Boolean(binding.readinessRetry), Boolean(binding.shipRetryOf));
@@ -1304,16 +1309,27 @@ function assertSettledImplement(native, journal, runId, hold) {
 async function verifyImplementRecovery(session, native, journal, scope, recovery) {
   const prior = readImplementRecovery(journal, scope, recovery);
   assertSettledImplement(native, journal, recovery.runId, prior.hold);
+  assert(Boolean(recovery.afterTriageRetry) === prior.triageReplacement);
+  await verifyInitialTriageHold(session, journal, scope, prior);
   assert(digest(await verifyImplementStartFailure(session, journal, native, prior.hold)) === recovery.nativeEvidenceFingerprint);
   readImplementRecovery(journal, scope, recovery);
   assertSettledImplement(native, journal, recovery.runId, prior.hold);
   return prior;
 }
 
+async function verifyInitialTriageHold(session, journal, scope, prior) {
+  if (!prior.triageReplacement) return;
+  const root = journal.read(issueKey(scope));
+  const runId = prior.original.binding.retryOf;
+  const native = await session.workflow.getRun(runId);
+  assert(native.runId === runId && canRetry(native, root, journal));
+}
+
 async function bindImplementRetry(session, native, kickoff, journal, scope, evidence) {
   const { runId } = native;
   const prior = implementPredecessor(journal, scope, runId, kickoff.fingerprint);
   assertSettledImplement(native, journal, runId, prior.hold);
+  await verifyInitialTriageHold(session, journal, scope, prior);
   const { feedback, splitProof, requiredChecksOnly, validationProtocol, feedbackProtocol, panelProtocol,
     privateCritiqueProtocol, phaseStartProtocol, baseMovement, owners } = kickoff.binding;
   pinnedOwnerInstructions(ownerInstructions(scope.endpoint, feedback, splitProof, requiredChecksOnly, validationProtocol,
@@ -1335,7 +1351,9 @@ async function bindImplementRetry(session, native, kickoff, journal, scope, evid
     ['localBranchAbsent', 'remoteBranchAbsent', 'worktreeAbsent', 'branchPullsAbsent', 'issuePullsAbsent']
       .every((key) => implement[key] === true),
   'The current issue, accepted plan or independent no-effect observations could not be verified.');
-  return { version: 1, runId, kickoffFingerprint: kickoff.fingerprint, timelineFingerprint: digest(prior.timeline),
+  return { version: 1, runId, ...(prior.triageReplacement ? { afterTriageRetry: true } : {}),
+    ...(prior.triageReplacement || observed.hashProbeEventIds ? { checkedToken: true } : {}),
+    kickoffFingerprint: kickoff.fingerprint, timelineFingerprint: digest(prior.timeline),
     nativeEvidenceFingerprint: digest(observed), attemptId: prior.hold.attempt.attemptId,
     planAttemptId: prior.plan.attempt.attemptId, plan, issueBodySha256, issueCreatedAt, issueLastEditedAt };
 }
@@ -1407,7 +1425,7 @@ export function createController({ session, journal, workflow,
       continuationState(target, journal, batch);
     if (promote) {
       const retryKey = singleKey(target, true);
-      const ownerKeys = [ship?.key, shipRetryKey, readinessRetryKey, recoveryRetryKey, continuationKey, legacyKey,
+      const ownerKeys = [ship?.key, shipRetryKey, readinessRetryKey, recoveryRetryKey, continuationKey, legacyKey, implementRetryKey(target),
         retryKey, issueKey(target)].filter(Boolean);
       const owners = ownerKeys.map((key) => journal.read(key));
       const ownerIndex = owners.findIndex(Boolean);
@@ -1504,7 +1522,8 @@ export function createController({ session, journal, workflow,
           'Continuation ownership is uncertain or recovery already succeeded');
         }
       }
-      const priorKey = journal.read(singleKey(target, true)) ? singleKey(target, true) : issueKey(target);
+      const priorKey = journal.read(implementRetryKey(target)) ? implementRetryKey(target) :
+        journal.read(singleKey(target, true)) ? singleKey(target, true) : issueKey(target);
       const predecessor = journal.read(priorKey);
       if (predecessor && !readinessRetry) {
         const prior = journal.read(`${priorKey}:native`);
@@ -1558,13 +1577,15 @@ export function createController({ session, journal, workflow,
     const originalKey = batch ? batchKey(batch) : reservation?.batch ?? issueKey(target);
     const retryKey = singleKey(target, true);
     const replacement = !batch && !reservation?.batch ? journal.read(retryKey) : undefined;
+    const implementKey = implementRetryKey(target);
+    const implementSuccessor = replacement && journal.read(implementKey);
     const recoveryRetry = continuation && !readinessRetry && Boolean(ownerAdoption);
     const shipPredecessor = shipRetryOf && shipAdoption ? shipRetryOf : undefined;
     let key = shipRetryOf ? (shipPredecessor ? shipSuccessorKey(target, shipPredecessor) : shipRetryKey) :
       shipAdoption ? ship.key : readinessRetry || readinessAdoption ? readinessRetryKey :
       recoveryRetry || recoveryAdoption ? recoveryRetryKey : continuation || ownerAdoption ? continuationKey :
-      legacyAdoption ? legacyKey : replacement ? retryKey : originalKey;
-    const existing = continuation ? undefined : adopted || replacement || journal.read(originalKey);
+      legacyAdoption ? legacyKey : implementSuccessor ? implementKey : replacement ? retryKey : originalKey;
+    const existing = continuation ? undefined : adopted || implementSuccessor || replacement || journal.read(originalKey);
     let retryOf, critiqueRecovery, privateRecovery, implementRecovery, recoveryMovement;
     let retryFeedbackProtocol, retryPanelProtocol, retryBaseMovement;
     if (existing) {
@@ -1577,6 +1598,7 @@ export function createController({ session, journal, workflow,
         const originalScope = bindScope(existing.binding.scope);
         const expectedKey = shipAdoption && ship.key !== shipRetryKey
           ? shipSuccessorKey(originalScope, existing.binding.shipRetryOf)
+          : existing.binding.implementRecovery?.afterTriageRetry ? implementKey
           : singleKey(originalScope, Boolean(replacement), Boolean(adopted), Boolean(ownerAdoption),
             Boolean(recoveryAdoption), Boolean(readinessAdoption || shipAdoption), Boolean(shipAdoption));
         assert(key === expectedKey &&
@@ -1613,7 +1635,8 @@ export function createController({ session, journal, workflow,
           elapsedMs: null, nanoAiu: steps.length && steps.every(({ coverage }) => coverage === 'reported') &&
             Number.isSafeInteger(credits) ? credits : null }, scope);
       }
-      if (retry && !replacement) {
+      if (retry && (!replacement || !implementSuccessor && !adopted &&
+        native.result?.phase === 'implement' && args.retryEvidence?.implement && !existing.binding.implementRecovery)) {
         const originalScope = existing.binding.scope;
         const { authorityRef, baseSha } = originalScope ?? {};
         const { authorityRef: newAuthority, baseSha: _newBase, ...requested } = scopeAtBase(scope, baseSha);
@@ -1671,7 +1694,7 @@ export function createController({ session, journal, workflow,
         retryFeedbackProtocol = existing.binding.feedbackProtocol;
         retryPanelProtocol = existing.binding.panelProtocol;
         retryBaseMovement = existing.binding.baseMovement;
-        key = retryKey;
+        key = implementRecovery?.afterTriageRetry ? implementKey : retryKey;
       } else {
         if (retry && digest(existing.binding.scope) !== digest(scope)) {
           return { status: 'blocked', reason: 'The one replacement for this issue is already reserved.', runId: native.runId };
@@ -1766,6 +1789,7 @@ export function createController({ session, journal, workflow,
     }
     const admitted = await session.workflow.start(workflow, {
       args: { ...(batch ? { batch: key } : { scope }), ...(retryOf ? { retry: true } : {}),
+        ...(implementRecovery?.afterTriageRetry ? { implementSuccessor: true } : {}),
         ...(checkpoint ? { continuation: true, ownerContinuation: true, ...(recoveryRetry ? { recoveryRetry } : {}),
           ...(readinessRetry ? { readinessRetry } : {}), ...(shipRetryOf ? { shipRetry: true } : {}),
           ...(shipPredecessor ? { shipPredecessor } : {}) } : {}),
