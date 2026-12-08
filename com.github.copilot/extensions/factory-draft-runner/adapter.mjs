@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { lstatSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile, validateFactoryConfig } from '../../../skills/factory/scripts/phase-config.mjs';
-import { githubHost, githubRoot, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
+import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyLens, consolidatePanel } from '../../../skills/factory/scripts/review-panel.mjs';
 import { createPanelWorkerBudget, pinPanelScheduling, runnerPanelCapacity } from '../../../skills/factory/scripts/panel-scheduling.mjs';
 import { digest } from './journal.mjs';
@@ -1643,8 +1643,7 @@ export function createController({ session, journal, workflow,
     const checkpoint = continuation ? bindCheckpoint(args.checkpoint, scope) : undefined;
     assert(!(scope || batch) || args.host === undefined, 'Use only the host bound in the issue scope');
     const target = scope ?? batch?.issues[0] ?? { repository: args.repository, issue: args.issue, host: storedGitHubHost(args.host) };
-    assert(typeof target.repository === 'string' && /^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(target.repository) &&
-      target.repository.length <= 160 && Number.isSafeInteger(target.issue) && target.issue > 0,
+    assert(isCanonicalGitHubRepository(target.repository) && Number.isSafeInteger(target.issue) && target.issue > 0,
     'Exact original issue is required');
     const reservation = journal.read(issueKey(target));
     const promoted = !batch && journal.read(promotionKey(target));

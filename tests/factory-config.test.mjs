@@ -28,16 +28,17 @@ const planning = { model: 'gpt-6.2-sol', reasoningEffort: 'high' };
 const override = JSON.stringify({ version: 1, phases: { planning } });
 
 test('routing reads only the exact repository tree, then a canonical isolated personal path, then the bundle', (t) => {
+  const target = { ...routingTarget, repository: 'owner_emu/project' };
   const home = mkdtempSync(join(tmpdir(), 'workloom-routing-home-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const personal = join(home, '.workloom', routingTarget.host, 'team', 'project');
+  const personal = join(home, '.workloom', target.host, 'owner_emu', 'project');
   mkdirSync(personal, { recursive: true });
   const alternate = { ...planning, reasoningEffort: 'low' };
   writeFileSync(join(personal, 'factory.json'), JSON.stringify({ version: 1, phases: { planning: alternate } }));
   const original = config();
   const native = capabilities(original);
-  const team = routingGit(routingTarget, override);
-  const repo = resolveTargetFactoryProfile(routingTarget, native, {
+  const team = routingGit(target, override);
+  const repo = resolveTargetFactoryProfile(target, native, {
     readGit: team.readGit, homeDirectory: () => { assert.fail('Repository winner must not probe home'); },
   });
   const clean = (result) => {
@@ -50,11 +51,12 @@ test('routing reads only the exact repository tree, then a canonical isolated pe
   const { phases: _phases, ...basePolicy } = original;
   assert.deepEqual(policy, basePolicy);
   assert.equal(team.calls.length, 4);
+  assert.equal(team.calls[0], `repos/owner_emu/project/git/commits/${target.baseSha}`);
   const absent = (scope) => ({ readGit: routingGit(scope).readGit, homeDirectory: () => home });
-  const local = resolveTargetFactoryProfile(routingTarget, native, absent(routingTarget));
+  const local = resolveTargetFactoryProfile(target, native, absent(target));
   assert.equal(local.profileSource.source, 'personal');
   assert.deepEqual(local.phases.planning, alternate);
-  for (const other of [{ ...routingTarget, host: 'github.com' }, { ...routingTarget, repository: 'other/project' }]) {
+  for (const other of [{ ...target, host: 'github.com' }, { ...target, repository: 'owner-emu/project' }]) {
     const fallback = resolveTargetFactoryProfile(other, native, absent(other));
     assert.equal(fallback.profileSource.source, 'bundled');
     assert.equal(fallback.configFingerprint, resolveFactoryProfile(original, native).configFingerprint);

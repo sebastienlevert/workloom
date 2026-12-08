@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { isAbsolute, win32 } from 'node:path';
 import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-gates.mjs';
-import { githubRoot, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
+import { githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
 import { handoffFailure, privateRetryKey, verifyPrivateOutcome } from './private-critique.mjs';
@@ -45,7 +45,7 @@ export function bindScope(input) {
     (['draft', 'ready'].includes(endpoint) && input.mergeConsent === undefined ||
     endpoint === 'merge' && requested === 'merge' && input.mergeConsent === '--runner --merge') &&
     (endpoint !== 'ready' || deliveryPolicy) && input.backend === 'subagent' &&
-    bounded(input.repository) && /^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(input.repository) &&
+    isCanonicalGitHubRepository(input.repository) &&
     positive(input.issue) && bounded(input.actor) && /^[a-zA-Z0-9_-]+$/.test(input.actor) &&
     bounded(input.authorityRef) && likelyRef(input.base) && sha(input.baseSha) &&
     likelyRef(input.branch) && distinct(input.branch, input.base) &&

@@ -3303,6 +3303,76 @@ test('a policy-selected draft keeps promotion and proof checkpoint recovery avai
 const enterpriseScope = { ...scope, host: 'git.example.test', worktree: 'E:\\enterprise\\7-example' };
 const enterpriseSelect = { ...select, host: enterpriseScope.host };
 
+test('EMU owners start and resume the same isolated public or Enterprise run', async (t) => {
+  for (const item of [scope, enterpriseScope].map((entry) => ({ ...entry, repository: 'owner_emu/project' }))) {
+    const h = await harness(t, { respond({ attempt, mode, result }) {
+      if (attempt.phase === 'proof' && mode === 'execute') return undefined;
+      return result;
+    } });
+    const lookup = { repository: item.repository, issue: item.issue, host: item.host ?? 'github.com' };
+    const { runId } = await h.invoke({ action: 'start', scope: item });
+    assert.equal((await h.settle()).status, 'paused');
+    h.connect();
+    const status = await h.invoke({ action: 'status', ...lookup });
+    assert.equal(status.runId, runId);
+    assert.equal(status.nativeStatus, 'paused');
+    const otherHost = item.host ? 'github.com' : enterpriseScope.host;
+    assert.equal((await h.invoke({ action: 'status', ...lookup, host: otherHost })).status, 'not-found');
+    assert.equal((await h.invoke({ action: 'status', ...lookup, repository: 'owner-emu/project' })).status, 'not-found');
+    if (!item.host) {
+      assert.equal((await h.invoke({ action: 'status', repository: item.repository, issue: item.issue })).runId, runId);
+    }
+    const resumed = await h.invoke({ action: 'resume', ...lookup });
+    assert.equal(resumed.runId, runId);
+    assert.equal(resumed.result.status, 'verified-draft');
+    assert.equal(h.starts, 1);
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'proof').map(({ mode }) => mode),
+      ['execute', 'reconcile']);
+    const retry = await h.invoke({ action: 'retry', scope: { ...item, authorityRef: 'fresh-retry-request' } });
+    assert.match(retry.reason, /verified terminal Triage/);
+    await assert.rejects(h.invoke({ action: 'checkpoint', ...lookup }), /No settled pre-merge proof hold/);
+    await h.invoke({ action: 'promote', scope: { ...item, endpoint: 'merge', mergeConsent: '--runner --merge',
+      authorityRef: 'fresh-promotion-request' } });
+    assert.equal((await h.settle()).result.status, 'verified-merge');
+  }
+});
+
+test('malformed repository identifiers cannot start or look up a Factory run', async (t) => {
+  const h = await harness(t);
+  for (const repository of ['/project', 'owner_emu/', 'owner_emu/.', 'owner_emu/..', 'owner_emu/extra/project',
+    'owner emu/project', 'owner!emu/project', 'Owner_EMU/project', 'owner_emu/project\n',
+    `owner_emu/${'r'.repeat(151)}`]) {
+    await assert.rejects(h.invoke({ action: 'start', scope: { ...scope, repository } }), /bound GitHub issue/);
+    for (const action of ['status', 'resume']) {
+      await assert.rejects(h.invoke({ action, ...select, repository }), /Exact original issue/);
+    }
+  }
+  assert.equal(h.starts, 0);
+  assert.deepEqual(h.keys('kickoff:'), []);
+});
+
+test('EMU batches and proof checkpoints retain exact repository ownership', async (t) => {
+  for (const item of [scope, enterpriseScope].map((entry) => ({ ...entry, repository: 'owner_emu/project' }))) {
+    const second = { ...item, issue: 8, branch: 'feat/8-example', worktree: 'E:\\project\\8-example' };
+    const foreign = { ...second, repository: 'owner-emu/project' };
+    assert.deepEqual(bindBatch({ scopes: [item, second] }).issues, [item, second]);
+    assert.throws(() => bindBatch({ scopes: [item, foreign] }), /compatible scope/);
+    const h = await harness(t, { recoverCheckpoint: () => ({ owner: item.actor }), respond({ attempt, result }) {
+      if (attempt.phase !== 'proof' || attempt.scope.authorityRef !== item.authorityRef) return result;
+      return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason: 'Waiting for proof' };
+    } });
+    await h.invoke({ action: 'start', scope: item });
+    assert.equal((await h.settle()).result.phase, 'proof');
+    const checkpoint = await h.invoke({ action: 'checkpoint', repository: item.repository, issue: item.issue, host: item.host });
+    assert.equal(checkpoint.repository, item.repository);
+    const continuation = { ...item, authorityRef: 'fresh-continuation-request' };
+    await assert.rejects(h.invoke({ action: 'continue',
+      scope: { ...continuation, repository: foreign.repository }, checkpoint }), /Checkpoint is not an exact/);
+    await h.invoke({ action: 'continue', scope: continuation, checkpoint });
+    assert.equal((await h.settle()).result.status, 'verified-draft');
+  }
+});
+
 test('Enterprise activation, status, and guarded delivery are isolated from the identical public issue', async (t) => {
   const h = await harness(t, { mode: 'interactive', supportsInput: false, panel: true, loop: true });
   await h.invoke({ action: 'start', scope });
