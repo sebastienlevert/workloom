@@ -38,16 +38,17 @@ const phaseInputs = {
 
 export function projectWorkerTask(attempt, mode) {
   const { attemptId, phase, scope, binding, planMarker, privateRecovery, implementRecovery } = attempt;
-  const keys = phaseInputs[phase];
-  assert(keys, 'Worker phase has no scoped input projection');
-  const inputs = Object.fromEntries(keys.filter((key) => Object.hasOwn(attempt.inputs, key))
+  assert(phaseInputs[phase], 'Worker phase has no scoped input projection');
+  const keys = new Set([...phaseInputs[phase], ...(attempt.capabilityProtocol ? ['plan'] : [])]);
+  const inputs = Object.fromEntries([...keys].filter((key) => Object.hasOwn(attempt.inputs, key))
     .map((key) => [key, attempt.inputs[key]]));
   if (phase === 'plan' && mode === 'reconcile' && inputs['draft-plan']) {
     const { body, ...evidence } = inputs['draft-plan'];
     inputs['draft-plan'] = evidence;
   }
   return { attemptId, phase, scope, inputs, binding, ...(planMarker && { planMarker }),
-    ...(privateRecovery && { privateRecovery }), ...(implementRecovery && { implementRecovery }) };
+    ...(privateRecovery && { privateRecovery }), ...(implementRecovery && { implementRecovery }),
+    ...(attempt.capabilityProtocol ? { capabilityProtocol: attempt.capabilityProtocol } : {}) };
 }
 
 const discrepancies = {

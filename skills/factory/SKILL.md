@@ -225,7 +225,15 @@ Pin the configured `process` policy with the phase profile. Follow the
 For configured risk signals, planning maps accepted invariants to all affected
 producers/consumers, critical event-order counterexamples and existing checks;
 a distinct reviewer critiques that exact full plan before implementation.
-Simple work skips this extra pass; missing risk metadata is not simple work.
+Simple work skips this extra pass only when Triage and planning independently
+establish no execution prerequisites. Follow the
+[capability assessment contract](references/capability-holds-v1.md) to compare
+both inventories against the exact original acceptance and plan. Require
+independent critique for a required capability even with empty risk signals.
+Missing risk or prerequisite metadata is not evidence of simple work. Before
+authorizing implementation, verify that the accepted plan has a supported
+verification path for each prerequisite and distinguish this from proof of
+runtime enforcement. Hold when the required evidence cannot be established.
 
 Count coherent corrections by stable unresolved invariant group as well as the
 total budget. At the configured related-correction threshold, pause that item's

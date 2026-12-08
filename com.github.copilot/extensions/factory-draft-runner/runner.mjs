@@ -12,6 +12,8 @@ import { checkedPhaseEntry, checkPhaseReply, PhaseStartError, phaseResultFailure
   phaseStartKey, rememberProducer, usesPhaseStart, verifyPhaseStart, workerStartFailure } from './phase-start.mjs';
 import { checkWorkerReservation, readOnlyRecovery, recoveryExhausted, recoveryHold, recoveryPacket, recoveryPending,
   replyDiscrepancy, reserveWorkerRecovery, reviewPublication, verifiedRecoveryKeys, verifyRecoveredOutcome } from './worker-recovery.mjs';
+import { capabilityHold, inventoryDiagnostic, missingInventory, projectDiagnostic, unavailablePathDiagnostic,
+  validAssessment, verifyWorkerDiagnostic } from './capability-holds.mjs';
 
 export const dispatchCapabilityHold = Symbol('dispatch capability hold');
 
@@ -137,10 +139,11 @@ const actionable = (value) => value && typeof value === 'object' && !Array.isArr
 
 function validateReceipt(attempt, result) {
   const { phase, scope, inputs, critiqueRecovery, feedbackProtocol, panelProtocol, privateRecovery, privateCritiqueProtocol,
-    checkpointAcceptanceSha256, baseMovement, planMarker } = attempt;
+    checkpointAcceptanceSha256, baseMovement, planMarker, capabilityProtocol, seededCapability } = attempt;
   assert(result && result.attemptId === attempt.attemptId && result.binding === attempt.binding &&
     ['passed', 'blocked', 'unknown'].includes(result.status) &&
-    keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt']), 'Missing or foreign worker result');
+    keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt', ...(capabilityProtocol ? ['diagnostic'] : [])]),
+  'Missing or foreign worker result');
   if (result.status !== 'passed') {
     assert(bounded(result.reason, 1024), 'A bounded blocker is required');
     const typed = phase === 'draft-critique' && privateCritiqueProtocol && result.status === 'blocked' &&
@@ -148,8 +151,13 @@ function validateReceipt(attempt, result) {
       result.receipt.disposition === 'handoff-unusable' && fingerprint(result.receipt.handoffFingerprint) &&
       keysAre(result.receipt, ['version', 'disposition', 'handoffFingerprint']);
     const movement = result.status === 'blocked' && baseObservation(attempt, result.receipt);
-    return { status: result.status, reason: result.reason, ...(typed || movement ? { receipt: result.receipt } : {}) };
+    const diagnostic = result.status === 'blocked' && !typed && !movement && result.reason === capabilityHold &&
+      result.receipt === undefined && verifyWorkerDiagnostic(attempt, result.diagnostic);
+    assert(result.diagnostic === undefined || diagnostic, 'Invalid diagnostic result');
+    return { status: result.status, reason: result.reason, ...(typed || movement ? { receipt: result.receipt } : {}),
+      ...(diagnostic ? { diagnostic } : {}) };
   }
+  assert(result.diagnostic === undefined, 'A passing receipt cannot carry a blocker');
   const r = result.receipt;
   assert(r && typeof r === 'object' && !Array.isArray(r) && r.baseSha === scope.baseSha,
     'Receipt is stale, incomplete or has a different base');
@@ -215,10 +223,15 @@ function validateReceipt(attempt, result) {
   const validated = () => exact(['pr', 'head', 'exitCode', 'terminalReceipt', 'validationPolicySha256']) && current() &&
     r.exitCode === 0 && bounded(r.terminalReceipt, 512) &&
     fingerprint(r.validationPolicySha256) && r.validationPolicySha256 === inputs.triage.validationPolicySha256;
+  const withCapabilities = (key) => capabilityProtocol ? [key] : [];
+  const assessment = inputs['draft-plan']?.capabilityAssessment ?? (seededCapability ? r.capabilityAssessment : undefined);
+  const matchesAssessment = () => validAssessment(assessment,
+    { draft: true, acceptance: inputs.triage.capabilityAssessment.acceptanceSha256 }) && r.capabilityCheck === digest(assessment);
   const checks = {
     triage: () => exact(['ready', 'title', 'validationMode', 'validationPolicySha256', 'validationInvocation', 'deliveryPolicy',
-      'panelPolicy', ...(baseMovement ? ['privateBase'] : [])]) &&
+      'panelPolicy', ...withCapabilities('capabilityAssessment'), ...(baseMovement ? ['privateBase'] : [])]) &&
       (!baseMovement || validBaseBaseline(r.privateBase) && bounded(r.title, 180)) &&
+      (!capabilityProtocol || validAssessment(r.capabilityAssessment, { acceptance: r.privateBase?.acceptance })) &&
       r.ready === true && verifyPanelPolicy() &&
       (scope.deliveryPolicy
         ? digest(r.deliveryPolicy ?? null) === digest(scope.deliveryPolicy)
@@ -227,7 +240,9 @@ function validateReceipt(attempt, result) {
         ? fingerprint(r.validationPolicySha256) && bounded(r.validationInvocation, 512)
         : r.validationMode === (attempt.validationProtocol ? 'inline' : undefined) &&
           r.validationPolicySha256 === undefined && r.validationInvocation === undefined),
-    'draft-plan': () => exact(['body', 'fingerprint', 'riskSignals', 'postMergeChecks']) && feedbackProtocol &&
+    'draft-plan': () => exact(['body', 'fingerprint', 'riskSignals', 'postMergeChecks', ...withCapabilities('capabilityAssessment')]) &&
+      feedbackProtocol && (!capabilityProtocol || validAssessment(r.capabilityAssessment,
+        { draft: true, acceptance: inputs.triage.capabilityAssessment.acceptanceSha256 })) &&
       typeof r.body === 'string' && Buffer.byteLength(r.body) <= 24000 && r.body.trim().length > 0 &&
       r.body.split(`<!-- workloom:plan:${planMarker ?? (privateRecovery ? `${privateRecovery.runId}:plan` :
         attempt.attemptId.replace(/:draft-plan(?:-\d+)?$/, ':plan'))} -->`).length === 2 &&
@@ -237,11 +252,16 @@ function validateReceipt(attempt, result) {
       (r.postMergeChecks === undefined || attempt.splitProof && scope.endpoint === 'merge' && postMergeChecks(r.postMergeChecks)) &&
       Array.isArray(r.riskSignals) && new Set(r.riskSignals).size === r.riskSignals.length &&
       r.riskSignals.every((value) => ['concurrency', 'lifecycle', 'process-boundary'].includes(value)),
-    'draft-critique': () => exact(['planFingerprint', 'source', 'accepted', 'feedback', 'advisory', 'acceptanceSha256']) &&
+    'draft-critique': () => exact(['planFingerprint', 'source', 'accepted', 'feedback', 'advisory', 'acceptanceSha256',
+      ...withCapabilities('capabilityCheck')]) &&
+      (!capabilityProtocol || matchesAssessment()) &&
       feedbackProtocol && r.planFingerprint === inputs['draft-plan'].fingerprint && bounded(r.source, 512) && advisory() &&
       r.acceptanceSha256 === privateRecovery?.issueBodySha256 &&
       (r.accepted === true && r.feedback === undefined || r.accepted === false && actionable(r.feedback)),
-    plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals', 'postMergeChecks', 'acceptanceSha256']) &&
+    plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals', 'postMergeChecks', 'acceptanceSha256',
+      ...withCapabilities('capabilityCheck'), ...withCapabilities('capabilityAssessment')]) &&
+      (!capabilityProtocol || matchesAssessment() && (r.capabilityAssessment === undefined ||
+        validAssessment(r.capabilityAssessment, { draft: true }) && digest(r.capabilityAssessment) === r.capabilityCheck)) &&
       (critiqueRecovery
         ? r.commentId === critiqueRecovery.plan.commentId && r.url === critiqueRecovery.plan.url &&
           r.fingerprint !== critiqueRecovery.plan.fingerprint && fingerprint(r.acceptanceSha256)
@@ -309,6 +329,9 @@ function validateReceipt(attempt, result) {
     const { summary, ...receipt } = r;
     return { status: 'passed', receipt };
   }
+  if (phase === 'plan' && capabilityProtocol) {
+    return { status: 'passed', receipt: { ...r, capabilityAssessment: assessment } };
+  }
   return { status: 'passed', receipt: r };
 }
 
@@ -331,7 +354,7 @@ export const selectPinnedPhase = (profile, phase) => profile.profileSource
 
 function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol,
   panelProtocol, privateCritiqueProtocol, privateRecovery, checkpointAcceptanceSha256, baseMovement, movementRecovery,
-  phaseStartProtocol, implementRecovery, workerRecoveryProtocol },
+  phaseStartProtocol, implementRecovery, workerRecoveryProtocol, capabilityProtocol, checkpointSeedFingerprint },
   phase, inputs, select,
   id = phase.attemptName ?? phase.id) {
   const attempt = { attemptId: `${runId}:${id}`, phase: phase.id, scope, configFingerprint,
@@ -344,6 +367,8 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof, validationPr
     ...(checkpointAcceptanceSha256 && phase.id === 'plan' ? { checkpointAcceptanceSha256 } : {}),
     ...(phaseStartProtocol ? { phaseStartProtocol } : {}),
     ...(workerRecoveryProtocol ? { workerRecoveryProtocol } : {}),
+    ...(capabilityProtocol ? { capabilityProtocol } : {}),
+    ...(capabilityProtocol && checkpointSeedFingerprint && phase.id === 'plan' ? { seededCapability: true } : {}),
     ...(implementRecovery ? { implementRecovery } : {}) };
   attempt.binding = digest(attempt);
   return attempt;
@@ -396,7 +421,7 @@ function acceptReceipt(inputs, attempt, receipt) {
 const loopPhase = (id) => phases.find((phase) => phase.id === id) ??
   feedbackPhases.find((phase) => phase.id === id) ?? (id === baseRevalidation.id ? baseRevalidation : undefined);
 const pass = (id, ordinal = 1) => ({ ...loopPhase(id), ...(ordinal > 1 ? { attemptName: `${id}-${ordinal}` } : {}) });
-const loopHold = (id, holdReason) => ({ ...loopPhase(id), holdReason });
+const loopHold = (id, holdReason, diagnostic, from) => ({ ...loopPhase(id), holdReason, diagnostic, from });
 const substantialChange = (feedback) => digest([feedback.cause, feedback.observation, feedback.expected, feedback.correction]);
 
 function* feedbackSequence(binding, config, inputs, privateState) {
@@ -510,7 +535,13 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     charge = null;
     planInputs();
     const draft = inputs['draft-plan'];
-    if (recovery || revision > 1 || planGate(binding, config, { plan: draft }).action !== 'proceed') {
+    const assessment = binding.capabilityProtocol && draft.capabilityAssessment;
+    const omitted = assessment && missingInventory(inputs.triage.capabilityAssessment, assessment);
+    if (omitted) {
+      const source = privateState.lastAttempt;
+      return yield loopHold('draft-plan', capabilityHold, inventoryDiagnostic(source, omitted.capability), source);
+    }
+    if (recovery || revision > 1 || assessment?.prerequisites.length || planGate(binding, config, { plan: draft }).action !== 'proceed') {
       yield pass('draft-critique', revision);
       if (privateState.failed) {
         yield { ...pass('draft-critique', revision), attemptName: `draft-critique-retry-${revision}`, privateRetry: true };
@@ -529,6 +560,11 @@ function* feedbackSequence(binding, config, inputs, privateState) {
         charge = `${binding.runId}:${pass('draft-plan', revision).attemptName}`;
         continue;
       }
+    }
+    const unavailable = assessment && assessment.prerequisites.find(({ path }) => path === 'unavailable');
+    if (unavailable) {
+      const source = privateState.lastAttempt;
+      return yield loopHold('draft-critique', capabilityHold, unavailablePathDiagnostic(source, unavailable.capability), source);
     }
     yield pass('plan', ++publications);
     if (!privateState.movement) break;
@@ -741,7 +777,14 @@ function checkpointSeedEntry(journal, binding) {
 }
 
 function checkedOutcome(journal, attempt, stored, mode, binding, producing) {
-  if (!usesPhaseStart(attempt)) return validateReceipt(attempt, stored);
+  if (!usesPhaseStart(attempt)) {
+    const result = validateReceipt(attempt, stored);
+    if (result.diagnostic) {
+      assert(attempt.privateCritiqueProtocol);
+      verifyPrivateOutcome(journal, attempt, stored);
+    }
+    return result;
+  }
   checkedPhaseEntry(journal, `${attempt.attemptId}:result`, digest(stored));
   if (binding.checkpointSeedFingerprint && stored.checkpointSeed) {
     const entry = checkpointSeedEntry(journal, binding);
@@ -756,6 +799,7 @@ function checkedOutcome(journal, attempt, stored, mode, binding, producing) {
     ? verifyRecoveredOutcome(journal, attempt, packet, stored)
     : stored;
   assert(phaseStartFingerprint === packet.fingerprint, phaseResultFailure);
+  if (result.diagnostic) assert(verifyWorkerDiagnostic(attempt, result.diagnostic, packet.fingerprint), phaseResultFailure);
   return validateReceipt(attempt, result);
 }
 
@@ -767,7 +811,7 @@ export function privatePredecessor(journal, scope, runId, kickoffFingerprint) {
     digest(original.binding) === kickoffFingerprint && native?.runId === runId && native.fingerprint === kickoffFingerprint,
   'Private critique recovery predecessor no longer matches');
   const { scope: originalScope, profile, feedback, splitProof, validationProtocol, panelProtocol, feedbackProtocol,
-    privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol } = original.binding;
+    privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, capabilityProtocol } = original.binding;
   assert(feedback && feedbackProtocol === 1 && !original.binding.batch && !original.binding.retryOf &&
     !original.binding.privateRecovery && !original.binding.checkpoint && !original.binding.promotion &&
     digest({ ...originalScope, authorityRef: scope.authorityRef }) === digest(scope) &&
@@ -775,7 +819,8 @@ export function privatePredecessor(journal, scope, runId, kickoffFingerprint) {
   'Private critique recovery does not match the exact original scope and new authority');
   const timeline = readTimeline({
     binding: { runId, scope: originalScope, configFingerprint: profile.configFingerprint, feedback, splitProof,
-      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol },
+      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol,
+      capabilityProtocol },
     config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal,
   });
   const hold = timeline.at(-1);
@@ -827,10 +872,11 @@ export function implementPredecessor(journal, scope, runId, kickoffFingerprint) 
     digest({ ...binding.scope, authorityRef: scope.authorityRef }) === digest(scope),
   'The original Implement scope, base, authority or admission does not match.');
   const { profile, scope: originalScope, feedback, splitProof, validationProtocol, feedbackProtocol, panelProtocol,
-    privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, baseMovement } = binding;
+    privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, baseMovement, capabilityProtocol } = binding;
   const timeline = readTimeline({
     binding: { runId, scope: originalScope, configFingerprint: profile.configFingerprint, feedback, splitProof,
-      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, baseMovement },
+      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol,
+      baseMovement, capabilityProtocol },
     config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal,
   });
   const frontier = timeline.findIndex(({ phase }) => phase.id === 'implement');
@@ -959,7 +1005,11 @@ export async function runFactory({ binding, config, select, journal, checkDispat
   let verifiedBeforeDispatch = false;
   for (const phase of looping ? feedbackSequence(binding, config, inputs, privateState)
     : phasesFor(scope, binding.validationProtocol, critiqueRecovery, binding.panelProtocol)) {
-    if (phase.holdReason) return { status: 'blocked', phase: phase.id, reason: phase.holdReason };
+    if (phase.holdReason) {
+      if (phase.diagnostic) progress({ phase, attempt: phase.from, status: 'blocked', reason: phase.holdReason, diagnostic: phase.diagnostic });
+      return { status: 'blocked', phase: phase.id, reason: phase.holdReason,
+        ...(phase.diagnostic ? { diagnostic: projectDiagnostic(phase.diagnostic) } : {}) };
+    }
     if (promotion && phases.indexOf(phase) <= finalDraftPhase) continue;
     if (!looping && binding.implementRecovery &&
       phases.indexOf(phase) < phases.findIndex(({ id }) => id === 'implement')) continue;
@@ -1186,7 +1236,8 @@ export async function runFactory({ binding, config, select, journal, checkDispat
         privateState.movement = { attempt, receipt: checked.receipt };
         continue;
       }
-      return { status: checked.status, reason: checked.reason, phase: phase.id };
+      return { status: checked.status, reason: checked.reason, phase: phase.id,
+        ...(checked.diagnostic ? { diagnostic: projectDiagnostic(checked.diagnostic) } : {}) };
     }
     privateState.lastAttempt = attempt;
     if (attempt.privateCritiqueProtocol) {
@@ -1217,7 +1268,8 @@ export function readTimeline({ binding, config, select, journal, history = [], p
     : phasesFor(binding.scope, binding.validationProtocol, binding.critiqueRecovery, binding.panelProtocol)) {
     if (looping && pastFrontier) break;
     if (phase.holdReason) {
-      timeline.push({ phase, status: 'blocked', reason: phase.holdReason, candidate: candidate(inputs) });
+      timeline.push({ phase, status: 'blocked', reason: phase.holdReason, candidate: candidate(inputs),
+        ...(phase.diagnostic ? { diagnostic: phase.diagnostic } : {}) });
       break;
     }
     if (phase.transitionPending) {

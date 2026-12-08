@@ -1,6 +1,7 @@
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { phaseDiagnostics } from './phase-start.mjs';
 import { recoveryExhausted, recoveryHold, recoveryPending } from './worker-recovery.mjs';
+import { capabilityHold, projectDiagnostic, unavailableHold } from './capability-holds.mjs';
 
 const narrative = {
   triage: ['Check the exact issue, ownership, and checkout prerequisites before planning.',
@@ -117,6 +118,7 @@ const unavailableReason = 'No safe blocker detail is available.';
 // Match fixed controller messages only; worker prose is not display evidence.
 const displayableHoldReasons = new Set([
   ...phaseDiagnostics,
+  capabilityHold, unavailableHold,
   recoveryExhausted, recoveryHold, recoveryPending,
   'The private critique retry is already reserved or its predecessor evidence changed.',
   'The private critique result lacks its verified handoff receipt.',
@@ -173,7 +175,7 @@ export function displayPostMergeEvidence(result) {
   }));
 }
 
-function selectOutcome(entry, scope, nativeStatus, draft) {
+function selectOutcome(entry, scope, nativeStatus, draft, diagnostic) {
   const { phase, attempt, status, receipt, reason, mode, historical, submission } = entry;
   const { id } = phase;
   const [purpose, passed] = attempt?.critiqueRecovery && id === 'plan'
@@ -232,9 +234,9 @@ function selectOutcome(entry, scope, nativeStatus, draft) {
       : 'Native merge submission observed; merge is not verified.';
     detail += ' Check the existing outcome read-only.';
   } else if (status === 'blocked' || status === 'interrupted') {
-    note = holdReason(id, reason);
+    note = diagnostic?.message ?? holdReason(id, reason);
     const state = status === 'blocked' ? 'On hold.' : 'No verified outcome; reconcile read-only.';
-    detail = `${state} ${note ?? unavailableReason}`;
+    detail = `${state} ${note ?? unavailableReason}${diagnostic ? ` ${diagnostic.action} Ref: ${diagnostic.reference.slice(0, 12)}.` : ''}`;
   } else if (id === 'draft-critique' && phase.privateRetry && ['started', 'awaiting-evidence'].includes(status)) {
     detail = 'Retry the same private plan revision after an unusable handoff.';
   } else {
@@ -256,7 +258,7 @@ function selectOutcome(entry, scope, nativeStatus, draft) {
     detail = Object.hasOwn(pending, status) ? pending[status] : 'No verified outcome is available for this entry.';
   }
   return {
-    detail: escapeProse(clip(`${prefix}${detail}`)),
+    detail: escapeProse(diagnostic ? `${prefix}${detail}` : clip(`${prefix}${detail}`)),
     ...(note ? { reason: escapeProse(clip(note)) } : reason ? { reason: unavailableReason } : {}),
   };
 }
@@ -287,11 +289,13 @@ export function describeProgress(entry, scope, nativeStatus, labels) {
     if (id === 'verify-merge' && shortRevision(receipt?.mergeCommit))
       add('Verified merge commit', `${root}/commit/${receipt.mergeCommit}`);
   }
-  const outcome = selectOutcome(entry, scope, nativeStatus, draft);
+  const diagnostic = status === 'blocked' && projectDiagnostic(entry.diagnostic);
+  const outcome = selectOutcome(entry, scope, nativeStatus, draft, diagnostic);
   const correction = recoveryDetail(entry.recovery, status);
   return {
     issue: { number: scope.issue, url: `${root}/issues/${scope.issue}` },
     pr: draft, phase: title, status, ...outcome,
+    ...(diagnostic ? { phaseId: id, diagnostic } : {}),
     ...(correction ? { detail: clip(`${escapeProse(correction)} ${status === 'retrying' ? '' : outcome.detail}`.trim()) } : {}),
     ...(attempt?.baseMovement ? { baseSha: attempt.scope.baseSha } : {}),
     ...(links.length ? { links } : {}),

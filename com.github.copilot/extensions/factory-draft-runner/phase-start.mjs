@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { digest } from './journal.mjs';
 import { baseObservation } from './private-base.mjs';
+import { bindWorkerDiagnostic, capabilityHold, unavailableHold } from './capability-holds.mjs';
 
 export const phaseStartFailure = 'phase-start-controller: The reserved phase or its producing evidence could not be verified.';
 export const phaseResultFailure = 'phase-start-result: The exact native phase outcome could not be verified.';
@@ -80,7 +81,8 @@ export function rememberProducer(producing, attempt, stored, receipt, mode, name
 export function checkPhaseReply(attempt, packet, response) {
   if (response?.phaseStartFingerprint !== packet.fingerprint ||
     response.attemptId !== attempt.attemptId || response.binding !== attempt.binding) return;
-  const { phaseStartFingerprint, disposition, ...result } = response;
+  const { phaseStartFingerprint, disposition, holdDiagnostic, ...result } = response;
+  if (!attempt.capabilityProtocol && Object.hasOwn(response, 'holdDiagnostic')) return;
   if (!Object.keys(result).every((key) => ['attemptId', 'binding', 'status', 'reason', 'receipt'].includes(key))) return;
   if (disposition !== undefined && (result.status !== 'blocked' || result.receipt !== undefined ||
     !Object.hasOwn(phaseHolds, disposition))) return;
@@ -92,6 +94,15 @@ export function checkPhaseReply(attempt, packet, response) {
     if (!shipSubmission && !movement && result.receipt !== undefined || typeof result.reason !== 'string') return;
     result.reason = movement ? 'The target moved before any write; independently verify the new base.'
       : phaseHolds[disposition] ?? (result.status === 'unknown' ? phaseResultFailure : ownerHold);
+    if (attempt.capabilityProtocol && result.status === 'blocked' && !movement) {
+      const diagnostic = ['execute', 'reconcile'].includes(packet.mode)
+        ? bindWorkerDiagnostic(attempt, packet.fingerprint, holdDiagnostic, disposition) : undefined;
+      if (diagnostic) Object.assign(result, { diagnostic, reason: capabilityHold });
+      else if (disposition === 'gate-blocked' || disposition === 'access-unavailable' || Object.hasOwn(response, 'holdDiagnostic'))
+        result.reason = unavailableHold;
+    }
+  } else if (Object.hasOwn(response, 'holdDiagnostic')) {
+    return;
   }
   return result;
 }
