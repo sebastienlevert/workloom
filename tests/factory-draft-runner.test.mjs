@@ -217,6 +217,9 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       const cases = {
         'matching': 'history-completeness-unverified',
         'hidden denial': 'history-completeness-unverified',
+        'mismatched startup': 'unexpected-activity',
+        'incomplete startup': 'unexpected-activity',
+        'late configuration': 'unexpected-activity',
         'cancelled suffix': 'reviewer-cancelled',
         'wrong launch call': 'reviewer-identity-invalid',
         'foreign event owner': 'reviewer-identity-invalid',
@@ -256,7 +259,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               events: page.events.map((event) => ({ ...event, agentId: canary })) };
             return page;
           },
-          typedEvents(final, { observation }) {
+          typedEvents(final, { attempt, observation }) {
             const event = (id, type, data, ephemeral = false) => ({ ...final, id, type, data, ...(ephemeral && { ephemeral }) });
             const callId = observation.toolCallId;
             assert.notEqual(callId, final.agentId);
@@ -277,7 +280,16 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             const extra = name.endsWith('denial')
               ? [event('denied', 'permission.completed', { requestId: canary, result: { kind: 'denied' } }, true)]
               : name === 'unknown activity' ? [event('unknown', 'host.unrecognized', { content: canary })] : [];
-            return [first, event('turn-start', 'assistant.turn_start', { turnId: 'critique' }),
+            const { model, reasoningEffort } = attempt.selection;
+            const startup = [
+              event('configured', 'subagent.configured', { model, reasoningEffort, multiTurn: true }),
+              ...(name === 'incomplete startup' ? [] : [
+                event('model-change', 'session.model_change', { newModel: model, source: 'agent',
+                  reasoningEffort: name === 'mismatched startup' ? 'low' : reasoningEffort }),
+              ]),
+            ];
+            const turn = event('turn-start', 'assistant.turn_start', { turnId: 'critique' });
+            return [first, ...(name === 'late configuration' ? [turn, ...startup] : [...startup, turn]),
               request, ...skill, invocation, ...extra,
               event('reply-start', 'assistant.message_start', { messageId: 'reply' }, true),
               event('reply-delta', 'assistant.message_delta', {

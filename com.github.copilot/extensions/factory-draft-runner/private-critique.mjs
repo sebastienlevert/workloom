@@ -126,10 +126,26 @@ async function classifyHandoffFailure(session, attempt, handoff, reviewOwner) {
   if (first?.type !== 'subagent.started' || last?.type !== 'subagent.completed') return coverageHold;
   if (last.data.cancelled !== undefined && last.data.cancelled !== false) return identityHold;
 
+  const body = activity.slice(1, -1);
+  if (body[0]?.type === 'subagent.configured' || body[0]?.type === 'session.model_change') {
+    const [configured, changed] = body;
+    const { model, reasoningEffort, contextTier, multiTurn } = configured.data ?? {};
+    const selection = changed?.data;
+    if (configured.type !== 'subagent.configured' || changed?.type !== 'session.model_change' ||
+      !hasEventId(model) || model !== attempt.selection?.model ||
+      (first.data.model !== undefined && first.data.model !== model) ||
+      reasoningEffort !== attempt.selection.reasoningEffort ||
+      (contextTier !== undefined && !hasEventId(contextTier)) ||
+      typeof multiTurn !== 'boolean' || selection?.source !== 'agent' || selection.cause !== undefined ||
+      selection.newModel !== model || selection.reasoningEffort !== reasoningEffort ||
+      selection.contextTier !== contextTier) return 'unexpected-activity';
+    body.splice(0, 2);
+  }
+
   const transcript = [];
   const turns = new Set(), messages = new Set();
   let turn, streamed;
-  for (const event of activity.slice(1, -1)) {
+  for (const event of body) {
     const { type, data } = event;
     if (type === 'assistant.turn_start') {
       if (turn || streamed || !hasEventId(data?.turnId) || turns.has(data.turnId)) return 'unexpected-activity';
