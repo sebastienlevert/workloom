@@ -22,8 +22,11 @@ successful new-start gate; verify recorded legacy execution or hold the item.
 
 ## Critique the model before implementation
 
-The planning worker produces the original issue's complete plan comment and a
-small invariant/coverage packet. For triggered work, dispatch one bounded,
+The planning worker prepares the original issue's complete plan and a small
+invariant/coverage packet. For capability-aware model-coordinated bindings,
+prepare the plan privately and follow the [phase contract](phase-contract.md#phase-ownership)
+before publishing it. The process helper does not replace the capability
+assessment or the publication gate. For triggered work, dispatch one bounded,
 separate reviewer through the existing `review` model/effort profile after
 planning quiescence. This is a plan critique, not a PR approval or GitHub review.
 Use the host's capable read-only critique agent/operation; an unavailable required
@@ -50,8 +53,10 @@ evidence and an accepted/changes-needed/blocked outcome. It does not fix source,
 ask again for merge consent or expand the issue. The coordinator verifies the
 distinct planner/reviewer identities and exact plan/source receipt.
 
-If the critique changes the plan, planning updates/verifies the same owned full
-comment before affected code, then renews affected critique. Reuse a valid
+If the critique changes a capability-aware private draft, revise it privately
+and renew affected critique before publication. For existing published-plan
+bindings, follow the pinned contract; verify the same owned full comment before
+affected code. Reuse a valid
 critique while its plan/model inputs are unchanged; no repeated ritual review or
 new worker merely because time passed, a model changed or a probe ran.
 Simple work without configured risk signals skips this extra critic. A current

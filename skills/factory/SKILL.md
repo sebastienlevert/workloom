@@ -230,10 +230,12 @@ establish no execution prerequisites. Follow the
 [capability assessment contract](references/capability-holds-v1.md) to compare
 both inventories against the exact original acceptance and plan. Require
 independent critique for a required capability even with empty risk signals.
-Missing risk or prerequisite metadata is not evidence of simple work. Before
-authorizing implementation, verify that the accepted plan has a supported
-verification path for each prerequisite and distinguish this from proof of
-runtime enforcement. Hold when the required evidence cannot be established.
+Missing risk or prerequisite metadata is not evidence of simple work. For
+capability-aware runs, keep the full plan private until the inventories and
+supported verification paths are verified and any required critique accepts the
+exact draft. Then start the bound Plan Issue publisher. A supported path is not
+proof of runtime enforcement; the consuming worker must verify live evidence
+before acting. Hold when the required evidence cannot be established.
 
 Count coherent corrections by stable unresolved invariant group as well as the
 total budget. At the configured related-correction threshold, pause that item's

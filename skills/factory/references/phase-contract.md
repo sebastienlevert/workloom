@@ -63,7 +63,7 @@ repairs. Configuration changes do not enlarge an existing repair allowance.
 | Profile key | Bounded owning-skill work |
 |---|---|
 | `coordinator` | Item state, parent communication and Ship sequencing/checkpoint; no feature authoring. |
-| `planning` | Selected-issue readiness, optional investigation, verification plan and the original issue's full `plan-issue` comment. No implementation edits. |
+| `planning` | Selected-issue readiness, optional investigation, verification plan, and bound publication of the original issue's full `plan-issue` comment. No implementation edits. |
 | `implementation` | `implement` and its initial validation/draft; later source-writing `resolve` or `address` work under the same issue/PR and repair budget. |
 | `review` | `review` and authorized `post`; advisory findings or COMMENT, not source fixes or approval. |
 | `proof` | `prove`, reusing valid tests and capturing only missing acceptance evidence. No source fixes or scheduler. |
@@ -75,17 +75,37 @@ still owns that attempt. No worker delegates further.
 The coordinator does metadata bookkeeping and observations itself; it does not
 create a worker per API call, probe or tool, or repeat an unchanged completed phase.
 
-Planning publishes the full plan on the original issue. Implementation invokes
-plan-issue to recover/verify that exact receipt before edits; it does not publish
-a second planning comment. Contract/ADR prerequisites retain their existing
-owners and separate acceptance; their creation alone does not unblock the item.
+For capability-aware model-coordinated bindings, start planning in private draft
+mode with no GitHub writes. The coordinator compares independent Triage and draft
+assessments against the exact original acceptance, base and full private plan
+under the [capability contract](capability-holds-v1.md). Missing/mismatched
+assessments, unclassified prerequisites or unsupported verification paths hold
+publication. If either inventory requires a capability or the pinned process
+policy requires critique, obtain a distinct read-only critic's accepted receipt
+for those exact inputs before authorizing publication.
+
+Only then bind and start the Plan Issue publisher through the planning profile.
+Bind the full draft fingerprint, original issue/acceptance and base, both
+assessments and the accepted critique when required. Before any POST, the
+publisher independently checks the live original acceptance and base, the
+exact private draft bytes, the assessments and applicable critique receipt, and
+live prerequisites for publication. An unassessed prerequisite in the draft
+or changed or uncertain inputs hold publication. Read back an existing
+identical comment instead of posting it again. Do not publish a proposal as a
+substitute for the gate. Existing runs keep their pinned planning contract.
+
+Implementation invokes plan-issue to recover/verify the exact published receipt
+before edits; it does not publish a second planning comment. Contract/ADR
+prerequisites retain separate owners and acceptance; their creation alone does
+not unblock the item.
 
 For a pinned process policy, the `review` profile also performs the bounded
 read-only plan critique from the [process contract](process-contract.md), not
 `post` or a premature PR review. Planning and critic attempts remain sequential.
-Verify the exact plan/source and distinct worker identities; renew the same full
-comment if the critique changes it. Reuse valid plan critique, not repeated
-review calls or another pipeline merely because the phase changed.
+Verify the exact plan/source and distinct worker identities. In capability-aware
+planning, critique changes go back to the private draft and require refreshed
+acceptance before publication. Reuse valid critique, not repeated review calls
+or another pipeline merely because the phase changed.
 
 ## Bound launch, handoff and cleanup
 

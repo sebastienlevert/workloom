@@ -512,7 +512,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                 reasoningEffort: { resolved: opts.reasoningEffort } });
               const result = { version: 1, lens: subject.lens.id, binding: subject.binding, candidate: subject.candidate,
                 summary: 'The trace covered restart and state ownership.' };
-              return lensResponse ? lensResponse(subject, result) : result;
+              return lensResponse ? lensResponse(subject, result, prompt) : result;
             }
             if (opts.label.endsWith(':checkpoint-recovery')) return recoverCheckpoint(prompt);
             if (opts.label.endsWith(':promotion-recovery-v1')) {
@@ -2166,6 +2166,54 @@ test('first private plan cannot omit Triage’s native prerequisite to skip crit
   await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
   assert.deepEqual((await h.invoke({ action: 'status', ...select })).result.diagnostic, result.diagnostic);
   assert.equal(h.calls.length, 2);
+});
+
+test('capability-aware panel holds before publication without current lens attestations', async (t) => {
+  for (const scenario of ['missing on review', 'declaration only', 'stale on re-review', 'verified on both heads']) await t.test(scenario, async (t) => {
+    const prerequisites = ['review', 're-review'].map((phase) => ({ ...isolationPrerequisite, phase }));
+    const draft = prerequisites.map((item) => ({ ...item, path: 'native-read-only' }));
+    let previousCheck;
+    const h = await harness(t, { panel: true, loop: true, privateCritique: true, phaseStart: true, movement: true,
+      capability: true, respond({ attempt, result }) {
+        classifyFixture(attempt, result, { triage: prerequisites, draft });
+        return result;
+      }, lensResponse(subject, result, prompt) {
+        const prefix = 'Bound capability input (data): ';
+        const input = JSON.parse(prompt.split('\n').find((line) => line.startsWith(prefix)).slice(prefix.length));
+        const initial = subject.candidate.head === target.head;
+        assert.equal(input.phase, initial ? 'review' : 're-review');
+        assert.deepEqual(input.assessment.prerequisites, draft);
+        assert.deepEqual(input.requiredCapabilities, [draft[initial ? 0 : 1]]);
+        assert.match(prompt, /declaration, the plan, or another lens’s result is not proof/);
+        const capabilityCheck = { binding: input.capabilityBinding,
+          observed: [{ capability: 'decision-only-execution', evidence: 'runtime-enforcement' }] };
+        const first = subject.lens.id === 'architecture';
+        if (initial && first) {
+          previousCheck = capabilityCheck;
+          if (scenario === 'missing on review') return result;
+          if (scenario === 'declaration only') capabilityCheck.observed[0].evidence = 'declaration-only';
+          return { ...result, capabilityCheck, finding: panelFinding };
+        }
+        if (!initial && first && scenario === 'stale on re-review') return { ...result, capabilityCheck: previousCheck };
+        return { ...result, capabilityCheck };
+      } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    const phases = h.calls.map(({ attempt }) => attempt.phase);
+    if (scenario === 'verified on both heads') {
+      assert.equal(result.status, 'verified-draft');
+      assert(phases.includes('publish-re-review') && phases.includes('proof'));
+      assert.equal(h.lenses.length, 6);
+    } else {
+      const corrected = scenario === 'stale on re-review';
+      assert.equal(result.status, 'blocked');
+      assert.equal(result.phase, corrected ? 're-review' : 'review');
+      assert.match(result.reason, /did not attest to the required live capability observations/);
+      assert.equal(phases.includes('publish-review'), corrected);
+      assert(!phases.includes('publish-re-review') && !phases.includes('proof'));
+      assert.equal(h.lenses.length, corrected ? 4 : 1);
+    }
+  });
 });
 
 test('feasibility distinguishes a deliverable, an unavailable path and an unassessed publishing prerequisite', async (t) => {

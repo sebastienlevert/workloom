@@ -74,8 +74,11 @@ selects subsequent work under the execution-mode capacity and endpoint gates.
    [Implement](../../implement/SKILL.md)'s isolation rules; preserve unrelated
    work and do not create a second task worktree.
 2. Dispatch the [Factory owner chain](../SKILL.md#per-issue-owner-chain) using
-   the phase contract's fresh, bound workers. A planning worker publishes the
-   full-plan comment on the selected original issue. The implementation worker
+   the phase contract's fresh, bound workers. For capability-aware planning,
+   keep the full plan private until verified inventories, supported paths and
+   any required independent critique permit a separate bound Plan Issue
+   start. The publisher posts the full-plan comment on the selected original issue.
+   The implementation worker
    invokes plan-issue to recover/verify that exact receipt before source edits,
    performs scoped implementation and focused then functional/e2e verification,
    completes required validation, and pushes one draft PR.
@@ -83,7 +86,7 @@ selects subsequent work under the execution-mode capacity and endpoint gates.
    Before implementation for configured risks, follow the
    [process gates](process-contract.md): planning supplies the invariant/coverage
    packet and early delivery preflight, a separate critic reviews the exact plan,
-   and any changed full comment is verified before source edits. Do not create
+   and the published full comment is verified before source edits. Do not create
    another planning issue or overlap the critic with a source writer.
 3. Continue in this executor after implement returns; its first draft is not
    the whole Factory endpoint. Without Ship, finish the current review/repair
