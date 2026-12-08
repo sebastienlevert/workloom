@@ -62,11 +62,13 @@ export async function escalateHold({ session, journal, runId, items, signal }) {
   const interrupted = items.some((item) => item.status === 'interrupted');
   const key = requestKey(runId, interrupted ? 'reconcile' : 'blocked');
   if (!journal.claim(key, { version: 1 })) return 'hold';
-  const details = items.map(({ scope, phase, reason }) => {
+  const details = items.map(({ scope, phase, reason, diagnostic }) => {
     const title = phases.find(({ id }) => id === phase)?.title ?? 'current phase';
     const issue = `${githubRoot(scope)}/issues/${scope.issue}`;
-    const detail = `${scope.repository}#${scope.issue} (${issue}) — ${title}: ${displayHoldReason(phase, reason)}`;
-    return interrupted ? detail : `${detail}\nNext: ${nextStep[phase] ?? 'Verify the original run and its existing effects.'}`;
+    const explanation = !interrupted && diagnostic
+      ? `${diagnostic.message} Ref: ${diagnostic.reference.slice(0, 12)}.` : displayHoldReason(phase, reason);
+    const detail = `${scope.repository}#${scope.issue} (${issue}) — ${title}: ${explanation}`;
+    return interrupted ? detail : `${detail}\nNext: ${diagnostic?.action ?? nextStep[phase] ?? 'Verify the original run and its existing effects.'}`;
   }).join('\n');
   const action = interrupted
     ? 'Check the existing result read-only now, or leave the run paused. Factory will never repeat a write whose outcome is unknown.'

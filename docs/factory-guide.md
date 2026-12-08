@@ -143,6 +143,34 @@ publication, a demonstrated defect goes back to the same authoring owner and
 the corrected head gets fresh verification. Ambiguous writes, external
 blockers, or exhausted budgets remain holds.
 
+Before publishing a new runner plan, Factory compares the independent Triage
+assessment and private-plan inventory of [execution prerequisites](../skills/factory/references/capability-holds-v1.md).
+New model-coordinated admissions pin the same `capabilityProtocol: 1` through
+executor and phase starts. Resuming a verified legacy run does not change its
+planning order or existing fingerprints.
+A required native capability triggers critique even with no recorded risk
+signals; a feature that will implement the capability does not need it to
+exist today. For example, “Worker reports: Decision-only execution.
+Declaration validation is not runtime enforcement” directs the host owner to
+provide supported read-only evidence for that phase. The hold, progress and
+final report distinguish the worker's observation from verified evidence.
+A settled native-access hold can report the missing read-only observation
+and the host owner's next action, including when a corrected read returns a
+diagnosis bound to its verified correction start. A recovery worker's hold
+does not settle a previous write or authorize a replay.
+The deterministic runner does not have an independent, attempt-bound native
+verifier for these prerequisites. If a checked private plan declares one, the
+runner holds before reserving Plan, even if the draft calls its path
+`native-read-only`. The consuming-phase guard still covers already published
+plans and phases reached before publication, such as private base revalidation.
+If refreshed Triage first identifies a prerequisite of base revalidation, Factory holds the
+transition, including when it recovers a saved passing receipt. A declared
+verification path, a checked plan hash, and a worker attestation are not runtime
+proof. A prior dispatch without a settled result remains unresolved and is not
+replayed.
+Missing detail stays unavailable; neither a diagnostic nor its reference
+grants permissions, validates enforcement, or authorizes a retry.
+
 Use an explicit ordered list to run a batch. Sequential is the default; adding
 `--sequential` is equivalent. An unfinished item pauses the next admission.
 

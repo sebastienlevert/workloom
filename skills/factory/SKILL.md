@@ -211,6 +211,13 @@ Keep the same feature coordinator across fresh planning, implementation, review,
 proof and delivery workers. Source-writing resolve/address work uses the
 implementation profile; routine bookkeeping stays with the coordinator.
 
+Before admitting a new model-coordinated run, pin `capabilityProtocol: 1` in
+the original parent record. Carry that exact pin in the admitted item, executor
+readiness/start and phase bindings, and verify it on recovery. Follow the
+[capability protocol](references/capability-holds-v1.md#pin-the-capability-protocol)
+for legacy and mismatched records. Do not infer the protocol from the profile
+version or from the currently installed skill.
+
 Preserve `--max-agents` as the occupied-feature cap. Reserve one coordinator
 and at least one phase-worker slot per feature. Before admission, follow the
 [review scheduling contract](references/review-scheduling.md) to pin the
@@ -230,7 +237,20 @@ Pin the configured `process` policy with the phase profile. Follow the
 For configured risk signals, planning maps accepted invariants to all affected
 producers/consumers, critical event-order counterexamples and existing checks;
 a distinct reviewer critiques that exact full plan before implementation.
-Simple work skips this extra pass; missing risk metadata is not simple work.
+For runs pinned to `capabilityProtocol: 1`, simple work skips this extra pass
+only when Triage and planning independently establish no execution prerequisites.
+Follow the
+[capability assessment contract](references/capability-holds-v1.md) to compare
+both inventories against the exact original acceptance and plan. Require
+independent critique for a required capability even with empty risk signals.
+Missing risk or prerequisite metadata is not evidence of simple work. Keep the
+full plan private until the inventories are checked, any required critique
+accepts the exact draft, and any prerequisite has an independently verified
+path. Only then start the bound Plan Issue publisher. A `native-read-only`
+declaration is not proof of support or runtime enforcement. Without independent
+evidence the runner holds before publication; without live evidence a consuming
+phase must not act. Verified legacy admissions keep their original planning
+order and critique gates.
 
 Count coherent corrections by stable unresolved invariant group as well as the
 total budget. At the configured related-correction threshold, pause that item's
@@ -308,8 +328,8 @@ ownership, but does not author the feature or create its implementation plan.
 Record a unique executor generation and `starting` state before the single
 launch. Give the child a bounded readiness brief from the
 [executor contract](references/executor-contract.md): exact batch/item ordinal/slot,
-canonical issue, parent binding, worktree/base, original consent reference and
-actual invocation/verified authority,
+canonical issue, parent binding and capability protocol, worktree/base,
+original consent reference and actual invocation/verified authority,
 endpoint, remaining budget and reply route. Load the actual skills in the child;
 ordinary subagents do not automatically inherit parent skills.
 
@@ -551,7 +571,7 @@ artifact directory, outside source worktrees:
 | Executor binding | Per-item backend/capability evidence, parent session, immutable item ordinal/slot, executor generation, exact agent/session and native fences when applicable; original launch/start receipts, last-applied report IDs and continuation route. No guessed native ancestry or callback binding. |
 | Flight Deck continuation, only for that backend | One original-parent checkpoint ID/generation and native schedule receipt; pinned interval/check maximum, consumed checks, absolute expiry, next eligibility, active/settled pass and cancellation/unknown receipts. Regular subagents retain native notifications instead. |
 | Flight Deck status confirmation | Pinned protocol/contract revision, exact native return target, latest status event/sequence/fingerprint, capture readback, parent record revision and received/applied acknowledgement. Unknown capture or reply remains pending; no authority, candidate or budget inferred from the report. |
-| Phase routing | Pinned config version/fingerprint and supported model/effort pairs; coordinator identity, reserved phase allowance, active worker/attempt/generation/start, candidate/handoff fingerprint, result/usage/repair and quiescence receipts. Total child-agent bound includes both coordinators and workers. |
+| Phase routing | Pinned config version/fingerprint, `capabilityProtocol` and supported model/effort pairs; coordinator identity, reserved phase allowance, active worker/attempt/generation/start, candidate/handoff fingerprint, result/usage/repair and quiescence receipts. Total child-agent bound includes both coordinators and workers. |
 | Convergence | Pinned process policy/risk signals, current full-plan fingerprint and distinct critic receipt; stable invariant groups, total corrections, unresolved findings and verified group replan watermarks. No counter resets or implicit legacy migration. |
 | Per-item ownership | Canonical work issue and plan-comment ID/permalink/author/fingerprint, refreshed base, worktree/branch, canonical PR/head/base, executor-owned item record, distinct Ship run ID/state path when used, check/review/proof/merge/closure receipts and blockers. |
 | Automatic selection | Finite admission maximum/consumed count, current admission ordinal and immutable triage receipt/fingerprint, source observation, admitted/completed exclusions and next-selection pending state. Future issues remain unselected, not a frozen pending list. |

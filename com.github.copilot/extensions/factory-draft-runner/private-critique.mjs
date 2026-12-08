@@ -5,6 +5,7 @@ import { verifiedImplementHashProbes } from './implement-start-probes.mjs';
 import { baseObservation } from './private-base.mjs';
 import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { checkPhaseReply, phaseStartKey, usesPhaseStart, workerStartFailure } from './phase-start.mjs';
+import { bindWorkerDiagnostic, capabilityHold, unavailableHold } from './capability-holds.mjs';
 
 export const handoffFailure = 'The private Plan Critique start handoff was unusable before evaluation.';
 export const privateCritiqueVersion = 2;
@@ -262,24 +263,33 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
   assert(journal.claim(`${key}:handoff-result`, { fingerprint: handoff.fingerprint, response: {
     attemptId: response.attemptId, binding: response.binding, handoffFingerprint: response.handoffFingerprint,
     status: checked.status, ...(checked.reason ? { reason: checked.reason } : {}),
-    ...(response.disposition ? { disposition: response.disposition } : {}),
+    ...(checked.receipt?.disposition === 'handoff-unusable' ? { disposition: 'handoff-unusable' } : {}),
+    ...(checked.diagnostic ? { holdDiagnostic: Object.fromEntries(
+      Object.entries(checked.diagnostic).filter(([key]) => !['disposition', 'reference'].includes(key))) } : {}),
     ...(checked.status === 'passed' || checked.receipt?.disposition === 'base-moved' ? { receipt: response.receipt } : {}),
   }, ...native }), 'Private critique outcome already recorded');
   return checked;
 }
 
 function normalize(attempt, handoff, response) {
+  const hasDiagnostic = response && Object.hasOwn(response, 'holdDiagnostic');
   if (response?.attemptId !== attempt.attemptId || response.binding !== attempt.binding ||
     response.handoffFingerprint !== handoff.fingerprint ||
-    !Object.keys(response).every((key) => ['attemptId', 'binding', 'handoffFingerprint', 'status', 'receipt', 'reason', 'disposition'].includes(key))) return;
+    hasDiagnostic && !attempt.capabilityProtocol ||
+    !Object.keys(response).every((key) => ['attemptId', 'binding', 'handoffFingerprint', 'status', 'receipt', 'reason',
+      'disposition', 'holdDiagnostic'].includes(key))) return;
   if (response.disposition !== undefined) {
     if (response.disposition !== 'handoff-unusable' || response.status !== 'blocked' ||
       response.reason !== handoffFailure || response.receipt !== undefined) return;
+    if (hasDiagnostic) {
+      if (attempt.privateCritiqueProtocol === privateCritiqueVersion) return;
+      return block(attempt, unavailableHold);
+    }
     return { ...block(attempt, handoffFailure), receipt: { version: 1, disposition: response.disposition,
       handoffFingerprint: handoff.fingerprint } };
   }
   if (response.status === 'passed') {
-    if (response.receipt?.planFingerprint !== handoff.planFingerprint || response.receipt.baseSha !== handoff.baseSha) return;
+    if (hasDiagnostic || response.receipt?.planFingerprint !== handoff.planFingerprint || response.receipt.baseSha !== handoff.baseSha) return;
     return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt: response.receipt };
   }
   if (response.status === 'blocked') {
@@ -287,6 +297,12 @@ function normalize(attempt, handoff, response) {
     if (movement && typeof response.reason === 'string' && response.reason.trim() &&
       response.reason.length <= 1024 && !/[\x00-\x1f]/.test(response.reason)) {
       return { ...block(attempt, response.reason), receipt: movement };
+    }
+    if (attempt.capabilityProtocol) {
+      const diagnostic = !response.receipt && ['gate-blocked', 'scope-changed', 'candidate-changed']
+        .map((disposition) => bindWorkerDiagnostic(attempt, handoff.fingerprint, response.holdDiagnostic, disposition))
+        .find(Boolean);
+      return diagnostic ? { ...block(attempt, capabilityHold), diagnostic } : block(attempt, unavailableHold);
     }
     return block(attempt, 'Private Plan Critique reported a blocker, not a verified handoff failure.');
   }
@@ -306,7 +322,8 @@ export function verifyPrivateOutcome(journal, attempt, result) {
     same(handoff.start, checkedEntry(journal, `${key}:intent`, attempt.binding)) &&
     handoff.planFingerprint === attempt.inputs['draft-plan'].fingerprint && handoff.baseSha === attempt.scope.baseSha &&
     saved?.fingerprint === fingerprint &&
-    (result.status === 'passed' || baseObservation(attempt, result.receipt) || saved.agentId && saved.toolCallId) &&
+    (result.status === 'passed' || baseObservation(attempt, result.receipt) ||
+      result.diagnostic || saved.agentId && saved.toolCallId) &&
     same(normalize(attempt, handoff, saved.response), result), 'The native private critique result does not match its controller-verified handoff.');
   if (result.status === 'blocked' && result.receipt?.disposition === 'handoff-unusable' &&
     (saved.eventHistoryVersion !== fullEventHistoryVersion || !hasEventId(saved.preReviewEventId))) return;

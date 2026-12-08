@@ -129,7 +129,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
   projectEvents = (events) => events, readEventPage = (page) => page,
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
-  workerRecovery = false, recoveryEvents = (final) => [final] } = {}) {
+  workerRecovery = false, recoveryEvents = (final) => [final], capability = false } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -900,12 +900,14 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       privateCritiqueProtocol: privateProtocol,
       phaseStartProtocol: phaseStart ? 1 : 0,
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
+      capabilityProtocol: capability ? 1 : 0,
       ...(profileReaders ? { profileReaders } : { resolveProfile: async () => profile }) });
   };
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, testPrivateCritique,
     setUnavailable: (modelId, effort) => { unavailable = { modelId, effort }; },
     setMode: (next) => { mode = next; },
+    patchResult: (fields) => Object.assign(native.result, fields),
     async recordPinnedKickoff(item, owners, protocols) {
       const key = issueKey(item);
       const binding = { scope: item, profile, feedback: true, humanInput: true, reportClock: true,
@@ -2408,6 +2410,470 @@ test('a private Critique proof checkpoint requires the original acceptance befor
         }
       });
   }
+});
+
+const isolationPrerequisite = { capability: 'decision-only-execution', phase: 'implement' };
+const isolationHold = { version: 1, kind: 'unverified-enforcement', prerequisite: 'decision-only-execution',
+  evidence: 'declaration-only', missing: 'runtime-enforcement' };
+const nativeObservationHold = { version: 1, kind: 'unverified-prerequisite', prerequisite: 'native-phase-access',
+  evidence: 'no-observation', missing: 'native-observation' };
+const assessment = (prerequisites = []) => ({ acceptanceSha256: baseBaseline.acceptance, prerequisites });
+
+function classifyFixture(attempt, result, { triage = [], draft = [], deliverables = [] } = {}) {
+  if (!attempt.capabilityProtocol) return;
+  if (attempt.phase === 'triage') result.receipt.capabilityAssessment = assessment(triage);
+  if (attempt.phase === 'draft-plan') result.receipt.capabilityAssessment = { ...assessment(draft), deliverables };
+  if (['draft-critique', 'plan'].includes(attempt.phase))
+    result.receipt.capabilityCheck = digest(attempt.inputs['draft-plan'].capabilityAssessment);
+}
+
+test('the runner never reserves Plan when its Implement prerequisite lacks native verification', async (t) => {
+  const ready = { ...scope, endpoint: 'ready', deliveryPolicy: readyPolicy };
+  const h = await harness(t, {
+    loop: true, privateCritique: true, phaseStart: true, movement: true, workerRecovery: true, capability: true,
+    respond({ attempt, result, publications }) {
+      classifyFixture(attempt, result, { triage: [isolationPrerequisite],
+        draft: [{ ...isolationPrerequisite, path: 'native-read-only' }] });
+      if (attempt.phase === 'plan') publications.set('plan', result);
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope: ready });
+  const { result } = await h.settle();
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.phase, 'plan');
+  assert.equal(result.diagnostic?.kind, 'unverified-enforcement');
+  assert.equal(result.diagnostic.provenance, 'controller-gate');
+  assert.match(result.diagnostic.message, /required by implement/);
+  assert.equal(h.journal().read('native-run:plan:intent'), undefined);
+  assert.equal(h.journal().read('native-run:implement:intent'), undefined);
+  const status = await h.invoke({ action: 'status', ...select });
+  assert.equal(status.endpoint, 'ready');
+  assert.deepEqual(status.result.diagnostic, result.diagnostic);
+  assert.deepEqual(status.current.diagnostic, result.diagnostic);
+  for (const output of [h.logs.join('\n'), h.questions[0].message, result.report, JSON.stringify(status)]) {
+    assert.match(output, /Decision-only execution|decision-only execution/);
+    assert.match(output, /runtime enforcement/);
+    assert(output.includes(result.diagnostic.action));
+    assert(output.includes(result.diagnostic.reference.slice(0, 12)));
+  }
+  assert.equal(h.publications.size, 0);
+  assert.deepEqual(h.calls.map(({ attempt }) => attempt.attemptId),
+    ['triage', 'draft-plan', 'draft-critique'].map((id) => `native-run:${id}`));
+  await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
+  assert.equal(h.calls.length, 3);
+  h.patchResult({ diagnostic: { ...result.diagnostic, message: 'FORGED bound-looking phrase' } });
+  const forged = await h.invoke({ action: 'status', ...select });
+  assert.equal(forged.result.diagnostic, undefined);
+  assert.deepEqual(forged.current.diagnostic, status.current.diagnostic);
+  assert.doesNotMatch(JSON.stringify(forged), /FORGED/);
+});
+
+test('first private plan cannot omit Triage’s native prerequisite to skip critique', async (t) => {
+  const h = await harness(t, {
+    loop: true, privateCritique: true, phaseStart: true, movement: true, workerRecovery: true, capability: true,
+    respond({ attempt, result, publications }) {
+      if (attempt.capabilityProtocol && attempt.phase === 'triage') result.receipt.capabilityAssessment = assessment([isolationPrerequisite]);
+      if (attempt.capabilityProtocol && attempt.phase === 'draft-plan') result.receipt.capabilityAssessment = {
+        ...assessment(), deliverables: [{ capability: 'decision-only-execution', check: 'post-implementation' }],
+      };
+      if (attempt.phase === 'plan' || attempt.phase === 'implement') publications.set(attempt.phase, result);
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await h.settle();
+  const status = await h.invoke({ action: 'status', ...select });
+  assert.equal(result.diagnostic?.missing, 'plan-inventory');
+  assert.equal(result.phase, 'draft-plan');
+  assert.deepEqual(status.result.diagnostic, result.diagnostic);
+  assert.deepEqual(h.calls.map(({ attempt }) => attempt.attemptId), ['native-run:triage', 'native-run:draft-plan']);
+  assert.equal(h.publications.size, 0);
+  assert.equal(h.journal().read('native-run:plan:intent'), undefined);
+  await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
+  assert.deepEqual((await h.invoke({ action: 'status', ...select })).result.diagnostic, result.diagnostic);
+  assert.equal(h.calls.length, 2);
+});
+
+test('a passing phase receipt cannot establish its own newly identified prerequisite', async (t) => {
+  const h = await harness(t, { loop: true, phaseStart: true, capability: true, respond({ attempt, result }) {
+    classifyFixture(attempt, result, { triage: [{ capability: 'native-phase-access', phase: 'triage' }] });
+    return result;
+  } });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await h.settle();
+  assert.equal(result.phase, 'triage');
+  assert.equal(result.diagnostic?.missing, 'native-observation');
+  assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage']);
+  assert.equal(h.journal().read('native-run:triage:result').status, 'passed');
+  assert.deepEqual((await h.invoke({ action: 'status', ...select })).current.diagnostic, result.diagnostic);
+});
+
+test('private base revalidation gates its exact capability before dispatch and before adopting refreshed Triage', async (t) => {
+  const capability = 'native-phase-access';
+  const prerequisite = { capability, phase: 'revalidate-base' };
+  const key = 'native-run:revalidate-base';
+  for (const scenario of ['known before dispatch', 'first seen in refresh', 'saved before recovery', 'known none', 'candidate revalidation only']) {
+    await t.test(scenario, async (t) => {
+      const known = scenario === 'known before dispatch';
+      const recover = scenario === 'saved before recovery';
+      const refresh = recover || scenario === 'first seen in refresh';
+      const h = await harness(t, { loop: true, phaseStart: true, movement: true, workerRecovery: true, capability: true,
+        afterClaim(record) {
+          if (recover && record === `${key}:result`) throw new Error('Interrupted after saving base revalidation');
+        },
+        respond({ attempt, result }) {
+          classifyFixture(attempt, result, { triage: known ? [prerequisite] : [] });
+          if (attempt.attemptId === 'native-run:draft-plan') return baseMoved(attempt, baseB);
+          if (attempt.phase === 'revalidate-base') {
+            result.receipt.triage.capabilityAssessment = assessment(refresh ? [prerequisite]
+              : scenario === 'candidate revalidation only' ? [{ capability, phase: 'revalidate' }] : []);
+          }
+          if (attempt.attemptId === 'native-run:draft-plan-2') {
+            assert.equal(attempt.scope.baseSha, baseB);
+            result.receipt.capabilityAssessment.prerequisites = attempt.inputs.triage.capabilityAssessment.prerequisites
+              .map((item) => ({ ...item, path: 'native-read-only' }));
+          }
+          return result;
+        } });
+      await h.invoke({ action: 'start', scope });
+      let settled = await h.settle();
+      let recoveredDiagnostic;
+      if (recover) {
+        assert.equal(settled.status, 'halted');
+        assert.equal(h.read(`${key}:result`).status, 'passed');
+        h.connect();
+        const status = await h.invoke({ action: 'status', ...select });
+        assert.equal(status.current.phase, 'Revalidate the private planning base');
+        assert.equal(status.current.diagnostic?.prerequisite, capability);
+        recoveredDiagnostic = status.current.diagnostic;
+        await h.invoke({ action: 'resume', ...select });
+        settled = await h.settle();
+      }
+      const { result } = settled;
+      const status = await h.invoke({ action: 'status', ...select });
+      if (known || refresh) {
+        assert.equal(result.status, 'blocked');
+        assert.equal(result.phase, 'revalidate-base');
+        assert.equal(result.diagnostic?.prerequisite, capability);
+        assert.equal(result.diagnostic?.provenance, 'controller-gate');
+        assert.deepEqual(status.current.diagnostic, result.diagnostic);
+        if (recover) assert.deepEqual(recoveredDiagnostic, result.diagnostic);
+        assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
+          ['triage', 'draft-plan', ...(known ? [] : ['revalidate-base'])]);
+        assert.equal(h.keys('native-run:base-transition:').length, 0);
+        for (const phase of ['draft-plan-2', 'plan', 'implement']) assert.equal(h.read(`native-run:${phase}:intent`), undefined);
+        assert.equal(h.read(`${key}:intent`) === undefined, known);
+      } else if (scenario === 'candidate revalidation only') {
+        assert.equal(result.status, 'blocked');
+        assert.equal(result.phase, 'plan');
+        assert.equal(result.diagnostic?.prerequisite, capability);
+        assert.equal(status.baseSha, baseB);
+        assert.equal(h.keys('native-run:base-transition:').length, 1);
+        assert.equal(h.read('native-run:plan:intent'), undefined);
+      } else {
+        assert.equal(result.status, 'verified-draft');
+        assert.equal(result.base, baseB);
+        assert.equal(status.baseSha, baseB);
+        assert.equal(h.keys('native-run:base-transition:').length, 1);
+      }
+    });
+  }
+});
+
+test('known unsupported review and re-review prerequisites hold before any publication', async (t) => {
+  for (const phase of ['review', 're-review']) await t.test(phase, async (t) => {
+    const prerequisites = [{ ...isolationPrerequisite, phase }];
+    const draft = prerequisites.map((item) => ({ ...item, path: 'native-read-only' }));
+    const h = await harness(t, { panel: true, loop: true, privateCritique: true, phaseStart: true, movement: true,
+      capability: true, respond({ attempt, result }) {
+        classifyFixture(attempt, result, { triage: prerequisites, draft });
+        return result;
+      } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    const phases = h.calls.map(({ attempt }) => attempt.phase);
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.phase, 'plan');
+    assert.equal(result.diagnostic?.missing, 'runtime-enforcement');
+    assert.deepEqual(phases, ['triage', 'draft-plan', 'draft-critique']);
+    assert.equal(h.lenses.length, 0);
+    assert.equal(h.read('native-run:plan:intent'), undefined);
+    assert.deepEqual((await h.invoke({ action: 'status', ...select })).current.diagnostic, result.diagnostic);
+  });
+});
+
+test('feasibility distinguishes a deliverable, an unavailable path and an unassessed publishing prerequisite', async (t) => {
+  for (const scenario of ['deliverable', 'no-path', 'publisher-finds-extra', 'absent-triage']) await t.test(scenario, async (t) => {
+    const h = await harness(t, { loop: true, privateCritique: true, phaseStart: true, movement: true,
+      workerRecovery: true, capability: true, respond({ attempt, result, publications }) {
+        classifyFixture(attempt, result, {
+          triage: scenario === 'no-path' ? [isolationPrerequisite] : [],
+          draft: scenario === 'no-path' ? [{ ...isolationPrerequisite, path: 'unavailable' }] : [],
+          deliverables: scenario === 'deliverable' ? [{ capability: 'decision-only-execution', check: 'post-implementation' }] : [],
+        });
+        if (scenario === 'absent-triage' && attempt.phase === 'triage') delete result.receipt.capabilityAssessment;
+        if (scenario === 'publisher-finds-extra' && attempt.phase === 'plan') {
+          return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked',
+            disposition: 'gate-blocked', reason: 'PRIVATE draft bytes', holdDiagnostic: isolationHold };
+        }
+        if (attempt.phase === 'plan') publications.set('plan', result);
+        return result;
+      } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    const phases = h.calls.map(({ attempt }) => attempt.phase);
+    if (scenario === 'deliverable') {
+      assert.equal(result.status, 'verified-draft');
+      assert.deepEqual(phases.slice(0, 4), ['triage', 'draft-plan', 'plan', 'implement']);
+      assert.equal(h.publications.size, 1);
+    } else {
+      assert.equal(result.status, 'blocked');
+      assert.equal(h.publications.size, 0);
+      assert.equal(phases.includes('implement'), false);
+      if (scenario === 'no-path') {
+        assert.deepEqual(phases, ['triage', 'draft-plan', 'draft-critique']);
+        assert.equal(result.diagnostic?.kind, 'unverified-enforcement');
+        assert.equal(result.diagnostic?.provenance, 'checked-assessment');
+      } else if (scenario === 'publisher-finds-extra') {
+        assert.deepEqual(phases, ['triage', 'draft-plan', 'plan']);
+        assert.equal(result.diagnostic?.kind, 'unverified-enforcement');
+      } else {
+        assert.deepEqual(phases, ['triage', 'triage']);
+        assert.equal(h.calls[1].mode, 'reread');
+      }
+    }
+  });
+});
+
+test('holds accept only bounded compatible codes and do not turn foreign or uncertain replies into settled holds', async (t) => {
+  const cases = [
+    ['missing', { ...isolationHold, kind: 'missing-capability', evidence: 'capability-absent', missing: 'capability-support' }, 'missing-capability'],
+    ['denied', { ...isolationHold, kind: 'denied-permission', evidence: 'permission-denied', missing: 'authorized-access' }, 'denied-permission'],
+    ['policy', { version: 1, kind: 'policy', prerequisite: 'policy', evidence: 'policy-gate', missing: 'policy-approval' }, 'policy'],
+    ['validation', { version: 1, kind: 'validation', prerequisite: 'validation', evidence: 'validation-gate', missing: 'passing-validation' }, 'validation'],
+    ['forged', { ...isolationHold, provenance: 'verified', source: 'C:\\private\\**raw**', reference: 'ordinary sensitive words' }],
+    ['oversized', { ...isolationHold, prerequisite: 'PRIVATE_KEY'.repeat(500) }],
+    ['absent', undefined],
+    ['mixed-start', isolationHold],
+    ['foreign', isolationHold], ['uncertain', isolationHold],
+  ];
+  for (const [scenario, holdDiagnostic, kind] of cases) await t.test(scenario, async (t) => {
+    const h = await harness(t, { loop: true, privateCritique: true, phaseStart: true, movement: true,
+      workerRecovery: true, capability: true, respond({ attempt, result }) {
+        classifyFixture(attempt, result);
+        if (attempt.phase !== 'implement') return result;
+        return { attemptId: attempt.attemptId, binding: scenario === 'foreign' ? 'another-binding' : attempt.binding,
+          ...(scenario === 'uncertain' ? { status: 'unknown' } :
+            { status: 'blocked', disposition: scenario === 'mixed-start' ? 'start-unusable' : 'gate-blocked' }),
+          reason: scenario === 'mixed-start' ? workerStartFailure : 'API_TOKEN **private**',
+          ...(holdDiagnostic ? { holdDiagnostic } : {}) };
+      } });
+    await h.invoke({ action: 'start', scope });
+    const native = await h.settle();
+    const observed = await h.invoke({ action: 'status', ...select });
+    if (['foreign', 'uncertain'].includes(scenario)) {
+      assert.equal(observed.result?.diagnostic, undefined);
+      assert.equal(observed.current.status, 'awaiting-evidence');
+      assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'implement').map(({ mode }) => mode),
+        ['execute', 'reconcile']);
+      assert.equal(h.journal().read('native-run:implement:result'), undefined);
+    } else {
+      assert.equal(native.result.status, 'blocked');
+      assert.equal(observed.result.diagnostic?.kind, kind);
+      if (!kind) assert.match(observed.result.reason, /no verified diagnostic detail/i);
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'implement').length, 1);
+    }
+    assert.doesNotMatch(JSON.stringify([observed, h.logs, h.questions]), /API_TOKEN|ordinary sensitive words|PRIVATE_KEY|private\\{2}/);
+  });
+});
+
+test('settled native access holds preserve the diagnostic through journal and status readback', async (t) => {
+  for (const phase of ['implement', 'triage']) await t.test(phase, async (t) => {
+    const readOnly = phase === 'triage';
+    const h = await harness(t, { loop: true, phaseStart: true, workerRecovery: !readOnly, capability: true,
+      respond({ attempt, mode, result }) {
+        classifyFixture(attempt, result);
+        if (attempt.phase !== phase) return result;
+        if (readOnly && mode === 'execute') return { attemptId: attempt.attemptId, binding: attempt.binding,
+          status: 'unknown', reason: 'First read did not settle' };
+        return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked',
+          disposition: 'access-unavailable', reason: 'Private access detail', holdDiagnostic: nativeObservationHold };
+      } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.diagnostic?.provenance, 'worker-reported');
+    assert.equal(result.diagnostic.missing, 'native-observation');
+    assert.match(result.diagnostic.action, /^Host owner: /);
+    h.connect();
+    const observed = await h.invoke({ action: 'status', ...select });
+    assert.deepEqual(observed.result.diagnostic, result.diagnostic);
+    assert.deepEqual(observed.current.diagnostic, result.diagnostic);
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === phase).map(({ mode }) => mode),
+      readOnly ? ['execute', 'reconcile'] : ['execute']);
+    assert.doesNotMatch(JSON.stringify([observed, h.logs, h.questions]), /Private access detail/);
+  });
+});
+
+test('worker correction retains only a settled diagnostic bound to the checked reread start', async (t) => {
+  for (const stale of [false, true]) await t.test(stale ? 'stale execute token' : 'checked reread token', async (t) => {
+    const key = 'native-run:triage';
+    const h = await harness(t, { loop: true, phaseStart: true, workerRecovery: true, capability: true,
+      respond({ attempt, mode, result }) {
+        classifyFixture(attempt, result);
+        if (attempt.phase !== 'triage') return result;
+        if (mode === 'execute') return { ...result, receipt: { baseSha: scope.baseSha } };
+        return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked',
+          disposition: 'access-unavailable', reason: 'Private recovery detail', holdDiagnostic: nativeObservationHold,
+          ...(stale ? { phaseStartFingerprint: h.read(`${key}:phase-start:execute`).fingerprint } : {}) };
+      } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    const recovery = h.read(`${key}:worker-recovery:reread`);
+    assert(recovery);
+    assert.equal(result.status, 'blocked');
+    const diagnostic = result.diagnostic;
+    if (stale) assert.equal(diagnostic, undefined);
+    else {
+      const { binding } = h.read(`${key}:result`);
+      assert.equal(diagnostic?.reference, digest([key, binding, recovery.fingerprint]));
+      assert.equal(diagnostic.missing, 'native-observation');
+      for (const output of [h.logs.join('\n'), h.questions[0].message, result.report]) {
+        assert(output.includes(diagnostic.reference.slice(0, 12)));
+        assert.doesNotMatch(output, /Private recovery detail/);
+      }
+    }
+    h.connect();
+    const observed = await h.invoke({ action: 'status', ...select });
+    assert.deepEqual(observed.result.diagnostic, diagnostic);
+    assert.deepEqual(observed.current.diagnostic, diagnostic);
+    assert.deepEqual(h.calls.map(({ mode }) => mode), ['execute', 'reread']);
+  });
+});
+
+test('an observer hold cannot settle or replay an Implement with a lost reply', async (t) => {
+  const cases = [
+    ['access-unavailable', nativeObservationHold], ['gate-blocked', nativeObservationHold],
+    ['gate-blocked', isolationHold],
+    ['gate-blocked', { version: 1, kind: 'policy', prerequisite: 'policy', evidence: 'policy-gate', missing: 'policy-approval' }],
+    ['scope-changed', { version: 1, kind: 'scope', prerequisite: 'scope', evidence: 'scope-mismatch', missing: 'original-scope' }],
+    ['candidate-changed', { version: 1, kind: 'candidate', prerequisite: 'candidate', evidence: 'candidate-mismatch', missing: 'bound-candidate' }],
+    ['start-unusable'], [],
+  ];
+  for (const [disposition, holdDiagnostic] of cases) await t.test(`${disposition ?? 'generic'}/${holdDiagnostic?.kind ?? 'no diagnostic'}`, async (t) => {
+    const h = await harness(t, { loop: true, phaseStart: true, workerRecovery: true, capability: true,
+      respond({ attempt, mode, result }) {
+        classifyFixture(attempt, result);
+        if (attempt.phase !== 'implement') return result;
+        if (mode === 'execute') return;
+        return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked',
+          disposition, reason: disposition === 'start-unusable' ? workerStartFailure : 'Private observation detail',
+          ...(holdDiagnostic && { holdDiagnostic }) };
+      } });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).status, 'paused');
+    h.connect();
+    const observed = await h.invoke({ action: 'status', ...select });
+    assert.equal(observed.current.status, 'awaiting-evidence');
+    assert.equal(observed.current.diagnostic, undefined);
+    const attempt = 'native-run:implement';
+    assert(h.read(`${attempt}:phase-start:reconcile`));
+    assert.equal(h.read(`${attempt}:result`), undefined);
+    assert.deepEqual(h.keys(`${attempt}:worker-recovery`), []);
+    assert.equal((await h.invoke({ action: 'retry', scope: { ...scope, authorityRef: 'retry-lost-implement' } })).status,
+      'blocked');
+    assert.deepEqual(h.calls.map(({ attempt, mode }) => `${attempt.phase}:${mode}`),
+      ['triage:execute', 'draft-plan:execute', 'plan:execute', 'implement:execute', 'implement:reconcile']);
+    assert.equal(h.read('native-run:review:intent'), undefined);
+  });
+});
+
+test('a checked draft receipt reconciles a lost Implement reply without another write', async (t) => {
+  const h = await harness(t, { loop: true, phaseStart: true, workerRecovery: true, capability: true,
+    respond({ attempt, mode, result, publications }) {
+      classifyFixture(attempt, result);
+      if (attempt.phase !== 'implement') return result;
+      if (mode === 'execute') {
+        publications.set(attempt.attemptId, result);
+        return;
+      }
+      assert.equal(mode, 'reconcile');
+      return publications.get(attempt.attemptId);
+    } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'implement').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  assert.equal(h.publications.size, 1);
+  assert.equal((await h.invoke({ action: 'status', ...select })).result.head, target.head);
+});
+
+test('a substantive private Critique hold is read back with its own verified handoff, not retried', async (t) => {
+  const cases = [
+    { protocol: 1, mixed: false }, { protocol: 1, mixed: true },
+    { protocol: 2, mixed: false }, { protocol: 2, mixed: true },
+  ];
+  for (const { protocol, mixed } of cases) await t.test(`v${protocol}: ${mixed ? 'mixed handoff' : 'substantive hold'}`, async (t) => {
+    const h = await harness(t, { loop: true, privateCritique: protocol === 2 ? 'default' : true, phaseStart: true, movement: true,
+      workerRecovery: true, capability: true, respond({ attempt, result }) {
+        classifyFixture(attempt, result, { triage: [isolationPrerequisite],
+          draft: [{ ...isolationPrerequisite, path: 'unavailable' }] });
+        return attempt.phase === 'draft-critique'
+          ? { ...privateBlock(attempt, mixed ? handoffFailure : 'PRIVATE critique prose', mixed), holdDiagnostic: isolationHold }
+          : result;
+      } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    h.connect();
+    const observed = await h.invoke({ action: 'status', ...select });
+    if (mixed && protocol === 2) {
+      assert.match(observed.result.reason, /terminal-reply-invalid/);
+      assert.equal(observed.result.diagnostic, undefined);
+      assert.equal(h.read('native-run:draft-critique:handoff-result'), undefined);
+    } else if (mixed) assert.match(observed.result.reason, /no verified diagnostic detail/);
+    else assert.equal(observed.result.diagnostic?.provenance, 'worker-reported');
+    assert.deepEqual(observed.result.diagnostic, result.diagnostic);
+    assert.deepEqual(observed.current.diagnostic, result.diagnostic);
+    assert.equal(h.journal().read('native-run:private-critique-retry-v1'), undefined);
+    assert.equal(h.read('native-run:plan:intent'), undefined);
+    assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage', 'draft-plan', 'draft-critique']);
+    assert.doesNotMatch(JSON.stringify([observed, h.logs, h.questions]), /PRIVATE critique prose/);
+  });
+});
+
+test('a known unsupported proof prerequisite holds before plan publication and cannot produce a checkpoint', async (t) => {
+  const prerequisite = { ...isolationPrerequisite, phase: 'proof' };
+  const h = await harness(t, { loop: true, privateCritique: true, phaseStart: true, movement: true, capability: true,
+    respond({ attempt, result }) {
+      classifyFixture(attempt, result, { triage: [prerequisite], draft: [{ ...prerequisite, path: 'native-read-only' }] });
+      return result;
+    } });
+  await h.invoke({ action: 'start', scope: mergeScope });
+  const { result } = await h.settle();
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.phase, 'plan');
+  assert.equal(result.diagnostic?.missing, 'runtime-enforcement');
+  assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage', 'draft-plan', 'draft-critique']);
+  await assert.rejects(h.invoke({ action: 'checkpoint', ...select }), /checkpoint|proof/i);
+});
+
+test('batch status correlates a diagnostic with only its held item', async (t) => {
+  const h = await harness(t, { loop: true, privateCritique: true, phaseStart: true, movement: true, capability: true,
+    respond({ attempt, result }) {
+      classifyFixture(attempt, result);
+      return attempt.phase === 'implement'
+        ? { ...privateBlock(attempt, 'Unverified'), disposition: 'gate-blocked', holdDiagnostic: isolationHold } : result;
+    } });
+  const other = { ...scope, issue: 8, branch: 'feat/8', worktree: 'E:\\project\\8' };
+  await h.invoke({ action: 'start', scopes: [scope, other] });
+  const { result } = await h.settle();
+  const observed = await h.invoke({ action: 'status', ...select });
+  assert.deepEqual(observed.result.items[0].diagnostic, result.items[0].diagnostic);
+  assert.deepEqual(observed.items[0].current.diagnostic, result.items[0].diagnostic);
+  assert.equal(observed.result.items[1].status, 'pending');
+  assert.equal(observed.result.items[1].diagnostic, undefined);
+  assert(h.calls.every(({ attempt }) => attempt.scope.issue === scope.issue));
 });
 
 test('native input can request read-only recovery without replaying an unknown write', async (t) => {
