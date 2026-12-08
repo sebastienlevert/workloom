@@ -61,6 +61,10 @@ completion or cursor movement does not revoke your valid binding. A released,
 missing or superseded slot blocks writes until a verified renewed same-item start.
 Keep lifecycle state in this coordinator; phase workers use only its reserved
 allowance and cannot add further agents/sessions to bypass the total bound.
+For a fresh [scheduling pin](review-scheduling.md), reserve and settle only
+the panel slots in this feature's named parent grant. Verify the live grant
+and each worker's native readiness, start and settlement. Keep ordinary
+phases exclusive with the whole panel.
 
 For automatic mode, also retain and verify the parent's current admission ordinal,
 immutable triage receipt/fingerprint and frozen scope/source. A ranking change

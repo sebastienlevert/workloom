@@ -312,7 +312,7 @@ test('correction preflight consolidates causal fixes without weakening the indep
 
 test('phase owners share one coordinator and preserve started-worker, budget and scheduler guards', () => {
   const phase = read('skills/factory/references/phase-contract.md');
-  assert.match(phase, /one active phase worker per feature/i);
+  assert.match(phase, /one ordinary worker or one bounded read-only panel per feature/i);
   assert.match(phase, /N coordinators \+ N workers = 2N/);
   assert.match(phase, /The first[\s\S]*turn performs no writes/);
   assert.match(phase, /Only the coordinator applies verified phase results/);

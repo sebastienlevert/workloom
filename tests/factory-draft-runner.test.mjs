@@ -123,7 +123,7 @@ function passed(attempt, risky) {
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
   mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
-  panel = false, lensResponse, loop = false, correctionLimit, privateCritique = false, legacyReadFailure, rejectHandoff,
+  panel = false, lensResponse, observePanelCapacity = false, loop = false, correctionLimit, privateCritique = false, legacyReadFailure, rejectHandoff,
   typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
   workerRecovery = false, recoveryEvents = (final) => [final] } = {}) {
@@ -158,9 +158,18 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     },
   } };
   const agents = [], agentEvents = [];
+  let peak = 0;
+  const live = (runId) => agents.filter((agent) => agent.runId === runId && agent.status === 'running');
+  const enter = (agent) => {
+    if (observePanelCapacity) assert(live(agent.runId).length < (limits?.maxConcurrentSubagents ?? 1),
+      'Controller dispatched above native capacity');
+    agents.push(agent);
+    peak = Math.max(peak, live(agent.runId).length);
+  };
   const getRunDetail = async (runId) => ({ runId, status: nativeRuns.get(runId)?.status,
     startedAt: Date.UTC(2026, 11, 6, 18),
-    liveAgentCount: workerRecovery ? agents.filter((agent) => agent.runId === runId && agent.status === 'running').length : 0,
+    ...(observePanelCapacity && { approved: { maxConcurrentSubagents: limits?.maxConcurrentSubagents ?? 1 } }),
+    liveAgentCount: workerRecovery || observePanelCapacity ? live(runId).length : 0,
     agents: projectUsage(agents.filter((agent) => agent.runId === runId)) });
   const eventLog = { async read({ agentIds, includeEphemeral, types, cursor }) {
     const matching = agentEvents.filter(({ agentId, ephemeral, type }) =>
@@ -504,15 +513,20 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               const subject = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound review lens: '))
                 .slice('Bound review lens: '.length));
               assert.equal(opts.model, profile.selections.review.model);
-              lenses.push({ subject, prompt, label: opts.label });
-              agents.push({ runId: ctx.runId, label: opts.label, agentId: `lens-${agents.length}`,
-                status: 'completed',
-                startedAt: Date.UTC(2026, 11, 6, 18, 0), completedAt: Date.UTC(2026, 11, 6, 18, 0, 0, 500),
+              const observation = { runId: ctx.runId, label: opts.label, agentId: `lens-${agents.length}`,
+                toolCallId: `lens-call-${agents.length}`, status: 'running', startedAt: Date.UTC(2026, 11, 6, 18, 0),
                 consumedNanoAiu: 200_000_000, model: { resolved: opts.model },
-                reasoningEffort: { resolved: opts.reasoningEffort } });
+                reasoningEffort: { resolved: opts.reasoningEffort } };
+              enter(observation);
+              lenses.push({ subject, prompt, label: opts.label, observation });
               const result = { version: 1, lens: subject.lens.id, binding: subject.binding, candidate: subject.candidate,
                 summary: 'The trace covered restart and state ownership.' };
-              return lensResponse ? lensResponse(subject, result) : result;
+              try {
+                return lensResponse ? await lensResponse(subject, result, observation) : result;
+              } finally {
+                observation.status = 'completed';
+                observation.completedAt = observation.startedAt + 500;
+              }
             }
             if (opts.label.endsWith(':checkpoint-recovery')) return recoverCheckpoint(prompt);
             if (opts.label.endsWith(':promotion-recovery-v1')) {
@@ -613,7 +627,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               startedAt: Date.UTC(2026, 11, 6, 18, 0, calls.length),
               model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort },
               consumedNanoAiu: attempt.phase === 'triage' ? 0 : attempt.scope.issue * 100_000_000 };
-            agents.push(observation);
+            enter(observation);
             try {
               const response = respond ? await respond({ attempt, mode, prompt, result, publications, handoff, packet }) : result;
               if (token) {
@@ -704,6 +718,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     } } : storage;
     workflow = defineDraftWorkflow(journal);
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
+      schedulePanels: observePanelCapacity,
       privateCritiqueProtocol: privateCritique ? 1 : 0, phaseStartProtocol: phaseStart ? 1 : 0,
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
       ...(profileReaders ? { profileReaders } : { resolveProfile: async () => profile }) });
@@ -712,10 +727,10 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, testPrivateCritique,
     setUnavailable: (modelId, effort) => { unavailable = { modelId, effort }; },
     setMode: (next) => { mode = next; },
-    async recordPinnedKickoff(item, owners) {
+    async recordPinnedKickoff(item, owners, protocols) {
       const key = issueKey(item);
       const binding = { scope: item, profile, feedback: true, humanInput: true, reportClock: true,
-        validationProtocol: 1, requiredChecksOnly: true, owners };
+        validationProtocol: 1, requiredChecksOnly: true, owners, ...protocols };
       const fingerprint = digest(binding);
       assert(journal.claim(key, { version: 1, fingerprint, binding }));
       const run = await session.workflow.start(workflow, {
@@ -763,8 +778,126 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     },
     calls, logs, nativePhases, finishReports, questions, promotions, publications, workflow: () => workflow,
     profile, path, journal: () => journal,
-    get starts() { return starts; }, get limits() { return limits; } };
+    get starts() { return starts; }, get limits() { return limits; }, get peak() { return peak; } };
 }
+
+test('parallel runner opens and drains three real lens calls before touching the exact candidate again', async (t) => {
+  for (const gap of [false, true]) await t.test(gap ? 'missing required receipt' : 'verified join', async (t) => {
+    const twoEntered = Promise.withResolvers(), allEntered = Promise.withResolvers(), otherRelease = Promise.withResolvers();
+    let otherActive = false;
+    const ids = ['architecture', 'engineering', 'security'];
+    const releases = new Map(ids.map((id) => [id, Promise.withResolvers()]));
+    const left = new Map(ids.map((id) => [id, Promise.withResolvers()]));
+    const active = new Set(), exits = [], writes = [];
+    const h = await harness(t, { panel: true, observePanelCapacity: true, async lensResponse(subject, result, native) {
+      if (subject.candidate.pr !== target.pr) return result;
+      active.add(native.agentId);
+      if (active.size === 2) twoEntered.resolve();
+      if (active.size === 3) allEntered.resolve();
+      await releases.get(subject.lens.id).promise;
+      active.delete(native.agentId);
+      exits.push(subject.lens.id);
+      left.get(subject.lens.id).resolve();
+      return gap && subject.lens.id === 'security' ? null : result;
+    }, async respond({ attempt, result }) {
+      if (attempt.scope.issue === 8 && attempt.phase === 'triage') {
+        otherActive = true;
+        await otherRelease.promise;
+        otherActive = false;
+      }
+      if (attempt.scope.issue === scope.issue &&
+        ['publish-review', 'correct', 'proof', 'assess'].includes(attempt.phase)) {
+        assert.equal(active.size, 0);
+        if (attempt.phase === 'publish-review') writes.push(result.receipt.publication.bodySha256);
+      }
+      return result;
+    } });
+    const scopes = [scope, ...[8, 9].map((issue) =>
+      ({ ...scope, issue, branch: `feat/${issue}-example`, worktree: `E:\\project\\${issue}-example` }))];
+    await h.invoke({ action: 'start', scopes, mode: 'parallel', maxAgents: 3, reviewLensConcurrency: 3 });
+    const running = h.settle();
+    let watch;
+    const watchdog = new Promise((_, reject) => {
+      watch = setTimeout(() => reject(new Error('The three lens calls never overlapped')), 2500);
+    });
+    try {
+      await Promise.race([twoEntered.promise, watchdog]);
+      assert.equal(otherActive, true);
+      otherRelease.resolve();
+      await Promise.race([allEntered.promise, watchdog]);
+      assert.equal(h.peak, 3);
+      const native = h.lenses.filter(({ subject }) => subject.candidate.pr === target.pr).map(({ observation }) => observation);
+      assert.equal(new Set(native.map(({ toolCallId }) => toolCallId)).size, 3);
+      assert(native.every(({ status }) => status === 'running'));
+      for (const id of ids.toReversed()) {
+        assert.deepEqual(writes, []);
+        releases.get(id).resolve();
+        await left.get(id).promise;
+      }
+    } finally {
+      clearTimeout(watch);
+      otherRelease.resolve();
+      for (const release of releases.values()) release.resolve();
+      await running;
+    }
+    assert.deepEqual(exits, ids.toReversed());
+    const { result } = await running;
+    assert.equal(result.items[0].status, gap ? 'blocked' : 'verified-draft');
+    assert.equal(writes.length, gap ? 0 : 1);
+  });
+
+  await t.test('fresh runner retains peer receipts and does not replace a lens with unknown native settlement', async (t) => {
+    let visible = false;
+    const h = await harness(t, { panel: true, observePanelCapacity: true,
+      projectUsage: (agents) => agents.filter(({ label }) => visible || !label.includes(':lens:engineering:')) });
+    await assert.rejects(h.invoke({ action: 'start', scope, reviewLensConcurrency: 7 }), /from 1 to 6/);
+    assert.equal(h.starts, 0);
+    const started = await h.invoke({ action: 'start', scope });
+    assert.deepEqual(started.reviewScheduling, { requested: 3, effective: 1, aggregateLimit: 1, fallback: 'existing native worker ceiling' });
+    assert.equal((await h.settle()).status, 'paused');
+    const ids = () => h.lenses.map(({ subject }) => subject.lens.id);
+    assert.deepEqual(ids(), ['architecture', 'engineering']);
+    const first = h.read('native-run:review:lens:architecture:result');
+    assert.equal(h.read('native-run:publish-review:intent'), undefined);
+    visible = true;
+    assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+    assert.deepEqual(ids(), ['architecture', 'engineering', 'security']);
+    assert.deepEqual(h.read('native-run:review:lens:architecture:result'), first);
+  });
+
+  await t.test('fresh runner joins and publishes once per validated head across two corrections', async (t) => {
+    const heads = new Map();
+    const publication = new Map();
+    const h = await harness(t, { panel: true, observePanelCapacity: true, loop: true, correctionLimit: 2,
+      lensResponse(subject, result) {
+        const lenses = heads.get(subject.candidate.head) ?? [];
+        lenses.push(subject.lens.id);
+        heads.set(subject.candidate.head, lenses);
+        if (heads.size <= 2 && subject.lens.id === 'architecture') result.finding = {
+          invariant: `Invariant ${heads.size}`, trigger: 'Candidate advances', impact: 'State not reconciled',
+          correction: 'Reconcile the expected state', evidence: 'Bound fixture observation',
+        };
+        return result;
+      }, respond({ attempt, mode, result }) {
+        if (['publish-review', 'publish-re-review'].includes(attempt.phase) && mode === 'execute') {
+          const receipt = result.receipt.publication;
+          assert(!publication.has(receipt.candidate.head));
+          receipt.id = 41 + publication.size;
+          receipt.url = `https://github.com/${scope.repository}/pull/${target.pr}#pullrequestreview-${receipt.id}`;
+          publication.set(receipt.candidate.head, receipt.bodySha256);
+        }
+        return result;
+      } });
+    await h.invoke({ action: 'start', scope, reviewLensConcurrency: 1 });
+    const done = await h.settle();
+    assert.equal(done.result.status, 'verified-draft');
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 2);
+    assert.deepEqual([...heads.values()], Array.from({ length: 3 }, () => ['architecture', 'engineering', 'security']));
+    assert.deepEqual([...publication.keys()], [...heads.keys()]);
+    assert.equal(new Set(publication.values()).size, 3);
+    assert.equal(h.peak, 1);
+  });
+});
 
 test('private planning revalidates target movement without discarding the draft or shared charges', async (t) => {
   for (const identical of [true, false]) {
@@ -2592,6 +2725,28 @@ const preRenameOwners = crlfOwners ? '608a11daac22d91f1b6af2198cd340e8a63930b291
   : '87cfb4db5de650d8107e0971b86121c3cb530a7b4602475e73c34e0af2f47079';
 const preHostOwners = crlfOwners ? 'ee079dbce6ecd10da711f7dd539b1b30d26da365ca486c71df84a32c5cf07a9c'
   : 'a4c341e89ed2d3cc926394787c5fe5ddb85f6561d6c097463af35fd063fdd8cb';
+// Whole panel-owner digests on main@71838fa, before review scheduling.
+const serialPanelOwners = crlfOwners ? 'dfaf7b3e573f9f60dc5d27705973e7b4ed0b7dbd8b249d55aa3fe117eb2b3797'
+  : '3ea63a5cc38b7a9d76f16ad3f31eb831ddd8fcf2c231739d667b4324d2402964';
+
+test('an existing serial panel resumes under its original owner bytes and without a scheduling pin', async (t) => {
+  let stopAfterFirst = true;
+  const h = await harness(t, { panel: true, observePanelCapacity: true, lensResponse(_subject, result) {
+    if (stopAfterFirst) h.setUnavailable('gpt-6.1-terra');
+    return result;
+  } });
+  await h.recordPinnedKickoff(scope, serialPanelOwners, { panelProtocol: 1 });
+  assert.equal((await h.settle()).status, 'paused');
+  assert.equal(h.lenses.length, 1);
+  stopAfterFirst = false;
+  h.setUnavailable(undefined);
+  h.connect();
+  const settled = await h.invoke({ action: 'resume', ...select });
+  assert.equal(settled.reviewScheduling, undefined);
+  assert.equal(settled.result.status, 'verified-draft');
+  assert.equal(h.read('panel-capacity:native-run'), undefined);
+  assert.deepEqual(h.lenses.map(({ subject }) => subject.lens.id), ['architecture', 'engineering', 'security']);
+});
 
 test('the native runner pins the winning bytes and exact dispatch through reconciliation', async (t) => {
   const first = { model: 'gpt-6.2-sol', reasoningEffort: 'high' };

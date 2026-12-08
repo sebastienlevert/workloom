@@ -56,3 +56,54 @@ test('model coordinator gates its dispatch, advisories and exact publication thr
   writeFileSync(config, '```workloom-review-panel\n[{"id":"security"},{"id":"security"}]\n```');
   call(['policy', baseSha, config], false);
 });
+
+test('model coordinators consume disjoint grants and cannot join an unsettled or foreign lens', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'workloom-scheduled-panel-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'input.json');
+  const candidate = { host: 'github.com', repository: 'example/project', pr: 7, head: 'b'.repeat(40), baseSha: 'a'.repeat(40) };
+  const panel = { version: 1, baseSha: candidate.baseSha, policySha256: null };
+  const call = (command, input, expected = 0) => {
+    writeFileSync(path, JSON.stringify(input));
+    const { status, stdout, stderr } = spawnSync(process.execPath, [script, command, path], { encoding: 'utf8' });
+    assert.equal(status, expected, stderr);
+    return status === 0 ? JSON.parse(stdout) : undefined;
+  };
+  panel.lenses = JSON.parse(spawnSync(process.execPath, [script, 'policy', panel.baseSha, '--absent'],
+    { encoding: 'utf8' }).stdout).lenses;
+  const pin = { version: 1, requested: 3, aggregateLimit: 5, backend: 'subagent' };
+  const allocation = { pin, items: ['one.g1', 'two.g1'], coordinatorSlots: 2 };
+  const grants = call('grants', allocation);
+  assert.deepEqual(grants, { 'one.g1': ['worker-1', 'worker-3'], 'two.g1': ['worker-2'] });
+  call('grants', { ...allocation, pin: { ...pin, aggregateLimit: 3 } }, 1);
+  call('grants', { ...allocation, pin: { ...pin, requested: undefined } }, 1);
+  const input = { panel, candidate, attempt: 'coordinator:review-1' };
+  const scheduled = { ...allocation, item: 'one.g1', states: [] };
+  const run = (command, states, receipts, expected) =>
+    call(command, { ...input, scheduling: { ...scheduled, states }, receipts }, expected);
+  const start = ({ subject, slot }, suffix) => ({ binding: subject.binding, slot, status: 'started',
+    agentId: `agent-${suffix}`, readyId: `ready-${suffix}`, startId: `start-${suffix}` });
+  const settle = (state) => ({ ...state, status: 'settled', source: `native-terminal:${state.agentId}` });
+  const receipt = ({ subject }) => ({ version: 1, binding: subject.binding, lens: subject.lens.id, candidate,
+    summary: 'Verified the exact candidate.' });
+
+  const first = run('schedule', []);
+  const [architecture, engineering] = first.reserve;
+  assert.equal(call('schedule', { ...input, scheduling: { ...scheduled, item: 'two.g1' } }).reserve.length, 1);
+  assert.equal(first.eligible, false);
+  const a = start(architecture, 'a'), e = start(engineering, 'e');
+  const inFlight = run('schedule', [a, e]);
+  assert.equal(inFlight.outstanding.length, 2);
+  assert.deepEqual(inFlight.reserve, []);
+  run('consolidate', [a, e], [], 1);
+  run('schedule', [a, { ...e, agentId: a.agentId }], [], 1);
+  run('schedule', [a, { ...e, slot: grants['two.g1'][0] }], [], 1);
+  const [security] = run('schedule', [a, settle(e)], [receipt(engineering)]).reserve;
+  const s = settle(start(security, 's'));
+  const reversed = [s, settle(e), settle(a)];
+  const reversedReceipts = [security, engineering, architecture].map(receipt);
+  const joined = run('consolidate', reversed, reversedReceipts);
+  assert.equal(joined.bodySha256, call('consolidate', { ...input, receipts: reversedReceipts.toReversed() }).bodySha256);
+  run('consolidate', reversed, reversedReceipts.slice(1), 1);
+  call('schedule', { ...input, attempt: 'coordinator:review-2', scheduling: { ...scheduled, states: reversed } }, 1);
+});

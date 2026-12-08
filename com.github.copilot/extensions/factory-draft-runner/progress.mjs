@@ -62,10 +62,18 @@ export async function readUsage(workflow, runId) {
   try {
     const detail = await workflow.getRunDetail(runId);
     if (detail.runId !== runId || !Array.isArray(detail.agents)) return labels;
+    const agentIds = new Map(), callIds = new Map();
     for (const agent of detail.agents) {
       if (agent.runId !== runId || typeof agent.label !== 'string') continue;
       // Ambiguous attribution must not be reported as a measured charge.
       labels.set(agent.label, labels.has(agent.label) ? null : agent);
+      for (const [key, seen] of [[agent.agentId, agentIds], [agent.toolCallId, callIds]]) {
+        if (!key) continue;
+        if (seen.has(key)) {
+          labels.set(seen.get(key), null);
+          labels.set(agent.label, null);
+        } else seen.set(key, agent.label);
+      }
     }
   } catch { /* Older or unavailable runtimes have no attributable observations. */ }
   return labels;
