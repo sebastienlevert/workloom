@@ -13,7 +13,7 @@ import { coordinationPin, coordinationSnapshot, coordinatorRole, decide, decisio
   verifyCoordinationPin } from './coordination.mjs';
 import { bindScope, issueKey, implementRetryKey, phases, phasesFor, feedbackPhases, runFactory, readSubmission, readTimeline, seedCheckpoint,
   privatePredecessor, readPrivateRecovery, implementPredecessor, readImplementRecovery, selectPinnedPhase,
-  dispatchCapabilityHold } from './runner.mjs';
+  dispatchCapabilityHold, repairIdentity } from './runner.mjs';
 import { bindCheckpoint, checkpointAcceptance, privateRecoveryCheckpointVersion } from './checkpoint.mjs';
 import { describeProgress, displayHoldReason, displayPostMergeEvidence, formatFinish, formatOverview, formatStatus, localTimestamp,
   logEntry, logProgress, readUsage } from './progress.mjs';
@@ -425,12 +425,19 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection,
   const actionableFindings = panel.findings.filter(({ actionable }) => actionable).map(({ reports }) => reports
     .find(({ lens }) => subjects.some((subject) => subject.lens.id === lens && subject.lens.required)).finding);
   const [required] = actionableFindings;
+  const feedback = required && feedbackFor(required);
+  const repairOptions = new Map();
+  if (agentic) for (const finding of actionableFindings) {
+    const option = feedbackFor(finding);
+    const id = repairIdentity(option);
+    if (!repairOptions.has(id)) repairOptions.set(id, option);
+  }
   return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt: {
     baseSha: candidate.baseSha, pr: candidate.pr, head: candidate.head, clean: !required,
     source: `Factory panel ${panel.bodySha256}`,
     panel: { version: 1, candidate, body: panel.body, bodySha256: panel.bodySha256 },
-    ...(required ? attempt.feedbackProtocol ? { feedback: feedbackFor(required),
-      ...(agentic ? { repairOptions: actionableFindings.map(feedbackFor) } : {}),
+    ...(required ? attempt.feedbackProtocol ? { feedback,
+      ...(agentic ? { repairOptions: [...repairOptions.values()] } : {}),
     } : { finding: `${required.invariant}: ${required.trigger}; ${required.impact}. ${required.correction}. Evidence: ${required.evidence}.` } : {}),
   } };
 }

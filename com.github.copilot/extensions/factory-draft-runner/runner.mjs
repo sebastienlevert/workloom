@@ -232,7 +232,7 @@ function validateReceipt(attempt, result) {
     !missingInventory(inputs.triage.capabilityAssessment, assessment) && r.capabilityCheck === digest(assessment);
   const validRepairOptions = () => r.repairOptions === undefined || attempt.coordination && panelProtocol && !r.clean &&
     Array.isArray(r.repairOptions) && r.repairOptions.length > 0 && r.repairOptions.length <= 6 &&
-    r.repairOptions.every(actionable) && new Set(r.repairOptions.map(substantialChange)).size === r.repairOptions.length &&
+    r.repairOptions.every(actionable) && new Set(r.repairOptions.map(repairIdentity)).size === r.repairOptions.length &&
     digest(r.repairOptions[0]) === digest(r.feedback);
   const checks = {
     triage: () => exact(['ready', 'title', 'validationMode', 'validationPolicySha256', 'validationInvocation', 'deliveryPolicy',
@@ -431,7 +431,7 @@ const loopPhase = (id) => phases.find((phase) => phase.id === id) ??
   feedbackPhases.find((phase) => phase.id === id) ?? (id === baseRevalidation.id ? baseRevalidation : undefined);
 const pass = (id, ordinal = 1) => ({ ...loopPhase(id), ...(ordinal > 1 ? { attemptName: `${id}-${ordinal}` } : {}) });
 const loopHold = (id, holdReason, diagnostic, from) => ({ ...loopPhase(id), holdReason, diagnostic, from });
-const substantialChange = (feedback) => digest([feedback.cause, feedback.observation, feedback.expected, feedback.correction]);
+export const repairIdentity = (feedback) => digest([feedback.cause, feedback.observation, feedback.expected, feedback.correction]);
 const blockedCapability = (diagnostic) => ({ status: 'blocked', reason: capabilityHold, diagnostic });
 
 function* feedbackSequence(binding, config, inputs, privateState) {
@@ -447,7 +447,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
   let charge = movementRecovery?.frontier.charge;
   let transition = movementRecovery?.frontier.transition;
   const recordFinding = (feedback) => {
-    const finding = substantialChange(feedback);
+    const finding = repairIdentity(feedback);
     const count = planGroups.get(feedback.cause) ?? 0;
     if (planFindings.has(finding) || consumed >= maximum || count >= config.process.replanAfterRelatedCorrections) return false;
     planFindings.add(finding);
@@ -620,13 +620,13 @@ function* feedbackSequence(binding, config, inputs, privateState) {
         const current = inputs[from].repairOptions ?? (feedback ? [feedback] : []);
         // Retain old evidence, but only current independent findings can authorize a repair.
         for (const [id, prior] of outstanding) {
-          if (!current.some((item) => substantialChange(item) === id) &&
+          if (!current.some((item) => repairIdentity(item) === id) &&
             !privateState.recordDisposition(id, prior, inputs[from], ordinal)) {
             return yield loopHold(from, 'The preceding finding disposition could not be recorded.');
           }
         }
         outstanding.clear();
-        for (const item of current) outstanding.set(substantialChange(item), item);
+        for (const item of current) outstanding.set(repairIdentity(item), item);
       }
     }
     if (!feedback) {
@@ -654,7 +654,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
         feedback = choice[1];
       }
     }
-    const finding = substantialChange(feedback);
+    const finding = repairIdentity(feedback);
     if (findings.has(finding) || consumed >= maximum) {
       return yield loopHold(from, 'Candidate feedback did not converge or the shared correction budget is exhausted.');
     }

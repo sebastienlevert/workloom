@@ -1195,6 +1195,26 @@ test('agentic runner makes only evidence-bound choices at real forks', async (t)
   });
 });
 
+test('agentic runner offers one repair for corroborated findings while retaining both reports', async (t) => {
+  const h = await harness(t, {
+    agentic: true, loop: true, panel: true, observePanelCapacity: true,
+    lensResponse(subject, receipt) {
+      return subject.candidate.head === target.head && subject.lens.id !== 'security'
+        ? { ...receipt, finding: { ...panelFinding, evidence: 'Corroboration from ' + subject.lens.id } }
+        : receipt;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  const { status, result } = await h.settle();
+  assert.equal(status, 'completed');
+  assert.equal(result.status, 'verified-draft');
+  assert.equal(h.decisions.length, 0);
+  assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 1);
+  const [publication] = h.calls.filter(({ attempt }) => attempt.phase === 'publish-review');
+  assert.match(publication.attempt.inputs.review.panel.body, /Corroboration from architecture/);
+  assert.match(publication.attempt.inputs.review.panel.body, /Corroboration from engineering/);
+});
+
 test('agentic runner selectively recovers one settled review lens and preserves its peers', async (t) => {
   for (const scenario of ['repeat', 'recover', 'unknown', 'native-unavailable', 'substantive-hold']) await t.test(scenario, async (t) => {
     const blocked = ['unknown', 'native-unavailable', 'substantive-hold'].includes(scenario);
