@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { githubHost, githubRoot } from '../../setup-repo/scripts/github-target.mjs';
+import { modelPanelGrant, modelPanelGrants } from './panel-scheduling.mjs';
 
 export const panelVersion = 1;
 const hash = (value) => createHash('sha256').update(value).digest('hex');
@@ -56,7 +57,7 @@ export function reviewPanelAttempts({ panel, candidate, attempt }) {
   assert(panel?.version === panelVersion && sha(candidate?.head) && sha(candidate?.baseSha) &&
     candidate.baseSha === panel.baseSha && Number.isSafeInteger(candidate.pr) && candidate.pr > 0 &&
     text(candidate.repository, 160) && (candidate.host === undefined || githubHost(candidate.host) === candidate.host) &&
-    text(attempt, 240) &&
+    (text(attempt, 240) || text(attempt?.id, 240)) &&
     (panel.policySha256 === null || /^[a-f0-9]{64}$/.test(panel.policySha256)) &&
     binding(normalizeLenses(panel.lenses)) === binding(panel.lenses), 'Invalid panel binding or incompatible protocol');
   if (panel.policySha256 === null) assert(binding(panel.lenses) === binding(defaults), 'No policy may not override default lenses');
@@ -80,7 +81,14 @@ export function verifyLens(attempt, receipt) {
   return receipt;
 }
 
-export function consolidatePanel(attempts, receipts) {
+export function consolidatePanel(attempts, receipts, ledger) {
+  if (typeof attempts[0]?.attempt === 'string') {
+    assert(ledger === undefined, 'A legacy panel attempt cannot use a scheduling ledger');
+  } else {
+    const scheduled = modelPanelDispatch(attempts, ledger, receipts);
+    assert(scheduled.eligible, 'Model panel has unsettled lenses or missing required evidence');
+    receipts = scheduled.receipts;
+  }
   const matching = new Map(attempts.map((attempt) => [attempt.binding, attempt]));
   const byBinding = new Map();
   for (const receipt of receipts) {
@@ -122,6 +130,55 @@ export function verifyPanelPublication(panel, receipt, actor) {
   return receipt.url;
 }
 
+export function modelPanelDispatch(attempts, states, receipts = []) {
+  const { allocation, grant } = attempts[0].attempt;
+  const slots = modelPanelGrant(allocation, grant);
+  const { pin } = allocation;
+  assert(Array.isArray(states) && Array.isArray(receipts) && states.length <= attempts.length, 'Malformed panel ledger');
+  const subjects = new Map(attempts.map((subject) => [subject.binding, subject]));
+  const byBinding = new Map(), byReceipt = new Map();
+  const occupied = new Set(), agents = new Set(), readiness = new Set(), starts = new Set();
+  const nativeId = (value) => text(value, 160);
+  for (const state of states) {
+    assert(subjects.has(state?.binding) && !byBinding.has(state.binding) &&
+      ['reserved', 'started', 'settled', 'not-started'].includes(state.status), 'Foreign or duplicate lens state');
+    if (state.status === 'not-started') {
+      assert(nativeId(state.source) && !state.slot && !state.agentId && !state.readyId && !state.startId, 'Missing no-start observation');
+    } else {
+      assert(slots.includes(state.slot), 'Lens used a slot outside its parent grant');
+      if (state.status !== 'settled') {
+        assert(!occupied.has(state.slot), 'Concurrent lenses cannot share a slot');
+        occupied.add(state.slot);
+      }
+      if (state.status !== 'reserved') {
+        assert(nativeId(state.agentId) && nativeId(state.readyId) && nativeId(state.startId) &&
+          !agents.has(state.agentId) && !readiness.has(state.readyId) && !starts.has(state.startId),
+          'Missing or shared native worker/start identity');
+        agents.add(state.agentId);
+        readiness.add(state.readyId);
+        starts.add(state.startId);
+      }
+      if (state.status === 'settled') assert(nativeId(state.source), 'Missing native settlement observation');
+    }
+    byBinding.set(state.binding, state);
+  }
+  for (const receipt of receipts) {
+    const subject = subjects.get(receipt?.binding);
+    assert(subject && !byReceipt.has(subject.binding) && byBinding.get(subject.binding)?.status === 'settled',
+      'A receipt must belong to its uniquely settled native lens');
+    byReceipt.set(subject.binding, verifyLens(subject, receipt));
+  }
+  const outstanding = states.filter(({ status }) => ['reserved', 'started'].includes(status));
+  const missing = attempts.filter(({ binding, lens }) => lens.required && byBinding.has(binding) &&
+    !outstanding.some((state) => state.binding === binding) && !byReceipt.has(binding)).map(({ lens }) => lens.id);
+  const pending = attempts.filter(({ binding }) => !byBinding.has(binding));
+  const free = slots.filter((slot) => !occupied.has(slot));
+  const reserve = missing.length ? [] : pending.slice(0, free.length).map((subject, index) => ({ subject, slot: free[index] }));
+  return { requested: pin.requested, effective: Math.min(slots.length, attempts.length), aggregateLimit: pin.aggregateLimit,
+    reserve, outstanding, missing, receipts: attempts.flatMap(({ binding }) => byReceipt.has(binding) ? [byReceipt.get(binding)] : []),
+    eligible: outstanding.length === 0 && missing.length === 0 && pending.length === 0 };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const [command, first, second] = process.argv.slice(2);
@@ -130,13 +187,23 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.log(JSON.stringify(reviewPanelPolicy(first, second === '--absent' ? null : readFileSync(second))));
     } else {
       const input = JSON.parse(readFileSync(first, 'utf8'));
-      const attempts = reviewPanelAttempts(input);
-      assert(['dispatch', 'consolidate', 'published'].includes(command), 'Unknown review-panel operation');
-      if (command === 'dispatch') console.log(JSON.stringify(attempts));
-      else {
-        const panel = consolidatePanel(attempts, input.receipts);
-        console.log(JSON.stringify(command === 'published'
-          ? { source: verifyPanelPublication(panel, input.publication, input.actor), findings: panel.findings } : panel));
+      if (command === 'grants') {
+        console.log(JSON.stringify(modelPanelGrants(input)));
+      } else {
+        assert(['dispatch', 'schedule', 'consolidate', 'published'].includes(command), 'Unknown review-panel operation');
+        assert(input.scheduling === undefined, 'Bind scheduling to the original attempt and supply its settlement ledger separately');
+        const attempts = reviewPanelAttempts(input);
+        if (command === 'dispatch') {
+          assert(typeof input.attempt === 'string' && input.ledger === undefined,
+            'Use scheduled reservations for a pinned panel');
+          console.log(JSON.stringify(attempts));
+        } else if (command === 'schedule') {
+          console.log(JSON.stringify(modelPanelDispatch(attempts, input.ledger, input.receipts)));
+        } else {
+          const panel = consolidatePanel(attempts, input.receipts, input.ledger);
+          console.log(JSON.stringify(command === 'published'
+            ? { source: verifyPanelPublication(panel, input.publication, input.actor), findings: panel.findings } : panel));
+        }
       }
     }
   } catch (error) {
