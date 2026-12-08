@@ -130,8 +130,9 @@ requests up to three simultaneous read-only lenses. This does not change
 use spare capacity within its existing native worker ceiling only if the host
 explicitly approves concurrent workers. A total worker allowance is not a
 concurrency limit. Single-issue and sequential runner starts retain their
-one-worker ceiling. A model coordinator can use the additional slots its
-parent verifies and reserves.
+one-worker ceiling. A model coordinator uses the worker slots its parent
+reserves for its admitted feature generation. When a later feature refills
+that slot, it inherits the same capacity only after the prior grant settles.
 Without verified capacity, stay serial where safe; unresolved worker ownership
 holds the item. The [scheduling contract](../skills/factory/references/review-scheduling.md)
 also applies after corrections, and resumed runs preserve their original pin.

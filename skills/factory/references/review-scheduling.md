@@ -27,7 +27,7 @@ established, hold.
 On the model-coordinated route, verify the host's actual nested worker
 capabilities and available total capacity before reserving slots. The parent
 retains coordinator headroom and assigns disjoint named worker slots to the
-admissible features. Each needs at least one slot; only spare verified
+reusable feature slots. Each needs at least one worker slot; only spare verified
 capacity may add more. This does not increase `--max-agents`, or an existing
 host or run limit. A Flight Deck coordinator uses its verified native nested
 route; do not create additional desktop sessions for lenses. Missing wider
@@ -35,9 +35,19 @@ capacity keeps a proven serial route serial. Unknown ownership is a hold,
 not a reason to switch backend.
 
 Compute the grants with `review-panel.mjs grants <input.json>` using the
-pin, `items` and `coordinatorSlots` below. Persist the allocation before any
-coordinator launch; pin the same ordered list at resume, including slots for
-capacity not yet admitted.
+`allocation` object below. `id` is the parent batch ID, and `slots` lists
+every named feature slot in allocation order, including empty slots.
+Persist the allocation, returned fingerprint and worker-slot map before
+launch. The allocation and per-slot caps stay fixed on resume and refill.
+
+The parent binds each admitted item to its slot and exact generation in the
+existing admission record. The first generation on a slot has no `prior`.
+Before assigning that slot to the next generation, verify terminal observation
+and cleanup for the exact prior grant, including its coordinator, workers
+and pending effects. Persist the new grant once. A live, unknown, or
+unverified prior grant keeps the slot occupied; do not skip a generation,
+replace an uncertain start, or use another slot's settlement. Other slots
+remain independent.
 
 ## Reserve, start and settle
 
@@ -49,20 +59,31 @@ usual `panel` and `candidate`, this structured `attempt`, and the settlement
 {
   "attempt": {
     "id": "coordinator:review-1",
-    "pin": { "version": 1, "requested": 3, "aggregateLimit": 4, "backend": "subagent" },
-    "items": ["feature-1.g1"],
-    "coordinatorSlots": 1,
-    "item": "feature-1.g1"
+    "allocation": {
+      "id": "factory-batch",
+      "pin": { "version": 1, "requested": 3, "aggregateLimit": 4, "backend": "subagent" },
+      "slots": ["feature-1"],
+      "coordinatorSlots": 1
+    },
+    "grant": {
+      "allocationFingerprint": "<fingerprint returned by grants>",
+      "slot": "feature-1",
+      "generation": 1
+    }
   },
   "ledger": []
 }
 ```
 
+For later generations, `grant.prior` carries the same `allocationFingerprint`
+and `slot`, the immediately preceding `generation`, `status: "settled"` and
+the exact terminal observation reference `source`. The coordinator checks
+the live parent record, not just a matching fingerprint: the CLI checks
+structure and cannot observe native ownership or make an old grant current.
 Persist the structured attempt before reserving lenses. Use the unique phase
-attempt ID and the parent's original ordered `items`, `coordinatorSlots` and
-pin. These identify the parent allocation, not an independent capacity claim.
-The lens binding includes this attempt; it cannot be changed to a legacy string
-or a different grant to reuse the same receipts. Persist each proposed
+attempt ID and the original parent allocation and grant. The lens binding
+includes both; an old generation's receipts cannot count after refill.
+Do not substitute a legacy string or edit a bound attempt. Persist each proposed
 reservation with its `subject.binding`, named `slot` and
 `status: "reserved"` before requesting that exact worker's readiness.
 Reserve only the returned slots, recheck the allocation, candidate and pinned

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { githubHost, githubRoot } from '../../setup-repo/scripts/github-target.mjs';
-import { modelPanelGrants } from './panel-scheduling.mjs';
+import { modelPanelGrant, modelPanelGrants } from './panel-scheduling.mjs';
 
 export const panelVersion = 1;
 const hash = (value) => createHash('sha256').update(value).digest('hex');
@@ -131,11 +131,10 @@ export function verifyPanelPublication(panel, receipt, actor) {
 }
 
 export function modelPanelDispatch(attempts, states, receipts = []) {
-  const { pin, items, coordinatorSlots, item } = attempts[0].attempt;
-  const grants = modelPanelGrants(pin, items, coordinatorSlots);
-  const slots = Object.hasOwn(grants, item) && grants[item];
-  assert(slots && Array.isArray(states) && Array.isArray(receipts) && states.length <= attempts.length,
-    'Missing owner allocation or malformed panel ledger');
+  const { allocation, grant } = attempts[0].attempt;
+  const slots = modelPanelGrant(allocation, grant);
+  const { pin } = allocation;
+  assert(Array.isArray(states) && Array.isArray(receipts) && states.length <= attempts.length, 'Malformed panel ledger');
   const subjects = new Map(attempts.map((subject) => [subject.binding, subject]));
   const byBinding = new Map(), byReceipt = new Map();
   const occupied = new Set(), agents = new Set(), readiness = new Set(), starts = new Set();
@@ -189,7 +188,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     } else {
       const input = JSON.parse(readFileSync(first, 'utf8'));
       if (command === 'grants') {
-        console.log(JSON.stringify(modelPanelGrants(input.pin, input.items, input.coordinatorSlots)));
+        console.log(JSON.stringify(modelPanelGrants(input)));
       } else {
         assert(['dispatch', 'schedule', 'consolidate', 'published'].includes(command), 'Unknown review-panel operation');
         assert(input.scheduling === undefined, 'Bind scheduling to the original attempt and supply its settlement ledger separately');

@@ -5,8 +5,49 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { modelPanelGrants } from '../skills/factory/scripts/panel-scheduling.mjs';
+import { modelPanelDispatch, reviewPanelAttempts, reviewPanelPolicy } from '../skills/factory/scripts/review-panel.mjs';
 
 const script = fileURLToPath(new URL('../skills/factory/scripts/review-panel.mjs', import.meta.url));
+
+test('model coordinator reuses only a settled feature slot without changing its capacity pin', () => {
+  const candidate = { repository: 'example/project', pr: 7, head: 'b'.repeat(40), baseSha: 'a'.repeat(40) };
+  const panel = reviewPanelPolicy(candidate.baseSha, null);
+  for (const slots of [['feature-1'], ['feature-1', 'feature-2']]) {
+    const allocation = { id: 'batch-a', pin: { version: 1, requested: 3,
+      aggregateLimit: slots.length === 1 ? 2 : 5, backend: 'subagent' }, slots, coordinatorSlots: slots.length };
+    const { fingerprint } = modelPanelGrants(allocation);
+    const first = { allocationFingerprint: fingerprint, slot: slots[0], generation: 1 };
+    const subjects = (grant, owner = allocation) =>
+      reviewPanelAttempts({ candidate, panel, attempt: { id: 'coordinator:review-1', allocation: owner, grant } });
+    const schedule = (grant, ledger = [], owner) => modelPanelDispatch(subjects(grant, owner), ledger);
+    const workerSlots = (result) => result.reserve.map(({ slot }) => slot);
+    const old = schedule(first);
+    const peerSlots = slots.length === 2 ? workerSlots(schedule({ ...first, slot: slots[1] })) : [];
+    assert.equal(old.reserve.length + peerSlots.length + slots.length, allocation.pin.aggregateLimit);
+    assert.equal(new Set([...workerSlots(old), ...peerSlots]).size, old.reserve.length + peerSlots.length);
+
+    const next = { ...first, generation: 2 };
+    assert.throws(() => schedule(next), /prior grant/i);
+    for (const status of ['live', 'unknown']) {
+      assert.throws(() => schedule({ ...next, prior: { ...first, status, source: 'native-observation' } }), /prior grant/i);
+    }
+    const prior = { ...first, status: 'settled', source: 'native-terminal:g1' };
+    assert.throws(() => schedule({ ...next, prior: { ...prior, source: '' } }), /prior grant/i);
+    assert.throws(() => schedule({ ...next, prior: { ...prior, slot: 'foreign' } }), /prior grant/i);
+    assert.throws(() => schedule({ ...next, prior: { ...prior, generation: 2 } }), /prior grant/i);
+    const foreign = modelPanelGrants({ ...allocation, id: 'batch-b' }).fingerprint;
+    assert.throws(() => schedule({ ...next, prior: { ...prior, allocationFingerprint: foreign } }), /prior grant/i);
+    const refilled = { ...next, prior };
+    const fresh = schedule(refilled);
+    assert.deepEqual(workerSlots(fresh), workerSlots(old));
+    assert.equal(fresh.aggregateLimit, old.aggregateLimit);
+    assert.throws(() => schedule(refilled, [], { ...allocation,
+      pin: { ...allocation.pin, aggregateLimit: allocation.pin.aggregateLimit + 1 } }), /allocation/i);
+    const stale = { binding: old.reserve[0].subject.binding, slot: old.reserve[0].slot, status: 'reserved' };
+    assert.throws(() => schedule(refilled, [stale]), /foreign/i);
+  }
+});
 
 test('model coordinator gates its dispatch, advisories and exact publication through the shared CLI', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'workloom-panel-'));
@@ -72,12 +113,13 @@ test('model coordinators consume disjoint grants and cannot join an unsettled or
   panel.lenses = JSON.parse(spawnSync(process.execPath, [script, 'policy', panel.baseSha, '--absent'],
     { encoding: 'utf8' }).stdout).lenses;
   const pin = { version: 1, requested: 3, aggregateLimit: 5, backend: 'subagent' };
-  const allocation = { pin, items: ['one.g1', 'two.g1'], coordinatorSlots: 2 };
-  const grants = call('grants', allocation);
-  assert.deepEqual(grants, { 'one.g1': ['worker-1', 'worker-3'], 'two.g1': ['worker-2'] });
+  const allocation = { id: 'batch-a', pin, slots: ['feature-1', 'feature-2'], coordinatorSlots: 2 };
+  const { fingerprint, slots: grants } = call('grants', allocation);
+  assert.deepEqual(grants, { 'feature-1': ['worker-1', 'worker-3'], 'feature-2': ['worker-2'] });
   call('grants', { ...allocation, pin: { ...pin, aggregateLimit: 3 } }, 1);
   call('grants', { ...allocation, pin: { ...pin, requested: undefined } }, 1);
-  const attempt = { id: 'coordinator:review-1', ...allocation, item: 'one.g1' };
+  const grant = { allocationFingerprint: fingerprint, slot: 'feature-1', generation: 1 };
+  const attempt = { id: 'coordinator:review-1', allocation, grant };
   const input = { panel, candidate, attempt, actor: 'maintainer' };
   const run = (command, states, receipts, expected) =>
     call(command, { ...input, ledger: states, receipts }, expected);
@@ -90,7 +132,8 @@ test('model coordinators consume disjoint grants and cannot join an unsettled or
   const first = run('schedule', []);
   const [architecture, engineering] = first.reserve;
   call('dispatch', input, 1);
-  assert.equal(call('schedule', { ...input, attempt: { ...attempt, item: 'two.g1' }, ledger: [] }).reserve.length, 1);
+  assert.equal(call('schedule', { ...input, attempt: { ...attempt, grant: { ...grant, slot: 'feature-2' } },
+    ledger: [] }).reserve.length, 1);
   assert.equal(first.eligible, false);
   const a = start(architecture, 'a'), e = start(engineering, 'e');
   const inFlight = run('schedule', [a, e]);
@@ -98,7 +141,7 @@ test('model coordinators consume disjoint grants and cannot join an unsettled or
   assert.deepEqual(inFlight.reserve, []);
   run('consolidate', [a, e], [], 1);
   run('schedule', [a, { ...e, agentId: a.agentId }], [], 1);
-  run('schedule', [a, { ...e, slot: grants['two.g1'][0] }], [], 1);
+  run('schedule', [a, { ...e, slot: grants['feature-2'][0] }], [], 1);
   const [security] = run('schedule', [a, settle(e)], [receipt(engineering)]).reserve;
   const s = settle(start(security, 's'));
   const reversed = [s, settle(e), settle(a)];
@@ -113,7 +156,7 @@ test('model coordinators consume disjoint grants and cannot join an unsettled or
   call('published', { ...input, ledger: [s, settle(e), a], receipts: reversedReceipts, publication }, 1);
   run('consolidate', reversed, reversedReceipts.slice(1), 1);
   call('schedule', { ...input, attempt: { ...attempt, id: 'coordinator:review-2' }, ledger: reversed }, 1);
-  call('consolidate', { ...input, attempt: { ...attempt, pin: { ...pin, requested: 2 } },
+  call('consolidate', { ...input, attempt: { ...attempt, allocation: { ...allocation, pin: { ...pin, requested: 2 } } },
     ledger: reversed, receipts: reversedReceipts }, 1);
   for (const command of ['consolidate', 'published']) {
     await t.test(`${command} rejects exact receipts with the settlement ledger omitted`, () => {
