@@ -1,7 +1,7 @@
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { phaseDiagnostics } from './phase-start.mjs';
 import { recoveryExhausted, recoveryHold, recoveryPending } from './worker-recovery.mjs';
-import { capabilityHold, projectDiagnostic, unavailableHold } from './capability-holds.mjs';
+import { capabilityHold, projectDiagnostic, unavailableHold, unresolvedCapability } from './capability-holds.mjs';
 
 const narrative = {
   triage: ['Check the exact issue, ownership, and checkout prerequisites before planning.',
@@ -118,7 +118,7 @@ const unavailableReason = 'No safe blocker detail is available.';
 // Match fixed controller messages only; worker prose is not display evidence.
 const displayableHoldReasons = new Set([
   ...phaseDiagnostics,
-  capabilityHold, unavailableHold,
+  capabilityHold, unavailableHold, unresolvedCapability,
   recoveryExhausted, recoveryHold, recoveryPending,
   'The private critique retry is already reserved or its predecessor evidence changed.',
   'The private critique result lacks its verified handoff receipt.',
@@ -255,7 +255,8 @@ function selectOutcome(entry, scope, nativeStatus, draft, diagnostic) {
           ? 'Original intent has no verified outcome. On explicit resume, reconcile the existing effect without replay.'
           : 'Dispatch intent recorded; no verified result is recorded yet.',
     };
-    detail = Object.hasOwn(pending, status) ? pending[status] : 'No verified outcome is available for this entry.';
+    detail = reason === unresolvedCapability ? reason :
+      Object.hasOwn(pending, status) ? pending[status] : 'No verified outcome is available for this entry.';
   }
   return {
     detail: escapeProse(diagnostic ? `${prefix}${detail}` : clip(`${prefix}${detail}`)),

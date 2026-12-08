@@ -138,6 +138,12 @@ exist today. For example, “Worker reports: Decision-only execution.
 Declaration validation is not runtime enforcement” directs the host owner to
 provide supported read-only evidence for that phase. The hold, progress and
 final report distinguish the worker's observation from verified evidence.
+The deterministic runner does not have an independent, attempt-bound native
+verifier for these prerequisites. It holds at the consuming phase before
+dispatch (including review lenses), and does not advance from a saved passing
+receipt without that evidence. A declared verification path, a checked plan
+hash, and a worker attestation are not runtime proof. A prior dispatch without
+a settled result remains unresolved and is not replayed.
 Missing detail stays unavailable; neither a diagnostic nor its reference
 grants permissions, validates enforcement, or authorizes a retry.
 

@@ -12,8 +12,8 @@ import { checkedPhaseEntry, checkPhaseReply, PhaseStartError, phaseResultFailure
   phaseStartKey, rememberProducer, usesPhaseStart, verifyPhaseStart, workerStartFailure } from './phase-start.mjs';
 import { checkWorkerReservation, readOnlyRecovery, recoveryExhausted, recoveryHold, recoveryPacket, recoveryPending,
   replyDiscrepancy, reserveWorkerRecovery, reviewPublication, verifiedRecoveryKeys, verifyRecoveredOutcome } from './worker-recovery.mjs';
-import { capabilityHold, inventoryDiagnostic, missingInventory, projectDiagnostic, unavailablePathDiagnostic,
-  validAssessment, verifyWorkerDiagnostic } from './capability-holds.mjs';
+import { capabilityHold, inventoryDiagnostic, missingInventory, projectDiagnostic, runtimeCapabilityDiagnostic, unavailablePathDiagnostic,
+  unresolvedCapability, validAssessment, verifyWorkerDiagnostic } from './capability-holds.mjs';
 
 export const dispatchCapabilityHold = Symbol('dispatch capability hold');
 
@@ -226,7 +226,8 @@ function validateReceipt(attempt, result) {
   const withCapabilities = (key) => capabilityProtocol ? [key] : [];
   const assessment = inputs['draft-plan']?.capabilityAssessment ?? (seededCapability ? r.capabilityAssessment : undefined);
   const matchesAssessment = () => validAssessment(assessment,
-    { draft: true, acceptance: inputs.triage.capabilityAssessment.acceptanceSha256 }) && r.capabilityCheck === digest(assessment);
+    { draft: true, acceptance: inputs.triage.capabilityAssessment.acceptanceSha256 }) &&
+    !missingInventory(inputs.triage.capabilityAssessment, assessment) && r.capabilityCheck === digest(assessment);
   const checks = {
     triage: () => exact(['ready', 'title', 'validationMode', 'validationPolicySha256', 'validationInvocation', 'deliveryPolicy',
       'panelPolicy', ...withCapabilities('capabilityAssessment'), ...(baseMovement ? ['privateBase'] : [])]) &&
@@ -423,6 +424,7 @@ const loopPhase = (id) => phases.find((phase) => phase.id === id) ??
 const pass = (id, ordinal = 1) => ({ ...loopPhase(id), ...(ordinal > 1 ? { attemptName: `${id}-${ordinal}` } : {}) });
 const loopHold = (id, holdReason, diagnostic, from) => ({ ...loopPhase(id), holdReason, diagnostic, from });
 const substantialChange = (feedback) => digest([feedback.cause, feedback.observation, feedback.expected, feedback.correction]);
+const blockedCapability = (diagnostic) => ({ status: 'blocked', reason: capabilityHold, diagnostic });
 
 function* feedbackSequence(binding, config, inputs, privateState) {
   const maximum = config.limits.correctionCycles;
@@ -1036,11 +1038,22 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     const key = attempt.attemptId;
     const packetBound = usesPhaseStart(attempt);
     const panel = binding.panelProtocol && ['review', 're-review'].includes(phase.id);
+    const runtimeRequirement = runtimeCapabilityDiagnostic(attempt);
+    const stopForMissingEvidence = (diagnostic) => {
+      const hold = blockedCapability(diagnostic);
+      progress({ phase, attempt, ...hold });
+      return { ...hold, phase: phase.id, diagnostic: projectDiagnostic(diagnostic) };
+    };
     let cached, existing;
     try {
       cached = journal.read(`${key}:result`);
       existing = journal.read(`${key}:intent`);
       assert(existing === undefined && cached === undefined || existing === attempt.binding, 'Attempt inputs changed');
+      if (runtimeRequirement && cached === undefined) {
+        if (existing === undefined) return stopForMissingEvidence(runtimeRequirement);
+        progress({ phase, attempt, status: 'interrupted', reason: unresolvedCapability });
+        return { status: 'interrupted', phase: phase.id, reason: unresolvedCapability };
+      }
       const recovered = attempt.workerRecoveryProtocol && cached === undefined && existing !== undefined &&
         journal.readEntry(`${key}:worker-recovery:result`);
       if (recovered) {
@@ -1213,6 +1226,8 @@ export async function runFactory({ binding, config, select, journal, checkDispat
       if (!packetBound) throw error;
       return { status: 'blocked', phase: phase.id, reason: phaseResultFailure };
     }
+    const unverified = checked.status === 'passed' && runtimeCapabilityDiagnostic(attempt, checked.receipt);
+    if (unverified) return stopForMissingEvidence(unverified);
     if (cached === undefined) {
       if (phase.id === 'merge-check' && checked.status === 'passed') checkedReadiness = true;
       const recovered = result.recoveryFingerprint ? journal.read(`${key}:worker-recovery:result`) : undefined;
@@ -1301,6 +1316,11 @@ export function readTimeline({ binding, config, select, journal, history = [], p
     const mode = journal.read(`${key}:reconcile`) ? 'reconcile' : 'execute';
     if (stored !== undefined) {
       const outcome = checkedOutcome(journal, attempt, stored, mode, binding, producing);
+      const unverified = outcome.status === 'passed' && runtimeCapabilityDiagnostic(attempt, outcome.receipt);
+      if (unverified) {
+        timeline.push({ phase, attempt, mode, ...blockedCapability(unverified) });
+        break;
+      }
       if ((binding.privateCritiqueProtocol || binding.baseMovement) && !inputs.plan)
         recordPrivateKeys(journal, key, privateState, stored);
       const movement = mode === 'execute' && outcome.status === 'blocked' && baseObservation(attempt, outcome.receipt);
@@ -1326,9 +1346,15 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       else if (looping) break;
       else pastFrontier = true;
     } else {
+      const unverified = runtimeCapabilityDiagnostic(attempt);
+      if (unverified && intent === undefined) {
+        timeline.push({ phase, attempt, mode, ...blockedCapability(unverified) });
+        break;
+      }
       const submission = intent && promotion && phase.id === 'ship' ? readSubmission(journal, key) : undefined;
       const recovery = attempt.workerRecoveryProtocol && intent && journal.read(`${key}:worker-recovery`);
       timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode,
+        ...(unverified ? { reason: unresolvedCapability } : {}),
         ...(recovery ? { recovery: { discrepancy: recovery.discrepancy, action: recovery.action } } : {}),
         ...(submission ? { submission: { state: submission.state } } : {}) });
       if (looping) break;

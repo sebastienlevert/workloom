@@ -3,6 +3,7 @@ import { digest } from './journal.mjs';
 export const capabilityVersion = 1;
 export const unavailableHold = 'The phase is blocked; no verified diagnostic detail is available.';
 export const capabilityHold = 'The phase is blocked on a classified prerequisite.';
+export const unresolvedCapability = 'The required attempt-bound native evidence is unavailable. Prior dispatch may have effects; no replay was started.';
 const capabilities = {
   'decision-only-execution': {
     label: 'Decision-only execution',
@@ -27,6 +28,7 @@ const categories = {
 const labels = {
   'capability-absent': 'Capability unavailable', 'permission-denied': 'Permission denied',
   'declaration-only': 'Declaration validation is not runtime enforcement', 'no-observation': 'No supported observation was established',
+  'no-native-verifier': 'The runner has no independent native verifier for this attempt',
   'policy-gate': 'Policy gate not satisfied', 'validation-gate': 'Validation gate not satisfied',
   'review-gate': 'Review gate not satisfied', 'scope-mismatch': 'Scope evidence did not match',
   'candidate-mismatch': 'Candidate evidence did not match', 'triage-comparison': 'The checked Triage receipt and private plan inventory differ',
@@ -117,14 +119,29 @@ export function unavailablePathDiagnostic(attempt, capability) {
     reference: reference(attempt, 'path') };
 }
 
+export function runtimeCapabilityDiagnostic(attempt, receipt) {
+  if (!attempt.capabilityProtocol) return;
+  const { inputs, phase } = attempt;
+  const required = [inputs.triage?.capabilityAssessment, inputs['draft-plan']?.capabilityAssessment,
+    inputs.plan?.capabilityAssessment, receipt?.capabilityAssessment]
+    .flatMap((assessment) => assessment?.prerequisites ?? []).find((item) => item.phase === phase);
+  if (!required) return;
+
+  // The native API used by this runner does not expose an attempt-bound verifier.
+  // Neither a planned path nor any field in a worker receipt can stand in for it.
+  return { ...unavailablePathDiagnostic(attempt, required.capability), evidence: 'no-native-verifier',
+    reference: reference(attempt, 'runtime-verification') };
+}
+
 // Only controller-built or revalidated records reach this presentation boundary.
 export function projectDiagnostic(value) {
   if (!value) return;
   const { disposition, ...codes } = value;
   const { kind, prerequisite, evidence, missing } = codes;
   const capability = capabilities[prerequisite];
-  const provenance = disposition ? 'worker-reported' : 'checked-assessment';
-  const actor = disposition ? 'Worker reports' : 'Checked planning evidence shows';
+  const preflight = evidence === 'no-native-verifier';
+  const provenance = disposition ? 'worker-reported' : preflight ? 'controller-gate' : 'checked-assessment';
+  const actor = disposition ? 'Worker reports' : preflight ? 'Controller could not verify' : 'Checked planning evidence shows';
   const subject = capability?.label ?? ({ policy: 'Policy', validation: 'Validation', review: 'Review',
     scope: 'Original scope', candidate: 'Bound candidate' })[prerequisite];
   const action = ({

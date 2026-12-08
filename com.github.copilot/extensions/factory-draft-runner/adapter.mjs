@@ -12,7 +12,7 @@ import { describeProgress, displayHoldReason, displayPostMergeEvidence, formatFi
   logEntry, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
-import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema, missingInventory, validAssessment } from './capability-holds.mjs';
+import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema } from './capability-holds.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
   readPromotion, revalidatePromotion } from './promotion.mjs';
 import { dispatchPrivateCritique, handoffFailure, verifyImplementStartFailure, verifyLegacyPrivateFailure,
@@ -142,32 +142,8 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection)
   const subjects = reviewPanelAttempts({ panel: attempt.inputs.triage.panelPolicy, candidate, attempt: attempt.attemptId });
   const receipts = [];
   const block = (reason) => ({ attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason });
-  const assessment = attempt.capabilityProtocol ? attempt.inputs.plan?.capabilityAssessment : undefined;
-  if (attempt.capabilityProtocol && (!validAssessment(assessment, {
-    draft: true, acceptance: attempt.inputs.triage.capabilityAssessment.acceptanceSha256,
-  }) || missingInventory(attempt.inputs.triage.capabilityAssessment, assessment))) {
-    return block('The panel has no matching checked capability assessment.');
-  }
-  const requiredCapabilities = assessment?.prerequisites.filter(({ phase }) => phase === attempt.phase) ?? [];
-  if (requiredCapabilities.some(({ path }) => path !== 'native-read-only')) {
-    return block('A required panel capability has no supported verification path.');
-  }
   for (const subject of subjects) {
     const key = `${attempt.attemptId}:lens:${subject.lens.id}`;
-    const capabilityBinding = requiredCapabilities.length ? digest([attempt.binding, subject.binding]) : undefined;
-    const attested = (check) => check?.binding === capabilityBinding && Object.keys(check).length === 2 &&
-      Array.isArray(check.observed) && check.observed.length === requiredCapabilities.length &&
-      requiredCapabilities.every(({ capability }, index) => {
-        const entry = check.observed[index];
-        return entry?.capability === capability && Object.keys(entry).length === 2 &&
-          entry.evidence === (capability === 'decision-only-execution' ? 'runtime-enforcement' : 'native-observation');
-      });
-    const verify = (response) => {
-      if (!capabilityBinding) return verifyLens(subject, response);
-      const { capabilityCheck: _checked, ...lensReceipt } = response;
-      return verifyLens(subject, lensReceipt);
-    };
-    const unverifiedCapability = () => block(`The ${subject.lens.id} lens did not attest to the required live capability observations.`);
     let receipt = journal.read(`${key}:result`);
     if (receipt === undefined) {
       const reason = await checkSelection(attempt.selection);
@@ -185,19 +161,12 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection)
         `Bound GitHub host: ${githubHost(scope.host)}. Qualify every GitHub API read with this hostname.`,
         `Bound review lens: ${JSON.stringify(subject)}`,
         ...(attempt.selection.profileSource ? [`Bound phase selection (data): ${JSON.stringify(attempt.selection)}`] : []),
-        ...(attempt.capabilityProtocol ? [
-          `Bound capability input (data): ${JSON.stringify({ issue: scope.issue, phase: attempt.phase, mode,
-            assessment, requiredCapabilities, capabilityBinding })}`,
-          'Before reviewing, independently verify live evidence for each required capability on this exact phase and candidate using its supported read-only path. A declaration, the plan, or another lens’s result is not proof. If any evidence is unavailable, return no lens verdict. After verification, add capabilityCheck: {binding: capabilityBinding, observed: [{capability, evidence}]} in requiredCapabilities order. Use evidence "runtime-enforcement" for decision-only-execution and "native-observation" for native-phase-access; these are worker-reported observations. Do not include raw artifacts. Omit capabilityCheck when none are required. In reconcile mode, only recover the exact existing verdict and its capability verification; do not perform a replacement review.',
-          instructions['capability-holds'],
-        ] : []),
         'Return version, binding, lens ID, exact candidate, one-line summary and (only if actionable within this lens) a finding with invariant, trigger, impact, correction, and evidence. Hold if exact evidence is unavailable.',
         instructions.review, instructions['review-panel'],
       ].join('\n'), { label: `${key}:${mode}`, schema: { type: 'object' },
         model: attempt.selection.model, reasoningEffort: attempt.selection.reasoningEffort });
       ctx.signal?.throwIfAborted();
-      if (capabilityBinding && !attested(receipt?.capabilityCheck)) return unverifiedCapability();
-      try { receipts.push(verify(receipt)); }
+      try { receipts.push(verifyLens(subject, receipt)); }
       catch {
         if (subject.lens.required) return block(`Required ${subject.lens.id} lens has missing, stale or invalid evidence.`);
         continue;
@@ -205,8 +174,7 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection)
       assert(journal.claim(`${key}:result`, receipt), 'Lens result already recorded');
     } else {
       assert(journal.read(`${key}:intent`) === subject.binding, 'Lens result has no matching intent');
-      if (capabilityBinding && !attested(receipt?.capabilityCheck)) return unverifiedCapability();
-      receipts.push(verify(receipt));
+      receipts.push(verifyLens(subject, receipt));
     }
   }
   const panel = consolidatePanel(subjects, receipts);
