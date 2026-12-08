@@ -3,9 +3,9 @@ import { createHash } from 'node:crypto';
 import { isAbsolute, win32 } from 'node:path';
 import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-gates.mjs';
 import { githubRoot, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
-import { reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
+import { panelBodyLimit, reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
-import { coordinationHold, decisionPoint, decisionSummary, producer, verifiedPanel, verifyCoordination } from './coordination.mjs';
+import { coordinationHold, decisionPoint, decisionSummary, ownerContextHandoff, producer, verifiedPanel, verifyCoordination } from './coordination.mjs';
 import { handoffFailure, privateRetryKey, verifyPrivateOutcome } from './private-critique.mjs';
 import { baseObservation, baseRevalidation, baseTransitionKey, recordBaseTransition, sameBaseBaseline, sameTriageRequirements,
   scopeAtBase, validBaseBaseline, verifyTransitionFrontier } from './private-base.mjs';
@@ -198,7 +198,7 @@ function validateReceipt(attempt, result) {
     ...(scope.host ? { host: scope.host } : {}) };
   const reviewState = () => panelProtocol
     ? r.panel?.version === panelProtocol && fingerprint(r.panel.bodySha256) && typeof r.panel.body === 'string' &&
-      Buffer.byteLength(r.panel.body) <= 12000 && digest(r.panel.candidate) === digest(panelCandidate)
+      Buffer.byteLength(r.panel.body) <= panelBodyLimit && digest(r.panel.candidate) === digest(panelCandidate)
     : r.panel === undefined;
   const publication = (evaluation) => exact(['pr', 'head', 'publication']) && current() &&
     Boolean(verifyPanelPublication(evaluation.panel, r.publication, scope.actor));
@@ -614,7 +614,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
         panelEvidence = inputs[from].panelEvidence;
         const verified = verifiedPanel(reviewAttempt, privateState.journal, panelEvidence);
         options = verified.groups;
-        uncorrelated = verified.omitted.length > 0 && options.some(({ id }) => !panelInvariants.has(id));
+        uncorrelated = verified.uncorrelated;
         const currentIds = new Set(options.map(({ id }) => id));
         for (const [id, lenses] of panelInvariants) {
           if (unresolved.has(id) && !currentIds.has(id) && [...lenses].every(([lens, { id: invariantId }]) =>
@@ -623,6 +623,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
           }
         }
         for (const { id, required } of options) {
+          if (uncorrelated && !panelInvariants.has(id)) continue;
           if (!groups.has(id)) groups.set(id, 0);
           const lenses = panelInvariants.get(id) ?? new Map();
           for (const { lens, finding } of required) {
@@ -647,6 +648,12 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       feedback = inputs[from].feedback;
       if (binding.coordination) trackOther('proof', feedback);
     }
+    if (uncorrelated) {
+      const existing = [...unresolved][0];
+      const gate = existing && groupGate(existing);
+      return yield loopHold(from, gate?.action === 'replan' ? replanReason(gate, existing) :
+        'A required lens did not correlate new feedback with its prior invariants; no source write was started.');
+    }
     if (feedback) unresolved.add(feedback.cause);
     if (binding.coordination) privateState.correctionGroups = correctionState();
     if (!feedback) break;
@@ -656,9 +663,6 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     const gate = groupGate(feedback.cause);
     if (gate.action !== 'proceed') {
       return yield loopHold(from, gate.action === 'replan' ? replanReason(gate, feedback.cause) : gate.reason);
-    }
-    if (uncorrelated) {
-      return yield loopHold(from, 'A required lens did not correlate new feedback with its prior invariants; no source write was started.');
     }
     let point, decision;
     const before = binding.coordination && correctionState();
@@ -675,7 +679,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
         privateState.producing.get(name)?.entries.map(({ key }) => producer(journal, key)) ?? []);
       // A sole repair or convergence hold needs no model turn.
       const repairMenu = candidates.map(({ id, feedback, evidence }) => ({ id, kind: 'repair',
-        impact: feedback.observation, invariant: feedback.expected, evidence: digest(evidence) }));
+        impact: feedback.observation, invariant: feedback.expected, evidence: digest([id, feedback, evidence]) }));
       const holdEvidence = options && candidates.length > 1 ? digest([predecessor, 'scope-or-priority']) : undefined;
       point = decisionPoint({ journal, item: binding.runId, pin: binding.coordination, predecessor,
         facts: { goal: inputs.triage.title ?? `Deliver issue ${binding.scope.issue}`,
@@ -696,7 +700,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       if (decision?.status !== 'accepted') return;
       const decisionAction = decision.proposal.action;
       if (decisionAction === 'hold-for-context') {
-        return yield loopHold(from, 'The coordinator needs owner context on the competing scoped repairs; no source write was started.');
+        return yield { ...loopHold(from, ownerContextHandoff), handoff: 'owner-context' };
       }
       feedback = candidates.find(({ id }) => id === decisionAction).feedback;
     }
@@ -1083,13 +1087,17 @@ export async function runFactory({ binding, config, select, journal, checkDispat
   let verifiedBeforeDispatch = false;
   for (const phase of looping ? feedbackSequence(binding, config, inputs, privateState)
     : phasesFor(scope, binding.validationProtocol, critiqueRecovery, binding.panelProtocol)) {
-    if (phase.holdReason) return { status: 'blocked', phase: phase.id, reason: phase.holdReason };
+    if (phase.holdReason) return { status: 'blocked', phase: phase.id, reason: phase.holdReason,
+      ...(phase.handoff && { handoff: phase.handoff, repository: scope.repository, issue: scope.issue,
+        ...(scope.host && { host: scope.host }), head: candidate(inputs).head, base: privateState.scope.baseSha }) };
     if (phase.coordinationPoint) {
       const point = phase.coordinationPoint;
       const decision = await point.choose(coordinate);
       signal?.throwIfAborted();
       progress({ phase: { ...phase, title: 'Choose next Factory action' }, candidate: candidate(inputs),
-        status: decision.status === 'accepted' ? 'passed' : 'blocked',         decision: decisionSummary(point, decision), balance: privateState.correctionGroups });
+        status: decision.status === 'accepted' ? 'passed' : 'blocked',
+        decision: decisionSummary(point, decision), balance: privateState.correctionGroups,
+        coordinatorUsage: decisionUsage(point, decision, binding.coordination) });
       if (decision.status !== 'accepted') return { status: decision.status === 'reserved' ? 'interrupted' : 'blocked',
         phase: phase.id, reason: coordinationHold };
       privateState.decision = decision;
@@ -1369,6 +1377,12 @@ export async function runFactory({ binding, config, select, journal, checkDispat
       ...(inputs['verify-merge'].postMergeEvidence ? { postMergeEvidence: inputs['verify-merge'].postMergeEvidence } : {}) } : {}) };
 }
 
+function decisionUsage(point, decision, pin) {
+  if (point.menu.length > 1 && ['accepted', 'rejected', 'reserved'].includes(decision.status)) {
+    return { label: `${point.key}:choose`, selection: pin.selection, native: decision.native };
+  }
+}
+
 export function readTimeline({ binding, config, select, journal, history = [], promotion, frontier }) {
   const inputs = historyInputs(history, promotion);
   const producing = phaseProducers(history, journal, binding, promotion);
@@ -1390,11 +1404,13 @@ export function readTimeline({ binding, config, select, journal, history = [], p
         status: decision.status === 'accepted' ? 'passed' : decision.status === 'pending' ? 'pending'
           : decision.status === 'reserved' ? 'awaiting-evidence' : 'blocked',
         decision: decisionSummary(point, decision), candidate: candidate(inputs), balance: privateState.correctionGroups,
+        coordinatorUsage: decisionUsage(point, decision, binding.coordination),
         ...(decision.status !== 'accepted' ? { reason: coordinationHold } : {}) });
       if (decision.status !== 'accepted') break;
       privateState.decision = decision;
       continue;
     }
+
     if (phase.transitionPending) {
       timeline.push({ phase, status: 'pending' });
       break;

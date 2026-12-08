@@ -703,6 +703,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               assert.equal(fingerprint, digest(snapshot));
               const observation = { runId: ctx.runId, label: opts.label, agentId: `decision-${agents.length}`,
                 toolCallId: `decision-call-${agents.length}`, agentType: coordinatorId, status: 'running',
+                startedAt: Date.now(), consumedNanoAiu: 765_432_100,
                 model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort } };
               enter(observation);
               decisions.push({ snapshot, fingerprint, observation });
@@ -1090,7 +1091,7 @@ test('parallel runner opens and drains three real lens calls before touching the
         lenses.push(subject.lens.id);
         heads.set(subject.candidate.head, lenses);
         if (heads.size <= 2 && subject.lens.id === 'architecture') result.finding = {
-          ...(subject.prior && { invariantId: `invariant-${heads.size}` }),
+          ...(subject.prior && { invariantId: 'candidate-reconciliation' }),
           invariant: `Invariant ${heads.size}`, trigger: 'Candidate advances', impact: 'State not reconciled',
           correction: 'Reconcile the expected state', evidence: 'Bound fixture observation',
         };
@@ -3258,10 +3259,28 @@ test('agentic controller selects a real scoped repair after one joined COMMENT',
       assert.equal(h.decisions.length, ['routine', 'no-registration', 'deterministic'].includes(variant) ? 0 : 1);
       assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'proof').length, success ? 1 : 0);
       const status = await h.invoke({ action: 'status', ...select });
-      if (variant === 'hold') assert.match(status.result.reason, /needs owner context/);
+      if (variant === 'hold') {
+        assert.equal(status.result.handoff, 'owner-context');
+        assert.equal(status.result.head, target.head);
+        assert.match(status.result.reason, /terminal handoff/);
+        assert.equal(status.coordination.consumed.decisions, 1);
+        assert.equal(status.coordination.corrections.consumed, 0);
+        assert.equal(h.keys('native-run:human-input:').length, 0);
+        const resume = await h.invoke({ action: 'resume', ...select });
+        assert.match(resume.reason, /cannot resume from an owner message/);
+        assert.equal(h.starts, 1);
+        assert.equal(h.decisions.length, 1);
+      }
       if (['first', 'second'].includes(variant)) {
         assert.match(result.report, /Choose next Factory action.*Decision selected/);
-        assert(status.timeline.some(({ decision }) => decision?.selection === 'selected'));
+        const decision = status.timeline.find(({ decision }) => decision?.selection === 'selected');
+        assert.equal(decision.usage[0].aiCredits, 0.7654321);
+        const steps = status.timeline.flatMap(({ usage }) => usage);
+        const measured = steps.reduce((sum, row) => sum + BigInt(row.nanoAiu ?? 0), 0n);
+        const whole = measured / 1_000_000_000n;
+        const fraction = String(measured % 1_000_000_000n).padStart(9, '0').replace(/0+$/, '');
+        const total = result.report.split('\n').find((line) => line.startsWith('| **Total**'));
+        assert.match(total, new RegExp(` ${whole}\\.${fraction}(?: \\(partial\\))? \\|`));
         assert.equal(h.keys('native-run:coordination-v1:').filter((key) => !key.endsWith(':verdict')).length, 1);
       }
     });
@@ -3289,8 +3308,64 @@ test('agentic controller reuses a private base advance and renewed critique befo
   assert.equal((await h.invoke({ action: 'status', ...select })).coordination.corrections.consumed, 2);
 });
 
+test('agentic panel publishes and routes every distinct finding from a lens', async (t) => {
+  for (const variant of ['complete', 'mixed-format', 'duplicate-id', 'malformed-entry']) await t.test(variant, async (t) => {
+    const h = await harness(t, { loop: true, panel: true, observePanelCapacity: true, decide({ menu }, snapshot) {
+      assert.equal(menu.filter(({ kind }) => kind === 'repair').length, 3);
+      const first = menu.find(({ id }) => id === 'panel-architecture.shared');
+      const second = menu.find(({ id }) => id === 'panel-architecture.second');
+      assert.notEqual(first.evidence, second.evidence);
+      return { snapshot, action: second.id, evidence: second.evidence, reason: 'impact' };
+    }, lensResponse(subject, result) {
+      if (subject.candidate.head !== target.head) return resolvePrior(subject, result);
+      if (subject.lens.id === 'engineering') {
+        return { ...result, finding: trackedFinding(subject, distinctPanelFindings[0], 'shared') };
+      }
+      if (subject.lens.id !== 'architecture') return result;
+      const first = trackedFinding(subject, distinctPanelFindings[0], 'shared');
+      const second = trackedFinding(subject, distinctPanelFindings[1], 'second');
+      return { ...result, findings: [first, variant === 'duplicate-id' ? { ...second, invariantId: 'shared' }
+        : variant === 'malformed-entry' ? { ...second, evidence: '' } : second],
+      ...(variant === 'mixed-format' && { finding: first }) };
+    } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    const publication = h.calls.find(({ attempt }) => attempt.phase === 'publish-review');
+    const repair = h.calls.find(({ attempt }) => attempt.phase === 'correct');
+    if (variant !== 'complete') {
+      assert.equal(result.status, 'blocked');
+      assert.equal(publication, undefined);
+      assert.equal(repair, undefined);
+      return;
+    }
+    assert.equal(result.status, 'verified-draft');
+    assert.equal(publication.attempt.inputs.review.panel.body.match(/\*\*Actionable\*\*/g).length, 3);
+    assert.equal(repair.attempt.inputs.correction.feedback.cause, 'panel-architecture.second');
+    assert.equal(repair.attempt.inputs.correction.unresolved.length, 3);
+  });
+});
+
+test('agentic usage does not borrow missing coordinator measurements', async (t) => {
+  let displayUsage = true;
+  const h = await harness(t, { loop: true, panel: true, observePanelCapacity: true, decide: chooseIndex(0),
+    projectUsage: (agents) => displayUsage ? agents : agents.map((agent) => agent.agentType === coordinatorId
+      ? { ...agent, toolCallId: 'not-the-original-native-call' } : agent),
+    lensResponse(subject, result) {
+      const index = ['architecture', 'engineering'].indexOf(subject.lens.id);
+      return subject.candidate.head === target.head && index >= 0
+        ? { ...result, finding: trackedFinding(subject, distinctPanelFindings[index]) } : resolvePrior(subject, result);
+    } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  displayUsage = false;
+  const status = await h.invoke({ action: 'status', ...select });
+  const { usage } = status.timeline.find(({ decision }) => decision?.selection === 'selected');
+  assert.equal(usage[0].coverage, 'unavailable');
+  assert.equal(usage[0].nanoAiu, null);
+});
+
 test('agentic re-review only closes prior groups with exact independent dispositions', async (t) => {
-  for (const variant of ['omitted', 'explicit', 'renamed-id', 'foreign-lens', 'stale-candidate']) await t.test(variant, async (t) => {
+  for (const variant of ['omitted', 'explicit', 'renamed-id', 'resolved-plus-replacement', 'foreign-lens', 'stale-candidate']) await t.test(variant, async (t) => {
     const h = await harness(t, { loop: true, panel: true, observePanelCapacity: true, decide: chooseIndex(0),
       lensResponse(subject, result) {
         const index = ['architecture', 'engineering'].indexOf(subject.lens.id);
@@ -3301,8 +3376,9 @@ test('agentic re-review only closes prior groups with exact independent disposit
         if (index === 1 && variant === 'stale-candidate') {
           return { ...resolvePrior(subject, result), candidate: { ...result.candidate, head: target.head } };
         }
-        if (index === 1 && variant === 'renamed-id') return { ...result,
-          finding: trackedFinding(subject, { ...distinctPanelFindings[index], invariant: 'Different words for the same rule' }, 'new-key') };
+        if (index === 1 && ['renamed-id', 'resolved-plus-replacement'].includes(variant)) return { ...result,
+          finding: trackedFinding(subject, { ...distinctPanelFindings[index], invariant: 'Different words for the same rule' }, 'invariant-0'),
+          ...(variant === 'resolved-plus-replacement' && resolvePrior(subject, result)) };
         if (index < 0 && variant === 'foreign-lens') return { ...result,
           resolved: [{ id: 'invariant-1', evidence: 'This lens does not own that disposition.' }] };
         return result;
@@ -3319,12 +3395,18 @@ test('agentic re-review only closes prior groups with exact independent disposit
       assert.match(body, /Still open.*invariant-1/);
       assert.doesNotMatch(body, /No actionable findings/);
     }
-    if (variant === 'renamed-id') assert.match(result.reason, /did not correlate/);
+    if (['renamed-id', 'resolved-plus-replacement'].includes(variant)) {
+      assert.match(result.reason, /did not correlate/);
+      const body = h.calls.find(({ attempt }) => attempt.phase === 'publish-re-review').attempt.inputs['re-review'].panel.body;
+      assert.match(body, /Repair is held/);
+      assert.doesNotMatch(body, /\*\*Resolved\*\*/);
+    }
     h.connect();
     const { coordination: { corrections } } = await h.invoke({ action: 'status', ...select });
     assert.equal(corrections.consumed, 1);
-    assert(corrections.invariants.some((entry) => entry.id === 'panel-invariant-1' && entry.unresolved === !success));
-    assert(corrections.invariants.some((entry) => entry.id === 'panel-invariant-0' && entry.corrections === 1));
+    assert(corrections.invariants.some((entry) => entry.id === 'panel-engineering.invariant-1' && entry.unresolved === !success));
+    assert(corrections.invariants.some((entry) => entry.id === 'panel-architecture.invariant-0' && entry.corrections === 1));
+    assert(!corrections.invariants.some(({ id }) => id === 'panel-engineering.invariant-0'));
   });
 });
 
@@ -3520,7 +3602,7 @@ test('agentic controller checks every unresolved group and holds published-plan 
       attempt.phase === 'plan').attempt.inputs['draft-plan'].body);
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 2);
     assert(h.calls.filter(({ attempt }) => attempt.phase === 'correct')
-      .every(({ attempt }) => attempt.inputs.correction.feedback.cause === 'panel-invariant-0'));
+      .every(({ attempt }) => attempt.inputs.correction.feedback.cause === 'panel-architecture.invariant-0'));
     assert.equal(h.read('native-run:correct-3:intent'), undefined);
     assert.equal(h.read('native-run:proof:intent'), undefined);
     h.connect();
@@ -3528,8 +3610,8 @@ test('agentic controller checks every unresolved group and holds published-plan 
     assert.equal(status.result.status, 'blocked');
     assert.equal(status.coordination.corrections.consumed, 2);
     assert.deepEqual(status.coordination.corrections.invariants, [
-      { id: 'panel-invariant-0', corrections: 2, unresolved: true },
-      { id: 'panel-invariant-1', corrections: 0, unresolved: true },
+      { id: 'panel-architecture.invariant-0', corrections: 2, unresolved: true },
+      { id: 'panel-engineering.invariant-1', corrections: 0, unresolved: true },
     ]);
   });
 });

@@ -3,7 +3,7 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile, validateFactoryConfig } from '../../../skills/factory/scripts/phase-config.mjs';
 import { githubHost, githubRoot, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
-import { reviewPanelAttempts, verifyLens, consolidatePanel } from '../../../skills/factory/scripts/review-panel.mjs';
+import { consolidatePanel, panelBoundHold, reviewPanelAttempts, verifyLens } from '../../../skills/factory/scripts/review-panel.mjs';
 import { createPanelWorkerBudget, pinPanelScheduling, runnerPanelCapacity } from '../../../skills/factory/scripts/panel-scheduling.mjs';
 import { digest } from './journal.mjs';
 import { bindScope, issueKey, implementRetryKey, phases, phasesFor, feedbackPhases, runFactory, readSubmission, readTimeline, seedCheckpoint,
@@ -22,12 +22,12 @@ import { baseMovementVersion, baseRevalidation, scopeAtBase } from './private-ba
 import { phaseHoldKinds, PhaseStartError, workerStartFailure } from './phase-start.mjs';
 import { projectWorkerTask, recoveryInstruction, settledWorkerEvidence, verifiedRecoveryKeys,
   workerRecoveryVersion } from './worker-recovery.mjs';
-import { coordinationBalance, coordinationHold, coordinatorId, coordinatorOwner, decisionPoint, decisionSchema, pinCoordination,
-  panelSubjects, producer, reviewInvariantProtocol, verifiedPanel, verifyCoordination } from './coordination.mjs';
+import { coordinationBalance, coordinationHold, coordinatorId, coordinatorOwner, decisionPoint, decisionSchema, ownerContextHandoff,
+  pinCoordination, panelSubjects, producer, reviewInvariantProtocol, verifiedPanel, verifyCoordination } from './coordination.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
 export const agenticWorkflowName = 'workloom-factory-agentic-v1';
-const reviewInvariantHold = 'Unpinned agentic review invariant protocol; no new work was started.';
+const reviewInvariantHold = 'Unpinned or incompatible agentic review invariant protocol; no new work was started.';
 const lacksReviewInvariantPin = (binding) =>
   binding.coordination?.mode === 'agentic' && binding.reviewInvariants !== reviewInvariantProtocol;
 const runnerWorkflowNames = new Set([workflowName, agenticWorkflowName]);
@@ -151,11 +151,12 @@ function lensPrompt(subject, attempt, instructions, scheduled = false) {
     `Bound review lens: ${JSON.stringify(subject)}`,
     ...(scheduled ? ['Read the live PR and target ref and confirm this exact head and base before analysis; return no evidence on drift.'] : []),
     ...(attempt.selection.profileSource ? [`Bound phase selection (data): ${JSON.stringify(attempt.selection)}`] : []),
-    'Return version, binding, lens ID, exact candidate, one-line summary and (only if actionable within this lens) a finding with invariant, trigger, impact, correction, and evidence. Hold if exact evidence is unavailable.',
     ...(subject.prior ? [
+      'Return version, binding, lens ID, exact candidate and a one-line summary. Hold if exact evidence is unavailable.',
+      'Return every actionable concern within this lens in findings (at most six distinct entries); each has invariantId, invariant, trigger, impact, correction, and evidence. If you cannot report all findings within the bound, hold; never truncate.',
       'Use a stable lower-case invariantId (1–48 ASCII letters, digits or hyphens; start with a letter or digit) for each finding. Reuse a prior ID for the same invariant even if its wording, evidence, location, or manifestation changed.',
       'Independently check the listed prior invariants on this exact candidate, including any regressions. For each genuinely fixed prior invariant marked unresolved in a required lens, return an explicit resolved entry {id, evidence} with concrete current-candidate evidence. Never report a currently failing invariant as resolved. An omission leaves it open; do not invent a new ID for an existing invariant.',
-    ] : []),
+    ] : ['Return version, binding, lens ID, exact candidate, one-line summary and (only if actionable within this lens) a finding with invariant, trigger, impact, correction, and evidence. Hold if exact evidence is unavailable.']),
     instructions.review, instructions['review-panel'],
   ].join('\n');
 }
@@ -301,6 +302,7 @@ async function parallelPanel(ctx, journal, attempt, instructions, checkSelection
     }
     if (history.reply != null && (history.reply.binding !== subject.binding || history.reply.lens !== subject.lens.id ||
       digest(history.reply.candidate) !== digest(subject.candidate) || history.reply.finding !== undefined ||
+      history.reply.findings !== undefined ||
       history.reply.resolved !== undefined)) {
       return { failure: `Required ${subject.lens.id} lens history returned foreign or adverse evidence.` };
     }
@@ -381,7 +383,14 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection,
     if (result.failure) return block(result.failure);
     if (result.unavailable) return { [dispatchCapabilityHold]: result.unavailable };
     if (attempt.coordination) {
-      const { panel, clean, groups } = verifiedPanel(attempt, journal, result.evidence);
+      let verified;
+      try { verified = verifiedPanel(attempt, journal, result.evidence); }
+      catch (error) {
+        if (error instanceof assert.AssertionError && error.message === panelBoundHold)
+          return block(panelBoundHold);
+        throw error;
+      }
+      const { panel, clean, groups } = verified;
       return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt: {
         baseSha: candidate.baseSha, pr: candidate.pr, head: candidate.head, clean, actionable: groups.length > 0,
         source: `Factory panel ${panel.bodySha256}`, panel, panelEvidence: result.evidence,
@@ -1053,6 +1062,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
               `Verified decision snapshot (data): ${JSON.stringify(snapshot)}`,
             ].join('\n'), { ...selection, label, agent: handle, schema: decisionSchema, timeoutSeconds: 120 });
             const observed = terminalWorker(await inspect(), ctx.runId, label);
+            usage = await readUsage(ctx.session?.workflow, ctx.runId);
             if (observed?.status === 'completed' && observed.agentType === coordinatorId &&
               observed.model === selection.model && observed.reasoningEffort === selection.reasoningEffort) {
               return { proposal: response, native: { ...observed, runId: ctx.runId, label } };
@@ -1146,9 +1156,11 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         }
         result = await work();
       }
-      if (inputEnabled && result.status === 'blocked') {
+      const blocked = inputEnabled && result.status === 'blocked'
+        ? holds(result, 'blocked').filter(({ handoff }) => handoff !== 'owner-context') : [];
+      if (blocked.length) {
         const decision = await escalateHold({ session: ctx.session, journal, runId: ctx.runId,
-          items: holds(result, 'blocked'), signal: ctx.signal });
+          items: blocked, signal: ctx.signal });
         if (decision === 'unavailable') result = { ...result, inputRequired: true };
       }
       try {
@@ -2091,6 +2103,10 @@ export function createController({ session, journal, workflow, agenticWorkflow,
         if (args.action !== 'resume') {
           const status = await statusView(native, existing, journal, session.workflow);
           return args.action === 'status' ? { ...status, report: formatStatus(status, existing.binding.profile?.modelNames) } : status;
+        }
+        if (native.status === 'completed' && native.result?.status === 'blocked' &&
+          (native.result.handoff === 'owner-context' || native.result.items?.some(({ handoff }) => handoff === 'owner-context'))) {
+          return { status: 'blocked', runId: native.runId, reason: ownerContextHandoff };
         }
         assert(!legacyAdoption || ownerAdoption, 'Legacy claim-based continuation cannot resume');
         assert(['paused', 'halted', 'error'].includes(native.status), 'Run is not settled and resumable');

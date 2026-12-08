@@ -2,6 +2,8 @@ import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs
 import { phaseDiagnostics } from './phase-start.mjs';
 import { privateCritiqueDiagnostics } from './private-critique.mjs';
 import { recoveryExhausted, recoveryHold, recoveryPending } from './worker-recovery.mjs';
+import { coordinatorId, ownerContextHandoff } from './coordination.mjs';
+import { panelBoundHold } from '../../../skills/factory/scripts/review-panel.mjs';
 
 const narrative = {
   triage: ['Check the exact issue, ownership, and checkout prerequisites before planning.',
@@ -80,8 +82,17 @@ export async function readUsage(workflow, runId) {
   return labels;
 }
 
-function stepUsage({ attempt, mode, status }, labels) {
-  if (!attempt || ['skipped', 'pending'].includes(status)) return [];
+function stepUsage({ attempt, mode, status, coordinatorUsage }, labels) {
+  if (['skipped', 'pending'].includes(status)) return [];
+  if (coordinatorUsage) {
+    const { label, selection, native } = coordinatorUsage;
+    const agent = labels.get(label);
+    const matched = agent?.agentId && agent.toolCallId && agent.agentType === coordinatorId &&
+      agent.model?.resolved === selection.model && agent.reasoningEffort?.resolved === selection.reasoningEffort &&
+      (!native || agent.agentId === native.agentId && agent.toolCallId === native.toolCallId);
+    return [usageSample(label, 'choose', selection, matched ? agent : undefined)];
+  }
+  if (!attempt) return [];
   const panel = attempt.panelProtocol && ['review', 're-review'].includes(attempt.phase);
   const keys = panel ? [...labels.keys()].filter((key) => key.startsWith(`${attempt.attemptId}:lens:`))
     : (mode === 'reconcile' ? ['execute', 'reconcile'] : ['execute']).map((kind) => `${attempt.attemptId}:${kind}`);
@@ -91,19 +102,22 @@ function stepUsage({ attempt, mode, status }, labels) {
     const retry = panel && parts.at(-2) === 'retry-v1';
     const lensId = parts.at(retry ? -3 : -2);
     const lens = panel && /^[a-z][a-z0-9-]{0,31}$/.test(lensId) ? lensId : undefined;
-    const agent = labels.get(key);
-    const startedAt = localTimestamp(agent?.startedAt);
-    const end = localTimestamp(agent?.completedAt);
-    const endedAt = end && (!startedAt || agent.completedAt >= agent.startedAt) ? end : null;
-    const nanoAiu = Number.isSafeInteger(agent?.consumedNanoAiu) && agent.consumedNanoAiu >= 0
-      ? agent.consumedNanoAiu : null;
-    const observed = (value) => typeof value === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(value) ? value : null;
-    return { attempt: retry ? 'retry' : kind, ...(lens ? { lens } : {}), startedAt, endedAt, nanoAiu,
-      model: { requested: attempt.selection.model, resolved: observed(agent?.model?.resolved) },
-      reasoningEffort: { requested: attempt.selection.reasoningEffort, resolved: observed(agent?.reasoningEffort?.resolved) },
-      aiCredits: nanoAiu === null ? null : nanoAiu / 1_000_000_000,
-      coverage: nanoAiu === null ? 'unavailable' : endedAt ? 'reported' : 'so-far' };
+    return usageSample(key, retry ? 'retry' : kind, attempt.selection, labels.get(key), lens);
   });
+}
+
+function usageSample(label, kind, selection, agent, lens) {
+  const startedAt = localTimestamp(agent?.startedAt);
+  const end = localTimestamp(agent?.completedAt);
+  const endedAt = end && (!startedAt || agent.completedAt >= agent.startedAt) ? end : null;
+  const nanoAiu = Number.isSafeInteger(agent?.consumedNanoAiu) && agent.consumedNanoAiu >= 0
+    ? agent.consumedNanoAiu : null;
+  const observed = (value) => typeof value === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(value) ? value : null;
+  return Object.defineProperty({ attempt: kind, ...(lens ? { lens } : {}), startedAt, endedAt, nanoAiu,
+    model: { requested: selection.model, resolved: observed(agent?.model?.resolved) },
+    reasoningEffort: { requested: selection.reasoningEffort, resolved: observed(agent?.reasoningEffort?.resolved) },
+    aiCredits: nanoAiu === null ? null : nanoAiu / 1_000_000_000,
+    coverage: nanoAiu === null ? 'unavailable' : endedAt ? 'reported' : 'so-far' }, 'label', { value: label });
 }
 
 const proseLimit = 180;
@@ -154,7 +168,8 @@ const displayableHoldReasons = new Set([
 function holdReason(id, reason) {
   if (reason === 'Factory coordination is unavailable, incomplete or stale; no new effect was authorized.') return reason;
   if (['review', 're-review'].includes(id) &&
-    reason === 'The coordinator needs owner context on the competing scoped repairs; no source write was started.') return reason;
+    [ownerContextHandoff, panelBoundHold,
+      'The coordinator needs owner context on the competing scoped repairs; no source write was started.'].includes(reason)) return reason;
   if (['publish-review', 'publish-re-review'].includes(id) &&
     reason === 'The panel COMMENT outcome is unknown; reconcile the original publication read-only.') return reason;
   if (['review', 're-review'].includes(id) && typeof reason === 'string' &&
@@ -328,7 +343,7 @@ export function describeProgress(entry, scope, nativeStatus, labels) {
     ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)
       ? { requestedModel: attempt.selection.model, requestedEffort: attempt.selection.reasoningEffort } : {}),
     ...(status === 'awaiting-evidence' && nativeStatus ? { nativeStatus } : {}),
-    ...(labels ? { usage: historical ? [] : stepUsage({ attempt, mode, status }, labels) } : {}),
+    ...(labels ? { usage: historical ? [] : stepUsage(entry, labels) } : {}),
   };
 }
 
@@ -394,11 +409,13 @@ export function logProgress(ctx, scope, entry, usage, modelNames) {
     .map(({ label, url }) => link(label, url)).join(' | ');
   const issue = link(`Issue #${item.issue.number}`, item.issue.url);
   const pr = item.pr ? `${link(`PR #${item.pr.number}`, item.pr.url)} (\`${item.pr.head.slice(0, 7)}\`)` : 'PR not yet published';
-  const step = item.usage?.find((record) => record.attempt === entry.mode);
-  const model = entry.attempt
-    ? ` ${formatModel(entry.attempt.selection.model, entry.attempt.selection.reasoningEffort,
+  const step = item.usage?.find((record) => record.attempt === (entry.coordinatorUsage ? 'choose' : entry.mode));
+  const selection = entry.attempt?.selection ?? entry.coordinatorUsage?.selection;
+  const model = selection
+    ? ` ${formatModel(selection.model, selection.reasoningEffort,
       item.status === 'started' ? undefined : step ?? { model: {}, reasoningEffort: {} }, modelNames)}.` : '';
-  const usageLabel = [step?.lens && `${step.lens} lens`, step?.attempt === 'reconcile' && 'recovery'].filter(Boolean).join(', ');
+  const usageLabel = [step?.lens && `${step.lens} lens`, step?.attempt === 'reconcile' && 'recovery',
+    step?.attempt === 'choose' && 'coordinator'].filter(Boolean).join(', ');
   const measurement = step ? ` Usage${usageLabel ? ` (${usageLabel})` : ''}: ${formatCredits(step)}.` : '';
   // A visibility failure must not change execution or receipt handling.
   try {
@@ -634,11 +651,12 @@ export function formatFinish(items, labels, modelNames, startedAt) {
   });
   const summary = items.length === 1 ? [...counts.keys()][0]
     : [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`).join('; ');
-  const measured = observed.filter((step) => step.nanoAiu !== null);
+  const attributed = [...new Map(observed.map((step) => [step.label, step])).values()];
+  const measured = attributed.filter((step) => step.nanoAiu !== null);
   const nanoAiu = measured.reduce((sum, step) => sum + BigInt(step.nanoAiu), 0n);
   const credits = formatNanoAiu(nanoAiu);
   const coverage = [
-    measured.length !== observed.length && 'partial',
+    measured.length !== attributed.length && 'partial',
     measured.some(({ coverage }) => coverage === 'so-far') && 'so far',
   ].filter(Boolean).join(', ');
   const total = row('**Total**', '—', 'Run wall-clock time; measured worker AIC.',

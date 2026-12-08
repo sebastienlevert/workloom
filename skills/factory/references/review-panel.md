@@ -81,3 +81,13 @@ The [agentic runner](agentic-coordination-v1.md#selective-lens-recovery) retains
 each verified lens receipt and its producer identity through join and
 publication. A missing required receipt holds unless the controller can recover
 the exact original reply or prove eligibility for one isolated retry.
+For invariant-bound agentic reviews, return every actionable finding in
+`findings` (up to six distinct entries per lens), or use the compatible
+singular `finding` for one. Never send both. Every entry has a stable lens-local
+`invariantId`, invariant, trigger, impact, correction and evidence. The
+verifier checks each entry; duplicate IDs and missing fields hold. IDs from
+different lenses stay separate even if their spelling or prose matches.
+The exact COMMENT preserves all verified entries or holds if the complete
+body exceeds 12,000 UTF-8 bytes. Never publish a truncated panel or use its
+rendered prose as repair authority. Untracked legacy panels keep their
+original receipt and grouping format.

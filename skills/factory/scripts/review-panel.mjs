@@ -13,6 +13,11 @@ const text = (value, maximum) => typeof value === 'string' && value.trim().lengt
   value.length <= maximum && !/[\x00-\x1f<>]/.test(value);
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const invariantId = (value) => typeof value === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(value);
+export const maxLensFindings = 6;
+export const panelBodyLimit = 12000;
+export const panelBoundHold = 'Complete review panel evidence exceeds the size limit; no partial COMMENT was published.';
+export const scopedInvariant = (lens, id) => `panel-${lens}.${id}`;
+const lensFindings = (receipt) => receipt?.findings ?? (receipt?.finding === undefined ? [] : [receipt.finding]);
 const defaults = [
   { id: 'architecture', required: true, scope: 'Argue the simplest viable alternative. Challenge owners and competing sources of truth with concrete failure, retry, concurrency, version skew and rollback sequences where relevant. A blocking finding must name the invariant, trigger, impact and smallest correction. If clean, explain the strongest objections tested and why they did not hold.' },
   { id: 'engineering', required: true, scope: 'Check issue acceptance, implementation correctness, failure behavior, regressions and relevant validation.' },
@@ -77,21 +82,27 @@ export function verifyLens(attempt, receipt) {
   assert(receipt?.version === panelVersion && receipt.binding === attempt.binding && receipt.lens === attempt.lens.id &&
     binding(receipt.candidate) === binding(attempt.candidate) &&
     Object.keys(receipt).every((key) => ['version', 'binding', 'lens', 'candidate', 'summary', 'finding',
-      ...(attempt.prior ? ['resolved'] : [])].includes(key)) &&
+      ...(attempt.prior ? ['findings', 'resolved'] : [])].includes(key)) &&
     text(receipt.summary, 450), 'Stale, foreign or invalid lens receipt');
-  if (receipt.finding !== undefined) {
-    const f = receipt.finding;
-    assert(f && typeof f === 'object' && Object.keys(f).length === (attempt.prior ? 6 : 5) &&
+  assert(receipt.findings === undefined || receipt.finding === undefined &&
+    Array.isArray(receipt.findings) && receipt.findings.length <= maxLensFindings,
+  'Use one bounded findings array or the legacy singular finding');
+  const findings = lensFindings(receipt);
+  const ids = new Set();
+  for (const f of findings) {
+    assert(f && typeof f === 'object' && !Array.isArray(f) && Object.keys(f).length === (attempt.prior ? 6 : 5) &&
       (!attempt.prior || invariantId(f.invariantId)) &&
       ['invariant', 'trigger', 'impact', 'correction', 'evidence'].every((key) => text(f[key], 160)),
     'A finding requires a concrete invariant, trigger, impact, correction and evidence');
+    assert(!ids.has(f.invariantId), 'A lens reported the same invariant twice');
+    ids.add(f.invariantId);
   }
   if (receipt.resolved !== undefined) {
     const prior = new Set(attempt.prior.filter(({ unresolved }) => unresolved).map(({ id }) => id));
     assert(attempt.lens.required && Array.isArray(receipt.resolved) && receipt.resolved.length <= prior.size &&
       new Set(receipt.resolved.map((entry) => entry?.id)).size === receipt.resolved.length &&
       receipt.resolved.every((entry) => entry && Object.keys(entry).length === 2 && prior.has(entry.id) &&
-        entry.id !== receipt.finding?.invariantId && text(entry.evidence, 160)), 'Invalid prior invariant disposition');
+        !ids.has(entry.id) && text(entry.evidence, 160)), 'Invalid prior invariant disposition');
   }
   return receipt;
 }
@@ -114,38 +125,53 @@ export function consolidatePanel(attempts, receipts, ledger) {
   const missing = attempts.filter((attempt) => !byBinding.has(attempt.binding));
   assert(!missing.some(({ lens }) => lens.required), 'Missing required review lens evidence');
   const groups = new Map(), resolved = [], omitted = [];
+  const priorGroups = new Map(attempts.filter(({ lens }) => lens.required).flatMap(({ lens, prior }) =>
+    (prior ?? []).map(({ id, unresolved }) => [scopedInvariant(lens.id, id), unresolved])));
   for (const attempt of attempts) {
     const receipt = byBinding.get(attempt.binding);
-    const finding = receipt?.finding;
+    const findings = lensFindings(receipt);
+    const lens = attempt.lens.id;
     if (attempt.prior && attempt.lens.required) {
-      const lens = attempt.lens.id;
       const closures = receipt?.resolved ?? [];
       const missing = attempt.prior.filter(({ id, unresolved }) =>
-        unresolved && id !== finding?.invariantId && !closures.some((entry) => entry.id === id));
+        unresolved && !findings.some(({ invariantId }) => invariantId === id) && !closures.some((entry) => entry.id === id));
       resolved.push(...closures.map((entry) => ({ lens, ...entry })));
       omitted.push(...missing.map(({ id }) => ({ lens, id })));
     }
-    if (!finding) continue;
-    const key = finding.invariantId ?? binding([finding.invariant, finding.trigger, finding.evidence].map((item) => item.trim().toLowerCase()));
-    const group = groups.get(key) ?? { reports: [], actionable: false };
-    group.reports.push({ lens: attempt.lens.id, finding });
-    group.actionable ||= attempt.lens.required;
-    groups.set(key, group);
+    for (const finding of findings) {
+      const key = attempt.prior ? scopedInvariant(lens, finding.invariantId)
+        : binding([finding.invariant, finding.trigger, finding.evidence].map((item) => item.trim().toLowerCase()));
+      const group = groups.get(key) ?? { reports: [], actionable: false };
+      group.reports.push({ lens, finding });
+      group.actionable ||= attempt.lens.required;
+      groups.set(key, group);
+    }
   }
   const summaries = attempts.map(({ binding: key, lens }) => `- **${lens.id}** (${lens.required ? 'required' : 'advisory'}): ${byBinding.get(key)?.summary ?? 'unavailable'}`);
   const findings = [...groups.values()];
+  // A closure and a new/reopened ID in the same round cannot prove they are unrelated.
+  const resolvedHistory = [...priorGroups].some(([id, open]) => !open && !groups.has(id));
+  const uncorrelated = [...groups].some(([id, { actionable }]) => actionable &&
+    ((omitted.length > 0 || resolved.length > 0) && !priorGroups.get(id) ||
+      resolvedHistory && !priorGroups.has(id)));
+  const confirmed = uncorrelated ? [] : resolved;
   const sections = findings.map(({ reports, actionable }) => [
-    `- **${actionable ? 'Actionable' : 'Advisory'}** (${reports.map(({ lens }) => lens).join(', ')}): ${reports[0].finding.invariant}`,
+    `- **${actionable ? 'Actionable' : 'Advisory'}** (${reports.map(({ lens, finding }) =>
+      finding.invariantId === undefined ? lens : `${lens}, ${finding.invariantId}`).join(', ')}): ${reports[0].finding.invariant}`,
     ...reports.map(({ lens, finding: f }) => `  - ${lens}: ${f.trigger}; ${f.impact}. Correction: ${f.correction}. Evidence: ${f.evidence}.`),
   ].join('\n'));
   const { candidate } = attempts[0];
   const clean = !findings.some(({ actionable }) => actionable) && omitted.length === 0;
   const body = [`Workloom review panel v${panelVersion} on head ${candidate.head}, base ${candidate.baseSha}.`,
     ...summaries, '', ...(clean ? ['No actionable findings.'] : []), ...sections,
-    ...resolved.map(({ lens, id, evidence }) => `- **Resolved** (${lens}, ${id}): ${evidence}`),
-    ...omitted.map(({ lens, id }) => `- **Still open** (${lens}, ${id}): no current disposition.`)].join('\n');
+    ...confirmed.map(({ lens, id, evidence }) => `- **Resolved** (${lens}, ${id}): ${evidence}`),
+    ...omitted.map(({ lens, id }) => `- **Still open** (${lens}, ${id}): no current disposition.`),
+    ...(uncorrelated ? resolved.map(({ lens, id, evidence }) =>
+      `- **Still open** (${lens}, ${id}): closure not established alongside new finding IDs. Reported evidence: ${evidence}`) : []),
+    ...(uncorrelated ? ['Repair is held: new findings cannot be correlated with prior invariant history.'] : [])].join('\n');
+  assert(!attempts[0].prior || Buffer.byteLength(body) <= panelBodyLimit, panelBoundHold);
   return { candidate, body, bodySha256: hash(body), findings,
-    ...(attempts[0].prior && { clean, resolved, omitted }) };
+    ...(attempts[0].prior && { clean, resolved: confirmed, omitted, uncorrelated }) };
 }
 
 export function verifyPanelPublication(panel, receipt, actor) {

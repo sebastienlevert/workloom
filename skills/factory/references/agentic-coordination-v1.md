@@ -9,9 +9,10 @@ without a pin keep their original attempt IDs, instruction bytes and sequence.
 The native host pins workflow-local role definitions, so agentic starts use
 a separate registration of the same controller. The original workflow
 registration remains available to resume deterministic runs.
-The structured review-invariant protocol is pinned for new agentic runs;
-older agentic runs without that pin hold rather than infer dispositions or
-reset balances from historical prose. Their original journal is preserved.
+New agentic runs pin structured review-invariant protocol 2. Runs with an
+earlier or absent pin hold without migration: a previous unscoped ID cannot
+be split into new groups with independently verified historical balances.
+Their original journal is preserved. Existing deterministic runs are unchanged.
 
 ## Code sets eligibility; the coordinator chooses
 
@@ -30,16 +31,25 @@ Address inputs. The controller supplies bounded goal, scope and receipt
 fingerprints, the full unresolved-group budget, and eligible actions. The
 coordinator returns one offered ID, exact snapshot, typed rationale and
 matching evidence ID. Untrusted findings provide evidence, never authority.
-At this fork it may instead hold for owner scope or priority; the hold does not
-consume a source correction or treat a queued owner message as authorization.
+At this fork it may instead choose a **terminal owner-context handoff**. The
+same run ends blocked and preserves the exact draft, accepted plan, panel
+publication, unresolved groups and all balances. It consumes the existing
+decision reservation, but no source correction. Use Factory status to read
+the settled evidence; resolve scope or priority with the original owner under
+the verified owner-context contract if available. This runner does not ingest
+an owner message, offer an input form for this handoff, or resume or replace it
+automatically. Do not start a fresh run to reset its balances.
 The controller rechecks the complete unresolved set and selected action before
 dispatch. A sibling is not resolved by choosing another finding or by omission
 from a fresh panel. Each required lens that reported an invariant must explicitly
 disposition it as resolved with evidence on the current candidate. Reuse the
-structured invariant ID across reviewer wording and corrected heads; keep its
-correction history even after resolution. Only current reports are eligible for
-Address. Unresolved omissions hold proof, and ambiguous replacement IDs hold
-further repairs.
+structured lens-local invariant ID across reviewer wording and corrected
+heads; the controller joins it with the verified producer lens. Same spelling
+from a different lens is not proof of correlation; this protocol does not merge
+cross-lens groups. Correction history survives resolution. Only current
+reports are eligible for Address. Omission holds proof. New IDs alongside a
+closure, omission or a possible replacement of resolved history hold repairs
+without accepting the reported closure or resetting the prior counter.
 
 One exclusive journal claim belongs to the item and exact predecessor receipt
 identity. Snapshot and menu hashes verify the winning claim, but do not create
@@ -51,6 +61,10 @@ reservations** and **1 retry per original incident**. A sole eligible repair
 can be recorded automatically; it still reserves its decision slot. The
 existing source correction budget and same-cause guards remain separate.
 No head, model or attempt change replenishes any budget.
+Status and the final report attribute measured native coordinator calls by
+their exact decision label and native identity, once per call, separately
+from dispatch workers. An automatic choice has no coordinator call; missing
+or ambiguous observations remain unavailable rather than counted as zero.
 
 The [private base movement contract](draft-runner.md#private-base-movement-v1)
 still requires fresh Triage and applicable critique before publication.
