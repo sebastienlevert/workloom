@@ -57,7 +57,7 @@ test('model coordinator gates its dispatch, advisories and exact publication thr
   call(['policy', baseSha, config], false);
 });
 
-test('model coordinators consume disjoint grants and cannot join an unsettled or foreign lens', (t) => {
+test('model coordinators consume disjoint grants and cannot join an unsettled or foreign lens', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'workloom-scheduled-panel-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, 'input.json');
@@ -77,10 +77,10 @@ test('model coordinators consume disjoint grants and cannot join an unsettled or
   assert.deepEqual(grants, { 'one.g1': ['worker-1', 'worker-3'], 'two.g1': ['worker-2'] });
   call('grants', { ...allocation, pin: { ...pin, aggregateLimit: 3 } }, 1);
   call('grants', { ...allocation, pin: { ...pin, requested: undefined } }, 1);
-  const input = { panel, candidate, attempt: 'coordinator:review-1' };
-  const scheduled = { ...allocation, item: 'one.g1', states: [] };
+  const attempt = { id: 'coordinator:review-1', ...allocation, item: 'one.g1' };
+  const input = { panel, candidate, attempt, actor: 'maintainer' };
   const run = (command, states, receipts, expected) =>
-    call(command, { ...input, scheduling: { ...scheduled, states }, receipts }, expected);
+    call(command, { ...input, ledger: states, receipts }, expected);
   const start = ({ subject, slot }, suffix) => ({ binding: subject.binding, slot, status: 'started',
     agentId: `agent-${suffix}`, readyId: `ready-${suffix}`, startId: `start-${suffix}` });
   const settle = (state) => ({ ...state, status: 'settled', source: `native-terminal:${state.agentId}` });
@@ -89,7 +89,8 @@ test('model coordinators consume disjoint grants and cannot join an unsettled or
 
   const first = run('schedule', []);
   const [architecture, engineering] = first.reserve;
-  assert.equal(call('schedule', { ...input, scheduling: { ...scheduled, item: 'two.g1' } }).reserve.length, 1);
+  call('dispatch', input, 1);
+  assert.equal(call('schedule', { ...input, attempt: { ...attempt, item: 'two.g1' }, ledger: [] }).reserve.length, 1);
   assert.equal(first.eligible, false);
   const a = start(architecture, 'a'), e = start(engineering, 'e');
   const inFlight = run('schedule', [a, e]);
@@ -103,7 +104,21 @@ test('model coordinators consume disjoint grants and cannot join an unsettled or
   const reversed = [s, settle(e), settle(a)];
   const reversedReceipts = [security, engineering, architecture].map(receipt);
   const joined = run('consolidate', reversed, reversedReceipts);
-  assert.equal(joined.bodySha256, call('consolidate', { ...input, receipts: reversedReceipts.toReversed() }).bodySha256);
+  assert.equal(run('consolidate', reversed, reversedReceipts.toReversed()).bodySha256, joined.bodySha256);
+  const publication = { version: 1, candidate, actor: input.actor, state: 'COMMENTED', id: 9,
+    bodySha256: joined.bodySha256, url: 'https://github.com/example/project/pull/7#pullrequestreview-9' };
+  assert.equal(call('published', {
+    ...input, ledger: reversed, receipts: reversedReceipts, publication,
+  }).source, publication.url);
+  call('published', { ...input, ledger: [s, settle(e), a], receipts: reversedReceipts, publication }, 1);
   run('consolidate', reversed, reversedReceipts.slice(1), 1);
-  call('schedule', { ...input, attempt: 'coordinator:review-2', scheduling: { ...scheduled, states: reversed } }, 1);
+  call('schedule', { ...input, attempt: { ...attempt, id: 'coordinator:review-2' }, ledger: reversed }, 1);
+  call('consolidate', { ...input, attempt: { ...attempt, pin: { ...pin, requested: 2 } },
+    ledger: reversed, receipts: reversedReceipts }, 1);
+  for (const command of ['consolidate', 'published']) {
+    await t.test(`${command} rejects exact receipts with the settlement ledger omitted`, () => {
+      call(command, { ...input, receipts: reversedReceipts, publication }, 1);
+      call(command, { ...input, attempt: attempt.id, receipts: reversedReceipts, publication }, 1);
+    });
+  }
 });

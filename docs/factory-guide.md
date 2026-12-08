@@ -127,9 +127,11 @@ feedback does not block a passing delivery gate.
 On a new run, `--review-lens-concurrency 1` keeps reviews serial; the default
 requests up to three simultaneous read-only lenses. This does not change
 `--max-agents`, which controls feature admission. A parallel runner batch can
-use spare capacity within its existing native worker ceiling. Single-issue
-and sequential runner starts retain their one-worker ceiling. A model
-coordinator can use the additional slots its parent verifies and reserves.
+use spare capacity within its existing native worker ceiling only if the host
+explicitly approves concurrent workers. A total worker allowance is not a
+concurrency limit. Single-issue and sequential runner starts retain their
+one-worker ceiling. A model coordinator can use the additional slots its
+parent verifies and reserves.
 Without verified capacity, stay serial where safe; unresolved worker ownership
 holds the item. The [scheduling contract](../skills/factory/references/review-scheduling.md)
 also applies after corrections, and resumed runs preserve their original pin.

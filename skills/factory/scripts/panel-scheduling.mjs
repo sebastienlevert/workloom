@@ -13,12 +13,12 @@ export function pinPanelScheduling(requested = defaultReviewLensConcurrency, agg
 }
 
 export function runnerPanelCapacity(pin, detail) {
-  const approved = detail?.approved?.maxConcurrentSubagents ?? detail?.approved?.maxTotalSubagents;
+  const approved = detail?.approved?.maxConcurrentSubagents;
   const verified = capacity(approved);
   const aggregateLimit = verified ? Math.min(pin.aggregateLimit, approved) : 1;
   return { requested: pin.requested, effective: Math.min(pin.requested, aggregateLimit), aggregateLimit,
     ...(verified ? aggregateLimit === 1 && pin.requested > 1 ? { fallback: 'existing native worker ceiling' } : {}
-      : { fallback: 'native approval unavailable; serial only' }) };
+      : { fallback: 'native concurrent approval unavailable; serial only' }) };
 }
 
 export function modelPanelGrants(pin, items, coordinatorSlots) {

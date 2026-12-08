@@ -71,4 +71,6 @@ in its originating session using its existing review evidence.
 For a new model-coordinated run with a scheduling pin, follow the
 [scheduling contract](review-scheduling.md) instead of the serial dispatch
 instructions above. Reserve, start and settle exact lens workers under the
-parent's grants. Policy, consolidation and publication are unchanged.
+parent's grants. Pass the same structured attempt and verified settlement
+ledger to both `consolidate` and `published`. Policy and COMMENT verification
+are unchanged.

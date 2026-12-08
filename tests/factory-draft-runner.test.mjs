@@ -123,7 +123,8 @@ function passed(attempt, risky) {
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
   mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
-  panel = false, lensResponse, observePanelCapacity = false, loop = false, correctionLimit, privateCritique = false, legacyReadFailure, rejectHandoff,
+  panel = false, lensResponse, observePanelCapacity = false, panelApproval, loop = false, correctionLimit, privateCritique = false,
+  legacyReadFailure, rejectHandoff,
   typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
   workerRecovery = false, recoveryEvents = (final) => [final] } = {}) {
@@ -168,7 +169,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   };
   const getRunDetail = async (runId) => ({ runId, status: nativeRuns.get(runId)?.status,
     startedAt: Date.UTC(2026, 11, 6, 18),
-    ...(observePanelCapacity && { approved: { maxConcurrentSubagents: limits?.maxConcurrentSubagents ?? 1 } }),
+    ...(observePanelCapacity && { approved: panelApproval ?? { maxConcurrentSubagents: limits?.maxConcurrentSubagents ?? 1 } }),
     liveAgentCount: workerRecovery || observePanelCapacity ? live(runId).length : 0,
     agents: projectUsage(agents.filter((agent) => agent.runId === runId)) });
   const eventLog = { async read({ agentIds, includeEphemeral, types, cursor }) {
@@ -780,6 +781,19 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     profile, path, journal: () => journal,
     get starts() { return starts; }, get limits() { return limits; }, get peak() { return peak; } };
 }
+
+test('runner uses verified serial dispatch when only total native approval is reported', async (t) => {
+  const h = await harness(t, { panel: true, observePanelCapacity: true, panelApproval: { maxTotalSubagents: 100 },
+    async lensResponse(_subject, receipt) { return receipt; } });
+  const scopes = [scope, ...[8, 9].map((issue) =>
+    ({ ...scope, issue, branch: `feat/${issue}-example`, worktree: `E:\\project\\${issue}-example` }))];
+  await h.invoke({ action: 'start', scopes, mode: 'parallel', maxAgents: 3, reviewLensConcurrency: 3 });
+  const { result } = await h.settle();
+  assert.deepEqual(result.items.map(({ status }) => status), Array(3).fill('verified-draft'));
+  assert.equal(h.lenses.length, 9);
+  assert.equal(h.peak, 1);
+  assert.match(h.logs.join('\n'), /requested 3, effective ceiling 1, aggregate 1.+serial only/);
+});
 
 test('parallel runner opens and drains three real lens calls before touching the exact candidate again', async (t) => {
   for (const gap of [false, true]) await t.test(gap ? 'missing required receipt' : 'verified join', async (t) => {

@@ -18,9 +18,11 @@ native capacity.
 The runner requests no higher native worker ceiling than its original single
 or batch admission: one worker on single/sequential starts, and the existing
 explicit worker ceiling on parallel batches. It intersects that bound with
-`getRunDetail(runId).approved` before opening parallel work and accounts for
-ordinary phases in the same allocator. If only serial capacity can be
-established, use one worker. If native ownership cannot be established, hold.
+`getRunDetail(runId).approved.maxConcurrentSubagents` before opening parallel
+work and accounts for ordinary phases in the same allocator. A total allowance
+(`maxTotalSubagents`) is not evidence of simultaneous capacity. If only serial
+capacity can be established, use one worker. If native ownership cannot be
+established, hold.
 
 On the model-coordinated route, verify the host's actual nested worker
 capabilities and available total capacity before reserving slots. The parent
@@ -40,21 +42,28 @@ capacity not yet admitted.
 ## Reserve, start and settle
 
 The model coordinator uses `review-panel.mjs schedule <input.json>` with the
-usual `panel`, `candidate` and `attempt`, plus `scheduling`:
+usual `panel` and `candidate`, this structured `attempt`, and the settlement
+`ledger` (empty before the first reservation):
 
 ```json
 {
-  "pin": { "version": 1, "requested": 3, "aggregateLimit": 4, "backend": "subagent" },
-  "items": ["feature-1.g1"],
-  "coordinatorSlots": 1,
-  "item": "feature-1.g1",
-  "states": []
+  "attempt": {
+    "id": "coordinator:review-1",
+    "pin": { "version": 1, "requested": 3, "aggregateLimit": 4, "backend": "subagent" },
+    "items": ["feature-1.g1"],
+    "coordinatorSlots": 1,
+    "item": "feature-1.g1"
+  },
+  "ledger": []
 }
 ```
 
-Use the parent's original ordered `items`, `coordinatorSlots` and pin. These
-identify the parent allocation, not an independent capacity claim. Persist
-each proposed reservation with its `subject.binding`, named `slot` and
+Persist the structured attempt before reserving lenses. Use the unique phase
+attempt ID and the parent's original ordered `items`, `coordinatorSlots` and
+pin. These identify the parent allocation, not an independent capacity claim.
+The lens binding includes this attempt; it cannot be changed to a legacy string
+or a different grant to reuse the same receipts. Persist each proposed
+reservation with its `subject.binding`, named `slot` and
 `status: "reserved"` before requesting that exact worker's readiness.
 Reserve only the returned slots, recheck the allocation, candidate and pinned
 review model/effort, and send each admitted lens its own bound start without
@@ -76,8 +85,9 @@ publication; a settled or positively never-started advisory gap is labeled.
 Selective recovery remains a separate owner.
 
 Re-run `schedule` on the verified ledger as evidence changes. It checks
-structure, not native truth or authority. Only when it reports `eligible`
-may `consolidate` and `published` use that same ledger and top-level `receipts`.
+structure, not native truth or authority. Both `consolidate` and `published`
+require the original structured attempt, its eligible ledger and top-level
+`receipts`.
 Consolidate in policy order. Reserve one Post on the exact head/base and body
 hash after settlement, recheck the live target, and reconcile any unknown
 COMMENT read-only. Distinguish actionable findings from missing evidence.

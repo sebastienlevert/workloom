@@ -57,7 +57,7 @@ export function reviewPanelAttempts({ panel, candidate, attempt }) {
   assert(panel?.version === panelVersion && sha(candidate?.head) && sha(candidate?.baseSha) &&
     candidate.baseSha === panel.baseSha && Number.isSafeInteger(candidate.pr) && candidate.pr > 0 &&
     text(candidate.repository, 160) && (candidate.host === undefined || githubHost(candidate.host) === candidate.host) &&
-    text(attempt, 240) &&
+    (text(attempt, 240) || text(attempt?.id, 240)) &&
     (panel.policySha256 === null || /^[a-f0-9]{64}$/.test(panel.policySha256)) &&
     binding(normalizeLenses(panel.lenses)) === binding(panel.lenses), 'Invalid panel binding or incompatible protocol');
   if (panel.policySha256 === null) assert(binding(panel.lenses) === binding(defaults), 'No policy may not override default lenses');
@@ -81,7 +81,14 @@ export function verifyLens(attempt, receipt) {
   return receipt;
 }
 
-export function consolidatePanel(attempts, receipts) {
+export function consolidatePanel(attempts, receipts, ledger) {
+  if (typeof attempts[0]?.attempt === 'string') {
+    assert(ledger === undefined, 'A legacy panel attempt cannot use a scheduling ledger');
+  } else {
+    const scheduled = modelPanelDispatch(attempts, ledger, receipts);
+    assert(scheduled.eligible, 'Model panel has unsettled lenses or missing required evidence');
+    receipts = scheduled.receipts;
+  }
   const matching = new Map(attempts.map((attempt) => [attempt.binding, attempt]));
   const byBinding = new Map();
   for (const receipt of receipts) {
@@ -123,7 +130,8 @@ export function verifyPanelPublication(panel, receipt, actor) {
   return receipt.url;
 }
 
-export function modelPanelDispatch(attempts, { pin, items, coordinatorSlots, item, states = [], receipts = [] }) {
+export function modelPanelDispatch(attempts, states, receipts = []) {
+  const { pin, items, coordinatorSlots, item } = attempts[0].attempt;
   const grants = modelPanelGrants(pin, items, coordinatorSlots);
   const slots = Object.hasOwn(grants, item) && grants[item];
   assert(slots && Array.isArray(states) && Array.isArray(receipts) && states.length <= attempts.length,
@@ -183,19 +191,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (command === 'grants') {
         console.log(JSON.stringify(modelPanelGrants(input.pin, input.items, input.coordinatorSlots)));
       } else {
-        const attempts = reviewPanelAttempts(input);
         assert(['dispatch', 'schedule', 'consolidate', 'published'].includes(command), 'Unknown review-panel operation');
-        const scheduled = input.scheduling !== undefined
-          ? modelPanelDispatch(attempts, { ...input.scheduling, receipts: input.receipts }) : undefined;
+        assert(input.scheduling === undefined, 'Bind scheduling to the original attempt and supply its settlement ledger separately');
+        const attempts = reviewPanelAttempts(input);
         if (command === 'dispatch') {
-          assert(!scheduled, 'Use scheduled reservations for a pinned parallel panel');
+          assert(typeof input.attempt === 'string' && input.ledger === undefined,
+            'Use scheduled reservations for a pinned panel');
           console.log(JSON.stringify(attempts));
         } else if (command === 'schedule') {
-          assert(scheduled, 'Model panel scheduling requires a parent capacity grant');
-          console.log(JSON.stringify(scheduled));
+          console.log(JSON.stringify(modelPanelDispatch(attempts, input.ledger, input.receipts)));
         } else {
-          assert(!scheduled || scheduled.eligible, 'Model panel has unsettled lenses or missing required evidence');
-          const panel = consolidatePanel(attempts, scheduled?.receipts ?? input.receipts);
+          const panel = consolidatePanel(attempts, input.receipts, input.ledger);
           console.log(JSON.stringify(command === 'published'
             ? { source: verifyPanelPublication(panel, input.publication, input.actor), findings: panel.findings } : panel));
         }
