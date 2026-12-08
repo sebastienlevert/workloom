@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 
 const publicHost = 'github.com';
-const repoPattern = /^[a-z0-9-]+\/[a-z0-9_.-]+$/;
+const repoPattern = /^[a-z0-9_-]+\/[a-z0-9_.-]+$/;
+
+export function isCanonicalGitHubRepository(value) {
+  return typeof value === 'string' && value.length <= 160 && repoPattern.test(value) &&
+    !value.endsWith('/.') && !value.endsWith('/..');
+}
 
 export function githubHost(value) {
   if (value === undefined) return publicHost;
@@ -31,8 +36,7 @@ export function parseGitHubRemote(remote) {
     path = remote.slice(remote.indexOf('/', remote.indexOf('://') + 3) + 1);
   }
   const repository = path.replace(/\/$/, '').replace(/\.git$/i, '').toLowerCase();
-  assert(repository.length <= 160 && repoPattern.test(repository) && !repository.endsWith('/.') && !repository.endsWith('/..'),
-    'Expected exactly owner/repo in the verified GitHub remote');
+  assert(isCanonicalGitHubRepository(repository), 'Expected exactly owner/repo in the verified GitHub remote');
   return { host: githubHost(host), repository };
 }
 

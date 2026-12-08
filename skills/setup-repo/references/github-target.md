@@ -10,7 +10,10 @@ unknown Git host is GitHub: verify the provider, repository identity and actor
 using its authenticated API before acting.
 
 The [target helper](../scripts/github-target.mjs) parses HTTPS and SSH remotes
-without regional or tenant allowlists. Verify its result through
+without regional or tenant allowlists. It and the Factory runner accept
+underscores in Enterprise Managed User repository owners, such as
+`owner_emu/project`, without changing the owner when binding the target.
+Verify the helper's result through
 `gh repo view HOST/OWNER/REPO` and `gh api --hostname HOST user`; verify the
 authenticated actor's actual scoped access and Git destination independently.
 Use `--repo HOST/OWNER/REPO` for repository-aware subcommands. Always specify
