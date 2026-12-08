@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
 import { createController, defineDraftWorkflow, pinProfile, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
+import { coordinatorId, decisionPoint, pinCoordination, producer } from '../com.github.copilot/extensions/factory-draft-runner/coordination.mjs';
 import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
 import { phaseStartFailure, phaseResultFailure, workerStartFailure } from '../com.github.copilot/extensions/factory-draft-runner/phase-start.mjs';
 import { scopeAtBase } from '../com.github.copilot/extensions/factory-draft-runner/private-base.mjs';
@@ -129,10 +130,10 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
   projectEvents = (events) => events, readEventPage = (page) => page,
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
-  workerRecovery = false, recoveryEvents = (final) => [final] } = {}) {
+  workerRecovery = false, recoveryEvents = (final) => [final], decide, readLensHistory, omitCoordinator } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
-  let journal, workflow;
+  let journal, workflow, agenticWorkflow, activeWorkflow;
   const config = readFactoryConfig();
   if (correctionLimit !== undefined) config.limits.correctionCycles = correctionLimit;
   const models = [...new Set(Object.values(config.phases).map((phase) => phase.model))].map((modelId) => ({
@@ -152,7 +153,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     }) }),
   };
   const profile = await pinProfile(model, config);
-  const calls = [], logs = [], finishReports = [], promotions = [], publications = new Map(), lenses = [];
+  const calls = [], logs = [], finishReports = [], promotions = [], publications = new Map(), lenses = [], decisions = [];
+  const coordinatorHandle = Object.freeze({});
   const questions = [];
   const human = { capabilities: { ui: { elicitation: supportsInput } }, ui: {
     async elicitation(form) {
@@ -164,7 +166,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   let peak = 0;
   const live = (runId) => agents.filter((agent) => agent.runId === runId && agent.status === 'running');
   const enter = (agent) => {
-    if (observePanelCapacity) assert(live(agent.runId).length < (limits?.maxConcurrentSubagents ?? 1),
+    if (observePanelCapacity) assert(live(agent.runId).length < (limits?.maxConcurrentSubagents ?? panelApproval?.maxConcurrentSubagents ?? 1),
       'Controller dispatched above native capacity');
     agents.push(agent);
     peak = Math.max(peak, live(agent.runId).length);
@@ -187,9 +189,9 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   const nativePhases = [];
   async function settle() {
     try {
-      native = { runId: ctx.runId, status: 'completed', result: await workflow.run(ctx) };
+      native = { runId: ctx.runId, workflowName: activeWorkflow.meta.name, status: 'completed', result: await activeWorkflow.run(ctx) };
     } catch (error) {
-      native = { runId: ctx.runId, status: error.code === 'paused' ? 'paused' : 'halted' };
+      native = { runId: ctx.runId, workflowName: activeWorkflow.meta.name, status: error.code === 'paused' ? 'paused' : 'halted' };
     }
 
     nativeRuns.set(native.runId, native);
@@ -671,13 +673,15 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     ...human, sessionId: invoker.sessionId, rpc: { model, mode: { get: async () => mode }, eventLog },
     workflow: {
       start: async (definition, options) => {
-        assert.equal(definition, workflow);
+        assert(definition === workflow || definition === agenticWorkflow);
+        activeWorkflow = definition;
         assert.equal(options.logPhaseNames, false);
         starts++;
         limits = options.limits;
         if (failAdmission === true || failAdmission?.(starts)) throw new Error('SDK admission reply lost');
         ctx = {
           args: options.args, runId: starts === 1 ? 'native-run' : `native-run-${starts}`,
+          agents: omitCoordinator ? {} : { [coordinatorId]: coordinatorHandle },
           phase(title) {
             assert(workflow.meta.phases.some((phase) => phase.title === title));
             nativePhases.push(title);
@@ -687,6 +691,24 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             log: async (message) => { finishReports.push(message); } },
           pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
           agent: async (prompt, opts) => {
+            if (opts.label.endsWith(':choose')) {
+              assert.equal(opts.agent, coordinatorHandle);
+              assert.deepEqual(activeWorkflow.agents[coordinatorId].tools, []);
+              const selection = profile.selections.coordinator;
+              assert.equal(opts.model, selection.model);
+              assert.equal(opts.reasoningEffort, selection.reasoningEffort);
+              const data = (key) => prompt.split('\n').find((line) => line.startsWith(key)).slice(key.length);
+              const snapshot = JSON.parse(data('Verified decision snapshot (data): '));
+              const fingerprint = data('Decision fingerprint: ');
+              assert.equal(fingerprint, digest(snapshot));
+              const observation = { runId: ctx.runId, label: opts.label, agentId: `decision-${agents.length}`,
+                toolCallId: `decision-call-${agents.length}`, agentType: coordinatorId, status: 'running',
+                model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort } };
+              enter(observation);
+              decisions.push({ snapshot, fingerprint, observation });
+              try { return await decide?.(snapshot, fingerprint); }
+              finally { observation.completedAt = Date.now(); observation.status = 'completed'; }
+            }
             if (opts.label.includes(':lens:')) {
               const subject = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound review lens: '))
                 .slice('Bound review lens: '.length));
@@ -873,7 +895,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             } finally { observation.completedAt = observation.startedAt + 500; observation.status = 'completed'; }
           },
         };
-        native = { runId: ctx.runId, status: 'running' };
+        native = { runId: ctx.runId, workflowName: activeWorkflow.meta.name, status: 'running' };
         nativeRuns.set(native.runId, native);
         return native;
       },
@@ -895,7 +917,9 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       return claimed;
     } } : storage;
     workflow = defineDraftWorkflow(journal);
-    controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
+    agenticWorkflow = defineDraftWorkflow(journal, undefined, { readLensHistory, agenticRegistration: true });
+    if (activeWorkflow) activeWorkflow = activeWorkflow.meta.name === workflow.meta.name ? workflow : agenticWorkflow;
+    controller = createController({ session, journal, workflow, agenticWorkflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       schedulePanels: observePanelCapacity,
       privateCritiqueProtocol: privateProtocol,
       phaseStartProtocol: phaseStart ? 1 : 0,
@@ -903,7 +927,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       ...(profileReaders ? { profileReaders } : { resolveProfile: async () => profile }) });
   };
   connect();
-  return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, testPrivateCritique,
+  return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, decisions, testPrivateCritique,
     setUnavailable: (modelId, effort) => { unavailable = { modelId, effort }; },
     setMode: (next) => { mode = next; },
     async recordPinnedKickoff(item, owners, protocols) {
@@ -3180,6 +3204,308 @@ const panelFinding = {
   evidence: 'Exact journal replay fixture',
 };
 
+const distinctPanelFindings = [panelFinding, {
+  invariant: 'A valid result retains its exact candidate binding', trigger: 'A candidate changes',
+  impact: 'A valid result cannot be reused', correction: 'Retain exact candidate metadata', evidence: 'Controller acceptance fixture',
+}];
+const chooseIndex = (index) => ({ menu }, snapshot) => ({ snapshot, action: menu[index].id,
+  reason: 'impact', evidence: menu[index].evidence });
+
+test('agentic controller selects a real scoped repair after one joined COMMENT', async (t) => {
+  for (const variant of ['routine', 'first', 'second', 'hold', 'unoffered', 'stale', 'extra-field', 'no-registration', 'deterministic']) {
+    await t.test(variant, async (t) => {
+      const h = await harness(t, { loop: true, panel: true, observePanelCapacity: true, phaseStart: true,
+        omitCoordinator: variant === 'no-registration',
+        decide(snapshot, fingerprint) {
+          const proposal = chooseIndex(variant === 'second' ? 1 : 0)(snapshot, fingerprint);
+          if (variant === 'unoffered') proposal.action = 'skip-required-gate';
+          if (variant === 'stale') proposal.snapshot = '0'.repeat(64);
+          if (variant === 'extra-field') proposal.remaining = 100;
+          if (variant === 'hold') {
+            const hold = snapshot.menu.find(({ kind }) => kind === 'hold');
+            Object.assign(proposal, { action: hold.id, evidence: hold.evidence, reason: 'needs-evidence' });
+          }
+          return proposal;
+        },
+        lensResponse(subject, result) {
+          const index = ['architecture', 'engineering'].indexOf(subject.lens.id);
+          return variant !== 'routine' && subject.candidate.head === target.head && index >= 0
+            ? { ...result, finding: distinctPanelFindings[index] } : result;
+        } });
+      const explicit = variant === 'deterministic' ? { coordination: variant } : {};
+      await h.invoke({ action: 'start', scope, ...explicit });
+      const { result } = await h.settle();
+      const success = ['routine', 'first', 'second', 'deterministic'].includes(variant);
+      assert.equal(result?.status, success ? 'verified-draft' : 'blocked');
+      const repair = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
+      const initialPublication = h.calls.filter(({ attempt }) => attempt.phase === 'publish-review');
+      assert.equal(initialPublication.length, 1);
+      assert.equal(repair.length, success && variant !== 'routine' ? 1 : 0);
+      if (repair.length) {
+        assert.equal(repair[0].attempt.inputs.correction.feedback.expected, distinctPanelFindings[variant === 'second' ? 1 : 0].invariant);
+        if (variant !== 'deterministic') assert.equal(repair[0].attempt.inputs.correction.unresolved.length, 2);
+        assert.equal(repair[0].attempt.inputs.correction.cycle, 1);
+      }
+      assert.equal(h.decisions.length, ['routine', 'no-registration', 'deterministic'].includes(variant) ? 0 : 1);
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'proof').length, success ? 1 : 0);
+      const status = await h.invoke({ action: 'status', ...select });
+      if (variant === 'hold') assert.match(status.result.reason, /needs owner context/);
+      if (['first', 'second'].includes(variant)) {
+        assert.match(result.report, /Choose next Factory action.*Decision selected/);
+        assert(status.timeline.some(({ decision }) => decision?.selection === 'selected'));
+        assert.equal(h.keys('native-run:coordination-v1:').filter((key) => !key.endsWith(':verdict')).length, 1);
+      }
+    });
+  }
+});
+
+test('agentic controller reuses a private base advance and renewed critique before publishing', async (t) => {
+  const h = await harness(t, { panel: true, loop: true, observePanelCapacity: true, movement: true,
+    risky: true, privateCritique: true, phaseStart: true, respond({ attempt, result }) {
+      if (attempt.attemptId.endsWith(':draft-plan')) return baseMoved(attempt, baseB);
+      if (attempt.attemptId.endsWith(':draft-critique-2')) return privateRejection(result);
+      return result;
+    } });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await h.settle();
+  assert.equal(result?.status, 'verified-draft');
+  assert.equal(result.base, baseB);
+  assert.deepEqual(h.calls.filter(({ attempt }) => ['draft-plan', 'draft-critique', 'plan'].includes(attempt.phase))
+    .map(({ attempt }) => attempt.attemptId.split(':').at(-1)),
+  ['draft-plan', 'draft-plan-2', 'draft-critique-2', 'draft-plan-3', 'draft-critique-3', 'plan']);
+  assert.equal(h.decisions.length, 0);
+  const transition = h.keys('native-run:base-transition:');
+  assert.equal(transition.length, 1);
+  assert.equal(h.read(transition[0]).consumed, 1);
+  assert.equal((await h.invoke({ action: 'status', ...select })).coordination.corrections.consumed, 2);
+});
+
+test('agentic controller preserves native endpoint, version pin and promotion', async (t) => {
+  for (const endpoint of ['draft', 'ready', 'merge']) await t.test(endpoint, async (t) => {
+    const admitted = endpoint === 'merge' ? mergeScope : { ...scope, endpoint,
+      ...(endpoint === 'ready' && { deliveryPolicy: { baseSha: scope.baseSha, sha256: null, defaultEndpoint: 'draft' } }) };
+    const h = await harness(t, { panel: true, loop: true, observePanelCapacity: true, phaseStart: true, workerRecovery: true });
+    await h.invoke({ action: 'start', scope: admitted });
+    const native = await h.settle();
+    assert.equal(native.workflowName, 'workloom-factory-agentic-v1');
+    assert.equal(native.result?.status, `verified-${endpoint}`);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'ship').length, endpoint === 'merge' ? 1 : 0);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'ready').length, endpoint === 'ready' ? 1 : 0);
+    assert.equal(h.decisions.length, 0);
+    await assert.rejects(h.invoke({ action: 'start', scope: admitted, coordination: 'deterministic' }), /original kickoff pin/);
+    await assert.rejects(h.invoke({ action: 'status', ...select, coordination: 'agentic' }), /fresh start/);
+    if (endpoint === 'draft') {
+      await h.invoke(promoteDraft);
+      const promoted = await h.settle();
+      assert.equal(promoted.workflowName, 'workloom-factory-draft-v1');
+      assert.equal(promoted.result?.status, 'verified-merge');
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'implement').length, 1);
+    }
+  });
+});
+
+test('agentic controller only replaces a required lens with exact complete settled history', async (t) => {
+  for (const variant of ['reconcile', 'retry', 'overlap', 'no-guarantee', 'stale', 'denied', 'foreign', 'adverse', 'persistently-invalid']) {
+    await t.test(variant, async (t) => {
+      const peers = new Map();
+      let lost;
+      const entered = Promise.withResolvers();
+      const exits = [];
+      const releases = new Map(['architecture', 'engineering', 'security'].map((id) => [id, Promise.withResolvers()]));
+      const h = await harness(t, { panel: true, loop: true, observePanelCapacity: true,
+        ...(variant === 'overlap' && { panelApproval: { maxConcurrentSubagents: 3 } }),
+        async lensResponse(subject, result, observation) {
+          if (subject.candidate.head !== target.head || subject.candidate.pr !== target.pr) return result;
+          if (variant === 'overlap' && !observation.label.includes(':retry-v1:')) {
+            if (subject.lens.id === 'security') entered.resolve();
+            await releases.get(subject.lens.id).promise;
+            exits.push(subject.lens.id);
+          }
+          if (subject.lens.id !== 'security') {
+            if (subject.lens.id === 'engineering') result.finding = panelFinding;
+            peers.set(subject.lens.id, digest(result));
+            return result;
+          }
+          lost = result;
+          return observation.label.includes(':retry-v1:') && variant !== 'persistently-invalid' ? result : null;
+        },
+        async readLensHistory(context) {
+          const { subject } = context;
+          assert.equal(subject.lens.id, 'security');
+          assert.equal(subject.candidate.head, target.head);
+          return { binding: digest(context), historyHash: 'e'.repeat(64),
+            coverage: variant === 'no-guarantee' ? 'visible-pages-only' : 'dispatch-through-settlement',
+            readOnly: true, denied: variant === 'denied', effects: false, current: variant !== 'stale',
+            outcome: variant === 'reconcile' ? 'usable' : 'unusable',
+            ...(variant === 'reconcile' ? { reply: lost } : variant === 'foreign' ? { reply: { ...lost, binding: 'a'.repeat(64) } } :
+              variant === 'adverse' ? { reply: { ...lost, finding: panelFinding } } : {}) };
+        } });
+      const overlapping = variant === 'overlap';
+      await h.invoke(overlapping ? { action: 'start', scopes: [scope, ...[8, 9].map((issue) => ({
+        ...scope, issue, branch: `feat/${issue}-example`, worktree: `E:\\project\\${issue}-example`,
+      }))], mode: 'parallel', maxAgents: 3, reviewLensConcurrency: 3 } :
+        { action: 'start', scope, reviewLensConcurrency: 1 });
+      const running = h.settle();
+      if (overlapping) {
+        let timer;
+        try {
+          await Promise.race([entered.promise, new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Agentic review lanes did not overlap')), 3000);
+          })]);
+        } finally {
+          clearTimeout(timer);
+          for (const release of [...releases.values()].reverse()) release.resolve();
+          await running;
+        }
+      }
+      const { result: settled } = await running;
+      const result = overlapping ? settled.items[0] : settled;
+      if (overlapping) assert.deepEqual(exits, ['security', 'engineering', 'architecture']);
+      const repaired = ['retry', 'overlap', 'persistently-invalid'].includes(variant);
+      const success = ['retry', 'overlap', 'reconcile'].includes(variant);
+      assert.equal(result?.status, success ? 'verified-draft' : 'blocked');
+      const original = h.lenses.filter(({ subject }) => subject.candidate.head === target.head && subject.candidate.pr === target.pr);
+      assert.deepEqual(original.map(({ subject }) => subject.lens.id),
+        ['architecture', 'engineering', 'security', ...(repaired ? ['security'] : [])]);
+      const item = overlapping ? 'native-run:item-1' : 'native-run';
+      for (const [id, hash] of peers) assert.equal(digest(h.read(`${item}:review:lens:${id}:result`)), hash);
+      assert.equal(h.calls.filter(({ attempt }) => attempt.scope.issue === scope.issue && attempt.phase === 'publish-review').length, success ? 1 : 0);
+      assert.equal(h.calls.filter(({ attempt }) => attempt.scope.issue === scope.issue && attempt.phase === 'proof').length, success ? 1 : 0);
+      assert.equal(h.read(`${item}:review:lens:security:retry-v1:intent`) !== undefined, repaired);
+      assert.equal(h.decisions.length, 0);
+      const status = await h.invoke({ action: 'status', ...select });
+      assert.equal((overlapping ? status.items[0] : status).coordination.consumed.lensRetries, repaired ? 1 : 0);
+    });
+
+  }
+});
+
+test('agentic controller reuses decisions and never repeats a reserved correction', async (t) => {
+  for (const boundary of ['decision claim', 'verdict', 'owner intent', 'owner result']) await t.test(boundary, async (t) => {
+    let interrupted = false;
+    const h = await harness(t, { panel: true, loop: true, observePanelCapacity: true, decide: chooseIndex(1),
+      lensResponse(subject, result) {
+        const index = ['architecture', 'engineering'].indexOf(subject.lens.id);
+        return subject.candidate.head === target.head && index >= 0 ? { ...result, finding: distinctPanelFindings[index] } : result;
+      },
+      respond: ({ attempt, mode, result }) => attempt.phase === 'correct' && mode === 'reconcile' ? null : result,
+      afterClaim(key) {
+        const boundaryMatched = {
+          'decision claim': /^native-run:coordination-v1:[a-f0-9]{64}$/.test(key),
+          verdict: /^native-run:coordination-v1:[a-f0-9]{64}:verdict$/.test(key),
+          'owner intent': key === 'native-run:correct:intent',
+          'owner result': key === 'native-run:correct:result',
+        }[boundary];
+        if (!interrupted && boundaryMatched) {
+          interrupted = true;
+          throw Object.assign(new Error('Fixture interrupted after durable claim'), { code: 'paused' });
+        }
+      } });
+    await h.invoke({ action: 'start', scope });
+    const first = await h.settle();
+    assert(interrupted);
+    h.connect();
+    const final = first.status === 'completed' ? await h.invoke({ action: 'status', ...select })
+      : await h.invoke({ action: 'resume', ...select });
+    const corrections = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
+    assert.equal(corrections.filter(({ mode }) => mode === 'execute').length, ['verdict', 'owner result'].includes(boundary) ? 1 : 0);
+    assert.equal(h.calls.filter(({ attempt, mode }) => attempt.phase === 'publish-review' && mode === 'execute').length, 1);
+    assert.equal(h.decisions.length, boundary === 'decision claim' ? 0 : 1);
+    assert.equal(final.coordination.consumed.decisions, 1);
+    if (['verdict', 'owner result'].includes(boundary)) assert.equal(final.result.status, 'verified-draft');
+    else assert.notEqual(final.result?.status, 'verified-draft');
+  });
+});
+
+test('agentic controller reconciles an unknown COMMENT without repeating publication or releasing proof', async (t) => {
+  let posts = 0;
+  const h = await harness(t, { panel: true, loop: true, observePanelCapacity: true, workerRecovery: true, phaseStart: true,
+    respond({ attempt, mode, result }) {
+      if (attempt.phase !== 'publish-review') return result;
+      if (mode === 'execute') posts++;
+      return null;
+    } });
+  await h.invoke({ action: 'start', scope });
+  const paused = await h.settle();
+  assert.equal(paused.status, 'paused');
+  h.connect();
+  await h.invoke({ action: 'resume', ...select });
+  assert.equal(posts, 1);
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'proof').length, 0);
+});
+
+test('agentic controller checks every unresolved group and holds published-plan changes without CAS', async (t) => {
+  for (const competing of [false, true]) await t.test(competing ? 'competing edit survives' : 'matching read is not CAS', async (t) => {
+    const livePlan = new Map();
+    let commentWrites = 0;
+    const h = await harness(t, { loop: true, panel: true, observePanelCapacity: true, decide: chooseIndex(0),
+      lensResponse(subject, result) {
+        const index = ['architecture', 'engineering'].indexOf(subject.lens.id);
+        if (index < 0) return result;
+        const finding = distinctPanelFindings[index];
+        return { ...result, finding: { ...finding, trigger: `${finding.trigger} on ${subject.candidate.head.slice(0, 7)}` } };
+      },
+      respond({ attempt, result }) {
+        if (attempt.phase === 'plan') {
+          commentWrites++;
+          livePlan.set(result.receipt.commentId, attempt.inputs['draft-plan'].body);
+        }
+        if (competing && attempt.attemptId.endsWith(':publish-re-review-3')) livePlan.set(9, 'Unrelated editor’s exact revision B');
+        return result;
+      } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result?.status, 'blocked');
+    assert.match(result.reason, /published plan has no verified atomic update guard/);
+    assert.equal(commentWrites, 1);
+    assert.equal(livePlan.get(9), competing ? 'Unrelated editor’s exact revision B' : h.calls.find(({ attempt }) =>
+      attempt.phase === 'plan').attempt.inputs['draft-plan'].body);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 2);
+    assert.equal(h.read('native-run:correct-3:intent'), undefined);
+    assert.equal(h.read('native-run:proof:intent'), undefined);
+    h.connect();
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.equal(status.result.status, 'blocked');
+    assert.equal(status.coordination.corrections.consumed, 2);
+    assert.deepEqual(status.coordination.corrections.invariants.map(({ corrections }) => corrections), [2, 0]);
+  });
+});
+
+test('decision claims arbitrate by predecessor even when two callers observe distinct menus', async (t) => {
+  const h = await harness(t);
+  const item = 'race-item';
+  h.claim(`${item}:review:result`, { settled: true });
+  const journal = { claim: h.claim, read: h.read, keysWithPrefix: h.keys,
+    readEntry: (key) => h.read(key) === undefined ? undefined : { key, hash: digest(h.read(key)) } };
+  const pin = pinCoordination('agentic', { selections: { coordinator: { model: 'fixture', reasoningEffort: 'low' } },
+    configFingerprint: 'a'.repeat(64) });
+  const base = { journal, item, pin, predecessor: producer(journal, `${item}:review:result`), facts: {}, evidence: [] };
+  const a = 'a'.repeat(64), b = 'b'.repeat(64);
+  const first = decisionPoint({ ...base, menu: [{ id: 'one', evidence: a }, { id: 'two', evidence: b }] });
+  const second = decisionPoint({ ...base, facts: { changed: true }, menu: [{ id: 'two', evidence: b }] });
+  const pending = Promise.withResolvers();
+  let invoked = 0;
+  const win = first.choose(async (snapshot, fingerprint, label) => {
+    invoked++;
+    await pending.promise;
+    return { proposal: chooseIndex(1)(snapshot, fingerprint), native: {
+      agentId: 'coordinator', toolCallId: 'decision-call', label, runId: item, agentType: coordinatorId,
+      status: 'completed', model: 'fixture', reasoningEffort: 'low',
+    } };
+  });
+  assert.equal((await second.choose(() => assert.fail('loser launched a decision'))).status, 'stale');
+  assert.equal((await first.choose(() => assert.fail('reservation replayed'))).status, 'reserved');
+  pending.resolve();
+  const verdict = await win;
+  assert.equal(invoked, 1);
+  assert.equal(verdict.proposal.action, 'two');
+  assert.deepEqual(await first.choose(() => assert.fail('accepted decision replayed')), verdict);
+  assert.equal(first.key, second.key);
+  assert.equal(h.keys(`${item}:coordination-v1:`).length, 2);
+});
+
 function falseStart({ attemptId, binding }) {
   return { attemptId, binding, status: 'blocked', reason: workerStartFailure, disposition: 'start-unusable' };
 }
@@ -4393,6 +4719,8 @@ test('the shared catalog discovers the opt-in Factory runner and the skill route
   assert.match(read('../skills/factory/SKILL.md'), /--runner[\s\S]*references\/draft-runner\.md/);
   assert(manifest.tools[0].parameters.properties.action.enum.includes('promote'));
   assert(manifest.tools[0].parameters.properties.action.enum.includes('overview'));
+  assert.deepEqual(manifest.tools[0].parameters.properties.coordination.enum, ['agentic', 'deterministic']);
+  assert.match(read('../skills/factory/SKILL.md'), /--runner --coordination deterministic/);
   assert.match(read('../skills/factory/SKILL.md'), /\/workloom:factory --status[\s\S]*\{ "action": "overview" \}/);
   assert.match(read('../skills/factory/SKILL.md'), /--runner --promote --merge/);
   assert.match(read('../skills/factory/references/merge-runner.md'), /action: "promote"/);

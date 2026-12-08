@@ -154,10 +154,11 @@ heartbeat loop or worker. An unavailable old-session adapter is reported, not
 silently fixed by reinstalling the plugin or restarting a session.
 
 **Opt-in:** `/factory owner/repo#123 --runner` starts the
-[deterministic draft runner](skills/factory/references/draft-runner.md). Code
-dispatches existing Workloom skill workers in order and persists the intent
-and receipt for each stage. A restart reconciles unknown work without
-replaying it. This route uses Copilot's native workflow workers for one
+[Factory runner](skills/factory/references/draft-runner.md). Code verifies the
+eligible actions; the [agentic coordinator](skills/factory/references/agentic-coordination-v1.md)
+chooses at genuine forks. Use `--coordination deterministic` on a new start
+for the fixed sequence. Both modes persist intent and receipts and reconcile
+unknown work without replaying it. This route uses Copilot's native workflow workers for one
 issue; no Flight Deck child sessions. Choose `--mode draft` or `--mode ready`,
 or use the [trusted-base default](skills/factory/references/ready-runner.md).
 Without a declaration, it stops at a verified draft.
@@ -213,7 +214,7 @@ A `null` check or source means the field was withheld from display, not that
 verification was skipped. To locate the evidence, find the check at the same
 position in the linked plan and follow its read-only verification steps for the
 linked merge commit.
-The deterministic runner distinguishes required gates from advisory signals.
+The runner distinguishes required gates from advisory signals.
 Repositories can tailor phase evidence with a root `FACTORY.md` on the trusted
 base. See [required gates and project overrides](skills/factory/references/required-checks.md).
 If its trusted-base `FACTORY.md` declares a separate visible validator,

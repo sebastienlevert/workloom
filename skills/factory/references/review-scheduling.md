@@ -118,3 +118,8 @@ delivery do not bypass the join.
 Report each lens and exact native call once, with availability and usage.
 Do not add overlapping lens durations to obtain panel wall time or substitute
 zero for missing metering.
+
+The [agentic runner](agentic-coordination-v1.md#selective-lens-recovery) uses
+these same native permits for recovery. Settle the original lanes before
+considering a retry; do not free an unknown permit. An exhausted or
+unattested history cannot authorize a replacement lane.

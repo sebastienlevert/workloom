@@ -12,6 +12,7 @@
         "properties": {
           "action": { "type": "string", "enum": ["overview", "start", "status", "resume", "retry", "checkpoint", "continue", "promote"] },
           "checkpoint": { "type": "object" },
+          "coordination": { "type": "string", "enum": ["agentic", "deterministic"] },
           "retryEvidence": {
             "type": "object",
             "additionalProperties": false,

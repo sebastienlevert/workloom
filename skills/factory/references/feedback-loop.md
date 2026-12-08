@@ -55,3 +55,13 @@ that unit and the revision did not finish, carry its charge to the replacement.
 A finished revision's charge cannot be reused. Keep existing findings,
 invariant limits and spend when replaying a transition or admitting explicit
 recovery. No remaining movement allowance can override exhausted shared spend.
+
+<!-- workloom:agentic-coordination:v1 -->
+
+For the [agentic protocol](agentic-coordination-v1.md), the panel supplies all
+required invariant groups. Reconstruct correction counts and retain unresolved
+siblings; a fresh complete panel can disposition previous findings. Evaluate
+the whole unresolved set before offering or dispatching an Address action.
+No independently verified server-side CAS exists for published plans here:
+a required published-plan replan holds without another source charge, Plan
+Issue dispatch, comment write, or replan watermark.

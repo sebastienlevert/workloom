@@ -239,11 +239,18 @@ tracked by issue59, not permission to launch or merge work.
 **Evidence:** [Executor contract](https://github.com/sebastienlevert/workloom/blob/34b537e87e2b77c45d83e0c21c6fdc46075865ef/skills/factory/references/executor-contract.md).
 
 ### Factory draft runner
-**Definition:** The code-owned sequence that dispatches existing Workloom skill workers for one issue and advances only on matching durable receipts, ending at a verified draft.
+**Definition:** The controller that dispatches existing Workloom skill workers and advances only on matching durable receipts toward the selected delivery endpoint.
 **Relationships:** Implements a bounded [Factory batch](#factory-batch) through native workers while retaining the existing [plan comment](#plan-comment) and [draft PR](#draft-pr) contracts.
 **Distinctions:** It is not a second implementation or merge policy. An interrupted dispatch is reconciled read-only, not automatically replayed; a journal receipt does not grant [authority](#authority).
-**Status:** Proposed.
-**Evidence:** [Draft runner issue](https://github.com/sebastienlevert/workloom/issues/78).
+**Status:** Documented.
+**Evidence:** [Runner contract at the implementation base](https://github.com/sebastienlevert/workloom/blob/bcd3a3421c5b1d2b133e53fd4c46c69d552cd54b/skills/factory/references/draft-runner.md); [delivery issue](https://github.com/sebastienlevert/workloom/issues/78).
+
+### Agentic runner coordinator
+**Definition:** The workflow-owned no-tool role that chooses an eligible next action for one item from a controller-verified menu.
+**Relationships:** The [Factory draft runner](#factory-draft-runner) verifies the frontier and dispatches the selected owner. The choice binds to an exact predecessor receipt and cannot grant [authority](#authority).
+**Distinctions:** It is not the [feature executor](#feature-executor), a phase worker, or another scheduler. The deterministic selector omits the decision role; both routes still verify all gates.
+**Status:** Documented.
+**Evidence:** [Original acceptance](https://github.com/sebastienlevert/workloom/issues/125); [verified implementation plan](https://github.com/sebastienlevert/workloom/issues/125#issuecomment-7497903244).
 
 ### Phase worker
 **Definition:** A fresh child agent executing one explicitly started, candidate-bound delivery phase for a persistent feature coordinator.

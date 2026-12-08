@@ -42,6 +42,11 @@ export function projectWorkerTask(attempt, mode) {
   assert(keys, 'Worker phase has no scoped input projection');
   const inputs = Object.fromEntries(keys.filter((key) => Object.hasOwn(attempt.inputs, key))
     .map((key) => [key, attempt.inputs[key]]));
+  if (phase === 'correct' && attempt.coordination) {
+    const publication = inputs.correction.from === 'review' ? 'publish-review'
+      : inputs.correction.from === 're-review' ? 'publish-re-review' : undefined;
+    if (publication) inputs[publication] = attempt.inputs[publication];
+  }
   if (phase === 'plan' && mode === 'reconcile' && inputs['draft-plan']) {
     const { body, ...evidence } = inputs['draft-plan'];
     inputs['draft-plan'] = evidence;

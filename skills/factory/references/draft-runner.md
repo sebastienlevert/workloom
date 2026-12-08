@@ -231,3 +231,10 @@ Status, reconciliation and resume keep the original pin and attempt format.
 If the original selections are no longer available on the host, hold instead
 of selecting alternatives. Profile edits do not reset the correction budget
 or change delivery authority.
+
+<!-- workloom:agentic-coordination:v1 -->
+
+Fresh starts follow [agentic coordination v1](agentic-coordination-v1.md).
+A new `--coordination deterministic` start pins the original sequence
+instead. The coordination selector does not select an endpoint. This section
+does not change the owner instructions pinned by previous runners.

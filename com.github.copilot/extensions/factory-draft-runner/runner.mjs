@@ -5,6 +5,7 @@ import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-
 import { githubRoot, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
+import { coordinationHold, decisionPoint, decisionSummary, producer, verifiedPanel, verifyCoordination } from './coordination.mjs';
 import { handoffFailure, privateRetryKey, verifyPrivateOutcome } from './private-critique.mjs';
 import { baseObservation, baseRevalidation, baseTransitionKey, recordBaseTransition, sameBaseBaseline, sameTriageRequirements,
   scopeAtBase, validBaseBaseline, verifyTransitionFrontier } from './private-base.mjs';
@@ -137,7 +138,7 @@ const actionable = (value) => value && typeof value === 'object' && !Array.isArr
 
 function validateReceipt(attempt, result) {
   const { phase, scope, inputs, critiqueRecovery, feedbackProtocol, panelProtocol, privateRecovery, privateCritiqueProtocol,
-    checkpointAcceptanceSha256, baseMovement, planMarker } = attempt;
+    checkpointAcceptanceSha256, baseMovement, planMarker, coordination } = attempt;
   assert(result && result.attemptId === attempt.attemptId && result.binding === attempt.binding &&
     ['passed', 'blocked', 'unknown'].includes(result.status) &&
     keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt']), 'Missing or foreign worker result');
@@ -208,7 +209,9 @@ function validateReceipt(attempt, result) {
         r.validationPolicySha256 === inputs.triage.validationPolicySha256
       : exact(['pr', 'head', 'feedback']));
   const reviewResult = () => current() && bounded(r.source, 512) && advisory() && reviewState() &&
-    (feedbackProtocol ? r.finding === undefined &&
+    (coordination ? r.finding === undefined && r.feedback === undefined && Array.isArray(r.panelEvidence) &&
+      r.panelEvidence.length <= 6 && typeof r.clean === 'boolean'
+      : feedbackProtocol ? r.finding === undefined && r.panelEvidence === undefined &&
       (r.clean === true && r.feedback === undefined || r.clean === false && actionable(r.feedback))
       : r.feedback === undefined && (r.clean === true && r.finding === undefined ||
         (phase === 'review' || panelProtocol) && r.clean === false && bounded(r.finding, 1024)));
@@ -263,7 +266,8 @@ function validateReceipt(attempt, result) {
       sha(r.head) && r.planFingerprint === inputs.plan.fingerprint && r.branch === scope.branch &&
       r.draft === true && bounded(r.validation, 512) && r.validationState === validationState,
     validate: () => validated() || defect(),
-    review: () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel']) && reviewResult(),
+    review: () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel',
+      ...(coordination ? ['panelEvidence'] : [])]) && reviewResult(),
     'publish-review': () => publication(inputs.review),
     correct: () => exact(['pr', 'url', 'head', 'previousHead', 'branch', 'draft', 'validation', 'validationState', 'summary']) &&
       r.pr === inputs.implement.pr && r.url === inputs.implement.url &&
@@ -271,7 +275,8 @@ function validateReceipt(attempt, result) {
       r.branch === scope.branch && r.draft === true && bounded(r.validation, 512) && r.validationState === validationState &&
       (r.summary === undefined || bounded(r.summary, 500)),
     revalidate: () => validated() || defect(),
-    're-review': () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel']) && reviewResult(),
+    're-review': () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel',
+      ...(coordination ? ['panelEvidence'] : [])]) && reviewResult(),
     'publish-re-review': () => publication(inputs['re-review']),
     proof: () => defect() || exact(['pr', 'head', 'commentId', 'url', 'result', 'postMergeChecks']) && current() &&
       commentLink(scope, `pull/${r.pr}`, r) && r.result === 'proven' &&
@@ -331,7 +336,7 @@ export const selectPinnedPhase = (profile, phase) => profile.profileSource
 
 function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol,
   panelProtocol, privateCritiqueProtocol, privateRecovery, checkpointAcceptanceSha256, baseMovement, movementRecovery,
-  phaseStartProtocol, implementRecovery, workerRecoveryProtocol },
+  phaseStartProtocol, implementRecovery, workerRecoveryProtocol, coordination },
   phase, inputs, select,
   id = phase.attemptName ?? phase.id) {
   const attempt = { attemptId: `${runId}:${id}`, phase: phase.id, scope, configFingerprint,
@@ -344,6 +349,7 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof, validationPr
     ...(checkpointAcceptanceSha256 && phase.id === 'plan' ? { checkpointAcceptanceSha256 } : {}),
     ...(phaseStartProtocol ? { phaseStartProtocol } : {}),
     ...(workerRecoveryProtocol ? { workerRecoveryProtocol } : {}),
+    ...(coordination ? { coordination } : {}),
     ...(implementRecovery ? { implementRecovery } : {}) };
   attempt.binding = digest(attempt);
   return attempt;
@@ -541,6 +547,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
 
   // The same iterator drives execution and status; only journaled outcomes advance it.
   const groups = new Map();
+  let unresolved = new Set();
   const findings = new Set();
   const separate = inputs.triage.validationMode === 'separate';
   const groupGate = (cause) => {
@@ -549,16 +556,16 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     return evaluateFactoryProcess(config, {
       stage: 'correction', plannerId: `${binding.implementRecovery?.runId ?? binding.runId}:plan`,
       planFingerprint: plan.fingerprint, riskSignals: plan.riskSignals,
-      ...(critique ? { critique: { reviewerId: `${binding.implementRecovery?.runId ?? binding.runId}:draft-critique`, planFingerprint: plan.fingerprint,
+      ...(critique ? { critique: { reviewerId: `${binding.implementRecovery?.runId ?? binding.runId}:draft-critique`, planFingerprint: critique.planFingerprint,
         source: critique.source, outcome: 'accepted' } } : {}),
       budget: { maximum, consumed },
-      invariants: [...new Set([...groups.keys(), cause])].map((id) => ({
-        id, corrections: groups.get(id) ?? 0, unresolved: id === cause,
+      invariants: [...new Set([...groups.keys(), ...unresolved, cause])].map((id) => ({
+        id, corrections: groups.get(id) ?? 0, unresolved: binding.coordination ? unresolved.has(id) : id === cause,
       })),
     });
   };
   for (let ordinal = 1; ; ordinal++) {
-    let feedback, from;
+    let feedback, from, options, publication;
     if (separate) {
       from = ordinal === 1 ? 'validate' : 'revalidate';
       yield pass(from, ordinal);
@@ -567,30 +574,92 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     if (!feedback) {
       from = ordinal === 1 ? 'review' : 're-review';
       yield pass(from, ordinal);
-      if (binding.panelProtocol) yield pass(ordinal === 1 ? 'publish-review' : 'publish-re-review', ordinal);
+      const reviewAttempt = privateState.lastAttempt;
+      if (binding.panelProtocol) {
+        yield pass(ordinal === 1 ? 'publish-review' : 'publish-re-review', ordinal);
+        publication = privateState.lastAttempt;
+      }
       feedback = inputs[from].feedback;
+      if (binding.coordination) {
+        options = verifiedPanel(reviewAttempt, privateState.journal, inputs[from].panelEvidence).groups;
+        // Only a fresh complete required panel dispositions findings from the former candidate.
+        unresolved = new Set(options.map(({ feedback }) => feedback.cause));
+        feedback = options[0]?.feedback;
+      }
     }
     if (!feedback) {
       from = 'proof';
       yield pass(from, ordinal);
       feedback = inputs[from].feedback;
     }
+    if (feedback) unresolved.add(feedback.cause);
+    const correctionState = () => ({ consumed, maximum,
+      invariants: [...new Set([...unresolved, ...groups.keys()])].map((id) => ({
+        id, corrections: groups.get(id) ?? 0, unresolved: unresolved.has(id),
+      })) });
+    if (binding.coordination) privateState.correctionGroups = correctionState();
     if (!feedback) break;
-    const finding = substantialChange(feedback);
-    if (findings.has(finding) || consumed >= maximum) {
+    if (consumed >= maximum || !binding.coordination && findings.has(substantialChange(feedback))) {
       return yield loopHold(from, 'Candidate feedback did not converge or the shared correction budget is exhausted.');
     }
     const gate = groupGate(feedback.cause);
     if (gate.action !== 'proceed') {
       return yield loopHold(from, gate.action === 'replan'
-        ? `Replan required for ${feedback.cause}. The published plan has no verified atomic update guard; no further source write was started.`
+        ? `Replan required for ${binding.coordination ? gate.invariants?.join(', ') ?? feedback.cause : feedback.cause}. The published plan has no verified atomic update guard; no further source write was started.`
         : gate.reason);
     }
+    let point, decision;
+    const before = binding.coordination && correctionState();
+    if (binding.coordination) {
+      const journal = privateState.journal;
+      const origin = publication ?? privateState.lastAttempt;
+      const predecessor = producer(journal, `${origin.attemptId}:result`);
+      const candidates = (options ?? [{ id: feedback.cause, feedback, evidence: [predecessor] }])
+        .filter(({ feedback }) => !findings.has(substantialChange(feedback)));
+      if (!candidates.length) {
+        return yield loopHold(from, 'Candidate feedback did not converge; no further source write was started.');
+      }
+      const evidence = Object.keys(inputs).flatMap((name) =>
+        privateState.producing.get(name)?.entries.map(({ key }) => producer(journal, key)) ?? []);
+      // A sole repair or convergence hold needs no model turn.
+      const repairMenu = candidates.map(({ id, feedback, evidence }) => ({ id, kind: 'repair',
+        impact: feedback.observation, invariant: feedback.expected, evidence: digest(evidence) }));
+      const holdEvidence = options && candidates.length > 1 ? digest([predecessor, 'scope-or-priority']) : undefined;
+      point = decisionPoint({ journal, item: binding.runId, pin: binding.coordination, predecessor,
+        facts: { goal: inputs.triage.title ?? `Deliver issue ${binding.scope.issue}`,
+          issue: binding.scope.issue, scope: digest(privateState.scope), endpoint: binding.scope.endpoint,
+          acceptance: inputs.triage.privateBase?.acceptance ?? null,
+          plan: { commentId: inputs.plan.commentId, fingerprint: inputs.plan.fingerprint },
+          candidate: { pr: candidate(inputs).pr, head: candidate(inputs).head, base: privateState.scope.baseSha },
+          gates: { corrections: privateState.correctionGroups, publication: publication?.attemptId ?? null,
+            validation: separate ? 'separate' : 'inline', proof: 'outstanding', delivery: 'outstanding' } },
+        menu: [...repairMenu, ...(holdEvidence ? [{ id: 'hold-for-context', kind: 'hold',
+          evidence: holdEvidence, prerequisite: 'owner scope or priority on the competing repair groups' }] : [])],
+        evidence: [...new Map([
+          ...evidence, ...candidates.flatMap(({ evidence }) => evidence),
+        ].map((record) => [record.key, record])).values()] });
+      yield { ...pass(from, ordinal), coordinationPoint: point };
+      decision = privateState.decision;
+      privateState.decision = undefined;
+      if (decision?.status !== 'accepted') return;
+      const decisionAction = decision.proposal.action;
+      if (decisionAction === 'hold-for-context') {
+        return yield loopHold(from, 'The coordinator needs owner context on the competing scoped repairs; no source write was started.');
+      }
+      feedback = candidates.find(({ id }) => id === decisionAction).feedback;
+    }
+    const finding = substantialChange(feedback);
+    if (findings.has(finding)) return yield loopHold(from, 'Candidate feedback did not converge; no further source write was started.');
     consumed++;
     findings.add(finding);
     groups.set(feedback.cause, (groups.get(feedback.cause) ?? 0) + 1);
-    inputs.correction = { feedback, from, cycle: consumed, maximum, candidate: candidate(inputs).head };
-    yield pass('correct', ordinal);
+    inputs.correction = { feedback, from, cycle: consumed, maximum, candidate: candidate(inputs).head,
+      ...(point ? { decision: digest(decision), predecessor: point.key,
+        unresolved: privateState.correctionGroups.invariants.filter(({ unresolved }) => unresolved) } : {}) };
+    const repair = pass('correct', ordinal);
+    if (point) Object.defineProperty(repair, 'checkedDecision', { value: { point, decision, before } });
+    yield repair;
+    if (binding.coordination) privateState.correctionGroups = correctionState();
     delete inputs.correction;
     for (const key of ['validate', 'revalidate', 'review', 're-review', 'publish-review', 'publish-re-review', 'proof']) delete inputs[key];
   }
@@ -768,7 +837,7 @@ export function privatePredecessor(journal, scope, runId, kickoffFingerprint) {
     digest(original.binding) === kickoffFingerprint && native?.runId === runId && native.fingerprint === kickoffFingerprint,
   'Private critique recovery predecessor no longer matches');
   const { scope: originalScope, profile, feedback, splitProof, validationProtocol, panelProtocol, feedbackProtocol,
-    privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol } = original.binding;
+    privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, coordination } = original.binding;
   assert(feedback && feedbackProtocol === 1 && !original.binding.batch && !original.binding.retryOf &&
     !original.binding.privateRecovery && !original.binding.checkpoint && !original.binding.promotion &&
     digest({ ...originalScope, authorityRef: scope.authorityRef }) === digest(scope) &&
@@ -776,7 +845,8 @@ export function privatePredecessor(journal, scope, runId, kickoffFingerprint) {
   'Private critique recovery does not match the exact original scope and new authority');
   const timeline = readTimeline({
     binding: { runId, scope: originalScope, configFingerprint: profile.configFingerprint, feedback, splitProof,
-      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol },
+      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol,
+      ...(verifyCoordination(coordination, profile) ? { coordination } : {}) },
     config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal,
   });
   const hold = timeline.at(-1);
@@ -828,10 +898,11 @@ export function implementPredecessor(journal, scope, runId, kickoffFingerprint) 
     digest({ ...binding.scope, authorityRef: scope.authorityRef }) === digest(scope),
   'The original Implement scope, base, authority or admission does not match.');
   const { profile, scope: originalScope, feedback, splitProof, validationProtocol, feedbackProtocol, panelProtocol,
-    privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, baseMovement } = binding;
+    privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, baseMovement, coordination } = binding;
   const timeline = readTimeline({
     binding: { runId, scope: originalScope, configFingerprint: profile.configFingerprint, feedback, splitProof,
-      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, baseMovement },
+      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, baseMovement,
+      ...(verifyCoordination(coordination, profile) ? { coordination } : {}) },
     config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal,
   });
   const frontier = timeline.findIndex(({ phase }) => phase.id === 'implement');
@@ -949,7 +1020,7 @@ async function correctWorker({ journal, attempt, packet, raw, observeWorker, inv
   return { stop: recoveryHold };
 }
 
-export async function runFactory({ binding, config, select, journal, checkDispatch, dispatch, observeWorker, signal, progress = () => {},
+export async function runFactory({ binding, config, select, journal, checkDispatch, dispatch, observeWorker, coordinate, signal, progress = () => {},
   history = [], promotion }) {
   const { runId, scope, critiqueRecovery } = binding;
   const inputs = historyInputs(history, promotion);
@@ -961,6 +1032,17 @@ export async function runFactory({ binding, config, select, journal, checkDispat
   for (const phase of looping ? feedbackSequence(binding, config, inputs, privateState)
     : phasesFor(scope, binding.validationProtocol, critiqueRecovery, binding.panelProtocol)) {
     if (phase.holdReason) return { status: 'blocked', phase: phase.id, reason: phase.holdReason };
+    if (phase.coordinationPoint) {
+      const point = phase.coordinationPoint;
+      const decision = await point.choose(coordinate);
+      signal?.throwIfAborted();
+      progress({ phase: { ...phase, title: 'Choose next Factory action' }, candidate: candidate(inputs),
+        status: decision.status === 'accepted' ? 'passed' : 'blocked',         decision: decisionSummary(point, decision), balance: privateState.correctionGroups });
+      if (decision.status !== 'accepted') return { status: decision.status === 'reserved' ? 'interrupted' : 'blocked',
+        phase: phase.id, reason: coordinationHold };
+      privateState.decision = decision;
+      continue;
+    }
     if (promotion && phases.indexOf(phase) <= finalDraftPhase) continue;
     if (!looping && binding.implementRecovery &&
       phases.indexOf(phase) < phases.findIndex(({ id }) => id === 'implement')) continue;
@@ -1027,6 +1109,22 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     }
     let result = cached;
     let mode = 'execute';
+    const verifyDecision = () => {
+      if (!phase.checkedDecision) return;
+      const { point, decision, before } = phase.checkedDecision;
+      const plan = inputs.plan;
+      const critique = inputs['draft-critique'];
+      assert(digest(point.read()) === digest(decision) &&
+        evaluateFactoryProcess(config, { stage: 'correction', plannerId: `${binding.implementRecovery?.runId ?? runId}:plan`,
+          planFingerprint: plan.fingerprint, riskSignals: plan.riskSignals,
+          budget: { maximum: before.maximum, consumed: before.consumed },
+          invariants: before.invariants,
+          ...(critique ? { critique: { reviewerId: `${binding.implementRecovery?.runId ?? runId}:draft-critique`,
+            planFingerprint: critique.planFingerprint, source: critique.source, outcome: 'accepted' } } : {}),
+        }).action === 'proceed', 'Decision or correction gate changed before dispatch');
+    };
+    try { verifyDecision(); }
+    catch { return { status: 'blocked', phase: phase.id, reason: coordinationHold }; }
     if (cached === undefined) {
       if (binding.baseMovement) {
         try { verifyTransitionFrontier(journal, runId, privateState.transitions); }
@@ -1049,6 +1147,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
       }
       let packet, raw;
       const invoke = async () => {
+        try { verifyDecision(); } catch { return { startFailure: true }; }
         if (!packetBound) return dispatch(phase, attempt, mode, privateState.draftAttempt);
         try {
           packet = phaseStart(journal, attempt, mode, runId, producing);
@@ -1060,7 +1159,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
         let response;
         try {
           response = await dispatch(phase, attempt, mode, privateState.draftAttempt, packet, () =>
-            verifyPhaseStart(journal, attempt, mode, runId, producing));
+            (verifyDecision(), verifyPhaseStart(journal, attempt, mode, runId, producing)));
         } catch (error) { return error instanceof PhaseStartError ? { startFailure: true } : undefined; }
         signal?.throwIfAborted();
         try { verifyPhaseStart(journal, attempt, mode, runId, producing); }
@@ -1073,10 +1172,15 @@ export async function runFactory({ binding, config, select, journal, checkDispat
       };
       let response = await invoke();
       signal?.throwIfAborted();
-      if (packetBound && response?.startFailure) return hold(phaseStartFailure, 'blocked');
+      if (response?.startFailure) return hold(phase.checkedDecision ? coordinationHold : phaseStartFailure, 'blocked');
       if (panel && response?.[dispatchCapabilityHold]) return pauseForCapability(response[dispatchCapabilityHold], mode);
+      if (attempt.coordination && reviewPublication(phase.id) && mode === 'execute' &&
+        (response == null || response.status === 'unknown' || response.reason === workerStartFailure)) {
+        return hold('The panel COMMENT outcome is unknown; reconcile the original publication read-only.');
+      }
       let verifiedRecovery;
-      if (attempt.workerRecoveryProtocol && packet && mode === 'execute') {
+      if (attempt.workerRecoveryProtocol && packet && mode === 'execute' &&
+        !(attempt.coordination && reviewPublication(attempt.phase))) {
         const corrected = await correctWorker({ journal, attempt, packet, raw, observeWorker, signal,
           progress: (recovery) => progress({ phase, attempt, mode, status: 'retrying', recovery }),
           invoke: async (correction, verify) => {
@@ -1190,6 +1294,11 @@ export async function runFactory({ binding, config, select, journal, checkDispat
       return { status: checked.status, reason: checked.reason, phase: phase.id };
     }
     privateState.lastAttempt = attempt;
+    if (attempt.coordination && panel) {
+      const verified = verifiedPanel(attempt, journal, checked.receipt.panelEvidence);
+      assert(digest(verified.panel) === digest(checked.receipt.panel) && checked.receipt.clean === !verified.groups.length,
+        'Panel projection does not match verified producer receipts');
+    }
     if (attempt.privateCritiqueProtocol) {
       try { verifyPrivateOutcome(journal, attempt, result); }
       catch { return { status: 'blocked', phase: phase.id, reason: 'The private critique result lacks its verified handoff receipt.' }; }
@@ -1220,6 +1329,18 @@ export function readTimeline({ binding, config, select, journal, history = [], p
     if (phase.holdReason) {
       timeline.push({ phase, status: 'blocked', reason: phase.holdReason, candidate: candidate(inputs) });
       break;
+    }
+    if (phase.coordinationPoint) {
+      const point = phase.coordinationPoint;
+      const decision = point.read();
+      timeline.push({ phase: { ...phase, title: 'Choose next Factory action' },
+        status: decision.status === 'accepted' ? 'passed' : decision.status === 'pending' ? 'pending'
+          : decision.status === 'reserved' ? 'awaiting-evidence' : 'blocked',
+        decision: decisionSummary(point, decision), candidate: candidate(inputs), balance: privateState.correctionGroups,
+        ...(decision.status !== 'accepted' ? { reason: coordinationHold } : {}) });
+      if (decision.status !== 'accepted') break;
+      privateState.decision = decision;
+      continue;
     }
     if (phase.transitionPending) {
       timeline.push({ phase, status: 'pending' });
@@ -1264,6 +1385,11 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       timeline.push(entry);
       if (outcome.status === 'passed') {
         privateState.lastAttempt = attempt;
+        if (attempt.coordination && ['review', 're-review'].includes(attempt.phase)) {
+          const verified = verifiedPanel(attempt, journal, outcome.receipt.panelEvidence);
+          assert(digest(verified.panel) === digest(outcome.receipt.panel) && outcome.receipt.clean === !verified.groups.length,
+            'Panel projection does not match verified producer receipts');
+        }
         if (phase.id === 'draft-plan') privateState.draftAttempt = attempt;
         rememberVerifiedProducer(journal, producing, attempt, stored, outcome.receipt, mode);
         acceptReceipt(inputs, attempt, outcome.receipt);
@@ -1277,6 +1403,13 @@ export function readTimeline({ binding, config, select, journal, history = [], p
     } else {
       const submission = intent && promotion && phase.id === 'ship' ? readSubmission(journal, key) : undefined;
       const recovery = attempt.workerRecoveryProtocol && intent && journal.read(`${key}:worker-recovery`);
+      if (intent && phase.checkedDecision) {
+        const { before } = phase.checkedDecision;
+        const cause = attempt.inputs.correction.feedback.cause;
+        privateState.correctionGroups = { ...before, consumed: before.consumed + 1,
+          invariants: before.invariants.map((group) => group.id === cause
+            ? { ...group, corrections: group.corrections + 1 } : group) };
+      }
       timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode,
         ...(recovery ? { recovery: { discrepancy: recovery.discrepancy, action: recovery.action } } : {}),
         ...(submission ? { submission: { state: submission.state } } : {}) });
@@ -1285,7 +1418,8 @@ export function readTimeline({ binding, config, select, journal, history = [], p
     }
   }
   if (binding.baseMovement) verifyTransitionFrontier(journal, binding.runId, privateState.transitions);
-  if (frontier) Object.assign(frontier, privateState.frontier, { base: privateState.scope.baseSha });
+  if (frontier) Object.assign(frontier, privateState.frontier, { base: privateState.scope.baseSha },
+    privateState.correctionGroups && { correctionGroups: privateState.correctionGroups });
   return timeline;
 }
 

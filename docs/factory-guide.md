@@ -83,7 +83,7 @@ are not additional configuration keys. The file configures routing only, not
 permissions, delivery, process policies or budgets. Factory pins the chosen
 profile before launch. Edits affect new runs, not a resumed run's selections.
 
-If the deterministic runner cannot launch a worker with its pinned model and
+If the runner cannot launch a worker with its pinned model and
 reasoning level, it pauses instead of substituting another pair. Once the pair
 is available again, use `--runner --resume` on the original issue in the same
 session. The runner keeps its original profile and reuses completed phase and
@@ -104,6 +104,22 @@ shell activity is not eligible. The new worker receives a checked reply token,
 then verifies the original plan and live gates before writing. No Triage or
 Plan publication repeats, and the selected delivery endpoint does not change.
 
+## Choose runner coordination
+
+New `--runner` starts use [agentic coordination v1](../skills/factory/references/agentic-coordination-v1.md).
+The controller verifies the gates and supplies eligible choices; a no-tool
+coordinator chooses only when the alternatives change what the owner does.
+A routine run needs no decision call. For example, either independent finding
+in an already-published panel can be the first scoped correction. The other
+finding remains unresolved until the corrected head has been reviewed.
+
+Use `--runner --coordination deterministic` to start a new run with the
+previous fixed sequence. This does not alter the endpoint or existing runs.
+The runner records bounded decisions and will not replay uncertain writes.
+A single required lens can be reconciled or retried only with exact, complete
+native evidence; the current event reader cannot certify completeness.
+The successful selective-recovery scenarios are offline fixture results.
+
 ## Choose the endpoint and execution mode separately
 
 | Request | Endpoint |
@@ -112,9 +128,9 @@ Plan publication repeats, and the selected delivery endpoint does not change.
 | `/factory owner/repo#123 --ship --mode draft` | Draft after [Ship](../skills/ship/SKILL.md) review and proof; no readying or merge. |
 | `/factory owner/repo#123 --ship --mode ready` | Ready for review, not merged. `--mode ready` without Ship also selects ready, through Factory's own path. |
 | `/factory owner/repo#123 --ship` | Guarded merge through Ship. `--merge` implies `--ship --merge`; legacy `--mode merge` selects the same endpoint. Native and repository gates still apply. |
-| `/factory owner/repo#123 --runner --mode ready` | The deterministic runner verifies the same PR, then marks it ready for review without approving or merging it. |
+| `/factory owner/repo#123 --runner --mode ready` | The runner verifies the same PR, then marks it ready for review without approving or merging it. |
 
-The deterministic runner also accepts `--mode draft` and explicit `--merge`.
+The runner also accepts `--mode draft` and explicit `--merge`.
 With neither option, it uses the [trusted-base `FACTORY.md` default](../skills/factory/references/ready-runner.md),
 or draft when no default is set. A repository default cannot authorize a merge.
 

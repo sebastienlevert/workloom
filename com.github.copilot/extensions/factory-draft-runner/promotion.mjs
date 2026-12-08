@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { digest } from './journal.mjs';
+import { verifyCoordination } from './coordination.mjs';
 import { checkpointAcceptance } from './checkpoint.mjs';
 import { pendingInput } from './human-input.mjs';
 import { checkedPhaseEntry, phaseResultFailure, phaseStartFailure } from './phase-start.mjs';
@@ -13,7 +14,7 @@ export const promotionPhase = 'Revalidate verified draft';
 export function promotionHistory(journal, key, runId, kickoff) {
   const { scope, profile, feedback, splitProof, validationProtocol, checkpoint, critiqueRecovery, feedbackProtocol,
     panelProtocol, privateCritiqueProtocol, privateRecovery, baseMovement, movementRecovery,
-    phaseStartProtocol, implementRecovery } = kickoff.binding;
+    phaseStartProtocol, implementRecovery, workerRecoveryProtocol, coordination } = kickoff.binding;
   assert(scope?.endpoint === 'draft' && !kickoff.binding.batch && !kickoff.binding.promotion &&
     !pendingInput(journal, runId) && (validationProtocol === undefined || validationProtocol === 1),
   'Promotion requires a settled single-issue draft and its original validation protocol');
@@ -22,7 +23,8 @@ export function promotionHistory(journal, key, runId, kickoff) {
   const timeline = readTimeline({
     binding: { runId, scope, configFingerprint: profile.configFingerprint, feedback, splitProof, validationProtocol,
       critiqueRecovery, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateRecovery, phaseStartProtocol, implementRecovery,
-      baseMovement,
+      baseMovement, workerRecoveryProtocol,
+      ...(verifyCoordination(coordination, profile) ? { coordination } : {}),
       ...(phaseStartProtocol && checkpoint ? { checkpointSeedFingerprint: kickoff.fingerprint } : {}),
       checkpointAcceptanceSha256: checkpointAcceptance(checkpoint, kickoff.binding.localReceipts) },
     config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal,

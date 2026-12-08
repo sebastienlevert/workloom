@@ -1,4 +1,5 @@
 import { phases } from './runner.mjs';
+import { coordinationHold } from './coordination.mjs';
 import { displayHoldReason } from './progress.mjs';
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
 
@@ -65,7 +66,7 @@ export async function escalateHold({ session, journal, runId, items, signal }) {
   const details = items.map(({ scope, phase, reason }) => {
     const title = phases.find(({ id }) => id === phase)?.title ?? 'current phase';
     const issue = `${githubRoot(scope)}/issues/${scope.issue}`;
-    const detail = `${scope.repository}#${scope.issue} (${issue}) — ${title}: ${displayHoldReason(phase, reason)}`;
+    const detail = `${scope.repository}#${scope.issue} (${issue}) — ${title}: ${reason === coordinationHold ? coordinationHold : displayHoldReason(phase, reason)}`;
     return interrupted ? detail : `${detail}\nNext: ${nextStep[phase] ?? 'Verify the original run and its existing effects.'}`;
   }).join('\n');
   const action = interrupted

@@ -74,3 +74,10 @@ instructions above. Reserve, start and settle exact lens workers under the
 parent's grants. Pass the same structured attempt and verified settlement
 ledger to both `consolidate` and `published`. Policy and COMMENT verification
 are unchanged.
+
+<!-- workloom:agentic-coordination:v1 -->
+
+The [agentic runner](agentic-coordination-v1.md#selective-lens-recovery) retains
+each verified lens receipt and its producer identity through join and
+publication. A missing required receipt holds unless the controller can recover
+the exact original reply or prove eligibility for one isolated retry.

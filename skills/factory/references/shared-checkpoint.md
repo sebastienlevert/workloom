@@ -78,3 +78,9 @@ No policy, review requirement or deployment acceptance is waived. The original
 run and usage remain separate. Status and ordinary resumable native interruptions
 belong to the new session after admission. Report the exact blocker instead of
 restarting Factory if any of these prerequisites cannot be verified.
+
+Versions 1–4 keep their existing eligibility; they do not transport
+[agentic decision records](agentic-coordination-v1.md). Scheduled panel chains
+remain ineligible for shared proof-checkpoint export. Use same-session
+status/resume for the original run; promotion verifies a settled draft from
+its original journal. A legacy checkpoint must not seed a new agentic budget.

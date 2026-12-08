@@ -88,7 +88,9 @@ function stepUsage({ attempt, mode, status }, labels) {
   return keys.map((key) => {
     const parts = key.split(':');
     const kind = parts.at(-1);
-    const lens = panel && /^[a-z][a-z0-9-]{0,31}$/.test(parts.at(-2)) ? parts.at(-2) : undefined;
+    const retry = panel && parts.at(-2) === 'retry-v1';
+    const lensId = parts.at(retry ? -3 : -2);
+    const lens = panel && /^[a-z][a-z0-9-]{0,31}$/.test(lensId) ? lensId : undefined;
     const agent = labels.get(key);
     const startedAt = localTimestamp(agent?.startedAt);
     const end = localTimestamp(agent?.completedAt);
@@ -96,7 +98,7 @@ function stepUsage({ attempt, mode, status }, labels) {
     const nanoAiu = Number.isSafeInteger(agent?.consumedNanoAiu) && agent.consumedNanoAiu >= 0
       ? agent.consumedNanoAiu : null;
     const observed = (value) => typeof value === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(value) ? value : null;
-    return { attempt: kind, ...(lens ? { lens } : {}), startedAt, endedAt, nanoAiu,
+    return { attempt: retry ? 'retry' : kind, ...(lens ? { lens } : {}), startedAt, endedAt, nanoAiu,
       model: { requested: attempt.selection.model, resolved: observed(agent?.model?.resolved) },
       reasoningEffort: { requested: attempt.selection.reasoningEffort, resolved: observed(agent?.reasoningEffort?.resolved) },
       aiCredits: nanoAiu === null ? null : nanoAiu / 1_000_000_000,
@@ -148,13 +150,20 @@ const displayableHoldReasons = new Set([
   'The target advance changed effective delivery, validation or panel requirements.',
 ]);
 function holdReason(id, reason) {
+  if (reason === 'Factory coordination is unavailable, incomplete or stale; no new effect was authorized.') return reason;
+  if (['review', 're-review'].includes(id) &&
+    reason === 'The coordinator needs owner context on the competing scoped repairs; no source write was started.') return reason;
+  if (['publish-review', 'publish-re-review'].includes(id) &&
+    reason === 'The panel COMMENT outcome is unknown; reconcile the original publication read-only.') return reason;
+  if (['review', 're-review'].includes(id) && typeof reason === 'string' &&
+    /^Required [a-z][a-z0-9-]{0,31} lens (?:history completeness (?:is unverified|or recovery eligibility is unverified)|history returned (?:conflicting evidence|foreign or adverse evidence)|history disposition conflicts with a usable result|retry did not return usable evidence)\.$/.test(reason)) return reason;
   if (id === 'draft-critique' && privateCritiqueDiagnostics.includes(reason)) return reason;
   if (displayableHoldReasons.has(reason)) return reason;
   if (id === 'revalidate-base' && typeof reason === 'string' &&
     /^The proposed advance changed verified private-planning evidence \((?:acceptance|dependencies|access|destination|policy)(?:, (?:acceptance|dependencies|access|destination|policy))*\)\.$/.test(reason)) return reason;
   if (['validate', 'revalidate', 'review', 're-review', 'proof'].includes(id) &&
     typeof reason === 'string' &&
-    /^Replan required for [a-z0-9-]+\. The published plan has no verified atomic update guard; no further source write was started\.$/.test(reason)) {
+    /^Replan required for [a-z0-9.-]+(?:, [a-z0-9.-]+)*\. The published plan has no verified atomic update guard; no further source write was started\.$/.test(reason)) {
     return 'Replan required. The published plan has no verified atomic update guard; no further source write was started.';
   }
 }
@@ -299,9 +308,16 @@ export function describeProgress(entry, scope, nativeStatus, labels) {
   }
   const outcome = selectOutcome(entry, scope, nativeStatus, draft);
   const correction = recoveryDetail(entry.recovery, status);
+  const decision = entry.decision;
+  const balance = entry.balance;
+  const coordination = decision?.action
+    ? `Decision ${decision.selection}: ${decision.reason}. Selected ${decision.action}; evidence ${decision.evidence.slice(0, 12)}.` +
+      (balance ? ` ${balance.maximum - balance.consumed} source corrections remain before this action; ${balance.invariants.filter(({ unresolved }) => unresolved).length} unresolved groups.` : '')
+    : decision ? `Decision ${decision.selection}; no owner action authorized.` : undefined;
   return {
     issue: { number: scope.issue, url: `${root}/issues/${scope.issue}` },
     pr: draft, phase: title, status, ...outcome,
+    ...(coordination ? { detail: escapeProse(coordination), decision } : {}),
     ...(correction ? { detail: clip(`${escapeProse(correction)} ${status === 'retrying' ? '' : outcome.detail}`.trim()) } : {}),
     ...(attempt?.baseMovement ? { baseSha: attempt.scope.baseSha } : {}),
     ...(links.length ? { links } : {}),

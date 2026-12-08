@@ -8,12 +8,14 @@ const journalAccess = {
   read: (...args) => journal.read(...args),
   readEntry: (...args) => journal.readEntry(...args),
   keysWithPrefix: (...args) => journal.keysWithPrefix(...args),
+  scanEntries: (...args) => journal.scanEntries(...args),
   claim: (...args) => journal.claim(...args),
   pathFor: (...args) => journal.pathFor(...args),
 };
 const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model));
+const agenticWorkflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model, { agenticRegistration: true }));
 const session = await joinSession({
-  workflows: [workflow],
+  workflows: [workflow, agenticWorkflow],
   tools: [{
     ...manifest.tools[0],
     async handler(args, invocation) {
@@ -29,4 +31,4 @@ const session = await joinSession({
 });
 if (!session.workspacePath) throw new Error('Session-local durable Factory storage is unavailable');
 journal = openJournal(session.workspacePath);
-handle = createController({ session, journal, workflow });
+handle = createController({ session, journal, workflow, agenticWorkflow });
