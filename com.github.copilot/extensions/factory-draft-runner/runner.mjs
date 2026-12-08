@@ -147,7 +147,7 @@ function validateReceipt(attempt, result) {
   'Missing or foreign worker result');
   if (result.status !== 'passed') {
     assert(bounded(result.reason, 1024), 'A bounded blocker is required');
-    const typed = phase === 'draft-critique' && privateCritiqueProtocol && result.status === 'blocked' &&
+    const typed = phase === 'draft-critique' && privateCritiqueProtocol === 1 && result.status === 'blocked' &&
       result.reason === handoffFailure && result.receipt?.version === 1 &&
       result.receipt.disposition === 'handoff-unusable' && fingerprint(result.receipt.handoffFingerprint) &&
       keysAre(result.receipt, ['version', 'disposition', 'handoffFingerprint']);
@@ -665,7 +665,7 @@ function privateSequenceState(binding, inputs, history, journal, write, producin
 }
 
 function privateFailureCanRetry(binding, journal, phase, attempt, result, state) {
-  if (!binding.privateCritiqueProtocol || binding.privateRecovery || phase.privateRetry ||
+  if (binding.privateCritiqueProtocol !== 1 || binding.privateRecovery || phase.privateRetry ||
     phase.id !== 'draft-critique' || result.receipt?.disposition !== 'handoff-unusable') return false;
   const failed = verifyPrivateOutcome(journal, attempt, result);
   if (!failed) return false;
@@ -677,6 +677,7 @@ function privateFailureCanRetry(binding, journal, phase, attempt, result, state)
 
 function reservePrivateRetry(binding, journal, phase, state, existing) {
   if (!phase.privateRetry) return true;
+  if (binding.privateCritiqueProtocol !== 1) return false;
   const key = privateRetryKey(binding.runId);
   const reserved = journal.read(key);
   const retry = state.failed;

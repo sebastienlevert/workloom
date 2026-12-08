@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, readFileSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
 import { createController, defineDraftWorkflow, pinProfile, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
@@ -123,8 +124,10 @@ function passed(attempt, risky) {
 
 async function harness(t, { risky = false, respond, failAdmission, projectUsage = (agents) => agents,
   mode = 'autopilot', answer, supportsInput = true, recoverCheckpoint, sendFollowUp, recoverPromotion, afterClaim,
-  panel = false, lensResponse, loop = false, correctionLimit, privateCritique = false, legacyReadFailure, rejectHandoff,
+  panel = false, lensResponse, observePanelCapacity = false, panelApproval, loop = false, correctionLimit, privateCritique = false,
+  legacyReadFailure, rejectHandoff,
   typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
+  projectEvents = (events) => events, readEventPage = (page) => page,
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
@@ -158,16 +161,25 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     },
   } };
   const agents = [], agentEvents = [];
+  let peak = 0;
+  const live = (runId) => agents.filter((agent) => agent.runId === runId && agent.status === 'running');
+  const enter = (agent) => {
+    if (observePanelCapacity) assert(live(agent.runId).length < (limits?.maxConcurrentSubagents ?? 1),
+      'Controller dispatched above native capacity');
+    agents.push(agent);
+    peak = Math.max(peak, live(agent.runId).length);
+  };
   const getRunDetail = async (runId) => ({ runId, status: nativeRuns.get(runId)?.status,
     startedAt: Date.UTC(2026, 11, 6, 18),
-    liveAgentCount: workerRecovery ? agents.filter((agent) => agent.runId === runId && agent.status === 'running').length : 0,
+    ...(observePanelCapacity && { approved: panelApproval ?? { maxConcurrentSubagents: limits?.maxConcurrentSubagents ?? 1 } }),
+    liveAgentCount: workerRecovery || observePanelCapacity ? live(runId).length : 0,
     agents: projectUsage(agents.filter((agent) => agent.runId === runId)) });
   const eventLog = { async read({ agentIds, includeEphemeral, types, cursor }) {
-    const matching = agentEvents.filter(({ agentId, ephemeral, type }) =>
+    const matching = projectEvents(agentEvents).filter(({ agentId, ephemeral, type }) =>
       agentIds.includes(agentId) && (includeEphemeral || !ephemeral) && (!types || types.includes(type)));
     const offset = Number(cursor ?? 0);
     const next = offset + eventPageSize;
-    return { cursorStatus: 'ok', hasMore: next < matching.length, cursor: String(next), events: matching.slice(offset, next) };
+    return readEventPage({ cursorStatus: 'ok', hasMore: next < matching.length, cursor: String(next), events: matching.slice(offset, next) });
   } };
   const getRun = async (id) => { assert(nativeRuns.has(id)); return nativeRuns.get(id); };
   let ctx, native, limits, starts = 0;
@@ -196,6 +208,181 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
         { agentId, id: `finish-${toolCallId}`, type: 'tool.execution_complete', data: { toolCallId, success: true } },
       ];
     };
+
+    await suite.test('fresh v2 handoff failures diagnose observed evidence but cannot authorize retry', async (t) => {
+      const path = fileURLToPath(new URL('../skills/review/SKILL.md', import.meta.url));
+      const content = readFileSync(path, 'utf8');
+      const canary = 'private-142-evidence-canary';
+      const observed = new Map();
+      const cases = {
+        'matching': 'history-completeness-unverified',
+        'hidden denial': 'history-completeness-unverified',
+        'mismatched startup': 'unexpected-activity',
+        'incomplete startup': 'unexpected-activity',
+        'late configuration': 'unexpected-activity',
+        'cancelled suffix': 'reviewer-cancelled',
+        'wrong launch call': 'reviewer-identity-invalid',
+        'foreign event owner': 'reviewer-identity-invalid',
+        'wrong Review source': 'review-provenance-mismatch',
+        'wrong Review bytes': 'review-provenance-mismatch',
+        'name-only Review': 'review-provenance-unverified',
+        'unmatched stream': 'unexpected-activity',
+        'unmatched turn': 'unexpected-activity',
+        'visible denial': 'permission-activity',
+        'unknown activity': 'unexpected-activity',
+        'malformed page': 'history-completeness-unverified',
+        'missing settlement': 'history-completeness-unverified',
+        'malformed reply': 'terminal-reply-invalid',
+        'foreign handoff': 'handoff-binding-invalid',
+        'changed draft': 'handoff-binding-invalid',
+      };
+      for (const [name, expected] of Object.entries(cases)) await t.test(name, async (t) => {
+        const pages = [];
+        observed.set(name, pages);
+        const h = await harness(t, { loop: true, risky: true, privateCritique: 'default', eventPageSize: 2,
+          rejectHandoff: name === 'foreign handoff' ? () => 'f'.repeat(64) : undefined,
+          afterClaim(key, _value, entryPath) {
+            if (name !== 'changed draft' || key !== 'native-run:draft-critique:handoff') return;
+            const draftPath = join(dirname(entryPath), `${digest('native-run:draft-plan:result')}.json`);
+            const entry = JSON.parse(readFileSync(draftPath, 'utf8'));
+            entry.value.receipt.body += `\n${canary}`;
+            writeFileSync(draftPath, JSON.stringify({ ...entry, hash: digest(entry.value) }));
+          },
+          respond: ({ attempt, result }) => attempt.phase === 'draft-critique'
+            ? privateBlock(attempt, handoffFailure, true) : result,
+          projectEvents: (events) => name === 'hidden denial'
+            ? events.filter((event) => event.type !== 'permission.completed') : events,
+          readEventPage(page) {
+            pages.push(JSON.stringify(page));
+            if (name === 'malformed page') return { ...page, cursorStatus: 'expired' };
+            if (name === 'foreign event owner') return { ...page,
+              events: page.events.map((event) => ({ ...event, agentId: canary })) };
+            return page;
+          },
+          typedEvents(final, { attempt, observation }) {
+            const event = (id, type, data, ephemeral = false) => ({ ...final, id, type, data, ...(ephemeral && { ephemeral }) });
+            const callId = observation.toolCallId;
+            assert.notEqual(callId, final.agentId);
+            const first = event('start', 'subagent.started', { toolCallId: callId });
+            const last = event('settled', 'subagent.completed', {
+              toolCallId: name === 'wrong launch call' ? final.agentId : callId,
+              ...(name === 'cancelled suffix' && { cancelled: true }),
+            });
+            const reply = { ...final, data: { ...final.data, messageId: 'reply', turnId: 'critique', parentToolCallId: callId } };
+            if (name === 'malformed reply') reply.data.content = canary;
+            const [request, ...skill] = reviewSkillLoad(final);
+            request.data.messageId = 'load-review';
+            const invocation = event('invoked', 'skill.invoked', { name: 'review', ...(
+              name === 'name-only Review' ? {} : {
+                path: name === 'wrong Review source' ? `${path}.${canary}` : path,
+                content: name === 'wrong Review bytes' ? `${content}\n${canary}` : content,
+              }) });
+            const extra = name.endsWith('denial')
+              ? [event('denied', 'permission.completed', { requestId: canary, result: { kind: 'denied' } }, true)]
+              : name === 'unknown activity' ? [event('unknown', 'host.unrecognized', { content: canary })] : [];
+            const { model, reasoningEffort } = attempt.selection;
+            const startup = [
+              event('configured', 'subagent.configured', { model, reasoningEffort, multiTurn: true }),
+              ...(name === 'incomplete startup' ? [] : [
+                event('model-change', 'session.model_change', { newModel: model, source: 'agent',
+                  reasoningEffort: name === 'mismatched startup' ? 'low' : reasoningEffort }),
+              ]),
+            ];
+            const turn = event('turn-start', 'assistant.turn_start', { turnId: 'critique' });
+            return [first, ...(name === 'late configuration' ? [turn, ...startup] : [...startup, turn]),
+              request, ...skill, invocation, ...extra,
+              event('reply-start', 'assistant.message_start', { messageId: 'reply' }, true),
+              event('reply-delta', 'assistant.message_delta', {
+                messageId: name === 'unmatched stream' ? 'other-message' : 'reply', deltaContent: reply.data.content,
+              }, true), reply,
+              event('turn-end', 'assistant.turn_end', { turnId: name === 'unmatched turn' ? 'foreign' : 'critique' }),
+              ...(name === 'missing settlement' ? [] : [last])];
+          } });
+        const { runId } = await h.invoke({ action: 'start', scope });
+        assert.equal(h.read(issueKey(scope)).binding.privateCritiqueProtocol, 2);
+        const settled = await h.settle();
+        assert.equal(settled.result.status, 'blocked');
+        assert.match(settled.result.reason, new RegExp(`^${expected}:`));
+        h.connect();
+        const status = await h.invoke({ action: 'status', ...select });
+        if (name !== 'changed draft') assert.equal(status.timeline.at(-1).status, 'blocked');
+        for (const output of [status, h.logs, h.questions, ...(name === 'changed draft' ? [] : [h.finishReports])]) {
+          const displayed = JSON.stringify(output);
+          assert(displayed.includes(expected));
+          assert(!displayed.includes(canary) && !displayed.includes('## Full plan'));
+        }
+        assert.equal((await h.invoke(freshPrivateRetry)).status, 'blocked');
+        await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
+        assert.equal(h.starts, 1);
+        assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique').length, name === 'changed draft' ? 0 : 1);
+        for (const suffix of ['private-critique-retry-v1', 'draft-plan-2:intent', 'draft-critique:handoff-result',
+          'plan:intent', 'implement:intent']) assert.equal(h.read(`${runId}:${suffix}`), undefined);
+      });
+      assert(observed.get('matching').length > 1);
+      assert.deepEqual(observed.get('matching'), observed.get('hidden denial'));
+    });
+
+    await suite.test('fresh v2 does not replay a lost result or treat a cached v1 failure as retrying', async (t) => {
+      for (const lost of [true, false]) await t.test(lost ? 'lost dispatch' : 'foreign cached receipt', async (t) => {
+        const privateError = 'private-142-dispatch-exception';
+        const h = await harness(t, { loop: true, risky: true, privateCritique: 'default',
+          respond({ attempt, result }) {
+            if (attempt.phase !== 'draft-critique') return result;
+            if (lost) throw new Error(privateError);
+            return privateBlock(attempt, handoffFailure, true);
+          },
+          afterClaim(key, value, entryPath) {
+            if (lost || key !== 'native-run:draft-critique:result') return;
+            const forged = { ...value, reason: handoffFailure, receipt: { version: 1, disposition: 'handoff-unusable',
+              handoffFingerprint: 'a'.repeat(64) } };
+            writeFileSync(entryPath, JSON.stringify({ version: 1, key, hash: digest(forged), value: forged }));
+          } });
+        await h.invoke({ action: 'start', scope });
+        await h.settle();
+        h.connect();
+        const status = await h.invoke({ action: 'status', ...select });
+        assert(!status.timeline.some(({ status }) => status === 'retrying'));
+        assert(!JSON.stringify([status, h.logs, h.finishReports, h.questions]).includes(privateError));
+        if (lost) await h.invoke({ action: 'resume', ...select });
+        assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique').length, 1);
+        assert.equal(h.read('native-run:private-critique-retry-v1'), undefined);
+        assert.equal(h.read('native-run:plan:intent'), undefined);
+        assert.equal(h.read('native-run:implement:intent'), undefined);
+      });
+    });
+
+    await suite.test('a fresh batch pins v2 and accepts only the corrected plan revision', async (t) => {
+      const scopes = [scope, { ...scope, issue: 8, branch: 'feat/8-example', worktree: 'E:\\project\\8-example' }];
+      const h = await harness(t, { loop: true, risky: true, privateCritique: 'default',
+        respond: ({ attempt, result }) => attempt.attemptId === 'native-run:item-1:draft-critique'
+          ? privateRejection(result) : result });
+      await h.invoke({ action: 'start', scopes, mode: 'sequential' });
+      assert.equal(h.read(`batch:${issueKey(scope)}`).binding.privateCritiqueProtocol, 2);
+      const settled = await h.settle();
+      assert.deepEqual(settled.result.items.map(({ status }) => status), ['verified-draft', 'verified-draft']);
+      assert.equal(h.read('native-run:item-1:plan:result').receipt.fingerprint,
+        h.read('native-run:item-1:draft-plan-2:result').receipt.fingerprint);
+      assert(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique')
+        .every(({ attempt }) => attempt.privateCritiqueProtocol === 2));
+    });
+
+    await suite.test('a Triage successor inherits v2 or the original absence, not the running default', async (t) => {
+      for (const pin of [2, undefined]) await t.test(pin === 2 ? 'pinned v2' : 'original non-inline', async (t) => {
+        const h = await harness(t, { loop: true, risky: true, privateCritique: pin === 2 ? 'default' : false,
+          respond: ({ attempt, result }) => attempt.phase === 'triage' && attempt.scope.authorityRef === scope.authorityRef
+            ? privateBlock(attempt, 'Prerequisite pending') : result });
+        const { runId } = await h.invoke({ action: 'start', scope });
+        assert.equal((await h.settle()).result.phase, 'triage');
+        h.connect(pin === 2 ? 1 : 2);
+        const successor = await h.invoke({ action: 'retry', scope: { ...scope, authorityRef: 'user-turn-2' } });
+        assert.equal(successor.retryOf, runId);
+        assert.equal((await h.settle()).result.status, 'verified-draft');
+        const critic = h.calls.find(({ attempt }) => attempt.attemptId === `${successor.runId}:draft-critique`);
+        assert(critic);
+        assert.equal(critic.attempt.privateCritiqueProtocol, pin);
+        assert.equal(Boolean(critic.handoff), pin === 2);
+      });
+    });
 
     await suite.test('initial and revised private critics use only the checked inline handoff; publication uses the final exact bytes', async (t) => {
       const journalReads = [];
@@ -504,15 +691,20 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               const subject = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound review lens: '))
                 .slice('Bound review lens: '.length));
               assert.equal(opts.model, profile.selections.review.model);
-              lenses.push({ subject, prompt, label: opts.label });
-              agents.push({ runId: ctx.runId, label: opts.label, agentId: `lens-${agents.length}`,
-                status: 'completed',
-                startedAt: Date.UTC(2026, 11, 6, 18, 0), completedAt: Date.UTC(2026, 11, 6, 18, 0, 0, 500),
+              const observation = { runId: ctx.runId, label: opts.label, agentId: `lens-${agents.length}`,
+                toolCallId: `lens-call-${agents.length}`, status: 'running', startedAt: Date.UTC(2026, 11, 6, 18, 0),
                 consumedNanoAiu: 200_000_000, model: { resolved: opts.model },
-                reasoningEffort: { resolved: opts.reasoningEffort } });
+                reasoningEffort: { resolved: opts.reasoningEffort } };
+              enter(observation);
+              lenses.push({ subject, prompt, label: opts.label, observation });
               const result = { version: 1, lens: subject.lens.id, binding: subject.binding, candidate: subject.candidate,
                 summary: 'The trace covered restart and state ownership.' };
-              return lensResponse ? lensResponse(subject, result, prompt) : result;
+              try {
+                return lensResponse ? await lensResponse(subject, result, observation) : result;
+              } finally {
+                observation.status = 'completed';
+                observation.completedAt = observation.startedAt + 500;
+              }
             }
             if (opts.label.endsWith(':checkpoint-recovery')) return recoverCheckpoint(prompt);
             if (opts.label.endsWith(':promotion-recovery-v1')) {
@@ -613,7 +805,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               startedAt: Date.UTC(2026, 11, 6, 18, 0, calls.length),
               model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort },
               consumedNanoAiu: attempt.phase === 'triage' ? 0 : attempt.scope.issue * 100_000_000 };
-            agents.push(observation);
+            enter(observation);
             try {
               const response = respond ? await respond({ attempt, mode, prompt, result, publications, handoff, packet }) : result;
               if (token) {
@@ -661,7 +853,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                 if (reply.disposition === 'start-unusable' || response.status === 'blocked' && attempt.baseMovement &&
                   (attempt.phase === 'revalidate-base' || response.receipt?.disposition === 'base-moved')) {
                   agentEvents.push(...typedEvents({ agentId: observation.agentId, type: 'assistant.message',
-                    id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }, { attempt, packet }));
+                    id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }, { attempt, packet, observation }));
                 }
                 return reply;
               }
@@ -675,7 +867,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               const reply = { handoffFingerprint: rejectHandoff?.(handoff) ?? handoff.fingerprint, ...response };
               if (response.disposition === 'handoff-unusable' || response.receipt?.disposition === 'base-moved') {
                 agentEvents.push(...typedEvents({ agentId: observation.agentId, type: 'assistant.message',
-                  id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }));
+                  id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }, { attempt, observation }));
               }
               return reply;
             } finally { observation.completedAt = observation.startedAt + 500; observation.status = 'completed'; }
@@ -695,7 +887,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     },
   };
   let controller;
-  const connect = () => {
+  const connect = (privateProtocol = privateCritique === 'default' ? undefined : privateCritique ? 1 : 0) => {
     const storage = openJournal(path);
     journal = afterClaim ? { ...storage, claim(key, value) {
       const claimed = storage.claim(key, value);
@@ -704,7 +896,9 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     } } : storage;
     workflow = defineDraftWorkflow(journal);
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
-      privateCritiqueProtocol: privateCritique ? 1 : 0, phaseStartProtocol: phaseStart ? 1 : 0,
+      schedulePanels: observePanelCapacity,
+      privateCritiqueProtocol: privateProtocol,
+      phaseStartProtocol: phaseStart ? 1 : 0,
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
       capabilityProtocol: capability ? 1 : 0,
       ...(profileReaders ? { profileReaders } : { resolveProfile: async () => profile }) });
@@ -714,10 +908,10 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     setUnavailable: (modelId, effort) => { unavailable = { modelId, effort }; },
     setMode: (next) => { mode = next; },
     patchResult: (fields) => Object.assign(native.result, fields),
-    async recordPinnedKickoff(item, owners) {
+    async recordPinnedKickoff(item, owners, protocols) {
       const key = issueKey(item);
       const binding = { scope: item, profile, feedback: true, humanInput: true, reportClock: true,
-        validationProtocol: 1, requiredChecksOnly: true, owners };
+        validationProtocol: 1, requiredChecksOnly: true, owners, ...protocols };
       const fingerprint = digest(binding);
       assert(journal.claim(key, { version: 1, fingerprint, binding }));
       const run = await session.workflow.start(workflow, {
@@ -765,8 +959,139 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     },
     calls, logs, nativePhases, finishReports, questions, promotions, publications, workflow: () => workflow,
     profile, path, journal: () => journal,
-    get starts() { return starts; }, get limits() { return limits; } };
+    get starts() { return starts; }, get limits() { return limits; }, get peak() { return peak; } };
 }
+
+test('runner uses verified serial dispatch when only total native approval is reported', async (t) => {
+  const h = await harness(t, { panel: true, observePanelCapacity: true, panelApproval: { maxTotalSubagents: 100 },
+    async lensResponse(_subject, receipt) { return receipt; } });
+  const scopes = [scope, ...[8, 9].map((issue) =>
+    ({ ...scope, issue, branch: `feat/${issue}-example`, worktree: `E:\\project\\${issue}-example` }))];
+  await h.invoke({ action: 'start', scopes, mode: 'parallel', maxAgents: 3, reviewLensConcurrency: 3 });
+  const { result } = await h.settle();
+  assert.deepEqual(result.items.map(({ status }) => status), Array(3).fill('verified-draft'));
+  assert.equal(h.lenses.length, 9);
+  assert.equal(h.peak, 1);
+  assert.match(h.logs.join('\n'), /requested 3, effective ceiling 1, aggregate 1.+serial only/);
+});
+
+test('parallel runner opens and drains three real lens calls before touching the exact candidate again', async (t) => {
+  for (const gap of [false, true]) await t.test(gap ? 'missing required receipt' : 'verified join', async (t) => {
+    const twoEntered = Promise.withResolvers(), allEntered = Promise.withResolvers(), otherRelease = Promise.withResolvers();
+    let otherActive = false;
+    const ids = ['architecture', 'engineering', 'security'];
+    const releases = new Map(ids.map((id) => [id, Promise.withResolvers()]));
+    const left = new Map(ids.map((id) => [id, Promise.withResolvers()]));
+    const active = new Set(), exits = [], writes = [];
+    const h = await harness(t, { panel: true, observePanelCapacity: true, async lensResponse(subject, result, native) {
+      if (subject.candidate.pr !== target.pr) return result;
+      active.add(native.agentId);
+      if (active.size === 2) twoEntered.resolve();
+      if (active.size === 3) allEntered.resolve();
+      await releases.get(subject.lens.id).promise;
+      active.delete(native.agentId);
+      exits.push(subject.lens.id);
+      left.get(subject.lens.id).resolve();
+      return gap && subject.lens.id === 'security' ? null : result;
+    }, async respond({ attempt, result }) {
+      if (attempt.scope.issue === 8 && attempt.phase === 'triage') {
+        otherActive = true;
+        await otherRelease.promise;
+        otherActive = false;
+      }
+      if (attempt.scope.issue === scope.issue &&
+        ['publish-review', 'correct', 'proof', 'assess'].includes(attempt.phase)) {
+        assert.equal(active.size, 0);
+        if (attempt.phase === 'publish-review') writes.push(result.receipt.publication.bodySha256);
+      }
+      return result;
+    } });
+    const scopes = [scope, ...[8, 9].map((issue) =>
+      ({ ...scope, issue, branch: `feat/${issue}-example`, worktree: `E:\\project\\${issue}-example` }))];
+    await h.invoke({ action: 'start', scopes, mode: 'parallel', maxAgents: 3, reviewLensConcurrency: 3 });
+    const running = h.settle();
+    let watch;
+    const watchdog = new Promise((_, reject) => {
+      watch = setTimeout(() => reject(new Error('The three lens calls never overlapped')), 2500);
+    });
+    try {
+      await Promise.race([twoEntered.promise, watchdog]);
+      assert.equal(otherActive, true);
+      otherRelease.resolve();
+      await Promise.race([allEntered.promise, watchdog]);
+      assert.equal(h.peak, 3);
+      const native = h.lenses.filter(({ subject }) => subject.candidate.pr === target.pr).map(({ observation }) => observation);
+      assert.equal(new Set(native.map(({ toolCallId }) => toolCallId)).size, 3);
+      assert(native.every(({ status }) => status === 'running'));
+      for (const id of ids.toReversed()) {
+        assert.deepEqual(writes, []);
+        releases.get(id).resolve();
+        await left.get(id).promise;
+      }
+    } finally {
+      clearTimeout(watch);
+      otherRelease.resolve();
+      for (const release of releases.values()) release.resolve();
+      await running;
+    }
+    assert.deepEqual(exits, ids.toReversed());
+    const { result } = await running;
+    assert.equal(result.items[0].status, gap ? 'blocked' : 'verified-draft');
+    assert.equal(writes.length, gap ? 0 : 1);
+  });
+
+  await t.test('fresh runner retains peer receipts and does not replace a lens with unknown native settlement', async (t) => {
+    let visible = false;
+    const h = await harness(t, { panel: true, observePanelCapacity: true,
+      projectUsage: (agents) => agents.filter(({ label }) => visible || !label.includes(':lens:engineering:')) });
+    await assert.rejects(h.invoke({ action: 'start', scope, reviewLensConcurrency: 7 }), /from 1 to 6/);
+    assert.equal(h.starts, 0);
+    const started = await h.invoke({ action: 'start', scope });
+    assert.deepEqual(started.reviewScheduling, { requested: 3, effective: 1, aggregateLimit: 1, fallback: 'existing native worker ceiling' });
+    assert.equal((await h.settle()).status, 'paused');
+    const ids = () => h.lenses.map(({ subject }) => subject.lens.id);
+    assert.deepEqual(ids(), ['architecture', 'engineering']);
+    const first = h.read('native-run:review:lens:architecture:result');
+    assert.equal(h.read('native-run:publish-review:intent'), undefined);
+    visible = true;
+    assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+    assert.deepEqual(ids(), ['architecture', 'engineering', 'security']);
+    assert.deepEqual(h.read('native-run:review:lens:architecture:result'), first);
+  });
+
+  await t.test('fresh runner joins and publishes once per validated head across two corrections', async (t) => {
+    const heads = new Map();
+    const publication = new Map();
+    const h = await harness(t, { panel: true, observePanelCapacity: true, loop: true, correctionLimit: 2,
+      lensResponse(subject, result) {
+        const lenses = heads.get(subject.candidate.head) ?? [];
+        lenses.push(subject.lens.id);
+        heads.set(subject.candidate.head, lenses);
+        if (heads.size <= 2 && subject.lens.id === 'architecture') result.finding = {
+          invariant: `Invariant ${heads.size}`, trigger: 'Candidate advances', impact: 'State not reconciled',
+          correction: 'Reconcile the expected state', evidence: 'Bound fixture observation',
+        };
+        return result;
+      }, respond({ attempt, mode, result }) {
+        if (['publish-review', 'publish-re-review'].includes(attempt.phase) && mode === 'execute') {
+          const receipt = result.receipt.publication;
+          assert(!publication.has(receipt.candidate.head));
+          receipt.id = 41 + publication.size;
+          receipt.url = `https://github.com/${scope.repository}/pull/${target.pr}#pullrequestreview-${receipt.id}`;
+          publication.set(receipt.candidate.head, receipt.bodySha256);
+        }
+        return result;
+      } });
+    await h.invoke({ action: 'start', scope, reviewLensConcurrency: 1 });
+    const done = await h.settle();
+    assert.equal(done.result.status, 'verified-draft');
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 2);
+    assert.deepEqual([...heads.values()], Array.from({ length: 3 }, () => ['architecture', 'engineering', 'security']));
+    assert.deepEqual([...publication.keys()], [...heads.keys()]);
+    assert.equal(new Set(publication.values()).size, 3);
+    assert.equal(h.peak, 1);
+  });
+});
 
 test('private planning revalidates target movement without discarding the draft or shared charges', async (t) => {
   for (const identical of [true, false]) {
@@ -2326,6 +2651,7 @@ test('holds accept only bounded compatible codes and do not turn foreign or unce
     ['missing', { ...isolationHold, kind: 'missing-capability', evidence: 'capability-absent', missing: 'capability-support' }, 'missing-capability'],
     ['denied', { ...isolationHold, kind: 'denied-permission', evidence: 'permission-denied', missing: 'authorized-access' }, 'denied-permission'],
     ['policy', { version: 1, kind: 'policy', prerequisite: 'policy', evidence: 'policy-gate', missing: 'policy-approval' }, 'policy'],
+    ['validation', { version: 1, kind: 'validation', prerequisite: 'validation', evidence: 'validation-gate', missing: 'passing-validation' }, 'validation'],
     ['forged', { ...isolationHold, provenance: 'verified', source: 'C:\\private\\**raw**', reference: 'ordinary sensitive words' }],
     ['oversized', { ...isolationHold, prerequisite: 'PRIVATE_KEY'.repeat(500) }],
     ['absent', undefined],
@@ -2484,8 +2810,12 @@ test('a checked draft receipt reconciles a lost Implement reply without another 
 });
 
 test('a substantive private Critique hold is read back with its own verified handoff, not retried', async (t) => {
-  for (const mixed of [false, true]) await t.test(mixed ? 'mixed handoff' : 'substantive hold', async (t) => {
-    const h = await harness(t, { loop: true, privateCritique: true, phaseStart: true, movement: true,
+  const cases = [
+    { protocol: 1, mixed: false }, { protocol: 1, mixed: true },
+    { protocol: 2, mixed: false }, { protocol: 2, mixed: true },
+  ];
+  for (const { protocol, mixed } of cases) await t.test(`v${protocol}: ${mixed ? 'mixed handoff' : 'substantive hold'}`, async (t) => {
+    const h = await harness(t, { loop: true, privateCritique: protocol === 2 ? 'default' : true, phaseStart: true, movement: true,
       workerRecovery: true, capability: true, respond({ attempt, result }) {
         classifyFixture(attempt, result, { triage: [isolationPrerequisite],
           draft: [{ ...isolationPrerequisite, path: 'unavailable' }] });
@@ -2497,11 +2827,16 @@ test('a substantive private Critique hold is read back with its own verified han
     const { result } = await h.settle();
     h.connect();
     const observed = await h.invoke({ action: 'status', ...select });
-    if (mixed) assert.match(observed.result.reason, /no verified diagnostic detail/);
+    if (mixed && protocol === 2) {
+      assert.match(observed.result.reason, /terminal-reply-invalid/);
+      assert.equal(observed.result.diagnostic, undefined);
+      assert.equal(h.read('native-run:draft-critique:handoff-result'), undefined);
+    } else if (mixed) assert.match(observed.result.reason, /no verified diagnostic detail/);
     else assert.equal(observed.result.diagnostic?.provenance, 'worker-reported');
     assert.deepEqual(observed.result.diagnostic, result.diagnostic);
     assert.deepEqual(observed.current.diagnostic, result.diagnostic);
     assert.equal(h.journal().read('native-run:private-critique-retry-v1'), undefined);
+    assert.equal(h.read('native-run:plan:intent'), undefined);
     assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage', 'draft-plan', 'draft-critique']);
     assert.doesNotMatch(JSON.stringify([observed, h.logs, h.questions]), /PRIVATE critique prose/);
   });
@@ -3048,6 +3383,28 @@ const preRenameOwners = crlfOwners ? '608a11daac22d91f1b6af2198cd340e8a63930b291
   : '87cfb4db5de650d8107e0971b86121c3cb530a7b4602475e73c34e0af2f47079';
 const preHostOwners = crlfOwners ? 'ee079dbce6ecd10da711f7dd539b1b30d26da365ca486c71df84a32c5cf07a9c'
   : 'a4c341e89ed2d3cc926394787c5fe5ddb85f6561d6c097463af35fd063fdd8cb';
+// Whole panel-owner digests on main@71838fa, before review scheduling.
+const serialPanelOwners = crlfOwners ? 'dfaf7b3e573f9f60dc5d27705973e7b4ed0b7dbd8b249d55aa3fe117eb2b3797'
+  : '3ea63a5cc38b7a9d76f16ad3f31eb831ddd8fcf2c231739d667b4324d2402964';
+
+test('an existing serial panel resumes under its original owner bytes and without a scheduling pin', async (t) => {
+  let stopAfterFirst = true;
+  const h = await harness(t, { panel: true, observePanelCapacity: true, lensResponse(_subject, result) {
+    if (stopAfterFirst) h.setUnavailable('gpt-6.1-terra');
+    return result;
+  } });
+  await h.recordPinnedKickoff(scope, serialPanelOwners, { panelProtocol: 1 });
+  assert.equal((await h.settle()).status, 'paused');
+  assert.equal(h.lenses.length, 1);
+  stopAfterFirst = false;
+  h.setUnavailable(undefined);
+  h.connect();
+  const settled = await h.invoke({ action: 'resume', ...select });
+  assert.equal(settled.reviewScheduling, undefined);
+  assert.equal(settled.result.status, 'verified-draft');
+  assert.equal(h.read('panel-capacity:native-run'), undefined);
+  assert.deepEqual(h.lenses.map(({ subject }) => subject.lens.id), ['architecture', 'engineering', 'security']);
+});
 
 test('the native runner pins the winning bytes and exact dispatch through reconciliation', async (t) => {
   const first = { model: 'gpt-6.2-sol', reasoningEffort: 'high' };

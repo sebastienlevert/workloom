@@ -1,5 +1,6 @@
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { phaseDiagnostics } from './phase-start.mjs';
+import { privateCritiqueDiagnostics } from './private-critique.mjs';
 import { recoveryExhausted, recoveryHold, recoveryPending } from './worker-recovery.mjs';
 import { capabilityHold, projectDiagnostic, unavailableHold, unresolvedCapability } from './capability-holds.mjs';
 
@@ -63,10 +64,18 @@ export async function readUsage(workflow, runId) {
   try {
     const detail = await workflow.getRunDetail(runId);
     if (detail.runId !== runId || !Array.isArray(detail.agents)) return labels;
+    const agentIds = new Map(), callIds = new Map();
     for (const agent of detail.agents) {
       if (agent.runId !== runId || typeof agent.label !== 'string') continue;
       // Ambiguous attribution must not be reported as a measured charge.
       labels.set(agent.label, labels.has(agent.label) ? null : agent);
+      for (const [key, seen] of [[agent.agentId, agentIds], [agent.toolCallId, callIds]]) {
+        if (!key) continue;
+        if (seen.has(key)) {
+          labels.set(seen.get(key), null);
+          labels.set(agent.label, null);
+        } else seen.set(key, agent.label);
+      }
     }
   } catch { /* Older or unavailable runtimes have no attributable observations. */ }
   return labels;
@@ -141,6 +150,7 @@ const displayableHoldReasons = new Set([
   'The target advance changed effective delivery, validation or panel requirements.',
 ]);
 function holdReason(id, reason) {
+  if (id === 'draft-critique' && privateCritiqueDiagnostics.includes(reason)) return reason;
   if (displayableHoldReasons.has(reason)) return reason;
   if (id === 'revalidate-base' && typeof reason === 'string' &&
     /^The proposed advance changed verified private-planning evidence \((?:acceptance|dependencies|access|destination|policy)(?:, (?:acceptance|dependencies|access|destination|policy))*\)\.$/.test(reason)) return reason;

@@ -35,16 +35,19 @@ hold rather than guessing.
   verification, do not reserve a transition or start a successor. An inventory
   records requirements, not proof that the host enforces them.
 - **Draft Plan:** read the original acceptance and report the same assessment
-  format, adding `path` to each prerequisite (`native-read-only` for a supported
-  path or `unavailable`). In the assessment add `deliverables: []` or
+  format, adding `path` to each prerequisite (`native-read-only` for a declared
+  read-only path or `unavailable`). The declaration does not establish
+  provider support or runtime enforcement. In the assessment add `deliverables: []` or
   `{capability, check: "post-implementation"}` entries. Explain in the exact
   private plan what the path can establish, when it must be used, and what
   remains unverified. Do not assert enforcement from SDK declaration acceptance.
 - **Critique and Plan publication:** independently compare the live original
   acceptance, both inventories, and the exact full draft bytes. If a requirement
   is omitted, recast as a deliverable, newly introduced by the text but not
-  assessed, or lacks a supported verification path, hold. No publication or
-  writer effect is allowed in that case. The publisher repeats this check
+  assessed, or lacks an independently verified path, hold. The runner does not
+  have an independently verified native observer for either prerequisite; even
+  `native-read-only` stays held when independent evidence is missing. Neither
+  publication nor writer effects are allowed in that case. The publisher repeats this check
   before any POST, not after it; require accepted critique for this exact
   revision and base if either inventory requires a capability, independent of
   the risk signals. A supported later check is not itself proof. For a passed
@@ -54,6 +57,10 @@ hold rather than guessing.
   Read-only recovery may observe existing effects, never create them. If proof
   is absent, report a substantive hold instead of treating static declarations,
   a correlated worker reply or an accepted plan as host-enforcement evidence.
+
+An unusable or uncertain private Critique v2 handoff is not a substantive
+prerequisite hold. A handoff rejection cannot carry a capability diagnostic or
+authorize a retry. Preserve the separate guarded contract for pinned v1 runs.
 
 For model-coordinated runs pinned to `capabilityProtocol: 1`, the independent
 Triage assessment and plan comparison belong in the coordinator's readiness

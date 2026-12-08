@@ -34,6 +34,7 @@ the [executor contract](references/executor-contract.md), not another batch.
 /factory owner/repo#123 --runner --merge
 /factory owner/repo#123 owner/repo#124 --runner
 /factory owner/repo#123 owner/repo#124 --runner --parallel --max-agents 2
+/factory owner/repo#123 --review-lens-concurrency 1
 /workloom:factory --status
 /factory owner/repo#123 --runner --status
 /factory owner/repo#123 --runner --resume
@@ -76,9 +77,11 @@ packaged `workloom_factory_runner` tool to run these operations. Follow the
 kickoff, `--status`, `--resume` or an explicit `--retry` of an eligible settled
 hold. [Controller-verified phase starts](references/phase-start-v1.md) remove the
 worker's journal dependency on new runs and define the narrow no-effect
-Implement retry. A private Plan Critique handoff failure has its own
-[verification and retry contract](references/private-critique-v1.md); do not
-edit or publish the private plan to retry it. For an inline handoff, Factory
+Implement retry. Fresh inline private Plan Critique handoff failures use the
+[v2 evidence hold](references/private-critique-v2.md); they cannot retry. An
+already pinned v1 run or eligible legacy recovery keeps its
+[original contract](references/private-critique-v1.md); do not edit or publish
+the private plan to retry it. For a v1 inline handoff, Factory
 requires the settled reviewer's matching native failure reply. Before that reply,
 Factory permits only a verified successful load of the required Review skill.
 Legacy recovery also requires the ordered native history of the exact failed
@@ -215,11 +218,13 @@ readiness/start and phase bindings, and verify it on recovery. Follow the
 for legacy and mismatched records. Do not infer the protocol from the profile
 version or from the currently installed skill.
 
-Preserve `--max-agents` as the occupied-feature cap. Reserve a coordinator and
-one phase-worker allowance per feature: at most N coordinators plus N workers,
-or 2N Factory-created children. Report that total bound, intersect native limits
-and reserve worker headroom before admission. Workers cannot delegate further.
-Only one phase attempt per feature may be active, waiting or cleanup-unknown.
+Preserve `--max-agents` as the occupied-feature cap. Reserve one coordinator
+and at least one phase-worker slot per feature. Before admission, follow the
+[review scheduling contract](references/review-scheduling.md) to pin the
+separate `--review-lens-concurrency` setting and account for any additional
+read-only panel slots inside the verified host ceiling. Report the total bound
+and reserve worker headroom before launch. A feature has one ordinary phase
+worker or one bounded review panel, never both. Workers cannot delegate further.
 Use the phase contract's readiness/start, single-writer, evidence and cleanup
 guards; neither a new worker nor higher effort resets correction/usage budgets.
 Legacy no-profile runs retain direct execution; resume does not silently migrate.
@@ -239,12 +244,13 @@ Follow the
 both inventories against the exact original acceptance and plan. Require
 independent critique for a required capability even with empty risk signals.
 Missing risk or prerequisite metadata is not evidence of simple work. Keep the
-full plan private until the inventories and supported verification paths are
-verified and any required critique accepts the exact draft. Then start the bound
-Plan Issue publisher. A supported path is not proof of runtime enforcement; the
-consuming worker must verify live evidence before acting. Hold when the required
-evidence cannot be established. Verified legacy admissions keep their original
-planning order and critique gates.
+full plan private until the inventories are checked, any required critique
+accepts the exact draft, and any prerequisite has an independently verified
+path. Only then start the bound Plan Issue publisher. A `native-read-only`
+declaration is not proof of support or runtime enforcement. Without independent
+evidence the runner holds before publication; without live evidence a consuming
+phase must not act. Verified legacy admissions keep their original planning
+order and critique gates.
 
 Count coherent corrections by stable unresolved invariant group as well as the
 total budget. At the configured related-correction threshold, pause that item's
@@ -502,7 +508,8 @@ ownership and stop on competing implementation rather than claiming a lock.
 
 ## Per-issue owner chain
 
-For a new run use the [Factory review panel](references/review-panel.md) for
+For a new run use the [Factory review panel](references/review-panel.md) with
+[bounded lens scheduling](references/review-scheduling.md) for
 independent Architecture, Engineering and defensive Security reviews, with one
 verified COMMENT publication per candidate. Use the same verifier for the
 model-coordinated and deterministic routes; standalone Review is unchanged.
@@ -699,7 +706,7 @@ Do not invent an ordered list of future issues that have not been selected.
 - Parent handoff/resume follows verified child results and cleanup, not component timers or untrusted content.
 - Existing owners perform implementation, review, proof, approval and guarded merge; no copied merge commands.
 - One feature coordinator owns the lifecycle through fresh profile-selected phase workers; the parent only admits and verifies advancement.
-- Config/capability validation precedes launch; one phase worker per feature, total child capacity and quiescence prevent nested fan-out or competing writers.
+- Config/capability validation precedes launch; exclusive ordinary phases and bounded lens grants prevent nested fan-out or competing writers.
 - Available Flight Deck uses native sessions; absent plugin uses regular subagents, never silent fallback from a native hold.
 - Correlated two-way messages, readiness/start receipts and exact executor recovery prevent duplicate workers.
 - Parent and executor identities stay distinct; idle turns and unverified cleanup cannot complete an item.

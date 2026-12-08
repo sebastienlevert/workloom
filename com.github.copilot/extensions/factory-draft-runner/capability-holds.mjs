@@ -121,8 +121,7 @@ export function unavailablePathDiagnostic(attempt, capability) {
 }
 
 function noNativeVerifier(attempt, capability, boundary) {
-  // The native API cannot verify either capability independently. A worker's
-  // declaration of a read-only path does not establish runner support.
+  // The runner has no independent native verifier for these prerequisites.
   return { ...unavailablePathDiagnostic(attempt, capability), evidence: 'no-native-verifier',
     reference: reference(attempt, boundary) };
 }

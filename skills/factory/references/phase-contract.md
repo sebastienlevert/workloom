@@ -79,8 +79,9 @@ For model-coordinated bindings pinned to `capabilityProtocol: 1`, start planning
 in private draft mode with no GitHub writes. The coordinator compares
 independent Triage and draft assessments against the exact original acceptance,
 base and full private plan under the [capability contract](capability-holds-v1.md). Missing/mismatched
-assessments, unclassified prerequisites or unsupported verification paths hold
-publication. If either inventory requires a capability or the pinned process
+assessments, unclassified prerequisites or a path that has not been
+independently verified hold publication. `native-read-only` only declares a path.
+If either inventory requires a capability or the pinned process
 policy requires critique, obtain a distinct read-only critic's accepted receipt
 for those exact inputs before authorizing publication.
 
@@ -110,18 +111,17 @@ or another pipeline merely because the phase changed.
 ## Bound launch, handoff and cleanup
 
 The parent still admits only feature coordinators. Each occupied feature slot
-reserves one coordinator and one phase-worker allowance. For feature cap N,
-Factory-created children are bounded by **N coordinators + N workers = 2N**;
-the already-running Factory parent is not a newly created child. Intersect
-stricter host limits before admission, counting existing owned work and reserving
-worker headroom. Do not launch N coordinators and then discover no worker can run.
-Report both the occupied-feature cap and total child-agent bound at kickoff.
+reserves one coordinator and at least one worker allowance. The legacy bound
+is **N coordinators + N workers = 2N**. For a fresh scheduling pin, use the
+[parallel review allocation](review-scheduling.md) within verified host
+capacity. The already-running parent is not a newly created child. Reserve
+headroom before admission and report the feature cap and total child bound.
 
-Keep one active phase worker per feature, including starting, waiting, blocked
-and cleanup-unknown attempts. Do not overlap reviewers/proof writers with an
-implementation attempt, count only visibly running processes, release an unknown
-worker, or bypass the bound through deeper nesting. Read-only phases are also
-sequential initially; distinct admitted features may overlap within their caps.
+Keep one ordinary worker or one bounded read-only panel per feature, including
+starting, waiting, blocked and cleanup-unknown attempts. Keep legacy phases
+serial. For a pinned panel, hold every reserved slot until native settlement;
+do not overlap that panel with authoring, proof, or Post. Distinct admitted
+features may overlap within their grants.
 
 With Flight Deck, keep one ordinary native coordinator session per worktree and
 use advertised phase subagents inside it, not another Flight Deck/Copilot session
