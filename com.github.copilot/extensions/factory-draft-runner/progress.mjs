@@ -1,5 +1,6 @@
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { phaseDiagnostics } from './phase-start.mjs';
+import { privateCritiqueDiagnostics } from './private-critique.mjs';
 import { recoveryExhausted, recoveryHold, recoveryPending } from './worker-recovery.mjs';
 
 const narrative = {
@@ -147,6 +148,7 @@ const displayableHoldReasons = new Set([
   'The target advance changed effective delivery, validation or panel requirements.',
 ]);
 function holdReason(id, reason) {
+  if (id === 'draft-critique' && privateCritiqueDiagnostics.includes(reason)) return reason;
   if (displayableHoldReasons.has(reason)) return reason;
   if (id === 'revalidate-base' && typeof reason === 'string' &&
     /^The proposed advance changed verified private-planning evidence \((?:acceptance|dependencies|access|destination|policy)(?:, (?:acceptance|dependencies|access|destination|policy))*\)\.$/.test(reason)) return reason;

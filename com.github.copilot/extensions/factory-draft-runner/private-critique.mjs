@@ -7,7 +7,23 @@ import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs
 import { checkPhaseReply, phaseStartKey, usesPhaseStart, workerStartFailure } from './phase-start.mjs';
 
 export const handoffFailure = 'The private Plan Critique start handoff was unusable before evaluation.';
+export const privateCritiqueVersion = 2;
 export const privateRetryKey = (runId) => `${runId}:private-critique-retry-v1`;
+const handoffDiagnostic = (code, explanation) => `${code}: ${explanation} No retry was authorized.`;
+const bindingInvalid = handoffDiagnostic('handoff-binding-invalid', 'The controller could not verify the attempt and plan revision.');
+const replyInvalid = handoffDiagnostic('terminal-reply-invalid', 'The controller could not verify the matching reviewer failure reply.');
+const rejectedHandoff = (code, explanation) => handoffDiagnostic(code, `The reviewer reported an unusable handoff; ${explanation}`);
+const privateEvidenceReasons = {
+  'reviewer-identity-invalid': 'the reviewer identity or settlement does not match.',
+  'reviewer-cancelled': 'the native reviewer was cancelled.',
+  'review-provenance-mismatch': 'the Review source or content differs from the pinned owner.',
+  'review-provenance-unverified': 'the pinned Review source and content could not be verified.',
+  'permission-activity': 'the controller observed permission activity.',
+  'unexpected-activity': 'the controller could not account for reviewer activity.',
+  'history-completeness-unverified': 'the host did not attest complete event coverage.',
+};
+export const privateCritiqueDiagnostics = [bindingInvalid, replyInvalid,
+  ...Object.entries(privateEvidenceReasons).map(([code, explanation]) => rejectedHandoff(code, explanation))];
 const fullEventHistoryVersion = 1;
 const hashPlanBody = (body) => createHash('sha256').update(body, 'utf8').digest('hex');
 const same = (a, b) => digest(a ?? null) === digest(b ?? null);
@@ -74,13 +90,105 @@ async function settledHandoffFailure(session, attempt, handoff) {
     eventHistoryVersion: fullEventHistoryVersion };
 }
 
-export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, dispatch }) {
+async function classifyHandoffFailure(session, attempt, handoff, reviewOwner) {
+  const coverageHold = 'history-completeness-unverified';
+  const identityHold = 'reviewer-identity-invalid';
+  let agent;
+  try {
+    const detail = await session.workflow.getRunDetail(handoff.runId);
+    if (detail.runId !== handoff.runId) return identityHold;
+    const matches = detail.agents.filter(({ label }) => label === handoff.label);
+    if (matches.length !== 1) return identityHold;
+    [agent] = matches;
+    if (agent.runId !== handoff.runId || !hasEventId(agent.agentId) || !hasEventId(agent.toolCallId) ||
+      detail.agents.some((other) => other !== agent &&
+        (other.agentId === agent.agentId || other.toolCallId === agent.toolCallId))) return identityHold;
+    if (agent.status === 'cancelled') return 'reviewer-cancelled';
+    if (agent.status !== 'completed' || !Number.isSafeInteger(agent.startedAt) ||
+      !Number.isSafeInteger(agent.completedAt) || agent.completedAt < agent.startedAt) return identityHold;
+  } catch { return identityHold; }
+
+  let events;
+  try { events = await exactAgentEvents(session, agent.agentId, { classifyForeign: true }); }
+  catch (error) { return error === foreignReviewerEvent ? identityHold : coverageHold; }
+  if (!events.every(({ id }) => hasEventId(id)) || new Set(events.map(({ id }) => id)).size !== events.length)
+    return coverageHold;
+  if (events.some(({ type }) => type === 'permission.requested' || type === 'permission.completed')) return 'permission-activity';
+  if (events.some(({ data }) => data?.parentToolCallId !== undefined && data.parentToolCallId !== agent.toolCallId))
+    return identityHold;
+  const activity = events.filter(({ type, data }) => type !== 'assistant.usage' &&
+    !(type === 'assistant.streaming_delta' && Number.isSafeInteger(data?.totalResponseSizeBytes) &&
+      data.totalResponseSizeBytes >= 0 && Object.keys(data).length === 1));
+  const first = activity[0], last = activity.at(-1);
+  if (first?.type === 'subagent.started' && first.data?.toolCallId !== agent.toolCallId ||
+    last?.type === 'subagent.completed' && last.data?.toolCallId !== agent.toolCallId) return identityHold;
+  if (last?.type === 'subagent.completed' && last.data?.cancelled === true) return 'reviewer-cancelled';
+  if (first?.type !== 'subagent.started' || last?.type !== 'subagent.completed') return coverageHold;
+  if (last.data.cancelled !== undefined && last.data.cancelled !== false) return identityHold;
+
+  const transcript = [];
+  const turns = new Set(), messages = new Set();
+  let turn, streamed;
+  for (const event of activity.slice(1, -1)) {
+    const { type, data } = event;
+    if (type === 'assistant.turn_start') {
+      if (turn || streamed || !hasEventId(data?.turnId) || turns.has(data.turnId)) return 'unexpected-activity';
+      turn = data.turnId;
+      turns.add(turn);
+    } else if (type === 'assistant.turn_end') {
+      if (!turn || streamed || data?.turnId !== turn) return 'unexpected-activity';
+      turn = undefined;
+    } else if (type === 'assistant.message_start') {
+      if (streamed || !hasEventId(data?.messageId) || messages.has(data.messageId)) return 'unexpected-activity';
+      streamed = { id: data.messageId, content: '' };
+    } else if (type === 'assistant.message_delta') {
+      if (!streamed || data?.messageId !== streamed.id || typeof data.deltaContent !== 'string' ||
+        streamed.content.length + data.deltaContent.length > 4096) return 'unexpected-activity';
+      streamed.content += data.deltaContent;
+    } else {
+      if (streamed && (type !== 'assistant.message' || data?.messageId !== streamed.id ||
+        data.content !== streamed.content)) return 'unexpected-activity';
+      if (type === 'assistant.message') {
+        if (!hasEventId(data?.messageId) || messages.has(data.messageId) ||
+          data.turnId !== undefined && data.turnId !== turn) return 'unexpected-activity';
+        messages.add(data.messageId);
+      }
+      streamed = undefined;
+      transcript.push(event);
+    }
+  }
+  if (turn || streamed) return 'unexpected-activity';
+  const final = transcript.pop();
+  if (final?.type !== 'assistant.message' || typeof final.data.content !== 'string' ||
+    final.data.content.length > 4096 || !noTools(final.data.toolRequests) || !noTools(final.data.serverTools)) return 'terminal-reply-invalid';
+  try {
+    const reply = normalize(attempt, handoff, JSON.parse(final.data.content));
+    if (reply?.receipt?.disposition !== 'handoff-unusable') return 'terminal-reply-invalid';
+  } catch { return 'terminal-reply-invalid'; }
+
+  if (!onlyOwnerSkillLoad(transcript, 'review')) return 'unexpected-activity';
+  if (transcript.length) {
+    const [request] = transcript[0].data.toolRequests;
+    if (request.toolCallId === agent.toolCallId || request.mcpServerName || request.mcpToolName) return 'unexpected-activity';
+    // The documented skill.invoked projection is native evidence, not tool response prose.
+    const delivered = transcript[3]?.data;
+    if (!reviewOwner || !hasEventId(delivered?.path) || typeof delivered.content !== 'string')
+      return 'review-provenance-unverified';
+    if (delivered.path !== reviewOwner.path || delivered.content !== reviewOwner.content)
+      return 'review-provenance-mismatch';
+  }
+  // Paged events can omit pruned ephemeral activity even when all visible records match.
+  return coverageHold;
+}
+
+export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, dispatch, reviewOwner }) {
   const key = attempt.attemptId;
   const label = `${key}:execute`;
+  const hardened = attempt.privateCritiqueProtocol === privateCritiqueVersion;
   let handoff;
   try {
     const { binding, ...data } = attempt;
-    assert(digest(data) === binding && attempt.privateCritiqueProtocol === 1 && draftAttempt.phase === 'draft-plan');
+    assert(digest(data) === binding && (hardened || attempt.privateCritiqueProtocol === 1) && draftAttempt.phase === 'draft-plan');
     const start = checkedEntry(journal, `${key}:intent`, binding);
     if (mode === 'reconcile') checkedEntry(journal, `${key}:reconcile`, binding);
     const plan = checkedDraft(journal, attempt, draftAttempt);
@@ -91,6 +199,7 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
       const saved = journal.read(`${key}:handoff-result`);
       if (!same(journal.read(`${key}:handoff`), handoff) || saved?.fingerprint !== handoff.fingerprint) return;
       if (saved.response?.disposition === 'handoff-unusable') {
+        if (hardened) return;
         const observed = await settledHandoffFailure(ctx.session, attempt, handoff);
         if (saved.agentId !== observed.agentId || saved.toolCallId !== observed.toolCallId ||
           saved.preReviewEventId !== observed.preReviewEventId || saved.eventHistoryVersion !== observed.eventHistoryVersion) return;
@@ -101,20 +210,36 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
     checkedEntry(journal, `${key}:intent`, binding);
     checkedDraft(journal, attempt, draftAttempt);
   } catch {
-    return mode === 'execute' ? block(attempt, 'The controller could not verify the reserved private critique start or current draft.') : undefined;
+    return mode === 'execute' ? block(attempt, hardened ? bindingInvalid :
+      'The controller could not verify the reserved private critique start or current draft.') : undefined;
   }
-  const response = await dispatch(handoff, label);
+  let response;
+  try { response = await dispatch(handoff, label); }
+  catch (error) {
+    if (!hardened) throw error;
+    ctx.signal?.throwIfAborted();
+    return;
+  }
   ctx.signal?.throwIfAborted();
   try {
     checkedEntry(journal, `${key}:intent`, attempt.binding);
     checkedDraft(journal, attempt, draftAttempt);
+    if (hardened) assert(same(journal.read(`${key}:handoff`), handoff));
   } catch {
-    return block(attempt, 'The reserved start or current private draft changed during critique.');
+    return block(attempt, hardened ? bindingInvalid : 'The reserved start or current private draft changed during critique.');
   }
   const checked = normalize(attempt, handoff, response);
+  if (hardened && response != null && !checked) return block(attempt,
+    response.attemptId !== attempt.attemptId || response.binding !== attempt.binding ||
+    response.handoffFingerprint !== handoff.fingerprint ? bindingInvalid : replyInvalid);
   if (!checked || checked.status === 'unknown') return checked;
   let native;
   if (checked.receipt?.disposition === 'handoff-unusable') {
+    if (hardened) {
+      const code = await classifyHandoffFailure(ctx.session, attempt, handoff, reviewOwner);
+      ctx.signal?.throwIfAborted();
+      return block(attempt, code === 'terminal-reply-invalid' ? replyInvalid : rejectedHandoff(code, privateEvidenceReasons[code]));
+    }
     try { native = await settledHandoffFailure(ctx.session, attempt, handoff); }
     catch { return block(attempt, 'Native evidence does not verify a matching handoff failure before review activity.'); }
   }
@@ -153,6 +278,7 @@ function normalize(attempt, handoff, response) {
 }
 
 export function verifyPrivateOutcome(journal, attempt, result) {
+  if (attempt.privateCritiqueProtocol === privateCritiqueVersion && result.receipt?.disposition === 'handoff-unusable') return;
   const key = attempt.attemptId;
   const handoff = journal.read(`${key}:handoff`);
   const saved = journal.read(`${key}:handoff-result`);
@@ -172,18 +298,27 @@ export function verifyPrivateOutcome(journal, attempt, result) {
     planFingerprint: handoff.planFingerprint };
 }
 
-export async function exactAgentEvents(session, agentId) {
+const foreignReviewerEvent = Symbol('foreign reviewer event');
+export async function exactAgentEvents(session, agentId, { classifyForeign = false } = {}) {
   const read = (query) => session.rpc.eventLog.read(query);
   const events = [];
+  const cursors = new Set();
   let cursor;
   for (let page = 0; page < 10; page++) {
     const next = await read({ agentIds: [agentId], includeEphemeral: true, max: 100,
       ...(cursor ? { cursor } : {}) });
+    if (classifyForeign && Array.isArray(next?.events) && next.events.some((event) => event &&
+      hasEventId(event.agentId) && event.agentId !== agentId)) throw foreignReviewerEvent;
     assert(next.cursorStatus === 'ok' && typeof next.hasMore === 'boolean' && Array.isArray(next.events) &&
       next.events.every((event) => event.agentId === agentId && !event.checkpoint));
+    if (classifyForeign) assert(next.events.length <= 100);
     events.push(...next.events);
     if (!next.hasMore) return events;
     assert(next.cursor && next.cursor !== cursor);
+    if (classifyForeign) {
+      assert(hasEventId(next.cursor) && next.events.length > 0 && !cursors.has(next.cursor));
+      cursors.add(next.cursor);
+    }
     cursor = next.cursor;
   }
   throw new Error('The exact reviewer evidence exceeded the bounded native read.');
