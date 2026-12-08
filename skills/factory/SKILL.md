@@ -74,7 +74,10 @@ selected endpoint and explicit finite limits.
 The opt-in `--runner` route uses the [trusted-base delivery default](references/ready-runner.md)
 for new starts, falling back to draft when no default is declared. Discover the
 packaged `workloom_factory_runner` tool to run these operations. Fresh runner
-starts use [agentic coordination](references/runner-coordination.md). An explicit
+starts use [agentic coordination](references/runner-coordination.md). When the
+model route cannot be verified at a real fork, the runner can ask the developer
+to select a verified action and continue the same run. This does not waive gates.
+An explicit
 `--coordination deterministic` passes `coordination: "deterministic"` to
 the same tool on `start` only; it does not change an existing run. Follow the
 [draft runner contract](references/draft-runner.md) for single issue

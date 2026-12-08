@@ -9,16 +9,16 @@ import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost }
 import { reviewPanelAttempts, verifyLens, consolidatePanel } from '../../../skills/factory/scripts/review-panel.mjs';
 import { createPanelWorkerBudget, pinPanelScheduling, runnerPanelCapacity } from '../../../skills/factory/scripts/panel-scheduling.mjs';
 import { digest } from './journal.mjs';
-import { coordinationPin, coordinationSnapshot, coordinatorRole, decide, decisionBalance, decisionSchema,
+import { coordinationPin, coordinationSnapshot, coordinatorRole, decide, decisionBalance, decisionSchema, developerPausePrefix,
   verifyCoordinationPin } from './coordination.mjs';
 import { bindScope, issueKey, implementRetryKey, phases, phasesFor, feedbackPhases, runFactory, readSubmission, readTimeline, seedCheckpoint,
   privatePredecessor, readPrivateRecovery, implementPredecessor, readImplementRecovery, selectPinnedPhase,
-  dispatchCapabilityHold, repairIdentity } from './runner.mjs';
+  dispatchCapabilityHold, dispatchDeveloperInput, repairIdentity } from './runner.mjs';
 import { bindCheckpoint, checkpointAcceptance, privateRecoveryCheckpointVersion } from './checkpoint.mjs';
 import { describeProgress, displayHoldReason, displayPostMergeEvidence, formatFinish, formatOverview, formatStatus, localTimestamp,
   logEntry, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
-import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
+import { chooseCoordinationAction, escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
 import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema } from './capability-holds.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
   readPromotion, revalidatePromotion } from './promotion.mjs';
@@ -277,7 +277,7 @@ async function parallelPanel(ctx, journal, attempt, instructions, checkSelection
 
 async function recoverPanelGaps({ ctx, journal, attempt, subjects, gaps, receipts, agentic, scheduling,
   instructions, checkSelection, readTerminal, selectionMatches }) {
-  const { itemRunId, coordinate, candidateFence, observeLens } = agentic;
+  const { itemRunId, decideAt, candidateFence, observeLens, pin } = agentic;
   const { inspect, permit, launch, recheck } = scheduling;
   const stop = (failure) => ({ failure });
   const check = () => candidateFence(attempt.scope, attempt.inputs);
@@ -313,18 +313,28 @@ async function recoverPanelGaps({ ctx, journal, attempt, subjects, gaps, receipt
     const slots = Array.from({ length: coordinationPin.lensRepeats }, (_, n) =>
       journal.read(`${itemRunId}:lens-repeat-budget:${n + 1}`));
     const savedDecision = journal.read(decisionKey);
-    const savedRepeats = savedDecision?.snapshot.remaining.lensRepeats;
+    const automatic = pin.version === 2 && all.length === 1 && !savedDecision;
+    const autoKey = `${decisionKey}:automatic`;
+    const savedAuto = pin.version === 2 ? journal.read(autoKey) : undefined;
+    if (savedAuto && !automatic) return { hold: 'Automatic lens recovery no longer matches its verified frontier.' };
+    const savedRepeats = (savedDecision?.snapshot ?? savedAuto)?.remaining.lensRepeats;
     const remaining = savedRepeats ?? slots.filter((slot) => slot === undefined).length;
     if (remaining < 1) return stop('The read-only lens repeat allowance is exhausted.');
-    const snapshot = coordinationSnapshot({ pin: coordinationPin, runId: itemRunId, scope: attempt.scope, inputs: attempt.inputs,
+    const snapshot = coordinationSnapshot({ pin, runId: itemRunId, scope: attempt.scope, inputs: attempt.inputs,
       producing: new Map([...receipts].map(([binding, receipt]) => [`lens-${receipt.lens}`, {
         receiptHash: digest(receipt), entries: [{ hash: binding }],
       }])), boundary: 'lens-recovery', predecessor: digest(all.map(({ key }) => journal.read(`${key}:history-recovery`))),
       actions: [...all.map(({ subject }) => ({ id: `retry-${subject.lens.id}`, kind: 'retry-lens' })),
         { id: 'hold', kind: 'hold' }],
-      remaining: { lensRepeats: remaining, decisions: decisionBalance(journal, itemRunId, decisionKey) },
+      remaining: { lensRepeats: remaining, decisions: savedAuto?.remaining.decisions ?? decisionBalance(journal, itemRunId, decisionKey) },
     });
-    const verdict = await decide({ journal, key: decisionKey, runId: itemRunId, snapshot, boundary: coordinate, check, signal: ctx.signal });
+    ctx.signal?.throwIfAborted();
+    if (automatic && !(journal.claim(autoKey, snapshot) || digest(journal.read(autoKey)) === digest(snapshot)))
+      return { hold: 'Automatic lens recovery no longer matches its verified frontier.' };
+    const verdict = automatic
+      ? { disposition: 'dispatch', action: `retry-${all[0].subject.lens.id}` }
+      : await decideAt(decisionKey, snapshot, check);
+    if (verdict.disposition === 'wait' && verdict.source === 'developer') return { developerInput: verdict.reason };
     if (verdict.disposition !== 'dispatch') return verdict.disposition === 'wait'
       ? { hold: 'The original review recovery decision is unresolved.' }
       : stop(verdict.action ? 'Coordinator withheld further review dispatch pending evidence.' : verdict.reason);
@@ -385,6 +395,7 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection,
   const block = (reason) => ({ attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason });
   if (scheduling) {
     const result = await parallelPanel(ctx, journal, attempt, instructions, checkSelection, subjects, scheduling, agentic);
+    if (result.developerInput) return { [dispatchDeveloperInput]: result.developerInput };
     if (result.hold) return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'unknown', reason: result.hold };
     if (result.failure) return block(result.failure);
     if (result.unavailable) return { [dispatchCapabilityHold]: result.unavailable };
@@ -1071,6 +1082,19 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         } catch { /* Capacity handling is independent of progress visibility. */ }
       }
       const concurrent = batch?.concurrency > 1;
+      let choiceQueue = Promise.resolve();
+      const activation = async () => {
+        try {
+          const native = await ctx.session.workflow.getRun(ctx.runId);
+          if (native.runId === ctx.runId && native.status === 'running' && Number.isSafeInteger(native.attempt) && native.attempt > 0)
+            return native.attempt;
+          if (native.runId === ctx.runId && native.status === 'running') {
+            const detail = await inspect();
+            if (detail?.status === 'running' && Number.isSafeInteger(detail.activeSegmentStartedAt) && detail.activeSegmentStartedAt > 0)
+              return detail.activeSegmentStartedAt;
+          }
+        } catch { /* Never ask twice in an unverified activation. */ }
+      };
       const runItem = (item, ordinal) => {
         let usage;
         const itemRunId = batch ? batchItemId(ctx.runId, ordinal) : ctx.runId;
@@ -1101,24 +1125,46 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             return journal.claim(key, evidence) || journal.read(key) === evidence;
           } catch { return false; }
         };
-        const coordinate = observeDecisionRoute && (async (snapshot, key) => {
+        const prepareDecision = observeDecisionRoute && (async (key) => {
           const selection = select('coordinator');
           const role = ctx.agents?.[coordinatorRole];
           const route = Object.freeze({ runId: ctx.runId, itemRunId, role, label: `${key}:execute`, selection });
           if (!role || await checkSelection(selection) || !await observeDecisionRoute(ctx.session, route)) return;
-          return nativeAgent(`${coordinatorPrompt}\nVerified snapshot: ${JSON.stringify(snapshot)}`, {
+          return (snapshot) => nativeAgent(`${coordinatorPrompt}\nVerified snapshot: ${JSON.stringify(snapshot)}`, {
             label: route.label, agent: role, schema: decisionSchema, model: selection.model, reasoningEffort: selection.reasoningEffort,
           });
+        });
+        const developer = coordination?.version === 2 ? {
+          activation,
+          choose(snapshot, reserve) {
+            const response = choiceQueue.then(() => {
+              ctx.signal?.throwIfAborted();
+              return chooseCoordinationAction(ctx.session, snapshot, async () => {
+                const current = await inspect();
+                return !workerUnknown && current?.agents.every(({ runId, label, status, completedAt }) =>
+                  runId === ctx.runId && typeof label === 'string' && (!label.startsWith(`${itemRunId}:`) ||
+                    ['completed', 'failed', 'cancelled'].includes(status) && Number.isSafeInteger(completedAt))) && await reserve();
+              });
+            });
+            choiceQueue = response.catch(() => {});
+            return response;
+          },
+        } : undefined;
+        const decideAt = (key, snapshot, check) => decide({ journal, key, runId: itemRunId, snapshot, check, signal: ctx.signal,
+          ...(developer ? { prepare: prepareDecision, developer } : {
+            boundary: prepareDecision && (async (value, decisionKey) => (await prepareDecision(decisionKey))?.(value)),
+          }),
         });
         return runFactory({
           binding: workflowBinding(kickoff, itemRunId, item),
           config, select, journal, signal: ctx.signal,
           history, promotion: promotionEvidence,
-          coordinate,
+          decideAt,
           checkCoordination: coordination ? (_snapshot, scope, inputs) => candidateFence(scope, inputs) : undefined,
           progress: (entry) => {
             if (!entry.coordination) return logProgress(ctx, item, entry, usage, modelNames);
-            try { ctx.log(`#${item.issue}: verified coordinator selected ${entry.coordination.action}; ${entry.coordination.remaining} decisions remain.`); }
+            const source = entry.coordination.source === 'developer' ? 'developer' : 'coordinator';
+            try { ctx.log(`#${item.issue}: verified ${source} selected ${entry.coordination.action}; ${entry.coordination.remaining} decisions remain.`); }
             catch { /* Display cannot change eligibility. */ }
           },
           checkDispatch: (attempt, mode) =>
@@ -1165,7 +1211,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             };
             const result = panelProtocol && ['review', 're-review'].includes(phase.id)
               ? await collectPanel(ctx, journal, attempt, instructions, checkSelection, scheduling,
-                coordination ? { itemRunId, coordinate, candidateFence, observeLens } : undefined)
+                coordination ? { itemRunId, decideAt, candidateFence, observeLens, pin: coordination } : undefined)
               : phase.id === 'draft-critique' && privateCritiqueProtocol
                 ? await dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, reviewOwner,
                   dispatch: (handoff, label) => nativeAgent(describeWorker(phase, attempt, mode, instructions, journal, handoff), {
@@ -1183,7 +1229,16 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
       const runItems = () => batch ? runBatch(batch, runItem, ctx.signal) : runItem(scope);
       const work = async () => {
         let outcome = await runItems();
-        while (outcome.status === 'capability-hold') {
+        while (outcome.status === 'capability-hold' || outcome.status === 'developer-input') {
+          if (outcome.status === 'developer-input') {
+            const item = batch ? outcome.items.find((entry) => entry.status === 'developer-input') : outcome;
+            const currentActivation = await activation();
+            await ctx.pause(`${developerPausePrefix}${item.issue ?? scope?.issue}:${item.phase}:${currentActivation ?? 'unavailable'}`);
+            outcome = await runItems();
+            if (outcome.status === 'developer-input' && currentActivation === undefined && await activation() === undefined)
+              throw new Error('Factory cannot verify the resume attempt for the pending developer choice. No action was dispatched.');
+            continue;
+          }
           const hold = batch ? outcome.items.find((item) => item.status === 'capability-hold') : outcome;
           await ctx.pause(`capability-v1:${hold.issue ?? scope.issue}:${hold.phase}`);
           outcome = await runItems();
@@ -1304,6 +1359,9 @@ async function statusView(native, kickoff, journal, workflow, usage) {
       if (observed.runId === native.runId) detail = observed;
     } catch { /* Show the bounded fallback without claiming an effective approval. */ }
     summary.reviewScheduling = runtimePanelCapacity(kickoff.binding.panelScheduling, detail, journal.read(`panel-capacity:${native.runId}`));
+    const pause = detail?.terminal?.pauseInfo;
+    if (native.status === 'paused' && pause?.type === 'checkpoint' && pause.key?.startsWith(developerPausePrefix))
+      summary.attention = 'input-required';
   }
   if (!batch) {
     if (promotion) {

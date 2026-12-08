@@ -5,7 +5,7 @@ import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-
 import { githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
-import { coordinationSnapshot, decide, decisionBalance, decisionRecord, verifyCoordinationPin } from './coordination.mjs';
+import { coordinationSnapshot, coordinationStale, decisionBalance, decisionRecord, developerPending, verifyCoordinationPin } from './coordination.mjs';
 import { handoffFailure, privateRetryKey, verifyPrivateOutcome } from './private-critique.mjs';
 import { baseObservation, baseRevalidation, baseTransitionKey, recordBaseTransition, sameBaseBaseline, sameTriageRequirements,
   scopeAtBase, validBaseBaseline, verifyTransitionFrontier } from './private-base.mjs';
@@ -18,6 +18,7 @@ import { capabilityHold, inventoryDiagnostic, missingInventory, projectDiagnosti
   unresolvedCapability, validAssessment, verifyWorkerDiagnostic } from './capability-holds.mjs';
 
 export const dispatchCapabilityHold = Symbol('dispatch capability hold');
+export const dispatchDeveloperInput = Symbol('dispatch developer choice');
 
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const fingerprint = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -645,6 +646,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
         const reported = yield { ...pass(from, ordinal), coordinationBoundary: {
           id: `repair-${ordinal}`, remaining: maximum - consumed,
           actions: [...options.map(([id, item]) => ({ id: `repair-${id}`, kind: 'repair', invariant: item.cause,
+            ...(binding.coordination.version === 2 && { title: item.expected.slice(0, 160) }),
             priorCorrections: groups.get(item.cause) ?? 0, evidence: digest(item.source) })),
             { id: 'hold', kind: 'hold' }],
           predecessor: digest([...outstanding.keys()]),
@@ -1060,7 +1062,7 @@ async function correctWorker({ journal, attempt, packet, raw, observeWorker, inv
   return { stop: recoveryHold };
 }
 
-export async function runFactory({ binding, config, select, journal, checkDispatch, dispatch, observeWorker, coordinate,
+export async function runFactory({ binding, config, select, journal, checkDispatch, dispatch, observeWorker, decideAt,
   checkCoordination, signal, progress = () => {},
   history = [], promotion }) {
   const { runId, scope, critiqueRecovery } = binding;
@@ -1080,13 +1082,17 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     if (phase.coordinationBoundary) {
       const { key, snapshot } = frontier(phase.coordinationBoundary);
       const check = () => checkCoordination?.(snapshot, privateState.scope, inputs);
-      const verdict = await decide({ journal, key, runId, snapshot, boundary: coordinate, check, signal });
+      const verdict = await decideAt(key, snapshot, check);
+      if (verdict.disposition === 'wait' && verdict.source === 'developer') {
+        return { status: 'developer-input', phase: phase.id, reason: developerPending };
+      }
       if (verdict.disposition !== 'dispatch') {
         return { status: verdict.disposition === 'wait' ? 'interrupted' : 'blocked', phase: phase.id,
           coordinationHold: true, reason: verdict.action ? 'Coordinator withheld dispatch pending additional evidence.' : verdict.reason };
       }
       signal?.throwIfAborted();
-      progress({ phase, coordination: { action: verdict.action, remaining: snapshot.remaining.decisions - 1 } });
+      progress({ phase, coordination: { action: verdict.action, remaining: snapshot.remaining.decisions - 1,
+        ...(verdict.source && { source: verdict.source }) } });
       selection = verdict.action;
       continue;
     }
@@ -1232,6 +1238,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
         return reconcilingWrite(attempt, mode) ? hold(unresolvedCapability) : hold(phaseStartFailure, 'blocked');
       }
       if (panel && response?.[dispatchCapabilityHold]) return pauseForCapability(response[dispatchCapabilityHold], mode);
+      if (panel && response?.[dispatchDeveloperInput]) return { status: 'developer-input', phase: phase.id, reason: developerPending };
       let verifiedRecovery;
       if (attempt.workerRecoveryProtocol && packet && mode === 'execute') {
         const corrected = await correctWorker({ journal, attempt, packet, raw, observeWorker, signal,
@@ -1396,11 +1403,17 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       if (verdict?.disposition === 'dispatch') {
         selection = verdict.action;
         if (frontier) frontier.coordination = { action: verdict.action, remaining: snapshot.remaining.decisions - 1,
+          ...(verdict.source && { source: verdict.source }),
           evidenceNeeded: 'Current independent re-review after correction.' };
         continue;
       }
-      timeline.push({ phase, status: verdict?.disposition === 'hold' ? 'blocked' : 'awaiting-evidence',
-        reason: 'A verified coordinator decision is required before selecting a repair.' });
+      if (frontier && verdict?.source === 'developer' && verdict.disposition === 'wait') {
+        frontier.coordination = { source: 'developer', state: 'input-required' };
+      }
+      timeline.push({ phase, candidate: candidate(inputs), status: verdict?.disposition === 'hold' ? 'blocked' : 'awaiting-evidence',
+        reason: verdict?.source === 'developer' && verdict.disposition === 'wait' ? developerPending :
+          verdict?.reason === 'stale-evidence' ? coordinationStale :
+          'A verified coordinator decision is required before selecting a repair.' });
       break;
     }
     if (phase.holdReason) {

@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { digest } from './journal.mjs';
 
-export const coordinationPin = Object.freeze({ version: 1, decisions: 8, lensRepeats: 3 });
+const legacyPin = Object.freeze({ version: 1, decisions: 8, lensRepeats: 3 });
+export const coordinationPin = Object.freeze({ ...legacyPin, version: 2 });
 export const coordinatorRole = 'workloom-coordinator-v1';
 export const coordinationUnavailable = 'Decision-only execution could not be independently verified for this host route.';
 export const coordinationPending = 'The original coordinator call is unresolved; it was not repeated.';
+export const developerPending = 'A developer choice is needed. Resume the same Factory run to answer.';
+export const coordinationStale = 'Current scope or candidate evidence is unavailable or changed.';
+export const developerPausePrefix = 'developer-choice-v2:';
 
 const token = (value) => typeof value === 'string' && /^[a-z0-9][a-z0-9.-]{0,95}$/.test(value);
 const line = (value, limit) => typeof value === 'string' && value.length <= limit &&
@@ -12,7 +16,8 @@ const line = (value, limit) => typeof value === 'string' && value.length <= limi
 const dispositions = ['dispatch', 'wait', 'hold'];
 
 export function verifyCoordinationPin(pin) {
-  assert(pin === undefined || digest(pin) === digest(coordinationPin), 'Unknown Factory coordination protocol or budget');
+  assert(pin === undefined || [legacyPin, coordinationPin].some((known) => digest(pin) === digest(known)),
+    'Unknown Factory coordination protocol or budget');
 }
 
 export function coordinationSnapshot({ pin, runId, scope, inputs, producing, boundary, actions, remaining, predecessor }) {
@@ -65,10 +70,23 @@ export function decisionRecord(journal, key, snapshot) {
   assert(same(claim?.snapshot, snapshot) && Number.isSafeInteger(claim.slot) &&
     claim.slot >= 1 && claim.slot <= coordinationPin.decisions,
   'Coordinator reservation no longer matches verified evidence');
-  if (!result) return { disposition: 'wait', reason: coordinationPending };
-  assert(journal.read(`${claim.runId}:coordination-budget:${claim.slot}`) === snapshot.fingerprint,
+  const developer = claim.source === 'developer';
+  assert(claim.source === undefined || developer && snapshot.version === 2, 'Unknown decision source');
+  if (!result && !developer) return { disposition: 'wait', reason: coordinationPending };
+  const charge = journal.read(`${claim.runId}:coordination-budget:${claim.slot}`);
+  assert(charge === snapshot.fingerprint || charge === undefined && developer && !result,
     'Coordinator verdict has no matching budget charge');
+  if (!result) return { disposition: 'wait', source: 'developer', reason: developerPending };
   assert(result.snapshot === snapshot.fingerprint && dispositions.includes(result.verdict?.disposition));
+  if (developer) {
+    const { action, activation } = result;
+    assert(Number.isSafeInteger(activation) && activation > 0 &&
+      same(journal.read(`${key}:developer:${activation}`), { snapshot: snapshot.fingerprint }) &&
+      eligibleDeveloperAction(snapshot, action) && result.proposal === undefined &&
+      same(result.verdict, result.verdict.disposition === 'dispatch' ? { disposition: 'dispatch', action } :
+        { disposition: 'hold', reason: 'stale-evidence' }), 'Invalid saved developer decision');
+    return { ...result.verdict, source: 'developer' };
+  }
   if (result.proposal) assert(same(checkProposal(snapshot, result.proposal), result.verdict), 'Invalid saved coordinator verdict');
   else assert(result.verdict.disposition === 'hold' && ['invalid-proposal', 'stale-evidence'].includes(result.verdict.reason));
   return result.verdict;
@@ -85,19 +103,49 @@ export function decisionBalance(journal, runId, key) {
   return coordinationPin.decisions - used;
 }
 
-export async function decide({ journal, key, runId, snapshot, boundary, check, signal }) {
+const developerKinds = ['repair', 'retry-lens'];
+const eligibleDeveloperAction = (snapshot, action) =>
+  snapshot.actions.some((entry) => entry.id === action && developerKinds.includes(entry.kind));
+
+export async function decide({ journal, key, runId, snapshot, boundary, prepare, developer, check, signal }) {
   const saved = decisionRecord(journal, key, snapshot);
-  if (saved) return saved;
-  if (!snapshot.remaining.decisions) return { disposition: 'hold', reason: 'Factory decision budget exhausted.' };
-  if (!boundary) return { disposition: 'hold', reason: coordinationUnavailable };
-  if (!await check()) return { disposition: 'hold', reason: 'Current scope or candidate evidence is unavailable or changed.' };
-  const slot = coordinationPin.decisions - snapshot.remaining.decisions + 1;
+  if (saved && !(saved.disposition === 'wait' && saved.source === 'developer')) return saved;
+  if (!saved && !snapshot.remaining.decisions) return { disposition: 'hold', reason: 'Factory decision budget exhausted.' };
+  if (!saved && !prepare && !boundary && !developer) return { disposition: 'hold', reason: coordinationUnavailable };
+  const stale = { disposition: 'hold', reason: coordinationStale };
+  if (!await check()) return stale;
+  let invoke = saved ? undefined : boundary;
+  if (!saved && prepare) {
+    try { invoke = await prepare(key); } catch { /* Observation failed before any model dispatch. */ }
+  }
+  const source = invoke ? undefined : 'developer';
+  if (source && !developer) return { disposition: 'hold', reason: coordinationUnavailable };
+  if (source && !snapshot.actions.some(({ kind }) => developerKinds.includes(kind))) return stale;
+  if (prepare && !await check()) return stale;
+  const slot = saved ? journal.read(key).slot : coordinationPin.decisions - snapshot.remaining.decisions + 1;
+  const budgetKey = `${runId}:coordination-budget:${slot}`;
   signal?.throwIfAborted();
-  if (!journal.claim(key, { snapshot, slot, runId }) ||
-    !journal.claim(`${runId}:coordination-budget:${slot}`, snapshot.fingerprint))
+  if (!saved && !journal.claim(key, { snapshot, slot, runId, ...(source && { source }) }))
     return { disposition: 'wait', reason: coordinationPending };
+  if (!journal.claim(budgetKey, snapshot.fingerprint) &&
+    (!saved || journal.read(budgetKey) !== snapshot.fingerprint))
+    return { disposition: 'wait', reason: coordinationPending };
+  if (source) {
+    const pending = { disposition: 'wait', source, reason: developerPending };
+    const activation = await developer.activation();
+    signal?.throwIfAborted();
+    if (!Number.isSafeInteger(activation) || activation < 1) return pending;
+    const action = await developer.choose(snapshot, async () => await check() && !signal?.aborted &&
+      journal.claim(`${key}:developer:${activation}`, { snapshot: snapshot.fingerprint }));
+    signal?.throwIfAborted();
+    if (!eligibleDeveloperAction(snapshot, action)) return pending;
+    const verdict = await check() ? { disposition: 'dispatch', action } : { disposition: 'hold', reason: 'stale-evidence' };
+    signal?.throwIfAborted();
+    assert(journal.claim(`${key}:verdict`, { snapshot: snapshot.fingerprint, activation, action, verdict }));
+    return decisionRecord(journal, key, snapshot);
+  }
   let proposal;
-  try { proposal = await boundary(snapshot, key); } catch { /* Never repeat an uncertain call. */ }
+  try { proposal = await invoke(snapshot, key); } catch { /* Never repeat an uncertain call. */ }
   signal?.throwIfAborted();
   let verdict = checkProposal(snapshot, proposal);
   if (!verdict) {

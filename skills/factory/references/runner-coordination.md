@@ -1,4 +1,4 @@
-# Agentic runner coordination v1
+# Agentic runner coordination
 
 Fresh runner starts pin one logical decision owner per issue, including each
 item of a compatible batch. The existing native workflow, owning skills,
@@ -24,10 +24,20 @@ cannot override convergence limits, change a candidate, or route around a gate.
 The workflow-local coordinator declaration has no tools. This declaration
 alone does not prove effective route isolation. The adapter must independently
 verify isolation on the exact route before making a decision call. If the
-host cannot supply that observation, stop at the fork without a model call
-or a silent deterministic fallback. Live authorization, policy, issue, plan
-and candidate evidence is checked again before acting on a verified proposal.
-Free-text explanations cannot authorize new actions.
+host cannot verify the route before dispatch, fresh v2 runs ask the developer
+to select one of the verified repairs or eligible read-only lens repeats. A
+single eligible next action requires neither a model call nor a question.
+Live authorization, policy, issue, plan and candidate evidence must still
+match before dispatch. A choice does not grant approval, bypass a gate or
+make an unverified action eligible. Free text is not a selection.
+
+An accepted choice continues the same run and consumes one decision slot.
+Canceling, losing the dialog response or lacking interactive UI pauses the
+same run. Resume it from a session with interactive input to answer; each
+activation asks at most once per decision and reuses the original charge.
+A saved choice is not asked again. Stale evidence blocks dispatch, and an
+unresolved model dispatch is reconciled, not sent again via another route.
+Existing v1 runs keep the original hold behavior when the route is unavailable.
 
 At most eight decision calls and three read-only lens repeats are reserved
 per issue. A malformed or interrupted proposal spends its reservation and
