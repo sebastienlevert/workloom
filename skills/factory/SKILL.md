@@ -77,9 +77,11 @@ packaged `workloom_factory_runner` tool to run these operations. Follow the
 kickoff, `--status`, `--resume` or an explicit `--retry` of an eligible settled
 hold. [Controller-verified phase starts](references/phase-start-v1.md) remove the
 worker's journal dependency on new runs and define the narrow no-effect
-Implement retry. A private Plan Critique handoff failure has its own
-[verification and retry contract](references/private-critique-v1.md); do not
-edit or publish the private plan to retry it. For an inline handoff, Factory
+Implement retry. Fresh inline private Plan Critique handoff failures use the
+[v2 evidence hold](references/private-critique-v2.md); they cannot retry. An
+already pinned v1 run or eligible legacy recovery keeps its
+[original contract](references/private-critique-v1.md); do not edit or publish
+the private plan to retry it. For a v1 inline handoff, Factory
 requires the settled reviewer's matching native failure reply. Before that reply,
 Factory permits only a verified successful load of the required Review skill.
 Legacy recovery also requires the ordered native history of the exact failed

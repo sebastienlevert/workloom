@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, readFileSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
 import { createController, defineDraftWorkflow, pinProfile, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
@@ -126,6 +127,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   panel = false, lensResponse, observePanelCapacity = false, panelApproval, loop = false, correctionLimit, privateCritique = false,
   legacyReadFailure, rejectHandoff,
   typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
+  projectEvents = (events) => events, readEventPage = (page) => page,
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
   workerRecovery = false, recoveryEvents = (final) => [final] } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
@@ -173,11 +175,11 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     liveAgentCount: workerRecovery || observePanelCapacity ? live(runId).length : 0,
     agents: projectUsage(agents.filter((agent) => agent.runId === runId)) });
   const eventLog = { async read({ agentIds, includeEphemeral, types, cursor }) {
-    const matching = agentEvents.filter(({ agentId, ephemeral, type }) =>
+    const matching = projectEvents(agentEvents).filter(({ agentId, ephemeral, type }) =>
       agentIds.includes(agentId) && (includeEphemeral || !ephemeral) && (!types || types.includes(type)));
     const offset = Number(cursor ?? 0);
     const next = offset + eventPageSize;
-    return { cursorStatus: 'ok', hasMore: next < matching.length, cursor: String(next), events: matching.slice(offset, next) };
+    return readEventPage({ cursorStatus: 'ok', hasMore: next < matching.length, cursor: String(next), events: matching.slice(offset, next) });
   } };
   const getRun = async (id) => { assert(nativeRuns.has(id)); return nativeRuns.get(id); };
   let ctx, native, limits, starts = 0;
@@ -206,6 +208,181 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
         { agentId, id: `finish-${toolCallId}`, type: 'tool.execution_complete', data: { toolCallId, success: true } },
       ];
     };
+
+    await suite.test('fresh v2 handoff failures diagnose observed evidence but cannot authorize retry', async (t) => {
+      const path = fileURLToPath(new URL('../skills/review/SKILL.md', import.meta.url));
+      const content = readFileSync(path, 'utf8');
+      const canary = 'private-142-evidence-canary';
+      const observed = new Map();
+      const cases = {
+        'matching': 'history-completeness-unverified',
+        'hidden denial': 'history-completeness-unverified',
+        'mismatched startup': 'unexpected-activity',
+        'incomplete startup': 'unexpected-activity',
+        'late configuration': 'unexpected-activity',
+        'cancelled suffix': 'reviewer-cancelled',
+        'wrong launch call': 'reviewer-identity-invalid',
+        'foreign event owner': 'reviewer-identity-invalid',
+        'wrong Review source': 'review-provenance-mismatch',
+        'wrong Review bytes': 'review-provenance-mismatch',
+        'name-only Review': 'review-provenance-unverified',
+        'unmatched stream': 'unexpected-activity',
+        'unmatched turn': 'unexpected-activity',
+        'visible denial': 'permission-activity',
+        'unknown activity': 'unexpected-activity',
+        'malformed page': 'history-completeness-unverified',
+        'missing settlement': 'history-completeness-unverified',
+        'malformed reply': 'terminal-reply-invalid',
+        'foreign handoff': 'handoff-binding-invalid',
+        'changed draft': 'handoff-binding-invalid',
+      };
+      for (const [name, expected] of Object.entries(cases)) await t.test(name, async (t) => {
+        const pages = [];
+        observed.set(name, pages);
+        const h = await harness(t, { loop: true, risky: true, privateCritique: 'default', eventPageSize: 2,
+          rejectHandoff: name === 'foreign handoff' ? () => 'f'.repeat(64) : undefined,
+          afterClaim(key, _value, entryPath) {
+            if (name !== 'changed draft' || key !== 'native-run:draft-critique:handoff') return;
+            const draftPath = join(dirname(entryPath), `${digest('native-run:draft-plan:result')}.json`);
+            const entry = JSON.parse(readFileSync(draftPath, 'utf8'));
+            entry.value.receipt.body += `\n${canary}`;
+            writeFileSync(draftPath, JSON.stringify({ ...entry, hash: digest(entry.value) }));
+          },
+          respond: ({ attempt, result }) => attempt.phase === 'draft-critique'
+            ? privateBlock(attempt, handoffFailure, true) : result,
+          projectEvents: (events) => name === 'hidden denial'
+            ? events.filter((event) => event.type !== 'permission.completed') : events,
+          readEventPage(page) {
+            pages.push(JSON.stringify(page));
+            if (name === 'malformed page') return { ...page, cursorStatus: 'expired' };
+            if (name === 'foreign event owner') return { ...page,
+              events: page.events.map((event) => ({ ...event, agentId: canary })) };
+            return page;
+          },
+          typedEvents(final, { attempt, observation }) {
+            const event = (id, type, data, ephemeral = false) => ({ ...final, id, type, data, ...(ephemeral && { ephemeral }) });
+            const callId = observation.toolCallId;
+            assert.notEqual(callId, final.agentId);
+            const first = event('start', 'subagent.started', { toolCallId: callId });
+            const last = event('settled', 'subagent.completed', {
+              toolCallId: name === 'wrong launch call' ? final.agentId : callId,
+              ...(name === 'cancelled suffix' && { cancelled: true }),
+            });
+            const reply = { ...final, data: { ...final.data, messageId: 'reply', turnId: 'critique', parentToolCallId: callId } };
+            if (name === 'malformed reply') reply.data.content = canary;
+            const [request, ...skill] = reviewSkillLoad(final);
+            request.data.messageId = 'load-review';
+            const invocation = event('invoked', 'skill.invoked', { name: 'review', ...(
+              name === 'name-only Review' ? {} : {
+                path: name === 'wrong Review source' ? `${path}.${canary}` : path,
+                content: name === 'wrong Review bytes' ? `${content}\n${canary}` : content,
+              }) });
+            const extra = name.endsWith('denial')
+              ? [event('denied', 'permission.completed', { requestId: canary, result: { kind: 'denied' } }, true)]
+              : name === 'unknown activity' ? [event('unknown', 'host.unrecognized', { content: canary })] : [];
+            const { model, reasoningEffort } = attempt.selection;
+            const startup = [
+              event('configured', 'subagent.configured', { model, reasoningEffort, multiTurn: true }),
+              ...(name === 'incomplete startup' ? [] : [
+                event('model-change', 'session.model_change', { newModel: model, source: 'agent',
+                  reasoningEffort: name === 'mismatched startup' ? 'low' : reasoningEffort }),
+              ]),
+            ];
+            const turn = event('turn-start', 'assistant.turn_start', { turnId: 'critique' });
+            return [first, ...(name === 'late configuration' ? [turn, ...startup] : [...startup, turn]),
+              request, ...skill, invocation, ...extra,
+              event('reply-start', 'assistant.message_start', { messageId: 'reply' }, true),
+              event('reply-delta', 'assistant.message_delta', {
+                messageId: name === 'unmatched stream' ? 'other-message' : 'reply', deltaContent: reply.data.content,
+              }, true), reply,
+              event('turn-end', 'assistant.turn_end', { turnId: name === 'unmatched turn' ? 'foreign' : 'critique' }),
+              ...(name === 'missing settlement' ? [] : [last])];
+          } });
+        const { runId } = await h.invoke({ action: 'start', scope });
+        assert.equal(h.read(issueKey(scope)).binding.privateCritiqueProtocol, 2);
+        const settled = await h.settle();
+        assert.equal(settled.result.status, 'blocked');
+        assert.match(settled.result.reason, new RegExp(`^${expected}:`));
+        h.connect();
+        const status = await h.invoke({ action: 'status', ...select });
+        if (name !== 'changed draft') assert.equal(status.timeline.at(-1).status, 'blocked');
+        for (const output of [status, h.logs, h.questions, ...(name === 'changed draft' ? [] : [h.finishReports])]) {
+          const displayed = JSON.stringify(output);
+          assert(displayed.includes(expected));
+          assert(!displayed.includes(canary) && !displayed.includes('## Full plan'));
+        }
+        assert.equal((await h.invoke(freshPrivateRetry)).status, 'blocked');
+        await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
+        assert.equal(h.starts, 1);
+        assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique').length, name === 'changed draft' ? 0 : 1);
+        for (const suffix of ['private-critique-retry-v1', 'draft-plan-2:intent', 'draft-critique:handoff-result',
+          'plan:intent', 'implement:intent']) assert.equal(h.read(`${runId}:${suffix}`), undefined);
+      });
+      assert(observed.get('matching').length > 1);
+      assert.deepEqual(observed.get('matching'), observed.get('hidden denial'));
+    });
+
+    await suite.test('fresh v2 does not replay a lost result or treat a cached v1 failure as retrying', async (t) => {
+      for (const lost of [true, false]) await t.test(lost ? 'lost dispatch' : 'foreign cached receipt', async (t) => {
+        const privateError = 'private-142-dispatch-exception';
+        const h = await harness(t, { loop: true, risky: true, privateCritique: 'default',
+          respond({ attempt, result }) {
+            if (attempt.phase !== 'draft-critique') return result;
+            if (lost) throw new Error(privateError);
+            return privateBlock(attempt, handoffFailure, true);
+          },
+          afterClaim(key, value, entryPath) {
+            if (lost || key !== 'native-run:draft-critique:result') return;
+            const forged = { ...value, reason: handoffFailure, receipt: { version: 1, disposition: 'handoff-unusable',
+              handoffFingerprint: 'a'.repeat(64) } };
+            writeFileSync(entryPath, JSON.stringify({ version: 1, key, hash: digest(forged), value: forged }));
+          } });
+        await h.invoke({ action: 'start', scope });
+        await h.settle();
+        h.connect();
+        const status = await h.invoke({ action: 'status', ...select });
+        assert(!status.timeline.some(({ status }) => status === 'retrying'));
+        assert(!JSON.stringify([status, h.logs, h.finishReports, h.questions]).includes(privateError));
+        if (lost) await h.invoke({ action: 'resume', ...select });
+        assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique').length, 1);
+        assert.equal(h.read('native-run:private-critique-retry-v1'), undefined);
+        assert.equal(h.read('native-run:plan:intent'), undefined);
+        assert.equal(h.read('native-run:implement:intent'), undefined);
+      });
+    });
+
+    await suite.test('a fresh batch pins v2 and accepts only the corrected plan revision', async (t) => {
+      const scopes = [scope, { ...scope, issue: 8, branch: 'feat/8-example', worktree: 'E:\\project\\8-example' }];
+      const h = await harness(t, { loop: true, risky: true, privateCritique: 'default',
+        respond: ({ attempt, result }) => attempt.attemptId === 'native-run:item-1:draft-critique'
+          ? privateRejection(result) : result });
+      await h.invoke({ action: 'start', scopes, mode: 'sequential' });
+      assert.equal(h.read(`batch:${issueKey(scope)}`).binding.privateCritiqueProtocol, 2);
+      const settled = await h.settle();
+      assert.deepEqual(settled.result.items.map(({ status }) => status), ['verified-draft', 'verified-draft']);
+      assert.equal(h.read('native-run:item-1:plan:result').receipt.fingerprint,
+        h.read('native-run:item-1:draft-plan-2:result').receipt.fingerprint);
+      assert(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique')
+        .every(({ attempt }) => attempt.privateCritiqueProtocol === 2));
+    });
+
+    await suite.test('a Triage successor inherits v2 or the original absence, not the running default', async (t) => {
+      for (const pin of [2, undefined]) await t.test(pin === 2 ? 'pinned v2' : 'original non-inline', async (t) => {
+        const h = await harness(t, { loop: true, risky: true, privateCritique: pin === 2 ? 'default' : false,
+          respond: ({ attempt, result }) => attempt.phase === 'triage' && attempt.scope.authorityRef === scope.authorityRef
+            ? privateBlock(attempt, 'Prerequisite pending') : result });
+        const { runId } = await h.invoke({ action: 'start', scope });
+        assert.equal((await h.settle()).result.phase, 'triage');
+        h.connect(pin === 2 ? 1 : 2);
+        const successor = await h.invoke({ action: 'retry', scope: { ...scope, authorityRef: 'user-turn-2' } });
+        assert.equal(successor.retryOf, runId);
+        assert.equal((await h.settle()).result.status, 'verified-draft');
+        const critic = h.calls.find(({ attempt }) => attempt.attemptId === `${successor.runId}:draft-critique`);
+        assert(critic);
+        assert.equal(critic.attempt.privateCritiqueProtocol, pin);
+        assert.equal(Boolean(critic.handoff), pin === 2);
+      });
+    });
 
     await suite.test('initial and revised private critics use only the checked inline handoff; publication uses the final exact bytes', async (t) => {
       const journalReads = [];
@@ -676,7 +853,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                 if (reply.disposition === 'start-unusable' || response.status === 'blocked' && attempt.baseMovement &&
                   (attempt.phase === 'revalidate-base' || response.receipt?.disposition === 'base-moved')) {
                   agentEvents.push(...typedEvents({ agentId: observation.agentId, type: 'assistant.message',
-                    id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }, { attempt, packet }));
+                    id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }, { attempt, packet, observation }));
                 }
                 return reply;
               }
@@ -690,7 +867,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               const reply = { handoffFingerprint: rejectHandoff?.(handoff) ?? handoff.fingerprint, ...response };
               if (response.disposition === 'handoff-unusable' || response.receipt?.disposition === 'base-moved') {
                 agentEvents.push(...typedEvents({ agentId: observation.agentId, type: 'assistant.message',
-                  id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }));
+                  id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }, { attempt, observation }));
               }
               return reply;
             } finally { observation.completedAt = observation.startedAt + 500; observation.status = 'completed'; }
@@ -710,7 +887,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     },
   };
   let controller;
-  const connect = () => {
+  const connect = (privateProtocol = privateCritique === 'default' ? undefined : privateCritique ? 1 : 0) => {
     const storage = openJournal(path);
     journal = afterClaim ? { ...storage, claim(key, value) {
       const claimed = storage.claim(key, value);
@@ -720,7 +897,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     workflow = defineDraftWorkflow(journal);
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       schedulePanels: observePanelCapacity,
-      privateCritiqueProtocol: privateCritique ? 1 : 0, phaseStartProtocol: phaseStart ? 1 : 0,
+      privateCritiqueProtocol: privateProtocol,
+      phaseStartProtocol: phaseStart ? 1 : 0,
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
       ...(profileReaders ? { profileReaders } : { resolveProfile: async () => profile }) });
   };

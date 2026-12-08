@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { lstatSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile, validateFactoryConfig } from '../../../skills/factory/scripts/phase-config.mjs';
 import { githubHost, githubRoot, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyLens, consolidatePanel } from '../../../skills/factory/scripts/review-panel.mjs';
@@ -15,7 +16,7 @@ import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
   readPromotion, revalidatePromotion } from './promotion.mjs';
-import { dispatchPrivateCritique, handoffFailure, verifyImplementStartFailure, verifyLegacyPrivateFailure,
+import { dispatchPrivateCritique, handoffFailure, privateCritiqueVersion, verifyImplementStartFailure, verifyLegacyPrivateFailure,
   verifySettledBaseMovement } from './private-critique.mjs';
 import { baseMovementVersion, baseRevalidation, scopeAtBase } from './private-base.mjs';
 import { phaseHoldKinds, PhaseStartError, workerStartFailure } from './phase-start.mjs';
@@ -313,7 +314,8 @@ function ownerInstructions(endpoint, feedback, splitProof, checks, validation, f
   if (feedbackProtocol) instructions['feedback-loop'] = ownerVersion(readFileSync(
     new URL('../../../skills/factory/references/feedback-loop.md', import.meta.url), 'utf8'), baseMovement);
   if (privateCritiqueProtocol) {
-    const path = new URL('../../../skills/factory/references/private-critique-v1.md', import.meta.url);
+    assert([1, privateCritiqueVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
+    const path = new URL(`../../../skills/factory/references/private-critique-v${privateCritiqueProtocol}.md`, import.meta.url);
     const file = lstatSync(path);
     assert(file.isFile() && file.size <= 32768, 'Bundled private critique instructions unavailable');
     instructions['private-critique'] = readFileSync(path, 'utf8');
@@ -615,7 +617,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
       assert(workerRecoveryProtocol === undefined || workerRecoveryProtocol === workerRecoveryVersion &&
         phaseStartProtocol === 1 && feedbackProtocol === 1 && scope && !batch && !kickoff.binding.retryOf,
       'Incompatible worker recovery protocol');
-      assert(privateCritiqueProtocol === undefined || privateCritiqueProtocol === 1 && feedbackProtocol === 1 &&
+      assert(privateCritiqueProtocol === undefined || [1, privateCritiqueVersion].includes(privateCritiqueProtocol) && feedbackProtocol === 1 &&
         !kickoff.binding.checkpoint && !kickoff.binding.critiqueRecovery && !kickoff.binding.promotion,
       'Incompatible private critique protocol');
       assert(!privateRecovery || privateRecovery.version === 1 && privateCritiqueProtocol === 1 &&
@@ -631,6 +633,10 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         ownerInstructions(scope?.endpoint ?? 'draft', feedback, splitProof, kickoff.binding.requiredChecksOnly,
           validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, baseMovement),
         kickoff.binding.owners, !(scope ?? batch?.issues[0])?.host);
+      const reviewOwner = privateCritiqueProtocol === privateCritiqueVersion ? {
+        path: fileURLToPath(new URL('../../../skills/review/SKILL.md', import.meta.url)),
+        content: instructions.review,
+      } : undefined;
       const run = { runId: ctx.runId, fingerprint: kickoff.fingerprint };
       const nativeKey = `${key}:native`;
       if (!journal.claim(nativeKey, run)) {
@@ -949,7 +955,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             const result = panelProtocol && ['review', 're-review'].includes(phase.id)
               ? await collectPanel(ctx, journal, attempt, instructions, checkSelection, scheduling)
               : phase.id === 'draft-critique' && privateCritiqueProtocol
-                ? await dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode,
+                ? await dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, reviewOwner,
                   dispatch: (handoff, label) => nativeAgent(describeWorker(phase, attempt, mode, instructions, journal, handoff), {
                     label, schema: { ...replySchema, required: [...replySchema.required, 'handoffFingerprint'],
                       properties: { ...replySchema.properties, handoffFingerprint: { type: 'string' },
@@ -1564,9 +1570,10 @@ async function bindImplementRetry(session, native, kickoff, journal, scope, evid
 
 export function createController({ session, journal, workflow,
   profileReaders, resolveProfile = (target) => pinProfile(session.rpc?.model, undefined, { ...profileReaders, target }),
-  feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = 1, phaseStartProtocol = 1,
+  feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = privateCritiqueVersion, phaseStartProtocol = 1,
   baseMovement = baseMovementVersion, workerRecoveryProtocol = workerRecoveryVersion, schedulePanels = true, now = Date.now }) {
   assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
+  assert([0, 1, privateCritiqueVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
   assert(workerRecoveryProtocol === 0 || workerRecoveryProtocol === workerRecoveryVersion, 'Unknown worker recovery protocol');
   return async function handle(args, invocation) {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
@@ -1950,8 +1957,8 @@ export function createController({ session, journal, workflow,
       checkpoint ? recoveredValidationProtocol ?? (localReceipts ? undefined : 1) : 1;
     const loopProtocol = start ? feedbackProtocol : retryFeedbackProtocol;
     const reviewProtocol = start ? panelProtocol : retryPanelProtocol;
-    const privateProtocol = implementRecovery || recoveryMovement ? existing.binding.privateCritiqueProtocol :
-      privateRecovery ? 1 : loopProtocol && (start || retryOf && !critiqueRecovery) ? privateCritiqueProtocol : undefined;
+    const privateProtocol = privateRecovery ? 1 : !loopProtocol || critiqueRecovery ? undefined :
+      retryOf ? existing.binding.privateCritiqueProtocol : start ? privateCritiqueProtocol : undefined;
     const startProtocol = implementRecovery ? 1 : start || continuation ? phaseStartProtocol :
       retryOf ? existing.binding.phaseStartProtocol : undefined;
     const movementProtocol = recoveryMovement ? baseMovementVersion :
