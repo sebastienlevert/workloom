@@ -60,7 +60,8 @@ recovery. No remaining movement allowance can override exhausted shared spend.
 
 For the [agentic protocol](agentic-coordination-v1.md), the panel supplies all
 required invariant groups. Reconstruct correction counts and retain unresolved
-siblings; a fresh complete panel can disposition previous findings. Evaluate
+siblings; only an explicit disposition from each reporting required lens on
+the exact reviewed candidate can clear a panel finding. Evaluate
 the whole unresolved set before offering or dispatching an Address action.
 No independently verified server-side CAS exists for published plans here:
 a required published-plan replan holds without another source charge, Plan

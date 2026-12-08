@@ -23,10 +23,13 @@ import { phaseHoldKinds, PhaseStartError, workerStartFailure } from './phase-sta
 import { projectWorkerTask, recoveryInstruction, settledWorkerEvidence, verifiedRecoveryKeys,
   workerRecoveryVersion } from './worker-recovery.mjs';
 import { coordinationBalance, coordinationHold, coordinatorId, coordinatorOwner, decisionPoint, decisionSchema, pinCoordination,
-  panelSubjects, producer, verifiedPanel, verifyCoordination } from './coordination.mjs';
+  panelSubjects, producer, reviewInvariantProtocol, verifiedPanel, verifyCoordination } from './coordination.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
 export const agenticWorkflowName = 'workloom-factory-agentic-v1';
+const reviewInvariantHold = 'Unpinned agentic review invariant protocol; no new work was started.';
+const lacksReviewInvariantPin = (binding) =>
+  binding.coordination?.mode === 'agentic' && binding.reviewInvariants !== reviewInvariantProtocol;
 const runnerWorkflowNames = new Set([workflowName, agenticWorkflowName]);
 const matchesWorkflow = (native, agentic) => native.workflowName === undefined ||
   native.workflowName === (agentic ? agenticWorkflowName : workflowName);
@@ -149,6 +152,10 @@ function lensPrompt(subject, attempt, instructions, scheduled = false) {
     ...(scheduled ? ['Read the live PR and target ref and confirm this exact head and base before analysis; return no evidence on drift.'] : []),
     ...(attempt.selection.profileSource ? [`Bound phase selection (data): ${JSON.stringify(attempt.selection)}`] : []),
     'Return version, binding, lens ID, exact candidate, one-line summary and (only if actionable within this lens) a finding with invariant, trigger, impact, correction, and evidence. Hold if exact evidence is unavailable.',
+    ...(subject.prior ? [
+      'Use a stable lower-case invariantId (1–48 ASCII letters, digits or hyphens; start with a letter or digit) for each finding. Reuse a prior ID for the same invariant even if its wording, evidence, location, or manifestation changed.',
+      'Independently check the listed prior invariants on this exact candidate, including any regressions. For each genuinely fixed prior invariant marked unresolved in a required lens, return an explicit resolved entry {id, evidence} with concrete current-candidate evidence. Never report a currently failing invariant as resolved. An omission leaves it open; do not invent a new ID for an existing invariant.',
+    ] : []),
     instructions.review, instructions['review-panel'],
   ].join('\n');
 }
@@ -293,7 +300,8 @@ async function parallelPanel(ctx, journal, attempt, instructions, checkSelection
       return { failure: `Required ${subject.lens.id} lens history returned conflicting evidence.` };
     }
     if (history.reply != null && (history.reply.binding !== subject.binding || history.reply.lens !== subject.lens.id ||
-      digest(history.reply.candidate) !== digest(subject.candidate) || history.reply.finding !== undefined)) {
+      digest(history.reply.candidate) !== digest(subject.candidate) || history.reply.finding !== undefined ||
+      history.reply.resolved !== undefined)) {
       return { failure: `Required ${subject.lens.id} lens history returned foreign or adverse evidence.` };
     }
     if (history.reply != null) {
@@ -373,9 +381,9 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection,
     if (result.failure) return block(result.failure);
     if (result.unavailable) return { [dispatchCapabilityHold]: result.unavailable };
     if (attempt.coordination) {
-      const { panel, groups } = verifiedPanel(attempt, journal, result.evidence);
+      const { panel, clean, groups } = verifiedPanel(attempt, journal, result.evidence);
       return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt: {
-        baseSha: candidate.baseSha, pr: candidate.pr, head: candidate.head, clean: groups.length === 0,
+        baseSha: candidate.baseSha, pr: candidate.pr, head: candidate.head, clean, actionable: groups.length > 0,
         source: `Factory panel ${panel.bodySha256}`, panel, panelEvidence: result.evidence,
       } };
     }
@@ -448,10 +456,12 @@ function workflowBinding({ binding, fingerprint }, runId, scope = binding.scope)
   const { profile, feedback, splitProof, validationProtocol, panelProtocol, feedbackProtocol, critiqueRecovery,
     privateCritiqueProtocol, privateRecovery, phaseStartProtocol, implementRecovery, baseMovement, movementRecovery,
     workerRecoveryProtocol } = binding;
+  const agentic = verifyCoordination(binding.coordination, profile);
+  assert(!lacksReviewInvariantPin(binding), reviewInvariantHold);
   return { runId, scope, configFingerprint: profile?.configFingerprint, feedback, splitProof, validationProtocol,
     panelProtocol, feedbackProtocol, critiqueRecovery, privateCritiqueProtocol, privateRecovery,
     phaseStartProtocol, implementRecovery, baseMovement, movementRecovery, workerRecoveryProtocol,
-    ...(verifyCoordination(binding.coordination, profile) ? { coordination: binding.coordination } : {}),
+    ...(agentic ? { coordination: binding.coordination } : {}),
     ...(phaseStartProtocol && binding.checkpoint ? { checkpointSeedFingerprint: fingerprint } : {}),
     checkpointAcceptanceSha256: checkpointAcceptance(binding.checkpoint, binding.localReceipts, { required: false }) };
 }
@@ -729,6 +739,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
       const feedback = kickoff.binding.feedback === true;
       const agentic = verifyCoordination(kickoff.binding.coordination, kickoff.binding.profile);
       assert(agentic === agenticRegistration, 'The coordination pin does not match the registered native workflow');
+      if (lacksReviewInvariantPin(kickoff.binding)) return { status: 'blocked', phase: 'review', reason: reviewInvariantHold };
       if (agentic) assert(kickoff.binding.feedbackProtocol === 1 && kickoff.binding.panelScheduling,
         'Agentic coordination requires the bound feedback and review scheduling protocols');
       const splitProof = kickoff.binding.splitProof === true;
@@ -1215,6 +1226,11 @@ async function statusView(native, kickoff, journal, workflow, usage) {
     ...(promotion ? { promotedFrom: promotion.runId } : {}),
     ...(kickoff.binding.checkpoint ? { continuedFrom: kickoff.binding.checkpoint.runId } : {}),
     ...(native.status === 'running' && pendingInput(journal, native.runId) ? { attention: 'input-required' } : {}) };
+  if (lacksReviewInvariantPin(kickoff.binding)) {
+    const held = { timelineStatus: reviewInvariantHold };
+    return { ...summary, ...held, ...(batch && { mode: batch.mode, concurrency: batch.concurrency,
+      items: batch.issues.map((item) => ({ ...held, issue: `${githubRoot(item)}/issues/${item.issue}`, endpoint: item.endpoint })) }) };
+  }
   if (kickoff.binding.panelScheduling) {
     let detail;
     try {
@@ -1795,6 +1811,7 @@ export function createController({ session, journal, workflow, agenticWorkflow,
       const predecessor = owners[ownerIndex];
       assert(predecessor?.version === 1 && !reservation?.batch && !predecessor.binding.batch &&
         predecessor.fingerprint === digest(predecessor.binding), 'No verified single-issue predecessor');
+      if (lacksReviewInvariantPin(predecessor.binding)) return { status: 'blocked', reason: reviewInvariantHold };
       const { authorityRef: _authority, endpoint, deliveryPolicy: priorPolicy, ...original } = bindScope(predecessor.binding.scope);
       const { authorityRef: fresh, endpoint: _endpoint, mergeConsent: _mergeConsent, deliveryPolicy: newPolicy, ...requested } = scope;
       const policyEvidence = (policy) => policy && { baseSha: policy.baseSha, sha256: policy.sha256, defaultEndpoint: policy.defaultEndpoint };
@@ -1978,6 +1995,9 @@ export function createController({ session, journal, workflow, agenticWorkflow,
       const native = await session.workflow.getRun(run.runId);
       assert(native.runId === run.runId && matchesWorkflow(native,
         verifyCoordination(existing.binding.coordination, existing.binding.profile)), 'Native run identity differs from the receipt');
+      if (args.action !== 'status' && lacksReviewInvariantPin(existing.binding)) {
+        return { status: 'blocked', runId: native.runId, reason: reviewInvariantHold };
+      }
       if (args.action === 'checkpoint') {
         const { scope } = existing.binding;
         assert(scope && scope.endpoint !== 'ready' && !existing.binding.panelProtocol && !adopted &&
@@ -2125,6 +2145,7 @@ export function createController({ session, journal, workflow, agenticWorkflow,
     if (isAgentic && !agenticWorkflow) return { status: 'blocked', reason: coordinationHold };
     const binding = { ...(batch ? { batch } : { scope }), profile, feedback: true, humanInput: true, reportClock: true,
       ...(coordination ? { coordination } : {}),
+      ...(isAgentic ? { reviewInvariants: reviewInvariantProtocol } : {}),
       ...(validationProtocol ? { validationProtocol } : {}),
       ...(loopProtocol ? { feedbackProtocol: loopProtocol } : {}),
       ...(reviewProtocol ? { panelProtocol: reviewProtocol } : {}),

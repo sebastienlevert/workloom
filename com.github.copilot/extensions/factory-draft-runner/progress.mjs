@@ -133,6 +133,8 @@ const displayableHoldReasons = new Set([
   'The private critique result lacks its verified handoff receipt.',
   'Plan feedback did not converge or the shared correction budget is exhausted.',
   'Candidate feedback did not converge or the shared correction budget is exhausted.',
+  'A prior review invariant lacks an explicit disposition on the current candidate; proof remains blocked.',
+  'A required lens did not correlate new feedback with its prior invariants; no source write was started.',
   'The finding requires correction before proof',
   'No current recovered-plan verification before a new Implement dispatch.',
   'Merge readiness did not pass in this activation; no Ship dispatch.',
@@ -228,7 +230,9 @@ function selectOutcome(entry, scope, nativeStatus, draft) {
       (receipt?.feedback || receipt?.clean === false)) {
       const source = ['validate', 'revalidate'].includes(id) ? 'The repository gate'
         : id === 'proof' ? 'Proof' : 'Review';
-      detail = `${source} found a defect${at}; correction is required.`;
+      detail = source === 'Review' && receipt.actionable === false
+        ? `Review did not clear all invariant groups${at}.`
+        : `${source} found a defect${at}; correction is required.`;
     } else if (['validate', 'revalidate'].includes(id) && receipt?.exitCode === 0) {
       detail = `The exact candidate${at} passed the repository gate.`;
     } else if (['review', 're-review'].includes(id) && receipt?.clean === true) {

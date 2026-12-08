@@ -204,13 +204,14 @@ function validateReceipt(attempt, result) {
     Boolean(verifyPanelPublication(evaluation.panel, r.publication, scope.actor));
   const advisory = () => r.advisory === undefined || feedbackProtocol && bounded(r.advisory, 512);
   const defect = () => feedbackProtocol && current() && actionable(r.feedback) &&
+    (!coordination || !r.feedback.cause.startsWith('panel-')) &&
     (validationPhase(phase)
       ? exact(['pr', 'head', 'feedback', 'validationPolicySha256']) &&
         r.validationPolicySha256 === inputs.triage.validationPolicySha256
       : exact(['pr', 'head', 'feedback']));
   const reviewResult = () => current() && bounded(r.source, 512) && advisory() && reviewState() &&
     (coordination ? r.finding === undefined && r.feedback === undefined && Array.isArray(r.panelEvidence) &&
-      r.panelEvidence.length <= 6 && typeof r.clean === 'boolean'
+      r.panelEvidence.length <= 6 && typeof r.clean === 'boolean' && typeof r.actionable === 'boolean'
       : feedbackProtocol ? r.finding === undefined && r.panelEvidence === undefined &&
       (r.clean === true && r.feedback === undefined || r.clean === false && actionable(r.feedback))
       : r.feedback === undefined && (r.clean === true && r.finding === undefined ||
@@ -267,7 +268,7 @@ function validateReceipt(attempt, result) {
       r.draft === true && bounded(r.validation, 512) && r.validationState === validationState,
     validate: () => validated() || defect(),
     review: () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel',
-      ...(coordination ? ['panelEvidence'] : [])]) && reviewResult(),
+      ...(coordination ? ['panelEvidence', 'actionable'] : [])]) && reviewResult(),
     'publish-review': () => publication(inputs.review),
     correct: () => exact(['pr', 'url', 'head', 'previousHead', 'branch', 'draft', 'validation', 'validationState', 'summary']) &&
       r.pr === inputs.implement.pr && r.url === inputs.implement.url &&
@@ -276,7 +277,7 @@ function validateReceipt(attempt, result) {
       (r.summary === undefined || bounded(r.summary, 500)),
     revalidate: () => validated() || defect(),
     're-review': () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel',
-      ...(coordination ? ['panelEvidence'] : [])]) && reviewResult(),
+      ...(coordination ? ['panelEvidence', 'actionable'] : [])]) && reviewResult(),
     'publish-re-review': () => publication(inputs['re-review']),
     proof: () => defect() || exact(['pr', 'head', 'commentId', 'url', 'result', 'postMergeChecks']) && current() &&
       commentLink(scope, `pull/${r.pr}`, r) && r.result === 'proven' &&
@@ -340,7 +341,9 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof, validationPr
   phase, inputs, select,
   id = phase.attemptName ?? phase.id) {
   const attempt = { attemptId: `${runId}:${id}`, phase: phase.id, scope, configFingerprint,
-    inputs: { ...inputs }, selection: select(phase.profile), ...(splitProof ? { splitProof: true } : {}),
+    inputs: { ...inputs }, selection: select(phase.profile),
+    ...(phase.reviewInvariants && { reviewInvariants: phase.reviewInvariants }),
+    ...(splitProof ? { splitProof: true } : {}),
     ...(validationProtocol ? { validationProtocol } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}),
     ...(feedbackProtocol ? { feedbackProtocol } : {}), ...(panelProtocol ? { panelProtocol } : {}),
     ...(privateCritiqueProtocol && phase.id === 'draft-critique' ? { privateCritiqueProtocol } : {}),
@@ -546,10 +549,28 @@ function* feedbackSequence(binding, config, inputs, privateState) {
   yield pass('implement');
 
   // The same iterator drives execution and status; only journaled outcomes advance it.
-  const groups = new Map();
-  let unresolved = new Set();
+  const groups = new Map(), unresolved = new Set();
+  const panelInvariants = new Map(), otherInvariants = new Map();
   const findings = new Set();
   const separate = inputs.triage.validationMode === 'separate';
+  const correctionState = () => ({ consumed, maximum,
+    invariants: [...new Set([...unresolved, ...groups.keys()])].map((id) => ({
+      id, corrections: groups.get(id) ?? 0, unresolved: unresolved.has(id),
+    })) });
+  const trackOther = (phase, feedback) => {
+    if (feedback) {
+      const owners = otherInvariants.get(feedback.cause) ?? new Set();
+      owners.add(phase);
+      otherInvariants.set(feedback.cause, owners);
+      return;
+    }
+    for (const [id, owners] of otherInvariants) {
+      owners.delete(phase);
+      if (owners.size) continue;
+      otherInvariants.delete(id);
+      unresolved.delete(id);
+    }
+  };
   const groupGate = (cause) => {
     const plan = inputs.plan;
     const critique = inputs['draft-critique'];
@@ -564,16 +585,25 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       })),
     });
   };
+  const replanReason = (gate, cause) =>
+    `Replan required for ${binding.coordination ? gate.invariants?.join(', ') ?? cause : cause}. The published plan has no verified atomic update guard; no further source write was started.`;
   for (let ordinal = 1; ; ordinal++) {
-    let feedback, from, options, publication;
+    let feedback, from, options, publication, panelEvidence, uncorrelated;
     if (separate) {
       from = ordinal === 1 ? 'validate' : 'revalidate';
       yield pass(from, ordinal);
       feedback = inputs[from].feedback;
+      if (binding.coordination) trackOther('validation', feedback);
     }
     if (!feedback) {
       from = ordinal === 1 ? 'review' : 're-review';
-      yield pass(from, ordinal);
+      const reviewInvariants = Object.create(null);
+      for (const [id, lenses] of panelInvariants) {
+        for (const [lens, invariant] of lenses) {
+          (reviewInvariants[lens] ??= []).push({ ...invariant, unresolved: unresolved.has(id) });
+        }
+      }
+      yield { ...pass(from, ordinal), ...(binding.coordination && { reviewInvariants }) };
       const reviewAttempt = privateState.lastAttempt;
       if (binding.panelProtocol) {
         yield pass(ordinal === 1 ? 'publish-review' : 'publish-re-review', ordinal);
@@ -581,22 +611,43 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       }
       feedback = inputs[from].feedback;
       if (binding.coordination) {
-        options = verifiedPanel(reviewAttempt, privateState.journal, inputs[from].panelEvidence).groups;
-        // Only a fresh complete required panel dispositions findings from the former candidate.
-        unresolved = new Set(options.map(({ feedback }) => feedback.cause));
+        panelEvidence = inputs[from].panelEvidence;
+        const verified = verifiedPanel(reviewAttempt, privateState.journal, panelEvidence);
+        options = verified.groups;
+        uncorrelated = verified.omitted.length > 0 && options.some(({ id }) => !panelInvariants.has(id));
+        const currentIds = new Set(options.map(({ id }) => id));
+        for (const [id, lenses] of panelInvariants) {
+          if (unresolved.has(id) && !currentIds.has(id) && [...lenses].every(([lens, { id: invariantId }]) =>
+            verified.resolved.some((entry) => entry.id === invariantId && entry.lens === lens))) {
+            unresolved.delete(id);
+          }
+        }
+        for (const { id, required } of options) {
+          if (!groups.has(id)) groups.set(id, 0);
+          const lenses = panelInvariants.get(id) ?? new Map();
+          for (const { lens, finding } of required) {
+            lenses.set(lens, { id: finding.invariantId, invariant: finding.invariant });
+          }
+          panelInvariants.set(id, lenses);
+          unresolved.add(id);
+        }
         feedback = options[0]?.feedback;
       }
+    }
+    if (binding.coordination) privateState.correctionGroups = correctionState();
+    const openPanelGroup = [...panelInvariants.keys()].find((id) => unresolved.has(id));
+    if (!feedback && openPanelGroup) {
+      const gate = groupGate(openPanelGroup);
+      return yield loopHold(from, gate.action === 'replan' ? replanReason(gate) :
+        'A prior review invariant lacks an explicit disposition on the current candidate; proof remains blocked.');
     }
     if (!feedback) {
       from = 'proof';
       yield pass(from, ordinal);
       feedback = inputs[from].feedback;
+      if (binding.coordination) trackOther('proof', feedback);
     }
     if (feedback) unresolved.add(feedback.cause);
-    const correctionState = () => ({ consumed, maximum,
-      invariants: [...new Set([...unresolved, ...groups.keys()])].map((id) => ({
-        id, corrections: groups.get(id) ?? 0, unresolved: unresolved.has(id),
-      })) });
     if (binding.coordination) privateState.correctionGroups = correctionState();
     if (!feedback) break;
     if (consumed >= maximum || !binding.coordination && findings.has(substantialChange(feedback))) {
@@ -604,9 +655,10 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     }
     const gate = groupGate(feedback.cause);
     if (gate.action !== 'proceed') {
-      return yield loopHold(from, gate.action === 'replan'
-        ? `Replan required for ${binding.coordination ? gate.invariants?.join(', ') ?? feedback.cause : feedback.cause}. The published plan has no verified atomic update guard; no further source write was started.`
-        : gate.reason);
+      return yield loopHold(from, gate.action === 'replan' ? replanReason(gate, feedback.cause) : gate.reason);
+    }
+    if (uncorrelated) {
+      return yield loopHold(from, 'A required lens did not correlate new feedback with its prior invariants; no source write was started.');
     }
     let point, decision;
     const before = binding.coordination && correctionState();
@@ -636,7 +688,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
         menu: [...repairMenu, ...(holdEvidence ? [{ id: 'hold-for-context', kind: 'hold',
           evidence: holdEvidence, prerequisite: 'owner scope or priority on the competing repair groups' }] : [])],
         evidence: [...new Map([
-          ...evidence, ...candidates.flatMap(({ evidence }) => evidence),
+          ...evidence, ...(panelEvidence ?? []), ...candidates.flatMap(({ evidence }) => evidence),
         ].map((record) => [record.key, record])).values()] });
       yield { ...pass(from, ordinal), coordinationPoint: point };
       decision = privateState.decision;
@@ -1296,7 +1348,8 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     privateState.lastAttempt = attempt;
     if (attempt.coordination && panel) {
       const verified = verifiedPanel(attempt, journal, checked.receipt.panelEvidence);
-      assert(digest(verified.panel) === digest(checked.receipt.panel) && checked.receipt.clean === !verified.groups.length,
+      assert(digest(verified.panel) === digest(checked.receipt.panel) && checked.receipt.clean === verified.clean &&
+        checked.receipt.actionable === (verified.groups.length > 0),
         'Panel projection does not match verified producer receipts');
     }
     if (attempt.privateCritiqueProtocol) {
@@ -1365,6 +1418,13 @@ export function readTimeline({ binding, config, select, journal, history = [], p
     const key = attempt.attemptId;
     const intent = journal.read(`${key}:intent`);
     const stored = journal.read(`${key}:result`);
+    if (intent && phase.checkedDecision) {
+      const { before } = phase.checkedDecision;
+      const cause = attempt.inputs.correction.feedback.cause;
+      privateState.correctionGroups = { ...before, consumed: before.consumed + 1,
+        invariants: before.invariants.map((group) => group.id === cause
+          ? { ...group, corrections: group.corrections + 1 } : group) };
+    }
     if (intent !== undefined || stored !== undefined) {
       assert(intent === attempt.binding, 'Timeline receipt does not match its original attempt');
     }
@@ -1387,7 +1447,8 @@ export function readTimeline({ binding, config, select, journal, history = [], p
         privateState.lastAttempt = attempt;
         if (attempt.coordination && ['review', 're-review'].includes(attempt.phase)) {
           const verified = verifiedPanel(attempt, journal, outcome.receipt.panelEvidence);
-          assert(digest(verified.panel) === digest(outcome.receipt.panel) && outcome.receipt.clean === !verified.groups.length,
+          assert(digest(verified.panel) === digest(outcome.receipt.panel) && outcome.receipt.clean === verified.clean &&
+            outcome.receipt.actionable === (verified.groups.length > 0),
             'Panel projection does not match verified producer receipts');
         }
         if (phase.id === 'draft-plan') privateState.draftAttempt = attempt;
@@ -1403,13 +1464,6 @@ export function readTimeline({ binding, config, select, journal, history = [], p
     } else {
       const submission = intent && promotion && phase.id === 'ship' ? readSubmission(journal, key) : undefined;
       const recovery = attempt.workerRecoveryProtocol && intent && journal.read(`${key}:worker-recovery`);
-      if (intent && phase.checkedDecision) {
-        const { before } = phase.checkedDecision;
-        const cause = attempt.inputs.correction.feedback.cause;
-        privateState.correctionGroups = { ...before, consumed: before.consumed + 1,
-          invariants: before.invariants.map((group) => group.id === cause
-            ? { ...group, corrections: group.corrections + 1 } : group) };
-      }
       timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode,
         ...(recovery ? { recovery: { discrepancy: recovery.discrepancy, action: recovery.action } } : {}),
         ...(submission ? { submission: { state: submission.state } } : {}) });

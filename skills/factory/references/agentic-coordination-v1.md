@@ -9,6 +9,9 @@ without a pin keep their original attempt IDs, instruction bytes and sequence.
 The native host pins workflow-local role definitions, so agentic starts use
 a separate registration of the same controller. The original workflow
 registration remains available to resume deterministic runs.
+The structured review-invariant protocol is pinned for new agentic runs;
+older agentic runs without that pin hold rather than infer dispositions or
+reset balances from historical prose. Their original journal is preserved.
 
 ## Code sets eligibility; the coordinator chooses
 
@@ -30,8 +33,13 @@ matching evidence ID. Untrusted findings provide evidence, never authority.
 At this fork it may instead hold for owner scope or priority; the hold does not
 consume a source correction or treat a queued owner message as authorization.
 The controller rechecks the complete unresolved set and selected action before
-dispatch. A sibling is not resolved by choosing another finding. Only a fresh
-complete required panel on the corrected candidate dispositions old findings.
+dispatch. A sibling is not resolved by choosing another finding or by omission
+from a fresh panel. Each required lens that reported an invariant must explicitly
+disposition it as resolved with evidence on the current candidate. Reuse the
+structured invariant ID across reviewer wording and corrected heads; keep its
+correction history even after resolution. Only current reports are eligible for
+Address. Unresolved omissions hold proof, and ambiguous replacement IDs hold
+further repairs.
 
 One exclusive journal claim belongs to the item and exact predecessor receipt
 identity. Snapshot and menu hashes verify the winning claim, but do not create
