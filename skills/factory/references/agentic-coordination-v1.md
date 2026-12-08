@@ -1,6 +1,8 @@
 # Agentic Factory runner coordination v1
 
-Fresh `--runner` starts pin agentic v1 before admission. Choose
+Fresh `--runner` starts pin agentic coordination revision 2 before admission
+under the existing native workflow name. Previous revision 1 pins retain their
+original receipts, ordering and reporting. Choose
 `--runner --coordination deterministic` for a new start using the fixed
 sequence. The tool's `coordination` field is independent of its batch
 `mode`, review concurrency and the selected draft, ready or merge endpoint.
@@ -44,18 +46,30 @@ dispatch. A sibling is not resolved by choosing another finding or by omission
 from a fresh panel. Each required lens that reported an invariant must explicitly
 disposition it as resolved with evidence on the current candidate. Reuse the
 structured lens-local invariant ID across reviewer wording and corrected
-heads; the controller joins it with the verified producer lens. Same spelling
-from a different lens is not proof of correlation; this protocol does not merge
-cross-lens groups. Correction history survives resolution. Only current
-reports are eligible for Address. Omission holds proof. New IDs alongside a
-closure, omission or a possible replacement of resolved history hold repairs
-without accepting the reported closure or resetting the prior counter.
+heads; the controller joins it with the verified producer lens. In revision 2,
+the exact accepted Plan Issue body can bind independent obligations:
+
+```text
+- factory-invariant:example [architecture,engineering] | specific producer/check reference | distinct postcondition
+```
+
+The named producer supplies the offered anchor and its exact evidence reference
+when reporting that obligation on the current candidate. Matching local IDs,
+similar prose and path overlap are not causal evidence. The controller compares
+the complete required contribution set before changing dispositions, holds an
+unproved partition and keeps exact correction-attempt IDs and closed history.
+Only current reports can route to Address. Omission holds proof; all required
+contributors must resolve an open group on the current candidate.
 
 One exclusive journal claim belongs to the item and exact predecessor receipt
 identity. Snapshot and menu hashes verify the winning claim, but do not create
 another slot. A malformed, stale, incomplete or disputed claim stops there;
-an unknown dispatch can only be observed read-only. Status reconstructs the same
+An unknown dispatch can only be observed read-only. Status reconstructs the same
 decisions and shows their rationale separately from the verified owner outcome.
+In revision 2, a possible invocation reserves the native call until the exact
+run, agent, tool call, coordinator role and resolved selection settle. Repeated
+unknown results remain resumable and do not free feature capacity. A terminal
+call without its usable original answer settles on hold; there is no relaunch.
 The item permits at most **24 decision reservations**, **3 lens retry
 reservations** and **1 retry per original incident**. A sole eligible repair
 can be recorded automatically; it still reserves its decision slot. The
@@ -65,6 +79,10 @@ Status and the final report attribute measured native coordinator calls by
 their exact decision label and native identity, once per call, separately
 from dispatch workers. An automatic choice has no coordinator call; missing
 or ambiguous observations remain unavailable rather than counted as zero.
+Revision 2 derives expected lens, retry and coordinator calls from reserved
+journal intents, including retired original calls. Missing exact measurements
+make a disjoint total partial or unavailable; reported zero remains zero.
+Overview still uses the native run total or its measured direct-worker fallback.
 
 The [private base movement contract](draft-runner.md#private-base-movement-v1)
 still requires fresh Triage and applicable critique before publication.
@@ -86,6 +104,12 @@ actions and effects. Identity, model, policy and candidate must still match,
 and no permission denial, conflicting activity or uncertain effect may exist.
 A valid adverse finding is evidence to retain, not a retry trigger. Optional
 lens gaps do not consume required-lens recovery.
+
+In revision 2, the complete eligible set is joined before dispatch. A single
+eligible incident requires no model call. When several are eligible, the
+coordinator selects one, the controller rechecks it, and only that retry is
+reserved and dispatched. A verified successor result advances the same panel
+frontier; unchanged peer receipts never enter the retry queue.
 
 The installed event reader does not attest history completeness. Settlement,
 contiguous visible pages or an empty event stream are insufficient. A missing

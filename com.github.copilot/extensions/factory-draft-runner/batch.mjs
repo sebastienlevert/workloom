@@ -27,7 +27,7 @@ export function bindBatch({ scopes, mode = 'sequential', maxAgents }) {
 
 export const batchItemId = (runId, ordinal) => `${runId}:item-${ordinal + 1}`;
 
-export async function runBatch(batch, runItem, signal) {
+export async function runBatch(batch, runItem, signal, { admit = () => true } = {}) {
   const identity = (scope, ordinal) => ({ issue: scope.issue,
     ...(scope.host ? { host: scope.host, repository: scope.repository, ordinal } : {}) });
   const results = batch.issues.map((scope, ordinal) => ({ ...identity(scope, ordinal), status: 'pending' }));
@@ -38,6 +38,7 @@ export async function runBatch(batch, runItem, signal) {
       signal?.throwIfAborted();
       const ordinal = cursor++;
       const scope = batch.issues[ordinal];
+      if (!admit(ordinal)) return;
       try {
         const result = await runItem(scope, ordinal);
         results[ordinal] = { ...result, ...identity(scope, ordinal) };

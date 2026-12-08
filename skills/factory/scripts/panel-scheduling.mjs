@@ -68,15 +68,23 @@ export function createPanelWorkerBudget(limit, priorUnknown = 0) {
       const { run, resolve, reject } = pending.shift();
       active++;
       let retain = false;
-      Promise.resolve().then(() => run(() => { retain = true; })).then(resolve, reject).finally(() => {
+      const finish = () => {
         active--;
         if (retain) unknown++;
         drain();
-      });
+      };
+      Promise.resolve().then(() => run(() => { retain = true; })).then(
+        (value) => { finish(); resolve(value); }, (error) => { finish(); reject(error); });
     }
   }
-  return (run) => new Promise((resolve, reject) => {
+  const permit = (run) => new Promise((resolve, reject) => {
     pending.push({ run, resolve, reject });
     drain();
   });
+  permit.releaseRecovered = () => {
+    assert(unknown > 0, 'No unreconciled native reservation remains');
+    unknown--;
+    drain();
+  };
+  return permit;
 }

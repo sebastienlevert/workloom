@@ -82,14 +82,21 @@ export async function readUsage(workflow, runId) {
   return labels;
 }
 
-function stepUsage({ attempt, mode, status, coordinatorUsage }, labels) {
+function stepUsage({ attempt, mode, status, coordinatorUsage, panelTrace }, labels) {
   if (['skipped', 'pending'].includes(status)) return [];
+  if (panelTrace) return panelTrace.calls.map(({ label, kind, lens, selection, native }) => {
+    const agent = labels.get(label);
+    const matches = native && agent?.agentId === native.agentId && agent.toolCallId === native.toolCallId &&
+      agent.model?.resolved === selection.model && agent.reasoningEffort?.resolved === selection.reasoningEffort &&
+      (kind === 'choose' ? agent.agentType === coordinatorId : agent.agentType !== coordinatorId);
+    return usageSample(label, kind, selection, matches ? agent : undefined, lens);
+  });
   if (coordinatorUsage) {
     const { label, selection, native } = coordinatorUsage;
     const agent = labels.get(label);
     const matched = agent?.agentId && agent.toolCallId && agent.agentType === coordinatorId &&
       agent.model?.resolved === selection.model && agent.reasoningEffort?.resolved === selection.reasoningEffort &&
-      (!native || agent.agentId === native.agentId && agent.toolCallId === native.toolCallId);
+      (native ? agent.agentId === native.agentId && agent.toolCallId === native.toolCallId : !coordinatorUsage.exact);
     return [usageSample(label, 'choose', selection, matched ? agent : undefined)];
   }
   if (!attempt) return [];
@@ -333,10 +340,14 @@ export function describeProgress(entry, scope, nativeStatus, labels) {
     ? `Decision ${decision.selection}: ${decision.reason}. Selected ${decision.action}; evidence ${decision.evidence.slice(0, 12)}.` +
       (balance ? ` ${balance.maximum - balance.consumed} source corrections remain before this action; ${balance.invariants.filter(({ unresolved }) => unresolved).length} unresolved groups.` : '')
     : decision ? `Decision ${decision.selection}; no owner action authorized.` : undefined;
+  const recoveries = entry.panelTrace?.recoveries ?? [];
+  const lensRecovery = recoveries.length ? recoveries.map(({ action, selection, reason, outcome }) =>
+    action ? `${action}: ${selection}, ${reason}; ${outcome}` : `Recovery decision ${selection}`).join('. ') : undefined;
   return {
     issue: { number: scope.issue, url: `${root}/issues/${scope.issue}` },
     pr: draft, phase: title, status, ...outcome,
     ...(coordination ? { detail: escapeProse(coordination), decision } : {}),
+    ...(lensRecovery ? { detail: clip(`${outcome.detail} ${escapeProse(lensRecovery)}`), lensRecovery: recoveries } : {}),
     ...(correction ? { detail: clip(`${escapeProse(correction)} ${status === 'retrying' ? '' : outcome.detail}`.trim()) } : {}),
     ...(attempt?.baseMovement ? { baseSha: attempt.scope.baseSha } : {}),
     ...(links.length ? { links } : {}),
@@ -416,7 +427,9 @@ export function logProgress(ctx, scope, entry, usage, modelNames) {
       item.status === 'started' ? undefined : step ?? { model: {}, reasoningEffort: {} }, modelNames)}.` : '';
   const usageLabel = [step?.lens && `${step.lens} lens`, step?.attempt === 'reconcile' && 'recovery',
     step?.attempt === 'choose' && 'coordinator'].filter(Boolean).join(', ');
-  const measurement = step ? ` Usage${usageLabel ? ` (${usageLabel})` : ''}: ${formatCredits(step)}.` : '';
+  const measurement = entry.panelTrace?.calls.length && item.usage
+    ? ` Usage: ${item.usage.map((sample) => `${sample.lens ?? 'coordinator'} ${sample.attempt}: ${formatCredits(sample)}`).join('; ')}.`
+    : step ? ` Usage${usageLabel ? ` (${usageLabel})` : ''}: ${formatCredits(step)}.` : '';
   // A visibility failure must not change execution or receipt handling.
   try {
     ctx.log(`${logStamp()} ${issue} | ${pr} | ${item.phase}: ${capitalize(item.status)}. ${item.detail}${model}${measurement}${links ? ` ${links}` : ''}`);
@@ -457,11 +470,12 @@ function phaseRows(item, names, { reconciled = false, asOf, prefix = [] } = {}) 
     : status === 'awaiting-evidence' && item.nativeStatus === 'running' ? 'Running'
       : capitalize(status.replaceAll('-', ' '));
   if (!usage.length) return [row(...prefix, phase, label, description, missing, missing, missing, missing)];
-  if (usage.every((step) => step.lens)) {
+  if (usage.some((step) => step.lens)) {
     return [
       row(...prefix, phase, label, description, missing, missing, missing, missing),
       ...usage.map((step) => row(...prefix,
-        `${phase} (${step.lens} lens${step.attempt === 'reconcile' ? ', recovery' : ''})`, missing,
+        `${phase} (${step.lens ? `${step.lens} lens` : 'coordinator'}${step.attempt === 'retry' ? ', retry' :
+          step.attempt === 'reconcile' ? ', recovery' : ''})`, missing,
         'Worker usage only; see the panel outcome above.',
         duration(Date.parse(step.endedAt ?? (label === 'Running' ? asOf : null)) - Date.parse(step.startedAt)),
         step.aiCredits === null ? 'Unavailable' : `${step.aiCredits}${step.coverage === 'so-far' ? ' so far' : ''}`,
@@ -508,8 +522,12 @@ export function formatStatus(status, modelNames) {
     'verified-merged': 'Merge and original issue closure verified',
     unknown: 'Submission outcome unknown; read-only reconciliation only',
   }[status.mergeState];
+  const items = status.items ?? [status];
+  const reportedUsage = items.some(({ coordination }) => coordination?.version === 2)
+    ? workerCreditTotal(items.flatMap(({ timeline }) => timeline?.flatMap(({ usage }) => usage ?? []) ?? [])) : null;
   return [`Factory status: ${capitalize(status.nativeStatus)}${status.result?.status ? ` — ${outcomeLabel[status.result.status] ?? status.result.status}` : ''}${status.attention === 'input-required' ? ' — Input required' : ''}`,
     ...(mergeState ? [`Merge: ${mergeState}.`] : []),
+    ...(reportedUsage ? [`Worker AIC: ${reportedUsage} (disjoint phase observations).`] : []),
     '', ...header, ...rows].join('\n');
 }
 
@@ -618,6 +636,16 @@ export function formatOverview(rows, coverage, asOf) {
   ].join('\n');
 }
 
+function workerCreditTotal(observed) {
+  const attributed = [...new Map(observed.map((step) => [step.label, step])).values()];
+  const measured = attributed.filter((step) => step.nanoAiu !== null);
+  if (!measured.length) return attributed.length ? 'Unavailable' : null;
+  const credits = formatNanoAiu(measured.reduce((sum, step) => sum + BigInt(step.nanoAiu), 0n));
+  const label = [measured.length !== attributed.length && 'partial',
+    measured.some(({ coverage }) => coverage === 'so-far') && 'so far'].filter(Boolean).join(', ');
+  return `${credits}${label ? ` (${label})` : ''}`;
+}
+
 export function formatFinish(items, labels, modelNames, startedAt) {
   const counts = new Map();
   const observed = [];
@@ -651,17 +679,9 @@ export function formatFinish(items, labels, modelNames, startedAt) {
   });
   const summary = items.length === 1 ? [...counts.keys()][0]
     : [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`).join('; ');
-  const attributed = [...new Map(observed.map((step) => [step.label, step])).values()];
-  const measured = attributed.filter((step) => step.nanoAiu !== null);
-  const nanoAiu = measured.reduce((sum, step) => sum + BigInt(step.nanoAiu), 0n);
-  const credits = formatNanoAiu(nanoAiu);
-  const coverage = [
-    measured.length !== attributed.length && 'partial',
-    measured.some(({ coverage }) => coverage === 'so-far') && 'so far',
-  ].filter(Boolean).join(', ');
   const total = row('**Total**', '—', 'Run wall-clock time; measured worker AIC.',
     Number.isSafeInteger(startedAt) && startedAt > 0 ? duration(endedAt - startedAt) : 'Unavailable',
-    measured.length ? `${credits}${coverage ? ` (${coverage})` : ''}` : observed.length ? 'Unavailable' : missing,
+    workerCreditTotal(observed) ?? missing,
     missing, missing);
   return [`${logStamp()} Factory summary: ${summary}`, ...details.map(({ outcome, rows }, i) =>
     `${outcome}\n\n${[columns, ...rows, ...(i === details.length - 1 ? [total] : [])].join('\n')}`)].join('\n\n');

@@ -130,7 +130,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
   projectEvents = (events) => events, readEventPage = (page) => page,
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
-  workerRecovery = false, recoveryEvents = (final) => [final], decide, readLensHistory, omitCoordinator } = {}) {
+  workerRecovery = false, recoveryEvents = (final) => [final], decide, readLensHistory, readCoordinatorResult,
+  coordinatorOutcome, omitCoordinator } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow, agenticWorkflow, activeWorkflow;
@@ -707,8 +708,11 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                 model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort } };
               enter(observation);
               decisions.push({ snapshot, fingerprint, observation });
-              try { return await decide?.(snapshot, fingerprint); }
-              finally { observation.completedAt = Date.now(); observation.status = 'completed'; }
+              try { return await decide?.(snapshot, fingerprint, observation); }
+              finally {
+                if (coordinatorOutcome) coordinatorOutcome(observation);
+                else { observation.completedAt = Date.now(); observation.status = 'completed'; }
+              }
             }
             if (opts.label.includes(':lens:')) {
               const subject = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound review lens: '))
@@ -918,7 +922,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       return claimed;
     } } : storage;
     workflow = defineDraftWorkflow(journal);
-    agenticWorkflow = defineDraftWorkflow(journal, undefined, { readLensHistory, agenticRegistration: true });
+    agenticWorkflow = defineDraftWorkflow(journal, undefined, { readLensHistory, readCoordinatorResult, agenticRegistration: true });
     if (activeWorkflow) activeWorkflow = activeWorkflow.meta.name === workflow.meta.name ? workflow : agenticWorkflow;
     controller = createController({ session, journal, workflow, agenticWorkflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       schedulePanels: observePanelCapacity,
@@ -3210,8 +3214,19 @@ const distinctPanelFindings = [panelFinding, {
   invariant: 'A valid result retains its exact candidate binding', trigger: 'A candidate changes',
   impact: 'A valid result cannot be reused', correction: 'Retain exact candidate metadata', evidence: 'Controller acceptance fixture',
 }];
-const trackedFinding = (subject, finding, invariantId = 'candidate-ownership') =>
-  subject.prior ? { ...finding, invariantId } : finding;
+const anchorPlan = ({ attempt, result }) => {
+  if (attempt.phase === 'draft-plan' && result.receipt?.body) {
+    const lines = distinctPanelFindings.map(({ evidence, invariant }, index) =>
+      `- factory-invariant:fixture-${index} [architecture,engineering,security] | ${evidence} | ${invariant}`);
+    result.receipt.body += `\n${lines.join('\n')}`;
+    result.receipt.fingerprint = hashBody(result.receipt.body);
+  }
+  return result;
+};
+const trackedFinding = (subject, finding, invariantId = 'candidate-ownership') => {
+  const anchor = subject.anchors?.find(({ evidence }) => evidence === finding.evidence)?.id;
+  return subject.prior ? { ...finding, invariantId, ...(anchor && { anchor }) } : finding;
+};
 const resolvePrior = (subject, result) => {
   const resolved = subject.prior?.filter(({ id, unresolved }) => unresolved && id !== result.finding?.invariantId)
     .map(({ id }) => ({ id, evidence: 'Verified the invariant on this candidate.' }));
@@ -3225,6 +3240,7 @@ test('agentic controller selects a real scoped repair after one joined COMMENT',
     await t.test(variant, async (t) => {
       const h = await harness(t, { loop: true, panel: true, observePanelCapacity: true, phaseStart: true,
         omitCoordinator: variant === 'no-registration',
+        respond: anchorPlan,
         decide(snapshot, fingerprint) {
           const proposal = chooseIndex(variant === 'second' ? 1 : 0)(snapshot, fingerprint);
           if (variant === 'unoffered') proposal.action = 'skip-required-gate';
@@ -3246,7 +3262,7 @@ test('agentic controller selects a real scoped repair after one joined COMMENT',
       await h.invoke({ action: 'start', scope, ...explicit });
       const { result } = await h.settle();
       const success = ['routine', 'first', 'second', 'deterministic'].includes(variant);
-      assert.equal(result?.status, success ? 'verified-draft' : 'blocked');
+      assert.equal(result?.status, success ? 'verified-draft' : 'blocked', result?.reason);
       const repair = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
       const initialPublication = h.calls.filter(({ attempt }) => attempt.phase === 'publish-review');
       assert.equal(initialPublication.length, 1);
@@ -3281,7 +3297,7 @@ test('agentic controller selects a real scoped repair after one joined COMMENT',
         const fraction = String(measured % 1_000_000_000n).padStart(9, '0').replace(/0+$/, '');
         const total = result.report.split('\n').find((line) => line.startsWith('| **Total**'));
         assert.match(total, new RegExp(` ${whole}\\.${fraction}(?: \\(partial\\))? \\|`));
-        assert.equal(h.keys('native-run:coordination-v1:').filter((key) => !key.endsWith(':verdict')).length, 1);
+        assert.equal(h.keys('native-run:coordination-v1:').filter((key) => /:[a-f0-9]{64}$/.test(key)).length, 1);
       }
     });
   }
@@ -3310,10 +3326,10 @@ test('agentic controller reuses a private base advance and renewed critique befo
 
 test('agentic panel publishes and routes every distinct finding from a lens', async (t) => {
   for (const variant of ['complete', 'mixed-format', 'duplicate-id', 'malformed-entry']) await t.test(variant, async (t) => {
-    const h = await harness(t, { loop: true, panel: true, observePanelCapacity: true, decide({ menu }, snapshot) {
-      assert.equal(menu.filter(({ kind }) => kind === 'repair').length, 3);
-      const first = menu.find(({ id }) => id === 'panel-architecture.shared');
-      const second = menu.find(({ id }) => id === 'panel-architecture.second');
+    const h = await harness(t, { loop: true, panel: true, observePanelCapacity: true, respond: anchorPlan, decide({ menu }, snapshot) {
+      assert.equal(menu.filter(({ kind }) => kind === 'repair').length, 2);
+      const first = menu.find(({ id }) => id === 'plan-fixture-0');
+      const second = menu.find(({ id }) => id === 'plan-fixture-1');
       assert.notEqual(first.evidence, second.evidence);
       return { snapshot, action: second.id, evidence: second.evidence, reason: 'impact' };
     }, lensResponse(subject, result) {
@@ -3339,15 +3355,16 @@ test('agentic panel publishes and routes every distinct finding from a lens', as
       return;
     }
     assert.equal(result.status, 'verified-draft');
-    assert.equal(publication.attempt.inputs.review.panel.body.match(/\*\*Actionable\*\*/g).length, 3);
-    assert.equal(repair.attempt.inputs.correction.feedback.cause, 'panel-architecture.second');
-    assert.equal(repair.attempt.inputs.correction.unresolved.length, 3);
+    assert.equal(publication.attempt.inputs.review.panel.body.match(/\*\*Actionable\*\*/g).length, 2);
+    assert.equal(repair.attempt.inputs.correction.feedback.cause, 'plan-fixture-1');
+    assert.equal(repair.attempt.inputs.correction.unresolved.length, 2);
   });
 });
 
 test('agentic usage does not borrow missing coordinator measurements', async (t) => {
   let displayUsage = true;
   const h = await harness(t, { loop: true, panel: true, observePanelCapacity: true, decide: chooseIndex(0),
+    respond: anchorPlan,
     projectUsage: (agents) => displayUsage ? agents : agents.map((agent) => agent.agentType === coordinatorId
       ? { ...agent, toolCallId: 'not-the-original-native-call' } : agent),
     lensResponse(subject, result) {
@@ -3367,6 +3384,7 @@ test('agentic usage does not borrow missing coordinator measurements', async (t)
 test('agentic re-review only closes prior groups with exact independent dispositions', async (t) => {
   for (const variant of ['omitted', 'explicit', 'renamed-id', 'resolved-plus-replacement', 'foreign-lens', 'stale-candidate']) await t.test(variant, async (t) => {
     const h = await harness(t, { loop: true, panel: true, observePanelCapacity: true, decide: chooseIndex(0),
+      respond: anchorPlan,
       lensResponse(subject, result) {
         const index = ['architecture', 'engineering'].indexOf(subject.lens.id);
         if (subject.candidate.head === target.head) return index < 0 ? result :
@@ -3377,7 +3395,8 @@ test('agentic re-review only closes prior groups with exact independent disposit
           return { ...resolvePrior(subject, result), candidate: { ...result.candidate, head: target.head } };
         }
         if (index === 1 && ['renamed-id', 'resolved-plus-replacement'].includes(variant)) return { ...result,
-          finding: trackedFinding(subject, { ...distinctPanelFindings[index], invariant: 'Different words for the same rule' }, 'invariant-0'),
+          finding: trackedFinding(subject, { ...distinctPanelFindings[index], invariant: 'Different words for the same rule',
+            evidence: 'Uncorrelated evidence' }, 'invariant-0'),
           ...(variant === 'resolved-plus-replacement' && resolvePrior(subject, result)) };
         if (index < 0 && variant === 'foreign-lens') return { ...result,
           resolved: [{ id: 'invariant-1', evidence: 'This lens does not own that disposition.' }] };
@@ -3404,8 +3423,8 @@ test('agentic re-review only closes prior groups with exact independent disposit
     h.connect();
     const { coordination: { corrections } } = await h.invoke({ action: 'status', ...select });
     assert.equal(corrections.consumed, 1);
-    assert(corrections.invariants.some((entry) => entry.id === 'panel-engineering.invariant-1' && entry.unresolved === !success));
-    assert(corrections.invariants.some((entry) => entry.id === 'panel-architecture.invariant-0' && entry.corrections === 1));
+    assert(corrections.invariants.some((entry) => entry.id === 'plan-fixture-1' && entry.unresolved === !success));
+    assert(corrections.invariants.some((entry) => entry.id === 'plan-fixture-0' && entry.corrections === 1));
     assert(!corrections.invariants.some(({ id }) => id === 'panel-engineering.invariant-0'));
   });
 });
@@ -3493,7 +3512,7 @@ test('agentic controller only replaces a required lens with exact complete settl
       if (overlapping) assert.deepEqual(exits, ['security', 'engineering', 'architecture']);
       const repaired = ['retry', 'overlap', 'persistently-invalid'].includes(variant);
       const success = ['retry', 'overlap', 'reconcile'].includes(variant);
-      assert.equal(result?.status, success ? 'verified-draft' : 'blocked');
+      assert.equal(result?.status, success ? 'verified-draft' : 'blocked', result?.reason);
       const original = h.lenses.filter(({ subject }) => subject.candidate.head === target.head && subject.candidate.pr === target.pr);
       assert.deepEqual(original.map(({ subject }) => subject.lens.id),
         ['architecture', 'engineering', 'security', ...(repaired ? ['security'] : [])]);
@@ -3510,6 +3529,201 @@ test('agentic controller only replaces a required lens with exact complete settl
   }
 });
 
+test('agentic recovery fork dispatches the selected incident, preserving the peer and missing retry metering', async (t) => {
+  for (const index of [0, 1]) await t.test(`selection ${index}`, async (t) => {
+    let hideUsage = false;
+    let peer;
+    const observedOrder = [];
+    const h = await harness(t, { panel: true, loop: true, observePanelCapacity: true, respond: anchorPlan,
+      decide(snapshot, fingerprint) {
+        assert.deepEqual(snapshot.menu.map(({ id }) => id), ['retry-architecture', 'retry-engineering']);
+        return chooseIndex(index)(snapshot, fingerprint);
+      },
+      projectUsage(agents) {
+        return hideUsage ? agents.filter(({ label }) => !label.includes(':retry-v1:') &&
+          !label.endsWith(':security:execute')) : agents;
+      },
+      lensResponse(subject, result, { label }) {
+        if (subject.candidate.head !== target.head) return resolvePrior(subject, result);
+        if (subject.lens.id === 'security') {
+          const evidence = { ...result, finding: trackedFinding(subject, panelFinding) };
+          peer = digest(evidence);
+          return evidence;
+        }
+        if (!label.includes(':retry-v1:')) return null;
+        observedOrder.push(subject.lens.id);
+        return result;
+      },
+      async readLensHistory(context) {
+        return { binding: digest(context), historyHash: digest(context.label), coverage: 'dispatch-through-settlement',
+          readOnly: true, denied: false, effects: false, current: true, outcome: 'unusable' };
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    const run = await h.settle();
+    assert.equal(run.result?.status, 'verified-draft', run.result?.reason);
+    assert.deepEqual(observedOrder, index === 0 ? ['architecture', 'engineering'] : ['engineering', 'architecture']);
+    assert.equal(h.decisions.length, 1);
+    assert.equal(digest(h.read('native-run:review:lens:security:result')), peer);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').length, 1);
+    hideUsage = true;
+    h.connect();
+    const status = await h.invoke({ action: 'status', ...select });
+    const review = status.timeline.find(({ lensRecovery }) => lensRecovery);
+    assert.deepEqual(review.lensRecovery.map(({ action, outcome }) => [action, outcome]),
+      observedOrder.map((id) => [`retry-${id}`, 'verified']));
+    assert.deepEqual(review.usage.filter(({ coverage }) => coverage === 'unavailable').map(({ lens, attempt }) =>
+      [lens, attempt]).sort(), [['architecture', 'retry'], ['engineering', 'retry'], ['security', 'execute']]);
+    assert.deepEqual(status.coordination.consumed, { decisions: 2, lensRetries: 2 });
+  });
+});
+
+test('agentic coordinator remains interrupted across exact-run resumes until the original call settles', async (t) => {
+  for (const outcome of ['valid', 'failed', 'unavailable']) await t.test(outcome, async (t) => {
+    let call, proposal;
+    const h = await harness(t, { panel: true, loop: true, observePanelCapacity: true, respond: anchorPlan,
+      lensResponse(subject, result) {
+        const index = ['architecture', 'engineering'].indexOf(subject.lens.id);
+        return subject.candidate.head === target.head && index >= 0
+          ? { ...result, finding: trackedFinding(subject, distinctPanelFindings[index]) } : resolvePrior(subject, result);
+      },
+      decide(snapshot, fingerprint, observation) {
+        call = observation;
+        proposal = chooseIndex(1)(snapshot, fingerprint);
+        throw new Error('Native reply unavailable after invocation');
+      },
+      coordinatorOutcome() {},
+      readCoordinatorResult(native) {
+        assert.equal(native.agentId, call.agentId);
+        assert.equal(native.toolCallId, call.toolCallId);
+        return outcome === 'valid' ? proposal : undefined;
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).status, 'paused');
+    for (let index = 0; index < 2; index++) {
+      h.connect();
+      const paused = await h.invoke({ action: 'resume', ...select });
+      assert.equal(paused.nativeStatus, 'paused');
+      assert.equal(paused.coordination.consumed.decisions, 1);
+      assert.equal(h.read('native-run:correct:intent'), undefined);
+      assert.equal(h.read('native-run:proof:intent'), undefined);
+    }
+    call.status = outcome === 'failed' ? 'failed' : 'completed';
+    call.completedAt = Date.now();
+    const final = await h.invoke({ action: 'resume', ...select });
+    assert.equal(final.result?.status, outcome === 'valid' ? 'verified-draft' : 'blocked');
+    assert.equal(h.decisions.length, 1);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, Number(outcome === 'valid'));
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').length, 1);
+  });
+});
+
+test('agentic recovery decision preserves both incidents on resume and applies the original choice', async (t) => {
+  let call, proposal;
+  const retryOrder = [];
+  const h = await harness(t, { panel: true, loop: true, observePanelCapacity: true, workerRecovery: true,
+    decide(snapshot, fingerprint, observation) {
+      call = observation;
+      proposal = chooseIndex(1)(snapshot, fingerprint);
+      throw new Error('Lost recovery response');
+    },
+    coordinatorOutcome() {},
+    readCoordinatorResult: () => proposal,
+    lensResponse(subject, result, { label }) {
+      if (subject.lens.id !== 'security' && !label.includes(':retry-v1:')) return null;
+      if (label.includes(':retry-v1:')) retryOrder.push(subject.lens.id);
+      return result;
+    },
+    async readLensHistory(context) {
+      return { binding: digest(context), historyHash: digest(context.label), coverage: 'dispatch-through-settlement',
+        readOnly: true, denied: false, effects: false, current: true, outcome: 'unusable' };
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).status, 'paused');
+  for (let index = 0; index < 2; index++) {
+    h.connect();
+    const view = await h.invoke({ action: 'resume', ...select });
+    assert.equal(view.nativeStatus, 'paused');
+    assert.deepEqual(view.coordination.consumed, { decisions: 1, lensRetries: 0 });
+    assert.equal(view.current.lensRecovery[0].selection, 'reserved');
+    assert.deepEqual(retryOrder, []);
+  }
+  call.status = 'completed';
+  call.completedAt = Date.now();
+  h.connect();
+  const final = await h.invoke({ action: 'resume', ...select });
+  assert.equal(final.result?.status, 'verified-draft', final.result?.reason);
+  assert.deepEqual(retryOrder, ['engineering', 'architecture']);
+  assert.equal(h.decisions.length, 1);
+  assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').length, 1);
+});
+
+test('agentic controller holds first-panel and staged ambiguities without creating new root balances', async (t) => {
+  for (const staged of [false, true]) await t.test(staged ? 'staged alias' : 'simultaneous aliases', async (t) => {
+    const h = await harness(t, { panel: true, loop: true, observePanelCapacity: true,
+      lensResponse(subject, result) {
+        const primary = subject.lens.id === 'architecture';
+        const secondary = subject.lens.id === 'engineering';
+        if (primary || secondary && (!staged || subject.candidate.head !== target.head)) {
+          return { ...result, finding: trackedFinding(subject, { ...panelFinding,
+            invariant: primary ? panelFinding.invariant : 'A different owner-name description' }, primary ? 'a' : 'b') };
+        }
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result?.status, 'blocked', result?.reason);
+    assert.match(result.reason, /did not correlate/);
+    assert.equal(h.decisions.length, 0);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, Number(staged));
+    assert.equal(h.read('native-run:proof:intent'), undefined);
+    h.connect();
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.deepEqual(status.coordination.corrections.invariants.map(({ id, corrections, attempts }) =>
+      ({ id, corrections, attempts })), staged
+      ? [{ id: 'panel-architecture.a', corrections: 1, attempts: ['native-run:correct'] }] : []);
+  });
+});
+
+test('agentic controller charges one common root across alternating required producers', async (t) => {
+  let firstCorrectedHead;
+  const h = await harness(t, { panel: true, loop: true, observePanelCapacity: true,
+    respond(data) {
+      if (data.attempt.attemptId.endsWith(':correct')) firstCorrectedHead = data.result.receipt.head;
+      return anchorPlan(data);
+    },
+    lensResponse(subject, result) {
+      const { head } = subject.candidate;
+      if (subject.lens.id === 'security') return result;
+      if (head !== target.head && subject.lens.id === 'architecture') return resolvePrior(subject, result);
+      const proposal = { ...panelFinding, trigger: head === target.head ? panelFinding.trigger
+        : head === firstCorrectedHead ? 'The second required owner observed a related transition' : 'The obligation still fails' };
+      return { ...result, finding: trackedFinding(subject, proposal, subject.lens.id === 'architecture' ? 'owner-a' : 'owner-b') };
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await h.settle();
+  assert.equal(result?.status, 'blocked', result?.reason);
+  assert.match(result.reason, /Replan required for plan-fixture-0/);
+  const repairs = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
+  assert.equal(repairs.length, 2);
+  assert(repairs.every(({ attempt }) => attempt.inputs.correction.feedback.cause === 'plan-fixture-0'));
+  assert.match(repairs[1].attempt.inputs.correction.feedback.observation, /second required owner/);
+  assert.equal(h.read('native-run:correct-3:intent'), undefined);
+  assert.equal(h.read('native-run:proof:intent'), undefined);
+  h.connect();
+  const { coordination: { corrections } } = await h.invoke({ action: 'status', ...select });
+  assert.equal(corrections.invariants.length, 1);
+  const [root] = corrections.invariants;
+  assert.equal(root.corrections, 2);
+  assert.deepEqual(root.attempts, ['native-run:correct', 'native-run:correct-2']);
+  assert.deepEqual(root.contributions.map(({ lens, localId }) => [lens, localId]),
+    [['architecture', 'owner-a'], ['engineering', 'owner-b']]);
+});
+
 test('agentic controller reuses decisions and never repeats a reserved correction', async (t) => {
   for (const boundary of ['decision claim', 'verdict', 'owner intent', 'owner result']) await t.test(boundary, async (t) => {
     let interrupted = false;
@@ -3520,7 +3734,7 @@ test('agentic controller reuses decisions and never repeats a reserved correctio
           ? { ...result, finding: trackedFinding(subject, distinctPanelFindings[index], `invariant-${index}`) }
           : resolvePrior(subject, result);
       },
-      respond: ({ attempt, mode, result }) => attempt.phase === 'correct' && mode === 'reconcile' ? null : result,
+      respond: ({ attempt, mode, result }) => attempt.phase === 'correct' && mode === 'reconcile' ? null : anchorPlan({ attempt, result }),
       afterClaim(key) {
         const boundaryMatched = {
           'decision claim': /^native-run:coordination-v1:[a-f0-9]{64}$/.test(key),
@@ -3585,6 +3799,7 @@ test('agentic controller checks every unresolved group and holds published-plan 
           trigger: `${finding.trigger} on ${head.slice(0, 7)}` }, `invariant-${index}`) };
       },
       respond({ attempt, result }) {
+        anchorPlan({ attempt, result });
         if (attempt.phase === 'plan') {
           commentWrites++;
           livePlan.set(result.receipt.commentId, attempt.inputs['draft-plan'].body);
@@ -3602,16 +3817,18 @@ test('agentic controller checks every unresolved group and holds published-plan 
       attempt.phase === 'plan').attempt.inputs['draft-plan'].body);
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 2);
     assert(h.calls.filter(({ attempt }) => attempt.phase === 'correct')
-      .every(({ attempt }) => attempt.inputs.correction.feedback.cause === 'panel-architecture.invariant-0'));
+      .every(({ attempt }) => attempt.inputs.correction.feedback.cause === 'plan-fixture-0'));
     assert.equal(h.read('native-run:correct-3:intent'), undefined);
     assert.equal(h.read('native-run:proof:intent'), undefined);
     h.connect();
     const status = await h.invoke({ action: 'status', ...select });
     assert.equal(status.result.status, 'blocked');
     assert.equal(status.coordination.corrections.consumed, 2);
-    assert.deepEqual(status.coordination.corrections.invariants, [
-      { id: 'panel-architecture.invariant-0', corrections: 2, unresolved: true },
-      { id: 'panel-engineering.invariant-1', corrections: 0, unresolved: true },
+    assert.deepEqual(status.coordination.corrections.invariants.map(({ id, corrections, unresolved, attempts, unsuccessful }) =>
+      ({ id, corrections, unresolved, attempts, unsuccessful })), [
+      { id: 'plan-fixture-0', corrections: 2, unresolved: true, attempts: ['native-run:correct', 'native-run:correct-2'],
+        unsuccessful: ['native-run:correct', 'native-run:correct-2'] },
+      { id: 'plan-fixture-1', corrections: 0, unresolved: true, attempts: [], unsuccessful: [] },
     ]);
   });
 });
@@ -3623,7 +3840,7 @@ test('decision claims arbitrate by predecessor even when two callers observe dis
   const journal = { claim: h.claim, read: h.read, keysWithPrefix: h.keys,
     readEntry: (key) => h.read(key) === undefined ? undefined : { key, hash: digest(h.read(key)) } };
   const pin = pinCoordination('agentic', { selections: { coordinator: { model: 'fixture', reasoningEffort: 'low' } },
-    configFingerprint: 'a'.repeat(64) });
+    configFingerprint: 'a'.repeat(64) }, 1);
   const base = { journal, item, pin, predecessor: producer(journal, `${item}:review:result`), facts: {}, evidence: [] };
   const a = 'a'.repeat(64), b = 'b'.repeat(64);
   const first = decisionPoint({ ...base, menu: [{ id: 'one', evidence: a }, { id: 'two', evidence: b }] });

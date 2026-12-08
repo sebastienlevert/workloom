@@ -59,7 +59,7 @@ export function reviewPanelPolicy(baseSha, source) {
   return { version: panelVersion, baseSha, policySha256: source === null ? null : hash(source), lenses: normalizeLenses(overrides) };
 }
 
-export function reviewPanelAttempts({ panel, candidate, attempt, invariantsByLens }) {
+export function reviewPanelAttempts({ panel, candidate, attempt, invariantsByLens, anchors }) {
   assert(panel?.version === panelVersion && sha(candidate?.head) && sha(candidate?.baseSha) &&
     candidate.baseSha === panel.baseSha && Number.isSafeInteger(candidate.pr) && candidate.pr > 0 &&
     text(candidate.repository, 160) && (candidate.host === undefined || githubHost(candidate.host) === candidate.host) &&
@@ -73,7 +73,9 @@ export function reviewPanelAttempts({ panel, candidate, attempt, invariantsByLen
       prior.every(({ id, invariant, unresolved }) =>
         invariantId(id) && text(invariant, 160) && typeof unresolved === 'boolean'), 'Invalid prior invariant bindings');
     const scope = { version: panelVersion, candidate, attempt, lens, policySha256: panel.policySha256,
-      ...(invariantsByLens !== undefined && { prior }) };
+      ...(invariantsByLens !== undefined && { prior }),
+      ...(anchors && { anchors: anchors.filter(({ producers }) => producers.includes(lens.id))
+        .map(({ id, evidence, obligation }) => ({ id, evidence, obligation })) }) };
     return { ...scope, binding: binding(scope) };
   });
 }
@@ -90,7 +92,9 @@ export function verifyLens(attempt, receipt) {
   const findings = lensFindings(receipt);
   const ids = new Set();
   for (const f of findings) {
-    assert(f && typeof f === 'object' && !Array.isArray(f) && Object.keys(f).length === (attempt.prior ? 6 : 5) &&
+    assert(f && typeof f === 'object' && !Array.isArray(f) &&
+      Object.keys(f).length === (attempt.prior ? 6 : 5) + Number(f.anchor !== undefined) &&
+      (f.anchor === undefined || attempt.anchors?.some(({ id, evidence }) => id === f.anchor && evidence === f.evidence)) &&
       (!attempt.prior || invariantId(f.invariantId)) &&
       ['invariant', 'trigger', 'impact', 'correction', 'evidence'].every((key) => text(f[key], 160)),
     'A finding requires a concrete invariant, trigger, impact, correction and evidence');
@@ -107,7 +111,7 @@ export function verifyLens(attempt, receipt) {
   return receipt;
 }
 
-export function consolidatePanel(attempts, receipts, ledger) {
+export function consolidatePanel(attempts, receipts, ledger, partition) {
   if (typeof attempts[0]?.attempt === 'string') {
     assert(ledger === undefined, 'A legacy panel attempt cannot use a scheduling ledger');
   } else {
@@ -139,7 +143,7 @@ export function consolidatePanel(attempts, receipts, ledger) {
       omitted.push(...missing.map(({ id }) => ({ lens, id })));
     }
     for (const finding of findings) {
-      const key = attempt.prior ? scopedInvariant(lens, finding.invariantId)
+      const key = attempt.prior ? partition?.root(lens, finding) ?? scopedInvariant(lens, finding.invariantId)
         : binding([finding.invariant, finding.trigger, finding.evidence].map((item) => item.trim().toLowerCase()));
       const group = groups.get(key) ?? { reports: [], actionable: false };
       group.reports.push({ lens, finding });
@@ -151,7 +155,7 @@ export function consolidatePanel(attempts, receipts, ledger) {
   const findings = [...groups.values()];
   // A closure and a new/reopened ID in the same round cannot prove they are unrelated.
   const resolvedHistory = [...priorGroups].some(([id, open]) => !open && !groups.has(id));
-  const uncorrelated = [...groups].some(([id, { actionable }]) => actionable &&
+  const uncorrelated = partition ? partition.ambiguous : [...groups].some(([id, { actionable }]) => actionable &&
     ((omitted.length > 0 || resolved.length > 0) && !priorGroups.get(id) ||
       resolvedHistory && !priorGroups.has(id)));
   const confirmed = uncorrelated ? [] : resolved;

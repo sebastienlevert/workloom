@@ -106,7 +106,7 @@ Plan publication repeats, and the selected delivery endpoint does not change.
 
 ## Choose runner coordination
 
-New `--runner` starts use [agentic coordination v1](../skills/factory/references/agentic-coordination-v1.md).
+New `--runner` starts use [agentic coordination revision 2](../skills/factory/references/agentic-coordination-v1.md).
 The controller verifies the gates and supplies eligible choices; a no-tool
 coordinator chooses only when the alternatives change what the owner does.
 A routine run needs no decision call. For example, either independent finding

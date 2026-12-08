@@ -54,6 +54,14 @@ tracked by issue59, not permission to launch or merge work.
 **Status:** Proposed.
 **Evidence:** [Task usage work issue](https://github.com/sebastienlevert/workloom/issues/66), [implementation plan](https://github.com/sebastienlevert/workloom/issues/66#issuecomment-7442571903).
 
+### Factory invariant group
+**Definition:** A stable causal obligation with verified producer contributions, current dispositions and a retained set of distinct correction attempts.
+**Scope:** Agentic Factory runner revision 2; an exact accepted plan can anchor aliases from multiple review lenses.
+**Relationships:** Binds [verification evidence](#verification-evidence) to the [plan comment](#plan-comment) and the [feature executor](#feature-executor).
+**Distinctions:** A lens-local ID is a producer identifier, not proof of a common cause. An ambiguous partition leaves the existing balances unchanged and holds source repair.
+**Status:** Proposed.
+**Evidence:** [Issue 125's whole-path plan](https://github.com/sebastienlevert/workloom/issues/125#issuecomment-7497903244).
+
 ### Owner skill
 **Definition:** The skill responsible for a particular operation and its verification; callers reuse its contract rather than copying it.
 **Aliases:** Owning skill.

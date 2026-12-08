@@ -17,13 +17,14 @@ import { escalateHold, executionModeHold, pendingInput } from './human-input.mjs
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
   readPromotion, revalidatePromotion } from './promotion.mjs';
 import { dispatchPrivateCritique, handoffFailure, privateCritiqueVersion, verifyImplementStartFailure, verifyLegacyPrivateFailure,
-  verifySettledBaseMovement } from './private-critique.mjs';
+  verifySettledBaseMovement, exactAgentEvents, reviewerActivity } from './private-critique.mjs';
 import { baseMovementVersion, baseRevalidation, scopeAtBase } from './private-base.mjs';
 import { phaseHoldKinds, PhaseStartError, workerStartFailure } from './phase-start.mjs';
 import { projectWorkerTask, recoveryInstruction, settledWorkerEvidence, verifiedRecoveryKeys,
   workerRecoveryVersion } from './worker-recovery.mjs';
-import { coordinationBalance, coordinationHold, coordinatorId, coordinatorOwner, decisionPoint, decisionSchema, ownerContextHandoff,
-  pinCoordination, panelSubjects, producer, reviewInvariantProtocol, verifiedPanel, verifyCoordination } from './coordination.mjs';
+import { coordinationBalance, coordinationHold, coordinatorId, coordinatorOwner, decisionPoint, decisionSchema, decisionSummary, ownerContextHandoff, panelTrace,
+  coordinatorSettled, pendingCoordinatorIntents, reconcileCoordinatorOwnership,
+  pinCoordination, panelSubjects, producer, recoverCoordinatorReply, reviewInvariantProtocol, verifiedPanel, verifyCoordination } from './coordination.mjs';
 
 export const workflowName = 'workloom-factory-draft-v1';
 export const agenticWorkflowName = 'workloom-factory-agentic-v1';
@@ -155,6 +156,7 @@ function lensPrompt(subject, attempt, instructions, scheduled = false) {
       'Return version, binding, lens ID, exact candidate and a one-line summary. Hold if exact evidence is unavailable.',
       'Return every actionable concern within this lens in findings (at most six distinct entries); each has invariantId, invariant, trigger, impact, correction, and evidence. If you cannot report all findings within the bound, hold; never truncate.',
       'Use a stable lower-case invariantId (1–48 ASCII letters, digits or hyphens; start with a letter or digit) for each finding. Reuse a prior ID for the same invariant even if its wording, evidence, location, or manifestation changed.',
+      ...(subject.anchors ? ['If an offered accepted-plan anchor proves this obligation, return its ID in anchor and its exact evidence reference in evidence. Verify the referenced obligation on the current candidate; never borrow an anchor to fit unrelated feedback.'] : []),
       'Independently check the listed prior invariants on this exact candidate, including any regressions. For each genuinely fixed prior invariant marked unresolved in a required lens, return an explicit resolved entry {id, evidence} with concrete current-candidate evidence. Never report a currently failing invariant as resolved. An omission leaves it open; do not invent a new ID for an existing invariant.',
     ] : ['Return version, binding, lens ID, exact candidate, one-line summary and (only if actionable within this lens) a finding with invariant, trigger, impact, correction, and evidence. Hold if exact evidence is unavailable.']),
     instructions.review, instructions['review-panel'],
@@ -165,27 +167,45 @@ function lensOptions(label, { selection }) {
   return { label, schema: { type: 'object' }, model: selection.model, reasoningEffort: selection.reasoningEffort };
 }
 
-const terminalWorker = (detail, runId, label) => {
+const observedWorker = (detail, runId, label) => {
   if (detail?.runId !== runId || !Array.isArray(detail.agents)) return;
   const matches = detail.agents.filter((agent) => agent.label === label);
   const [agent] = matches;
   if (matches.length === 1 && agent.runId === runId && agent.agentId && agent.toolCallId &&
-    detail.agents.filter((other) => other.agentId === agent.agentId || other.toolCallId === agent.toolCallId).length === 1 &&
-    ['completed', 'failed', 'cancelled'].includes(agent.status) && Number.isSafeInteger(agent.completedAt)) {
+    detail.agents.filter((other) => other.agentId === agent.agentId || other.toolCallId === agent.toolCallId).length === 1) {
     return { agentId: agent.agentId, toolCallId: agent.toolCallId, status: agent.status,
       model: agent.model?.resolved, reasoningEffort: agent.reasoningEffort?.resolved,
+      ...(Number.isSafeInteger(agent.startedAt) && { startedAt: agent.startedAt }),
+      ...(Number.isSafeInteger(agent.completedAt) && { completedAt: agent.completedAt }),
       ...(agent.agentType === coordinatorId && { agentType: agent.agentType }) };
   }
 };
+const terminalWorker = (detail, runId, label, timed = false) => {
+  const native = observedWorker(detail, runId, label);
+  if (!native || !['completed', 'failed', 'cancelled'].includes(native.status) || !Number.isSafeInteger(native.completedAt)) return;
+  if (timed) return native;
+  const { completedAt, startedAt, ...prior } = native;
+  return prior;
+};
 
-async function parallelPanel(ctx, journal, attempt, instructions, checkSelection, subjects, scheduling, readLensHistory) {
+async function parallelPanel(ctx, journal, attempt, instructions, checkSelection, subjects, scheduling, readLensHistory,
+  coordinate, observeCoordinator) {
   const { width, permit, inspect, recheck, launch } = scheduling;
   const receipts = new Map();
   const incidents = [];
   const agentic = Boolean(attempt.coordination);
   let next = 0, unavailable, failure, unknown;
   const readTerminal = async (subject, key, label) => {
-    const observed = terminalWorker(await inspect(), ctx.runId, label);
+    const detail = await inspect();
+    const observed = terminalWorker(detail, ctx.runId, label);
+    if (attempt.coordination?.version === 2) {
+      const native = observedWorker(detail, ctx.runId, label);
+      if (native) {
+        const identity = { agentId: native.agentId, toolCallId: native.toolCallId };
+        const identityKey = `${key}:native-identity`;
+        if (!journal.claim(identityKey, identity) && digest(journal.read(identityKey)) !== digest(identity)) return;
+      }
+    }
     if (!observed) return;
     const record = { version: 1, binding: subject.binding, label, native: observed };
     if (journal.claim(`${key}:settlement`, record) || digest(journal.read(`${key}:settlement`)) === digest(record)) return observed;
@@ -236,6 +256,10 @@ async function parallelPanel(ctx, journal, attempt, instructions, checkSelection
             unknown = true;
             return;
           }
+          if (attempt.coordination?.version === 2 && pending.length &&
+            pendingCoordinatorIntents(journal, `${attempt.attemptId.replace(/:(?:review|re-review)(?:-\d+)?$/, '')}:coordination-v1:`).length) {
+            return { hold: 'A coordinator reservation prevents new lens dispatch on this item.' };
+          }
           if (unavailable || failure || unknown) return;
           if (!journal.claim(`${key}:intent`, subject.binding)) {
             await latest(subject, key, label);
@@ -264,6 +288,8 @@ async function parallelPanel(ctx, journal, attempt, instructions, checkSelection
   }
   await Promise.allSettled(Array.from({ length: Math.min(width, pending.length) }, lane));
   ctx.signal?.throwIfAborted();
+  const coordinated = attempt.coordination?.version === 2;
+  const eligible = [];
   if (!unknown && !failure && !unavailable) for (const { subject, key, label, observed } of incidents) {
     const retryKey = `${key}:retry-v1`;
     const retryLabel = `${retryKey}:execute`;
@@ -274,10 +300,12 @@ async function parallelPanel(ctx, journal, attempt, instructions, checkSelection
     // The installed event stream does not attest completeness. Only a trusted native reader
     // supplied by the adapter can authorize a rerun, never a lens reply or visible page count.
     if (!readLensHistory) return { failure: `Required ${subject.lens.id} lens history completeness is unverified.` };
-    const observe = async () => {
+    const observe = async (allowDecision = false) => {
       const detail = await inspect();
-      if (detail?.liveAgentCount !== 0 || detail.agents.some(({ status }) =>
-        !['completed', 'failed', 'cancelled'].includes(status)) ||
+      const live = detail?.agents.filter(({ status }) => !['completed', 'failed', 'cancelled'].includes(status));
+      if (!live || detail.liveAgentCount !== live.length || live.some((agent) =>
+        !(allowDecision && agent.agentType === coordinatorId && agent.runId === ctx.runId &&
+          journal.read(`${agent.label?.slice(0, -7)}:native-intent`)?.runId === ctx.runId)) ||
         digest(terminalWorker(detail, ctx.runId, label)) !== digest(observed)) return;
       const observation = await readLensHistory(context);
       if (observation?.binding !== digest(context) || observation.coverage !== 'dispatch-through-settlement' ||
@@ -287,7 +315,7 @@ async function parallelPanel(ctx, journal, attempt, instructions, checkSelection
       return observation;
     };
     let history;
-    try { history = await observe(); } catch { /* Unknown native history never permits a retry. */ }
+    try { history = await observe(coordinated); } catch { /* Unknown native history never permits a retry. */ }
     if (!history) return { failure: `Required ${subject.lens.id} lens history completeness or recovery eligibility is unverified.` };
     if (history.outcome === 'usable') {
       try {
@@ -311,6 +339,10 @@ async function parallelPanel(ctx, journal, attempt, instructions, checkSelection
       try { usable = Boolean(verifyLens(subject, history.reply)); } catch { /* Correlated but malformed. */ }
       if (usable) return { failure: `Required ${subject.lens.id} lens history disposition conflicts with a usable result.` };
     }
+    if (coordinated) {
+      eligible.push({ subject, original, context, history, observe, retryKey, retryLabel });
+      continue;
+    }
     const point = decisionPoint({ journal, item, pin: attempt.coordination, predecessor: original,
       bucket: 'lens-retry', facts: { incident: digest(context), history: history.historyHash },
       menu: [{ id: `retry-${subject.lens.id}`, evidence: history.historyHash }], evidence: [] });
@@ -330,7 +362,7 @@ async function parallelPanel(ctx, journal, attempt, instructions, checkSelection
       const latest = await observe();
       ctx.signal?.throwIfAborted();
       const evidenceKey = `${retryKey}:evidence`;
-      const evidence = { historyHash: history.historyHash, predecessor: original.hash, decision: digest(verdict) };
+        const evidence = { historyHash: history.historyHash, predecessor: original.hash, decision: digest(verdict) };
       if (latest?.outcome !== 'unusable' || latest.historyHash !== history.historyHash ||
         digest(point.read()) !== digest(verdict) || !await recheck() ||
         !(journal.claim(evidenceKey, evidence) || digest(journal.read(evidenceKey)) === digest(evidence)) ||
@@ -357,6 +389,97 @@ async function parallelPanel(ctx, journal, attempt, instructions, checkSelection
     try { ctx.log(`${attempt.attemptId} recovered only the required ${subject.lens.id} lens; peer evidence retained.`); }
     catch { /* Reporting is advisory. */ }
   }
+  if (coordinated && eligible.length) {
+    const item = attempt.attemptId.replace(/:(?:review|re-review)(?:-\d+)?$/, '');
+    eligible.sort((a, b) => a.subject.lens.id.localeCompare(b.subject.lens.id, 'en'));
+    let predecessor = producer(journal, `${attempt.attemptId}:intent`);
+    while (eligible.length) {
+      const pin = attempt.coordination;
+      const menu = eligible.map(({ subject, context, history }) => ({
+        id: `retry-${subject.lens.id}`, kind: 'recover-lens', lens: subject.lens.id, scope: subject.lens.scope,
+        evidence: digest([context, history.historyHash]),
+      }));
+      const point = decisionPoint({ journal, item, pin, predecessor,
+        facts: { panel: attempt.attemptId, candidate: eligible[0].subject.candidate, policy: eligible[0].subject.policySha256,
+          peerEvidence: [...receipts.values()].map(({ key }) => key).sort(), incidentLimit: pin.limits.retriesPerIncident },
+        menu, evidence: [...eligible.map(({ original }) => original),
+          ...[...receipts.values()].map(({ key }) => producer(journal, key)).sort((a, b) => a.key.localeCompare(b.key, 'en'))] });
+      const frontierStatus = point.read();
+      if (frontierStatus.status === 'pending' && point.budget().lensRetries >= pin.limits.lensRetries) {
+        return { failure: 'The read-only lens retry budget is exhausted.' };
+      }
+      const verdict = eligible.length === 1
+        ? point.automatic() : await point.choose(coordinate, observeCoordinator);
+      if (verdict.status === 'reserved') return { hold: 'The original recovery coordinator call remains unresolved.' };
+      if (verdict.status !== 'accepted') return { failure: coordinationHold };
+      const index = menu.findIndex(({ id }) => id === verdict.proposal.action);
+      const { subject, original, context, history, retryKey, retryLabel } = eligible[index];
+      const currentSet = async () => {
+        for (const entry of eligible) {
+          const latest = await entry.observe();
+          if (latest?.outcome !== 'unusable' || digest(latest) !== digest(entry.history)) return false;
+        }
+        return true;
+      };
+      const selected = decisionPoint({ journal, item, pin, predecessor: original, bucket: 'lens-retry',
+        facts: { incident: digest(context), history: history.historyHash, fork: point.key },
+        menu: [{ id: verdict.proposal.action, evidence: history.historyHash }],
+        evidence: [producer(journal, `${point.key}:verdict`)] });
+      const effect = { historyHash: history.historyHash, predecessor: original.hash,
+        fork: point.key, choice: digest(verdict), incident: selected.key };
+      const trace = { predecessor, fork: point.key, choice: digest(verdict), action: verdict.proposal.action,
+        summary: decisionSummary(point, verdict, { balance: false }), retryKey };
+      const traceKey = `${attempt.attemptId}:recovery-fork:${digest(predecessor.key)}`;
+      assert(journal.claim(traceKey, trace) || digest(journal.read(traceKey)) === digest(trace), 'Recovery frontier changed');
+      if (journal.read(`${retryKey}:intent`) !== undefined) {
+        const terminal = await readTerminal(subject, retryKey, retryLabel);
+        if (!terminal) return { hold: 'A reserved lens retry has no verified native settlement.' };
+        try {
+          assert(selectionMatches(terminal) && digest(journal.read(`${retryKey}:evidence`) ?? null) === digest(effect));
+          keep(subject, retryKey);
+        } catch { return { failure: `Required ${subject.lens.id} lens retry did not return usable evidence.` }; }
+      } else {
+        const reason = await checkSelection(attempt.selection);
+        if (reason) return { unavailable: reason };
+        let held, blocked;
+        await permit(async (retain) => {
+          const current = await currentSet();
+          ctx.signal?.throwIfAborted();
+          if (!current || digest(point.read()) !== digest(verdict) || !await recheck()) {
+            held = 'Recovery inputs changed; no retry dispatched.';
+            return;
+          }
+          if ((await selected.choose()).status !== 'accepted') {
+            blocked = 'The read-only lens retry budget or incident reservation is unavailable.';
+            return;
+          }
+          const evidenceKey = `${retryKey}:evidence`;
+          if (!(journal.claim(evidenceKey, effect) || digest(journal.read(evidenceKey)) === digest(effect)) ||
+            !journal.claim(`${retryKey}:intent`, subject.binding)) {
+            held = 'The selected lens retry is already reserved or conflicting.';
+            return;
+          }
+          let reply;
+          try { reply = await launch(lensPrompt(subject, attempt, instructions, true), lensOptions(retryLabel, attempt)); }
+          catch { /* Native settlement, not the invocation promise, controls cleanup. */ }
+          const terminal = await readTerminal(subject, retryKey, retryLabel);
+          if (!terminal) {
+            retain();
+            held = 'A reserved lens retry has no verified native settlement.';
+            return;
+          }
+          try {
+            assert(selectionMatches(terminal) && journal.claim(`${retryKey}:result`, verifyLens(subject, reply)));
+            keep(subject, retryKey);
+          } catch { blocked = `Required ${subject.lens.id} lens retry did not return usable evidence.`; }
+        });
+        if (held) return { hold: held };
+        if (blocked) return { failure: blocked };
+      }
+      predecessor = producer(journal, `${retryKey}:result`);
+      eligible.splice(index, 1);
+    }
+  }
   for (const { lens, binding } of subjects) {
     const state = receipts.has(binding) ? 'verified' : 'unavailable';
     try { ctx.log(`${attempt.attemptId}:${lens.id} lens evidence: ${state}`); }
@@ -369,7 +492,8 @@ async function parallelPanel(ctx, journal, attempt, instructions, checkSelection
     ...(agentic && { evidence: [...receipts.values()].map(({ key }) => producer(journal, key)) }) };
 }
 
-async function collectPanel(ctx, journal, attempt, instructions, checkSelection, scheduling, readLensHistory) {
+async function collectPanel(ctx, journal, attempt, instructions, checkSelection, scheduling, readLensHistory,
+  coordinate, observeCoordinator) {
   const frozen = attempt.inputs.correct ?? attempt.inputs.implement;
   const { scope } = attempt;
   const candidate = { repository: scope.repository, pr: frozen.pr, head: frozen.head, baseSha: scope.baseSha,
@@ -378,7 +502,8 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection,
   let receipts = [];
   const block = (reason) => ({ attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason });
   if (scheduling) {
-    const result = await parallelPanel(ctx, journal, attempt, instructions, checkSelection, subjects, scheduling, readLensHistory);
+    const result = await parallelPanel(ctx, journal, attempt, instructions, checkSelection, subjects, scheduling,
+      readLensHistory, coordinate, observeCoordinator);
     if (result.hold) return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'unknown', reason: result.hold };
     if (result.failure) return block(result.failure);
     if (result.unavailable) return { [dispatchCapabilityHold]: result.unavailable };
@@ -646,6 +771,12 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff, pa
           ? 'Verify again immediately before publication. Publish only the fresh accepted exact bytes with the original marker; reconcile without writing if the original marker is already present.'
           : 'The exact bound plan comment is now expected; verify it and its original marker before any implementation effect.',
     ] : []),
+    ...(attempt.coordination?.version === 2 && phase.id === 'draft-plan' ? [
+      'For distinct known causal obligations, use bounded lines: - factory-invariant:<stable-id> [<required-lens-ids comma separated>] | <specific producer/check evidence reference> | <distinct obligation>. Use a different meaningful check reference for every independent causal group. Do not assume distinct IDs prove independence.',
+    ] : []),
+    ...(attempt.coordination?.version === 2 && phase.id === 'draft-critique' ? [
+      'Challenge any factory-invariant anchors for actual distinct obligations, appropriate producer ownership and verification references. Reject duplicate causal roots or unverifiable references; this map governs later repair eligibility.',
+    ] : []),
     ...(baseMovement && phase.id === 'triage' ? [
       'Return privateBase {acceptance, dependencies, access, destination, policy}, all exact SHA-256 fingerprints. Follow the pinned private base movement contract for their construction. Incomplete evidence blocks readiness.',
     ] : []),
@@ -700,7 +831,8 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff, pa
   ].join('\n');
 }
 
-export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.rpc?.model, { readLensHistory, agenticRegistration = false } = {}) {
+export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.rpc?.model,
+  { readLensHistory, readCoordinatorResult, agenticRegistration = false } = {}) {
   return {
     ...(agenticRegistration && { agents: { [coordinatorId]: coordinatorOwner } }),
     meta: {
@@ -986,10 +1118,18 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
       let scheduling;
       if (panelScheduling) {
         let detail = await inspect();
-        if (detail?.liveAgentCount !== 0 || detail.agents.some(({ status }) => !['completed', 'failed', 'cancelled'].includes(status))) {
+        const currentCoordination = kickoff.binding.coordination?.version === 2;
+        const knownCoordinator = ({ label, runId, agentType }) => currentCoordination && runId === ctx.runId &&
+          agentType === coordinatorId && typeof label === 'string' && label.endsWith(':choose') &&
+          journal.read(`${label.slice(0, -7)}:native-intent`)?.runId === ctx.runId;
+        const uncertain = (detail) => !detail || detail.agents.some((agent) =>
+          !['completed', 'failed', 'cancelled'].includes(agent.status) && !knownCoordinator(agent)) ||
+          detail.liveAgentCount !== detail.agents.filter((agent) =>
+            !['completed', 'failed', 'cancelled'].includes(agent.status) && knownCoordinator(agent)).length;
+        while (uncertain(detail)) {
           await ctx.pause('panel-scheduling-v1:native-ownership');
           detail = await inspect();
-          if (detail?.liveAgentCount !== 0 || detail.agents.some(({ status }) => !['completed', 'failed', 'cancelled'].includes(status))) {
+          if (!currentCoordination && uncertain(detail)) {
             return { status: 'blocked', reason: 'Cannot account for prior native workers under the original review scheduling pin.' };
           }
         }
@@ -1005,19 +1145,27 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             .map((key) => key.replace(/:intent$/, ':execute')),
           ...journal.keysWithPrefix(`panel-native:${ctx.runId}:`).map((key) => key.slice('panel-native:'.length)),
         ];
-        const unknown = new Set(labels.filter((label) => !terminalWorker(detail, ctx.runId, label)));
+        const exactTerminal = (detail, label) => {
+          const key = label.slice(0, -':choose'.length);
+          const intent = currentCoordination && label.endsWith(':choose') && journal.read(`${key}:native-intent`);
+          if (!intent) return Boolean(terminalWorker(detail, ctx.runId, label));
+          const native = observedWorker(detail, ctx.runId, label);
+          return coordinatorSettled(journal, key, intent, native && { ...native, runId: ctx.runId, label });
+        };
+        const unknown = new Set(labels.filter((label) => !exactTerminal(detail, label)));
         const activeLabels = new Set();
         const launch = async (prompt, opts) => {
           assert(!activeLabels.has(opts.label) && !unknown.has(opts.label), 'Native worker ownership is unresolved');
           activeLabels.add(opts.label);
           return ctx.agent(prompt, opts);
         };
-        scheduling = { width: capacity.effective, permit: createPanelWorkerBudget(capacity.aggregateLimit, unknown.size), inspect, launch, unknown,
+        scheduling = { width: capacity.effective, permit: createPanelWorkerBudget(capacity.aggregateLimit, unknown.size),
+          inspect, launch, unknown, exactTerminal,
           recheck: async () => {
             const live = await inspect();
             return live && runnerPanelCapacity(panelScheduling, live).aggregateLimit >= capacity.aggregateLimit &&
-              live.agents.every(({ label, status, runId }) => runId === ctx.runId &&
-                (['completed', 'failed', 'cancelled'].includes(status) || activeLabels.has(label)));
+              live.agents.every((agent) => agent.runId === ctx.runId &&
+                (['completed', 'failed', 'cancelled'].includes(agent.status) || activeLabels.has(agent.label) || knownCoordinator(agent)));
           } };
         try {
           ctx.log(`Review lenses: requested ${capacity.requested}, effective ceiling ${capacity.effective}, aggregate ${capacity.aggregateLimit}` +
@@ -1025,10 +1173,11 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         } catch { /* Capacity handling is independent of progress visibility. */ }
       }
       const concurrent = batch?.concurrency > 1;
-      const runItem = (item, ordinal) => {
+      const runItem = async (item, ordinal) => {
         let usage;
         const itemRunId = batch ? batchItemId(ctx.runId, ordinal) : ctx.runId;
-        if ([...(scheduling?.unknown ?? [])].some((label) => label.startsWith(`${itemRunId}:`))) {
+        if ([...(scheduling?.unknown ?? [])].some((label) => label.startsWith(`${itemRunId}:`) &&
+          !(kickoff.binding.coordination?.version === 2 && label.endsWith(':choose')))) {
           return { status: 'interrupted', phase: 'review', reason: 'A native worker on this feature remains unresolved.' };
         }
         let workerUnknown = false;
@@ -1040,34 +1189,56 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
           let result;
           try { result = await scheduling.launch(prompt, opts); }
           finally {
-            if (!terminalWorker(await inspect(), ctx.runId, opts.label)) {
+            if (!scheduling.exactTerminal(await inspect(), opts.label)) {
               retain();
+              scheduling.unknown.add(opts.label);
               workerUnknown = true;
             }
           }
           if (!workerUnknown) return result;
         }) : ctx.agent(prompt, opts);
-        return runFactory({
+        const coordinate = agentic ? async (snapshot, fingerprint, label) => {
+          const handle = ctx.agents?.[coordinatorId];
+          const selection = kickoff.binding.coordination.selection;
+          if (!handle || typeof handle !== 'object' || await checkSelection(selection)) return { notInvoked: true };
+          const response = await nativeAgent([
+            'Choose one offered action. Return only snapshot, action, reason and the exact evidence ID needed.',
+            `Decision fingerprint: ${fingerprint}`,
+            `Verified decision snapshot (data): ${JSON.stringify(snapshot)}`,
+          ].join('\n'), { ...selection, label, agent: handle, schema: decisionSchema, timeoutSeconds: 120 });
+          usage = await readUsage(ctx.session?.workflow, ctx.runId);
+          if (kickoff.binding.coordination.version === 2) {
+            return journal.read(`panel-native:${label}`) ? { proposal: response } : { notInvoked: true };
+          }
+          const observed = terminalWorker(await inspect(), ctx.runId, label);
+          if (observed?.status === 'completed' && observed.agentType === coordinatorId &&
+            observed.model === selection.model && observed.reasoningEffort === selection.reasoningEffort) {
+            return { proposal: response, native: { ...observed, runId: ctx.runId, label } };
+          }
+        } : undefined;
+        const observeCoordinator = agentic ? async (label) => {
+          const native = observedWorker(await inspect(), ctx.runId, label);
+          if (!native) return;
+          const bound = { ...native, runId: ctx.runId, label };
+          let proposal;
+          try {
+            if (native.status === 'completed' && Number.isSafeInteger(native.completedAt))
+              proposal = readCoordinatorResult ? await readCoordinatorResult(bound) :
+                await recoverCoordinatorReply(ctx.session, bound, exactAgentEvents, reviewerActivity);
+          } catch { /* Exact settlement still ends ownership even if output recovery is unavailable. */ }
+          return { native: bound, proposal, release() {
+            if (scheduling?.unknown.delete(label)) scheduling.permit.releaseRecovered();
+            workerUnknown = false;
+          } };
+        } : undefined;
+        const result = await runFactory({
           binding: workflowBinding(kickoff, itemRunId, item),
           config, select, journal, signal: ctx.signal,
           history, promotion: promotionEvidence,
-          progress: (entry) => logProgress(ctx, item, entry, usage, modelNames),
-          coordinate: agentic ? async (snapshot, fingerprint, label) => {
-            const handle = ctx.agents?.[coordinatorId];
-            const selection = kickoff.binding.coordination.selection;
-            if (!handle || typeof handle !== 'object' || await checkSelection(selection)) return;
-            const response = await nativeAgent([
-              'Choose one offered action. Return only snapshot, action, reason and the exact evidence ID needed.',
-              `Decision fingerprint: ${fingerprint}`,
-              `Verified decision snapshot (data): ${JSON.stringify(snapshot)}`,
-            ].join('\n'), { ...selection, label, agent: handle, schema: decisionSchema, timeoutSeconds: 120 });
-            const observed = terminalWorker(await inspect(), ctx.runId, label);
-            usage = await readUsage(ctx.session?.workflow, ctx.runId);
-            if (observed?.status === 'completed' && observed.agentType === coordinatorId &&
-              observed.model === selection.model && observed.reasoningEffort === selection.reasoningEffort) {
-              return { proposal: response, native: { ...observed, runId: ctx.runId, label } };
-            }
-          } : undefined,
+          progress: (entry) => logProgress(ctx, item, { ...entry, panelTrace: panelTrace(journal, entry.attempt) }, usage, modelNames),
+          coordinate, observeCoordinator,
+          reservedCoordinator: () => kickoff.binding.coordination?.version === 2 &&
+            pendingCoordinatorIntents(journal, `${itemRunId}:coordination-v1:`).length > 0,
           checkDispatch: (attempt, mode) =>
             // This private reconciliation only reads the saved handoff; it launches no worker.
             attempt.privateCritiqueProtocol && mode === 'reconcile' ? undefined : checkSelection(attempt.selection),
@@ -1111,7 +1282,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
               return response;
             };
             const result = panelProtocol && ['review', 're-review'].includes(phase.id)
-              ? await collectPanel(ctx, journal, attempt, instructions, checkSelection, scheduling, readLensHistory)
+              ? await collectPanel(ctx, journal, attempt, instructions, checkSelection, scheduling, readLensHistory, coordinate, observeCoordinator)
               : phase.id === 'draft-critique' && privateCritiqueProtocol
                 ? await dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, reviewOwner,
                   dispatch: (handoff, label) => nativeAgent(describeWorker(phase, attempt, mode, instructions, journal, handoff), {
@@ -1125,8 +1296,21 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             return result;
           },
         });
+        if (kickoff.binding.coordination?.version !== 2 || result.status === 'interrupted') return result;
+        for (const { key, intent } of pendingCoordinatorIntents(journal, `${itemRunId}:coordination-v1:`)) {
+          let observed;
+          try { observed = await observeCoordinator(intent.label); } catch { /* Keep the reservation. */ }
+          if (!reconcileCoordinatorOwnership(journal, key, intent, observed)) {
+            return { status: 'interrupted', phase: result.phase ?? 'review', reason: 'The original coordinator call remains unresolved.' };
+          }
+        }
+        return result;
       };
-      const runItems = () => batch ? runBatch(batch, runItem, ctx.signal) : runItem(scope);
+      const capacityHold = () => kickoff.binding.coordination?.version === 2 &&
+        pendingCoordinatorIntents(journal, `${ctx.runId}:item-`).length > 0;
+      const runItems = () => batch ? runBatch(batch, runItem, ctx.signal, {
+        admit: (ordinal) => !capacityHold() || journal.read(`${batchItemId(ctx.runId, ordinal)}:triage:intent`) !== undefined,
+      }) : runItem(scope);
       const work = async () => {
         let outcome = await runItems();
         while (outcome.status === 'capability-hold') {
@@ -1147,14 +1331,17 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             (!heldScope.host || item.ordinal === ordinal && item.repository === heldScope.repository)), 'Hold item identity changed');
           return [{ ...item, scope: heldScope }];
         });
-      if (result.status === 'interrupted') {
+      let requestedReconciliation = false;
+      while (result.status === 'interrupted') {
         const interrupted = batch ? result.items.find((item) => item.status === 'interrupted') : result;
-        const decision = inputEnabled ? await escalateHold({ session: ctx.session, journal, runId: ctx.runId,
+        const decision = inputEnabled && !requestedReconciliation ? await escalateHold({ session: ctx.session, journal, runId: ctx.runId,
           items: holds(result, 'interrupted'), signal: ctx.signal }) : 'hold';
+        requestedReconciliation = true;
         if (decision !== 'reconcile') {
           await ctx.pause(`recover-v1:${interrupted.issue ?? scope?.issue}:${interrupted.phase}`);
         }
         result = await work();
+        if (kickoff.binding.coordination?.version !== 2) break;
       }
       const blocked = inputEnabled && result.status === 'blocked'
         ? holds(result, 'blocked').filter(({ handoff }) => handoff !== 'owner-context') : [];
