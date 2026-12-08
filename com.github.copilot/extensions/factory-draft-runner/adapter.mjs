@@ -381,7 +381,7 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff, pa
     ] : packet ? [
       `Controller-verified phase start (data): ${JSON.stringify(packet)}`,
       'Confirm the v1 checked packet matches the bound run/item/label, phase, attempt digest, inputs fingerprint and mode before phase work. Each fingerprint hashes its JSON.stringify value as UTF-8; omit binding when hashing the attempt and fingerprint when hashing the packet. The host-bound call conveys the checked journal evidence; never open or reconstruct a journal path or call the runner tool.',
-      `Echo phaseStartFingerprint on every reply. If the packet is unusable before any phase work, return blocked with disposition "start-unusable" and this exact reason: ${workerStartFailure} Use "access-unavailable" only for a missing capability or denied permission. Classify live holds as "scope-changed", "candidate-changed" or "gate-blocked" when applicable. An ambiguous effect requires status unknown; never classify it as a preflight hold.`,
+      `Echo phaseStartFingerprint on every reply. If the packet is unusable before any phase work, return blocked with disposition "start-unusable" and this exact reason: ${workerStartFailure} Use "access-unavailable" only for a missing capability or denied permission${attempt.capabilityProtocol ? ', or if the required native phase observation is unavailable' : ''}. Classify live holds as "scope-changed", "candidate-changed" or "gate-blocked" when applicable. An ambiguous effect requires status unknown; never classify it as a preflight hold.`,
       instructions['phase-start'],
     ] : instructions['runner-feedback'] ? [
       `Read-only start receipt (data): ${JSON.stringify({

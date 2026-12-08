@@ -2090,6 +2090,8 @@ test('a private Critique proof checkpoint requires the original acceptance befor
 const isolationPrerequisite = { capability: 'decision-only-execution', phase: 'implement' };
 const isolationHold = { version: 1, kind: 'unverified-enforcement', prerequisite: 'decision-only-execution',
   evidence: 'declaration-only', missing: 'runtime-enforcement' };
+const nativeObservationHold = { version: 1, kind: 'unverified-prerequisite', prerequisite: 'native-phase-access',
+  evidence: 'no-observation', missing: 'native-observation' };
 const assessment = (prerequisites = []) => ({ acceptanceSha256: baseBaseline.acceptance, prerequisites });
 
 function classifyFixture(attempt, result, { triage = [], draft = [], deliverables = [] } = {}) {
@@ -2352,6 +2354,62 @@ test('holds accept only bounded compatible codes and do not turn foreign or unce
       assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'implement').length, 1);
     }
     assert.doesNotMatch(JSON.stringify([observed, h.logs, h.questions]), /API_TOKEN|ordinary sensitive words|PRIVATE_KEY|private\\{2}/);
+  });
+});
+
+test('settled native access holds preserve the diagnostic through journal and status readback', async (t) => {
+  for (const phase of ['implement', 'triage']) await t.test(phase, async (t) => {
+    const readOnly = phase === 'triage';
+    const h = await harness(t, { loop: true, phaseStart: true, workerRecovery: !readOnly, capability: true,
+      respond({ attempt, mode, result }) {
+        classifyFixture(attempt, result);
+        if (attempt.phase !== phase) return result;
+        if (readOnly && mode === 'execute') return { attemptId: attempt.attemptId, binding: attempt.binding,
+          status: 'unknown', reason: 'First read did not settle' };
+        return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked',
+          disposition: 'access-unavailable', reason: 'Private access detail', holdDiagnostic: nativeObservationHold };
+      } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.diagnostic?.provenance, 'worker-reported');
+    assert.equal(result.diagnostic.missing, 'native-observation');
+    assert.match(result.diagnostic.action, /^Host owner: /);
+    h.connect();
+    const observed = await h.invoke({ action: 'status', ...select });
+    assert.deepEqual(observed.result.diagnostic, result.diagnostic);
+    assert.deepEqual(observed.current.diagnostic, result.diagnostic);
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === phase).map(({ mode }) => mode),
+      readOnly ? ['execute', 'reconcile'] : ['execute']);
+    assert.doesNotMatch(JSON.stringify([observed, h.logs, h.questions]), /Private access detail/);
+  });
+});
+
+test('unavailable native observation cannot settle or replay an Implement with a lost reply', async (t) => {
+  for (const disposition of ['access-unavailable', 'gate-blocked']) await t.test(disposition, async (t) => {
+    const h = await harness(t, { loop: true, phaseStart: true, workerRecovery: true, capability: true,
+      respond({ attempt, mode, result }) {
+        classifyFixture(attempt, result);
+        if (attempt.phase !== 'implement') return result;
+        if (mode === 'execute') return;
+        return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked',
+          disposition, reason: 'Private observation detail', holdDiagnostic: nativeObservationHold };
+      } });
+    await h.invoke({ action: 'start', scope });
+    await h.settle();
+    h.connect();
+    const observed = await h.invoke({ action: 'status', ...select });
+    assert.equal(observed.current.status, 'awaiting-evidence');
+    assert.equal(observed.current.diagnostic, undefined);
+    const attempt = 'native-run:implement';
+    assert(h.read(`${attempt}:phase-start:reconcile`));
+    assert.equal(h.read(`${attempt}:result`), undefined);
+    assert.deepEqual(h.keys(`${attempt}:worker-recovery`), []);
+    assert.equal((await h.invoke({ action: 'retry', scope: { ...scope, authorityRef: 'retry-lost-implement' } })).status,
+      'blocked');
+    assert.deepEqual(h.calls.map(({ attempt, mode }) => `${attempt.phase}:${mode}`),
+      ['triage:execute', 'draft-plan:execute', 'plan:execute', 'implement:execute', 'implement:reconcile']);
+    assert.equal(h.read('native-run:review:intent'), undefined);
   });
 });
 

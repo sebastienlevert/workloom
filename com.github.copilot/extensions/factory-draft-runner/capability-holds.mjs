@@ -50,7 +50,7 @@ const sha256 = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(val
 const capabilityCode = (value) => typeof value === 'string' && Object.hasOwn(capabilities, value);
 const diagKeys = ['version', 'kind', 'prerequisite', 'evidence', 'missing'];
 const dispositions = {
-  'access-unavailable': ['missing-capability', 'denied-permission', 'unverified-enforcement'],
+  'access-unavailable': ['missing-capability', 'denied-permission', 'unverified-enforcement', 'unverified-prerequisite'],
   'gate-blocked': ['missing-capability', 'denied-permission', 'unverified-enforcement', 'unverified-prerequisite',
     'policy', 'validation', 'review'],
   'scope-changed': ['scope'], 'candidate-changed': ['candidate'],
@@ -64,7 +64,8 @@ export function workerDiagnostic(value, disposition) {
     if (prerequisite !== 'decision-only-execution' || !['declaration-only', 'no-observation'].includes(evidence) ||
       missing !== 'runtime-enforcement') return;
   } else if (kind === 'unverified-prerequisite') {
-    if (!capabilityCode(prerequisite) || evidence !== 'no-observation' || missing !== 'native-observation') return;
+    if (!capabilityCode(prerequisite) || (disposition === 'access-unavailable' && prerequisite !== 'native-phase-access') ||
+      evidence !== 'no-observation' || missing !== 'native-observation') return;
   } else {
     const rule = Object.hasOwn(categories, kind) && categories[kind];
     if (!rule || evidence !== rule[0] || missing !== rule[1] ||

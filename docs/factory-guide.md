@@ -141,6 +141,9 @@ exist today. For example, “Worker reports: Decision-only execution.
 Declaration validation is not runtime enforcement” directs the host owner to
 provide supported read-only evidence for that phase. The hold, progress and
 final report distinguish the worker's observation from verified evidence.
+A settled native-access hold can report the missing read-only observation
+and the host owner's next action. A recovery worker's inability to observe
+a previous write does not settle it or authorize a replay.
 The deterministic runner does not have an independent, attempt-bound native
 verifier for these prerequisites. It holds at the consuming phase before
 dispatch (including review lenses and private base revalidation). If refreshed

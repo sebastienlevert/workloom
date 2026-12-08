@@ -1129,7 +1129,14 @@ export async function runFactory({ binding, config, select, journal, checkDispat
         catch { return attempt.workerRecoveryProtocol ? { startFailure: true } : undefined; }
         raw = response;
         if (response == null) return;
-        return checkPhaseReply(attempt, packet, response) ?? {
+        const checked = checkPhaseReply(attempt, packet, response);
+        // The reconciliation token binds the observer, not the outcome of an earlier write.
+        if (attempt.capabilityProtocol && mode === 'reconcile' && !readOnlyRecovery(phase.id) &&
+          checked?.status === 'blocked' &&
+          (response.disposition === 'access-unavailable' || checked.diagnostic?.missing === 'native-observation')) {
+          return { attemptId: key, binding: attempt.binding, status: 'unknown', reason: unresolvedCapability };
+        }
+        return checked ?? {
           attemptId: key, binding: attempt.binding, status: 'unknown', reason: phaseResultFailure,
         };
       };
