@@ -239,11 +239,18 @@ tracked by issue59, not permission to launch or merge work.
 **Evidence:** [Executor contract](https://github.com/sebastienlevert/workloom/blob/34b537e87e2b77c45d83e0c21c6fdc46075865ef/skills/factory/references/executor-contract.md).
 
 ### Factory draft runner
-**Definition:** The code-owned sequence that dispatches existing Workloom skill workers for one issue and advances only on matching durable receipts, ending at a verified draft.
+**Definition:** The native workflow that dispatches existing Workloom skill workers for a bound issue and advances only on matching durable receipts, including a verified draft before any selected ready or merge endpoint.
 **Relationships:** Implements a bounded [Factory batch](#factory-batch) through native workers while retaining the existing [plan comment](#plan-comment) and [draft PR](#draft-pr) contracts.
 **Distinctions:** It is not a second implementation or merge policy. An interrupted dispatch is reconciled read-only, not automatically replayed; a journal receipt does not grant [authority](#authority).
 **Status:** Proposed.
 **Evidence:** [Draft runner issue](https://github.com/sebastienlevert/workloom/issues/78).
+
+### Runner coordinator
+**Definition:** The decision-only role for one agentic Factory runner item. It proposes an action only when current verified evidence supports more than one eligible choice.
+**Relationships:** Works within the [Factory draft runner](#factory-draft-runner) and its pinned scope and budget; it does not perform [phase worker](#phase-worker) effects.
+**Distinctions:** A proposal does not confer authority, qualify a receipt, or authorize replay. The controller owns verification and dispatch.
+**Status:** Documented.
+**Evidence:** [Agentic runner issue](https://github.com/sebastienlevert/workloom/issues/125) and its [accepted implementation plan](https://github.com/sebastienlevert/workloom/issues/125#issuecomment-7531569790).
 
 ### Phase worker
 **Definition:** A fresh child agent executing one explicitly started, candidate-bound delivery phase for a persistent feature coordinator.

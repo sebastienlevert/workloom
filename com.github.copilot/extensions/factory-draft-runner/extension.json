@@ -60,6 +60,11 @@
           "scopes": { "type": "array", "minItems": 2, "maxItems": 16, "items": { "type": "object" } },
           "mode": { "type": "string", "enum": ["sequential", "parallel"] },
           "maxAgents": { "type": "integer", "minimum": 1, "maximum": 16 },
+          "coordination": {
+            "type": "string",
+            "description": "Fresh starts only: agentic by default; deterministic opts into the original sequence.",
+            "enum": ["agentic", "deterministic"]
+          },
           "reviewLensConcurrency": { "type": "integer", "minimum": 1, "maximum": 6 },
           "scope": {
             "type": "object",

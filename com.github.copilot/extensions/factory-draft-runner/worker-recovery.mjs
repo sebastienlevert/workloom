@@ -48,6 +48,7 @@ export function projectWorkerTask(attempt, mode) {
   }
   return { attemptId, phase, scope, inputs, binding, ...(planMarker && { planMarker }),
     ...(privateRecovery && { privateRecovery }), ...(implementRecovery && { implementRecovery }),
+    ...(attempt.coordination ? { coordination: attempt.coordination } : {}),
     ...(attempt.capabilityProtocol ? { capabilityProtocol: attempt.capabilityProtocol } : {}) };
 }
 
@@ -163,6 +164,26 @@ export async function settledWorkerEvidence(session, attempt, packet, original, 
 function parseReply(content) {
   const block = /^```json\r?\n([\s\S]+?)\r?\n```\s*$/.exec(content);
   try { return JSON.parse(block?.[1] ?? content); } catch { return; }
+}
+
+export async function observedLensReply(session, { runId, label, observed }) {
+  const events = await exactAgentEvents(session, observed.agentId, { classifyForeign: true });
+  const [start] = events;
+  const end = events.at(-1);
+  assert(start?.type === 'subagent.started' && start.data?.toolCallId === observed.toolCallId &&
+    end?.type === 'subagent.completed' && end.data?.toolCallId === observed.toolCallId && end.data.cancelled !== true &&
+    events.every(({ id, data }) => hasId(id) && (data?.parentToolCallId === undefined ||
+      data.parentToolCallId === observed.toolCallId)) && new Set(events.map(({ id }) => id)).size === events.length);
+  const final = events.findLast(({ type }) => type === 'assistant.message');
+  const content = final?.data?.content;
+  if (!noTools(final?.data?.toolRequests) || !noTools(final?.data?.serverTools) ||
+    typeof content !== 'string' || content.length > 32768) return;
+  const reply = parseReply(content);
+  if (reply?.binding === undefined) return;
+  // A positive attributed reply is recoverable; this API cannot certify that
+  // ephemeral permission/tool events were not pruned from a negative history.
+  return { identity: digest([runId, label, observed.agentId, observed.toolCallId, final.id]), reply,
+    agentId: observed.agentId, toolCallId: observed.toolCallId, positiveReply: true };
 }
 
 export function reserveWorkerRecovery(journal, attempt, packet, discrepancy, action, predecessor, original) {
