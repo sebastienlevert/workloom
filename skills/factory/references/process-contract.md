@@ -23,8 +23,9 @@ successful new-start gate; verify recorded legacy execution or hold the item.
 ## Critique the model before implementation
 
 The planning worker prepares the original issue's complete plan and a small
-invariant/coverage packet. For capability-aware model-coordinated bindings,
-prepare the plan privately and follow the [phase contract](phase-contract.md#phase-ownership)
+invariant/coverage packet. For model-coordinated bindings pinned to
+`capabilityProtocol: 1`, prepare the plan privately and follow the
+[phase contract](phase-contract.md#phase-ownership)
 before publishing it. The process helper does not replace the capability
 assessment or the publication gate. For triggered work, dispatch one bounded,
 separate reviewer through the existing `review` model/effort profile after
@@ -59,8 +60,9 @@ bindings, follow the pinned contract; verify the same owned full comment before
 affected code. Reuse a valid
 critique while its plan/model inputs are unchanged; no repeated ritual review or
 new worker merely because time passed, a model changed or a probe ran.
-Simple work without configured risk signals skips this extra critic. A current
-blocking critique cannot be ignored by relabelling the work simple.
+Simple work without configured risk signals skips this extra critic unless the
+pinned capability protocol requires critique. A current blocking critique
+cannot be ignored by relabelling the work simple.
 Known non-accepted critique also needs current resolution after a plan changes;
 a new fingerprint alone is not evidence that its findings were addressed.
 

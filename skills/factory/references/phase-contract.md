@@ -75,10 +75,10 @@ still owns that attempt. No worker delegates further.
 The coordinator does metadata bookkeeping and observations itself; it does not
 create a worker per API call, probe or tool, or repeat an unchanged completed phase.
 
-For capability-aware model-coordinated bindings, start planning in private draft
-mode with no GitHub writes. The coordinator compares independent Triage and draft
-assessments against the exact original acceptance, base and full private plan
-under the [capability contract](capability-holds-v1.md). Missing/mismatched
+For model-coordinated bindings pinned to `capabilityProtocol: 1`, start planning
+in private draft mode with no GitHub writes. The coordinator compares
+independent Triage and draft assessments against the exact original acceptance,
+base and full private plan under the [capability contract](capability-holds-v1.md). Missing/mismatched
 assessments, unclassified prerequisites or unsupported verification paths hold
 publication. If either inventory requires a capability or the pinned process
 policy requires critique, obtain a distinct read-only critic's accepted receipt
@@ -150,6 +150,7 @@ Phase readiness: batch/item/slot <binding>; coordinator <ID/generation>.
 Phase/attempt <key/ID/generation>; owning skill/operation <bounded scope>.
 Original issue/plan/PR <exact references>; worktree <prepared path>.
 Candidate <head/base>; profile <version/effective fingerprint/source kind/source SHA-256>; role/model/effort <pinned selection>.
+Capability protocol <capabilityProtocol pinned in the verified admission>.
 Original request/consent <reference, actor/access, scope and selected endpoint>.
 Remaining/consumed corrections <counts>; usage <original start and native binding>.
 Evidence <receipt references/findings/input hashes>; return route <coordinator>.
@@ -157,10 +158,15 @@ Load this phase contract and required owners. Report ready; make no writes befor
 ```
 
 Load required skills in the worker; parent loading is not inheritance. Verify the
-parent and coordinator are active and still own this admitted item. The first
-turn performs no writes. Record the native worker identity, requested/effective
-model/effort and readiness receipt, then send one bound start. Unknown creation
-or start remains reserved; reconcile the exact ID/receipt before another launch.
+parent and coordinator are active and still own this admitted item. Bind the
+original `capabilityProtocol` into the handoff fingerprint, verify the same pin at
+start and on recovery, and return it with the phase receipt. Hold on a missing
+or mismatched child pin under a current admission or on an unknown version.
+Keep verified legacy fingerprints and the original planning order unchanged.
+The first turn performs no writes. Record the native worker identity, requested
+and effective model/effort, and readiness receipt. Then send one bound start.
+Unknown creation or start remains reserved; reconcile the exact ID/receipt
+before another launch.
 Do not automatically replay, replace or adopt an uncertain attempt.
 
 Only the started worker owns its bounded phase actions; coordinator and siblings

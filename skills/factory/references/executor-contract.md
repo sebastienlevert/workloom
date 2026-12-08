@@ -25,6 +25,7 @@ Worktree <absolute path>; branch <name>; refreshed base <ref and revision>.
 Correction maximum/consumed/remaining <counts>; constraints <relevant constraints>.
 Task usage <feature binding/reference, original start, native scope/boundary or baseline and coverage>.
 Phase profile <version/fingerprint, resolved coordinator and phase model/effort pairs>.
+Capability protocol <pinned capabilityProtocol from the original admission>.
 Capacity <feature cap, total child bound, reserved coordinator/phase allowances>.
 Load Factory's executor contract and required owners. Report ready with your
 identity and binding; make no item writes until the parent's bound start.
@@ -46,6 +47,11 @@ are verified. The parent record must name this executor and generation, current
 issue and endpoint, original actor/authority, and remaining budget. A missing,
 unreadable or mismatched binding blocks writes; an ID or local path alone is not
 authority. Never invent native ancestry, callback registration or a start receipt.
+Verify that executor readiness and start carry the admission's exact
+`capabilityProtocol`. Preserve it in every phase and recovery binding. Only
+verified legacy admissions can omit it; a missing, unknown or mismatched
+version in a current binding holds under the
+[capability protocol](capability-holds-v1.md#pin-the-capability-protocol).
 Verify the original consent reference, actual invocation, scope and normalized
 endpoint against the parent record. Do not infer a new human `--merge` request
 from generated arguments. Missing provenance is a parent-context request or
@@ -74,7 +80,7 @@ selects subsequent work under the execution-mode capacity and endpoint gates.
    [Implement](../../implement/SKILL.md)'s isolation rules; preserve unrelated
    work and do not create a second task worktree.
 2. Dispatch the [Factory owner chain](../SKILL.md#per-issue-owner-chain) using
-   the phase contract's fresh, bound workers. For capability-aware planning,
+   the phase contract's fresh, bound workers. For `capabilityProtocol: 1`,
    keep the full plan private until verified inventories, supported paths and
    any required independent critique permit a separate bound Plan Issue
    start. The publisher posts the full-plan comment on the selected original issue.

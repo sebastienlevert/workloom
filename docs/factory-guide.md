@@ -132,6 +132,9 @@ blockers, or exhausted budgets remain holds.
 
 Before publishing a new runner plan, Factory compares the independent Triage
 assessment and private-plan inventory of [execution prerequisites](../skills/factory/references/capability-holds-v1.md).
+New model-coordinated admissions pin the same `capabilityProtocol: 1` through
+executor and phase starts. Resuming a verified legacy run does not change its
+planning order or existing fingerprints.
 A required native capability triggers critique even with no recorded risk
 signals; a feature that will implement the capability does not need it to
 exist today. For example, “Worker reports: Decision-only execution.
@@ -140,10 +143,12 @@ provide supported read-only evidence for that phase. The hold, progress and
 final report distinguish the worker's observation from verified evidence.
 The deterministic runner does not have an independent, attempt-bound native
 verifier for these prerequisites. It holds at the consuming phase before
-dispatch (including review lenses), and does not advance from a saved passing
-receipt without that evidence. A declared verification path, a checked plan
-hash, and a worker attestation are not runtime proof. A prior dispatch without
-a settled result remains unresolved and is not replayed.
+dispatch (including review lenses and private base revalidation). If refreshed
+Triage first identifies a prerequisite of base revalidation, Factory holds the
+transition, including when it recovers a saved passing receipt. A declared
+verification path, a checked plan hash, and a worker attestation are not runtime
+proof. A prior dispatch without a settled result remains unresolved and is not
+replayed.
 Missing detail stays unavailable; neither a diagnostic nor its reference
 grants permissions, validates enforcement, or authorizes a retry.
 

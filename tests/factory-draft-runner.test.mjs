@@ -2179,6 +2179,71 @@ test('a passing phase receipt cannot establish its own newly identified prerequi
   assert.deepEqual((await h.invoke({ action: 'status', ...select })).current.diagnostic, result.diagnostic);
 });
 
+test('private base revalidation gates its exact capability before dispatch and before adopting refreshed Triage', async (t) => {
+  const capability = 'native-phase-access';
+  const prerequisite = { capability, phase: 'revalidate-base' };
+  const key = 'native-run:revalidate-base';
+  for (const scenario of ['known before dispatch', 'first seen in refresh', 'saved before recovery', 'known none', 'candidate revalidation only']) {
+    await t.test(scenario, async (t) => {
+      const known = scenario === 'known before dispatch';
+      const recover = scenario === 'saved before recovery';
+      const refresh = recover || scenario === 'first seen in refresh';
+      const h = await harness(t, { loop: true, phaseStart: true, movement: true, workerRecovery: true, capability: true,
+        afterClaim(record) {
+          if (recover && record === `${key}:result`) throw new Error('Interrupted after saving base revalidation');
+        },
+        respond({ attempt, result }) {
+          classifyFixture(attempt, result, { triage: known ? [prerequisite] : [] });
+          if (attempt.attemptId === 'native-run:draft-plan') return baseMoved(attempt, baseB);
+          if (attempt.phase === 'revalidate-base') {
+            result.receipt.triage.capabilityAssessment = assessment(refresh ? [prerequisite]
+              : scenario === 'candidate revalidation only' ? [{ capability, phase: 'revalidate' }] : []);
+          }
+          if (attempt.attemptId === 'native-run:draft-plan-2') {
+            assert.equal(attempt.scope.baseSha, baseB);
+            result.receipt.capabilityAssessment.prerequisites = attempt.inputs.triage.capabilityAssessment.prerequisites
+              .map((item) => ({ ...item, path: 'native-read-only' }));
+          }
+          return result;
+        } });
+      await h.invoke({ action: 'start', scope });
+      let settled = await h.settle();
+      let recoveredDiagnostic;
+      if (recover) {
+        assert.equal(settled.status, 'halted');
+        assert.equal(h.read(`${key}:result`).status, 'passed');
+        h.connect();
+        const status = await h.invoke({ action: 'status', ...select });
+        assert.equal(status.current.phase, 'Revalidate the private planning base');
+        assert.equal(status.current.diagnostic?.prerequisite, capability);
+        recoveredDiagnostic = status.current.diagnostic;
+        await h.invoke({ action: 'resume', ...select });
+        settled = await h.settle();
+      }
+      const { result } = settled;
+      const status = await h.invoke({ action: 'status', ...select });
+      if (known || refresh) {
+        assert.equal(result.status, 'blocked');
+        assert.equal(result.phase, 'revalidate-base');
+        assert.equal(result.diagnostic?.prerequisite, capability);
+        assert.equal(result.diagnostic?.provenance, 'controller-gate');
+        assert.deepEqual(status.current.diagnostic, result.diagnostic);
+        if (recover) assert.deepEqual(recoveredDiagnostic, result.diagnostic);
+        assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase),
+          ['triage', 'draft-plan', ...(known ? [] : ['revalidate-base'])]);
+        assert.equal(h.keys('native-run:base-transition:').length, 0);
+        for (const phase of ['draft-plan-2', 'plan', 'implement']) assert.equal(h.read(`native-run:${phase}:intent`), undefined);
+        assert.equal(h.read(`${key}:intent`) === undefined, known);
+      } else {
+        assert.equal(result.status, 'verified-draft');
+        assert.equal(result.base, baseB);
+        assert.equal(status.baseSha, baseB);
+        assert.equal(h.keys('native-run:base-transition:').length, 1);
+      }
+    });
+  }
+});
+
 test('review and re-review hold before the first required lens and its publication', async (t) => {
   for (const phase of ['review', 're-review']) await t.test(phase, async (t) => {
     const prerequisites = [{ ...isolationPrerequisite, phase }];

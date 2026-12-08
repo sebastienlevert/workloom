@@ -40,7 +40,7 @@ const proof = {
   'required-review': 'required review', 'original-scope': 'original scope verification',
   'bound-candidate': 'bound candidate verification', 'plan-inventory': 'required prerequisite in the private plan inventory',
 };
-const consumingPhases = new Set(['triage', 'draft-plan', 'draft-critique', 'plan', 'implement', 'validate',
+const consumingPhases = new Set(['triage', 'draft-plan', 'draft-critique', 'revalidate-base', 'plan', 'implement', 'validate',
   'review', 'publish-review', 'correct', 'revalidate', 're-review', 'publish-re-review', 'proof', 'assess',
   'ready-check', 'ready', 'verify-ready', 'merge-check', 'ship', 'verify-merge']);
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -122,8 +122,9 @@ export function unavailablePathDiagnostic(attempt, capability) {
 export function runtimeCapabilityDiagnostic(attempt, receipt) {
   if (!attempt.capabilityProtocol) return;
   const { inputs, phase } = attempt;
+  const refreshedAssessment = phase === 'revalidate-base' ? receipt?.triage?.capabilityAssessment : receipt?.capabilityAssessment;
   const required = [inputs.triage?.capabilityAssessment, inputs['draft-plan']?.capabilityAssessment,
-    inputs.plan?.capabilityAssessment, receipt?.capabilityAssessment]
+    inputs.plan?.capabilityAssessment, refreshedAssessment]
     .flatMap((assessment) => assessment?.prerequisites ?? []).find((item) => item.phase === phase);
   if (!required) return;
 
