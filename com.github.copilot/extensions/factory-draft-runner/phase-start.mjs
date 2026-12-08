@@ -95,7 +95,7 @@ export function checkPhaseReply(attempt, packet, response) {
     result.reason = movement ? 'The target moved before any write; independently verify the new base.'
       : phaseHolds[disposition] ?? (result.status === 'unknown' ? phaseResultFailure : ownerHold);
     if (attempt.capabilityProtocol && result.status === 'blocked' && !movement) {
-      const diagnostic = ['execute', 'reconcile'].includes(packet.mode)
+      const diagnostic = ['execute', 'reconcile', 'reread'].includes(packet.mode)
         ? bindWorkerDiagnostic(attempt, packet.fingerprint, holdDiagnostic, disposition) : undefined;
       if (diagnostic) Object.assign(result, { diagnostic, reason: capabilityHold });
       else if (disposition === 'gate-blocked' || disposition === 'access-unavailable' || Object.hasOwn(response, 'holdDiagnostic'))

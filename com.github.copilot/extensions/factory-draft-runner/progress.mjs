@@ -293,11 +293,12 @@ export function describeProgress(entry, scope, nativeStatus, labels) {
   const diagnostic = status === 'blocked' && projectDiagnostic(entry.diagnostic);
   const outcome = selectOutcome(entry, scope, nativeStatus, draft, diagnostic);
   const correction = recoveryDetail(entry.recovery, status);
+  const detail = correction && `${escapeProse(correction)} ${status === 'retrying' ? '' : outcome.detail}`.trim();
   return {
     issue: { number: scope.issue, url: `${root}/issues/${scope.issue}` },
     pr: draft, phase: title, status, ...outcome,
     ...(diagnostic ? { phaseId: id, diagnostic } : {}),
-    ...(correction ? { detail: clip(`${escapeProse(correction)} ${status === 'retrying' ? '' : outcome.detail}`.trim()) } : {}),
+    ...(detail ? { detail: diagnostic ? detail : clip(detail) } : {}),
     ...(attempt?.baseMovement ? { baseSha: attempt.scope.baseSha } : {}),
     ...(links.length ? { links } : {}),
     ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)

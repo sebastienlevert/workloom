@@ -12,7 +12,8 @@ import { checkedPhaseEntry, checkPhaseReply, PhaseStartError, phaseResultFailure
   phaseStartKey, rememberProducer, usesPhaseStart, verifyPhaseStart, workerStartFailure } from './phase-start.mjs';
 import { checkWorkerReservation, readOnlyRecovery, recoveryExhausted, recoveryHold, recoveryPacket, recoveryPending,
   replyDiscrepancy, reserveWorkerRecovery, reviewPublication, verifiedRecoveryKeys, verifyRecoveredOutcome } from './worker-recovery.mjs';
-import { capabilityHold, inventoryDiagnostic, missingInventory, projectDiagnostic, runtimeCapabilityDiagnostic, unavailablePathDiagnostic,
+import { capabilityHold, inventoryDiagnostic, missingInventory, projectDiagnostic, publicationCapabilityDiagnostic,
+  runtimeCapabilityDiagnostic, unavailablePathDiagnostic,
   unresolvedCapability, validAssessment, verifyWorkerDiagnostic } from './capability-holds.mjs';
 
 export const dispatchCapabilityHold = Symbol('dispatch capability hold');
@@ -778,6 +779,9 @@ function checkpointSeedEntry(journal, binding) {
   return result;
 }
 
+const reconcilingWrite = (attempt, mode) =>
+  attempt.capabilityProtocol && mode === 'reconcile' && !readOnlyRecovery(attempt.phase);
+
 function checkedOutcome(journal, attempt, stored, mode, binding, producing) {
   if (!usesPhaseStart(attempt)) {
     const result = validateReceipt(attempt, stored);
@@ -797,11 +801,12 @@ function checkedOutcome(journal, attempt, stored, mode, binding, producing) {
     return validateReceipt(attempt, result);
   }
   const packet = verifyPhaseStart(journal, attempt, mode, binding.runId, producing);
-  const { phaseStartFingerprint, ...result } = stored.recoveryFingerprint
+  const { value, diagnosticToken } = stored.recoveryFingerprint
     ? verifyRecoveredOutcome(journal, attempt, packet, stored)
-    : stored;
+    : { value: stored, diagnosticToken: packet.fingerprint };
+  const { phaseStartFingerprint, ...result } = value;
   assert(phaseStartFingerprint === packet.fingerprint, phaseResultFailure);
-  if (result.diagnostic) assert(verifyWorkerDiagnostic(attempt, result.diagnostic, packet.fingerprint), phaseResultFailure);
+  if (result.diagnostic) assert(verifyWorkerDiagnostic(attempt, result.diagnostic, diagnosticToken), phaseResultFailure);
   return validateReceipt(attempt, result);
 }
 
@@ -1049,6 +1054,10 @@ export async function runFactory({ binding, config, select, journal, checkDispat
       cached = journal.read(`${key}:result`);
       existing = journal.read(`${key}:intent`);
       assert(existing === undefined && cached === undefined || existing === attempt.binding, 'Attempt inputs changed');
+      if (existing === undefined) {
+        const feasibility = publicationCapabilityDiagnostic(attempt);
+        if (feasibility) return stopForMissingEvidence(feasibility);
+      }
       if (runtimeRequirement && cached === undefined) {
         if (existing === undefined) return stopForMissingEvidence(runtimeRequirement);
         progress({ phase, attempt, status: 'interrupted', reason: unresolvedCapability });
@@ -1097,7 +1106,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
       const isNew = journal.claim(`${key}:intent`, attempt.binding);
       // A panel recovers its read-only workers one lens at a time from their own journal entries.
       mode = isNew || panel ? 'execute' : 'reconcile';
-      const hold = (reason, status = mode === 'execute' ? 'interrupted' : 'blocked', submission) => {
+      const hold = (reason, status = mode === 'execute' || reconcilingWrite(attempt, mode) ? 'interrupted' : 'blocked', submission) => {
         progress({ phase, attempt, mode, status, reason, ...(submission ? { submission } : {}) });
         return { status, phase: phase.id, reason };
       };
@@ -1130,19 +1139,15 @@ export async function runFactory({ binding, config, select, journal, checkDispat
         raw = response;
         if (response == null) return;
         const checked = checkPhaseReply(attempt, packet, response);
-        // The reconciliation token binds the observer, not the outcome of an earlier write.
-        if (attempt.capabilityProtocol && mode === 'reconcile' && !readOnlyRecovery(phase.id) &&
-          checked?.status === 'blocked' &&
-          (response.disposition === 'access-unavailable' || checked.diagnostic?.missing === 'native-observation')) {
-          return { attemptId: key, binding: attempt.binding, status: 'unknown', reason: unresolvedCapability };
-        }
         return checked ?? {
           attemptId: key, binding: attempt.binding, status: 'unknown', reason: phaseResultFailure,
         };
       };
       let response = await invoke();
       signal?.throwIfAborted();
-      if (packetBound && response?.startFailure) return hold(phaseStartFailure, 'blocked');
+      if (packetBound && response?.startFailure) {
+        return reconcilingWrite(attempt, mode) ? hold(unresolvedCapability) : hold(phaseStartFailure, 'blocked');
+      }
       if (panel && response?.[dispatchCapabilityHold]) return pauseForCapability(response[dispatchCapabilityHold], mode);
       let verifiedRecovery;
       if (attempt.workerRecoveryProtocol && packet && mode === 'execute') {
@@ -1197,13 +1202,17 @@ export async function runFactory({ binding, config, select, journal, checkDispat
           mode = 'reconcile';
           response = await invoke();
           signal?.throwIfAborted();
-          if (packetBound && response?.startFailure) return hold(phaseStartFailure, 'blocked');
+          if (packetBound && response?.startFailure) {
+            return reconcilingWrite(attempt, mode) ? hold(unresolvedCapability) : hold(phaseStartFailure, 'blocked');
+          }
         }
       }
       if (verifiedRecovery) result = verifiedRecovery;
       else try {
         if (response == null) return hold(packetBound ? phaseResultFailure : 'No verified outcome; original dispatch remains reserved');
         const checked = validateReceipt(attempt, response);
+        // An observer's hold binds its own prerequisites, not the outcome of the earlier write.
+        if (reconcilingWrite(attempt, mode) && checked.status !== 'passed') return hold(unresolvedCapability);
         if (checked.status === 'unknown') {
           const submission = response.receipt;
           if (promotion && phase.id === 'ship' && submission && submission.pr === candidate(inputs).pr &&
@@ -1232,6 +1241,10 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     } catch (error) {
       if (!packetBound) throw error;
       return { status: 'blocked', phase: phase.id, reason: phaseResultFailure };
+    }
+    if (reconcilingWrite(attempt, mode) && checked.status !== 'passed') {
+      progress({ phase, attempt, mode, status: 'interrupted', reason: unresolvedCapability });
+      return { status: 'interrupted', phase: phase.id, reason: unresolvedCapability };
     }
     const unverified = checked.status === 'passed' && runtimeCapabilityDiagnostic(attempt, checked.receipt);
     if (unverified) return stopForMissingEvidence(unverified);
@@ -1323,6 +1336,10 @@ export function readTimeline({ binding, config, select, journal, history = [], p
     const mode = journal.read(`${key}:reconcile`) ? 'reconcile' : 'execute';
     if (stored !== undefined) {
       const outcome = checkedOutcome(journal, attempt, stored, mode, binding, producing);
+      if (reconcilingWrite(attempt, mode) && outcome.status !== 'passed') {
+        timeline.push({ phase, attempt, mode, status: 'awaiting-evidence', reason: unresolvedCapability });
+        break;
+      }
       const unverified = outcome.status === 'passed' && runtimeCapabilityDiagnostic(attempt, outcome.receipt);
       if (unverified) {
         timeline.push({ phase, attempt, mode, ...blockedCapability(unverified) });
@@ -1353,7 +1370,7 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       else if (looping) break;
       else pastFrontier = true;
     } else {
-      const unverified = runtimeCapabilityDiagnostic(attempt);
+      const unverified = publicationCapabilityDiagnostic(attempt) ?? runtimeCapabilityDiagnostic(attempt);
       if (unverified && intent === undefined) {
         timeline.push({ phase, attempt, mode, ...blockedCapability(unverified) });
         break;
@@ -1361,7 +1378,7 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       const submission = intent && promotion && phase.id === 'ship' ? readSubmission(journal, key) : undefined;
       const recovery = attempt.workerRecoveryProtocol && intent && journal.read(`${key}:worker-recovery`);
       timeline.push({ phase, attempt, status: intent ? 'awaiting-evidence' : 'pending', mode,
-        ...(unverified ? { reason: unresolvedCapability } : {}),
+        ...(unverified || intent && reconcilingWrite(attempt, mode) ? { reason: unresolvedCapability } : {}),
         ...(recovery ? { recovery: { discrepancy: recovery.discrepancy, action: recovery.action } } : {}),
         ...(submission ? { submission: { state: submission.state } } : {}) });
       if (looping) break;

@@ -209,7 +209,11 @@ export function verifyRecoveredOutcome(journal, attempt, phasePacket, result) {
     checkedPhaseEntry(journal, `${reservation.key}:${mode}`, digest(packet));
     return packet;
   };
-  if (reservation.record.action === 'reread') assert(recovered.action === 'reread' && start('reread'));
+  let diagnosticToken = phasePacket.fingerprint;
+  if (reservation.record.action === 'reread') {
+    assert(recovered.action === 'reread');
+    diagnosticToken = start('reread').fingerprint;
+  }
   else if (reservation.record.action === 'recheck-publication') {
     const gateStart = start('verify-no-effect');
     assert(['verify-no-effect', 'observe-effect', 'redispatch'].includes(recovered.action));
@@ -224,7 +228,7 @@ export function verifyRecoveredOutcome(journal, attempt, phasePacket, result) {
       if (recovered.action === 'observe-effect') start('observe-effect');
     }
   } else assert(reservation.record.action === 'recover-reply' && recovered.action === 'recover-reply');
-  return value;
+  return { value, diagnosticToken };
 }
 
 export function verifiedRecoveryKeys(journal, stored) {

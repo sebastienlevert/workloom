@@ -142,12 +142,15 @@ Declaration validation is not runtime enforcement” directs the host owner to
 provide supported read-only evidence for that phase. The hold, progress and
 final report distinguish the worker's observation from verified evidence.
 A settled native-access hold can report the missing read-only observation
-and the host owner's next action. A recovery worker's inability to observe
-a previous write does not settle it or authorize a replay.
+and the host owner's next action, including when a corrected read returns a
+diagnosis bound to its verified correction start. A recovery worker's hold
+does not settle a previous write or authorize a replay.
 The deterministic runner does not have an independent, attempt-bound native
-verifier for these prerequisites. It holds at the consuming phase before
-dispatch (including review lenses and private base revalidation). If refreshed
-Triage first identifies a prerequisite of base revalidation, Factory holds the
+verifier for these prerequisites. If a checked private plan declares one, the
+runner holds before reserving Plan, even if the draft calls its path
+`native-read-only`. The consuming-phase guard still covers already published
+plans and phases reached before publication, such as private base revalidation.
+If refreshed Triage first identifies a prerequisite of base revalidation, Factory holds the
 transition, including when it recovers a saved passing receipt. A declared
 verification path, a checked plan hash, and a worker attestation are not runtime
 proof. A prior dispatch without a settled result remains unresolved and is not

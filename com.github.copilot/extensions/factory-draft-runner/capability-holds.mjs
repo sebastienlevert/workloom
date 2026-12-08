@@ -120,6 +120,19 @@ export function unavailablePathDiagnostic(attempt, capability) {
     reference: reference(attempt, 'path') };
 }
 
+function noNativeVerifier(attempt, capability, boundary) {
+  // The native API cannot verify either capability independently. A worker's
+  // declaration of a read-only path does not establish runner support.
+  return { ...unavailablePathDiagnostic(attempt, capability), evidence: 'no-native-verifier',
+    reference: reference(attempt, boundary) };
+}
+
+export function publicationCapabilityDiagnostic(attempt) {
+  if (!attempt.capabilityProtocol || attempt.phase !== 'plan') return;
+  const required = attempt.inputs['draft-plan']?.capabilityAssessment?.prerequisites[0];
+  if (required) return { ...noNativeVerifier(attempt, required.capability, 'publication-feasibility'), consumingPhase: required.phase };
+}
+
 export function runtimeCapabilityDiagnostic(attempt, receipt) {
   if (!attempt.capabilityProtocol) return;
   const { inputs, phase } = attempt;
@@ -127,25 +140,21 @@ export function runtimeCapabilityDiagnostic(attempt, receipt) {
   const required = [inputs.triage?.capabilityAssessment, inputs['draft-plan']?.capabilityAssessment,
     inputs.plan?.capabilityAssessment, refreshedAssessment]
     .flatMap((assessment) => assessment?.prerequisites ?? []).find((item) => item.phase === phase);
-  if (!required) return;
-
-  // The native API used by this runner does not expose an attempt-bound verifier.
-  // Neither a planned path nor any field in a worker receipt can stand in for it.
-  return { ...unavailablePathDiagnostic(attempt, required.capability), evidence: 'no-native-verifier',
-    reference: reference(attempt, 'runtime-verification') };
+  if (required) return noNativeVerifier(attempt, required.capability, 'runtime-verification');
 }
 
 // Only controller-built or revalidated records reach this presentation boundary.
 export function projectDiagnostic(value) {
   if (!value) return;
-  const { disposition, ...codes } = value;
+  const { disposition, consumingPhase, ...codes } = value;
   const { kind, prerequisite, evidence, missing } = codes;
   const capability = capabilities[prerequisite];
   const preflight = evidence === 'no-native-verifier';
   const provenance = disposition ? 'worker-reported' : preflight ? 'controller-gate' : 'checked-assessment';
   const actor = disposition ? 'Worker reports' : preflight ? 'Controller could not verify' : 'Checked planning evidence shows';
-  const subject = capability?.label ?? ({ policy: 'Policy', validation: 'Validation', review: 'Review',
+  let subject = capability?.label ?? ({ policy: 'Policy', validation: 'Validation', review: 'Review',
     scope: 'Original scope', candidate: 'Bound candidate' })[prerequisite];
+  if (preflight && consumingPhases.has(consumingPhase)) subject += ` (required by ${consumingPhase})`;
   const action = ({
     'plan-inventory': 'Planning owner: reconcile the exact private plan with the Triage prerequisite before publication.',
     'capability-support': 'Host owner: verify that the required capability is supported for this phase.',

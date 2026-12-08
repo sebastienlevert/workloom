@@ -2102,7 +2102,7 @@ function classifyFixture(attempt, result, { triage = [], draft = [], deliverable
     result.receipt.capabilityCheck = digest(attempt.inputs['draft-plan'].capabilityAssessment);
 }
 
-test('Implement holds before dispatch when its planned capability lacks native verification', async (t) => {
+test('the runner never reserves Plan when its Implement prerequisite lacks native verification', async (t) => {
   const ready = { ...scope, endpoint: 'ready', deliveryPolicy: readyPolicy };
   const h = await harness(t, {
     loop: true, privateCritique: true, phaseStart: true, movement: true, workerRecovery: true, capability: true,
@@ -2116,8 +2116,11 @@ test('Implement holds before dispatch when its planned capability lacks native v
   await h.invoke({ action: 'start', scope: ready });
   const { result } = await h.settle();
   assert.equal(result.status, 'blocked');
+  assert.equal(result.phase, 'plan');
   assert.equal(result.diagnostic?.kind, 'unverified-enforcement');
   assert.equal(result.diagnostic.provenance, 'controller-gate');
+  assert.match(result.diagnostic.message, /required by implement/);
+  assert.equal(h.journal().read('native-run:plan:intent'), undefined);
   assert.equal(h.journal().read('native-run:implement:intent'), undefined);
   const status = await h.invoke({ action: 'status', ...select });
   assert.equal(status.endpoint, 'ready');
@@ -2129,11 +2132,11 @@ test('Implement holds before dispatch when its planned capability lacks native v
     assert(output.includes(result.diagnostic.action));
     assert(output.includes(result.diagnostic.reference.slice(0, 12)));
   }
-  assert.equal(h.publications.size, 1);
+  assert.equal(h.publications.size, 0);
   assert.deepEqual(h.calls.map(({ attempt }) => attempt.attemptId),
-    ['triage', 'draft-plan', 'draft-critique', 'plan'].map((id) => `native-run:${id}`));
+    ['triage', 'draft-plan', 'draft-critique'].map((id) => `native-run:${id}`));
   await assert.rejects(h.invoke({ action: 'resume', ...select }), /not settled and resumable/);
-  assert.equal(h.calls.length, 4);
+  assert.equal(h.calls.length, 3);
   h.patchResult({ diagnostic: { ...result.diagnostic, message: 'FORGED bound-looking phrase' } });
   const forged = await h.invoke({ action: 'status', ...select });
   assert.equal(forged.result.diagnostic, undefined);
@@ -2236,6 +2239,13 @@ test('private base revalidation gates its exact capability before dispatch and b
         assert.equal(h.keys('native-run:base-transition:').length, 0);
         for (const phase of ['draft-plan-2', 'plan', 'implement']) assert.equal(h.read(`native-run:${phase}:intent`), undefined);
         assert.equal(h.read(`${key}:intent`) === undefined, known);
+      } else if (scenario === 'candidate revalidation only') {
+        assert.equal(result.status, 'blocked');
+        assert.equal(result.phase, 'plan');
+        assert.equal(result.diagnostic?.prerequisite, capability);
+        assert.equal(status.baseSha, baseB);
+        assert.equal(h.keys('native-run:base-transition:').length, 1);
+        assert.equal(h.read('native-run:plan:intent'), undefined);
       } else {
         assert.equal(result.status, 'verified-draft');
         assert.equal(result.base, baseB);
@@ -2246,7 +2256,7 @@ test('private base revalidation gates its exact capability before dispatch and b
   }
 });
 
-test('review and re-review hold before the first required lens and its publication', async (t) => {
+test('known unsupported review and re-review prerequisites hold before any publication', async (t) => {
   for (const phase of ['review', 're-review']) await t.test(phase, async (t) => {
     const prerequisites = [{ ...isolationPrerequisite, phase }];
     const draft = prerequisites.map((item) => ({ ...item, path: 'native-read-only' }));
@@ -2254,21 +2264,16 @@ test('review and re-review hold before the first required lens and its publicati
       capability: true, respond({ attempt, result }) {
         classifyFixture(attempt, result, { triage: prerequisites, draft });
         return result;
-      }, lensResponse(subject, result) {
-        assert.equal(subject.candidate.head, target.head);
-        return subject.lens.id === 'architecture' ? { ...result, finding: panelFinding } : result;
       } });
     await h.invoke({ action: 'start', scope });
     const { result } = await h.settle();
     const phases = h.calls.map(({ attempt }) => attempt.phase);
-    const corrected = phase === 're-review';
     assert.equal(result.status, 'blocked');
-    assert.equal(result.phase, phase);
+    assert.equal(result.phase, 'plan');
     assert.equal(result.diagnostic?.missing, 'runtime-enforcement');
-    assert.equal(phases.includes('publish-review'), corrected);
-    assert(!phases.includes('publish-re-review') && !phases.includes('proof'));
-    assert.equal(h.lenses.length, corrected ? 3 : 0);
-    assert.equal(h.journal().read(`native-run:${corrected ? 're-review-2' : 'review'}:intent`), undefined);
+    assert.deepEqual(phases, ['triage', 'draft-plan', 'draft-critique']);
+    assert.equal(h.lenses.length, 0);
+    assert.equal(h.read('native-run:plan:intent'), undefined);
     assert.deepEqual((await h.invoke({ action: 'status', ...select })).current.diagnostic, result.diagnostic);
   });
 });
@@ -2385,18 +2390,63 @@ test('settled native access holds preserve the diagnostic through journal and st
   });
 });
 
-test('unavailable native observation cannot settle or replay an Implement with a lost reply', async (t) => {
-  for (const disposition of ['access-unavailable', 'gate-blocked']) await t.test(disposition, async (t) => {
+test('worker correction retains only a settled diagnostic bound to the checked reread start', async (t) => {
+  for (const stale of [false, true]) await t.test(stale ? 'stale execute token' : 'checked reread token', async (t) => {
+    const key = 'native-run:triage';
+    const h = await harness(t, { loop: true, phaseStart: true, workerRecovery: true, capability: true,
+      respond({ attempt, mode, result }) {
+        classifyFixture(attempt, result);
+        if (attempt.phase !== 'triage') return result;
+        if (mode === 'execute') return { ...result, receipt: { baseSha: scope.baseSha } };
+        return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked',
+          disposition: 'access-unavailable', reason: 'Private recovery detail', holdDiagnostic: nativeObservationHold,
+          ...(stale ? { phaseStartFingerprint: h.read(`${key}:phase-start:execute`).fingerprint } : {}) };
+      } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    const recovery = h.read(`${key}:worker-recovery:reread`);
+    assert(recovery);
+    assert.equal(result.status, 'blocked');
+    const diagnostic = result.diagnostic;
+    if (stale) assert.equal(diagnostic, undefined);
+    else {
+      const { binding } = h.read(`${key}:result`);
+      assert.equal(diagnostic?.reference, digest([key, binding, recovery.fingerprint]));
+      assert.equal(diagnostic.missing, 'native-observation');
+      for (const output of [h.logs.join('\n'), h.questions[0].message, result.report]) {
+        assert(output.includes(diagnostic.reference.slice(0, 12)));
+        assert.doesNotMatch(output, /Private recovery detail/);
+      }
+    }
+    h.connect();
+    const observed = await h.invoke({ action: 'status', ...select });
+    assert.deepEqual(observed.result.diagnostic, diagnostic);
+    assert.deepEqual(observed.current.diagnostic, diagnostic);
+    assert.deepEqual(h.calls.map(({ mode }) => mode), ['execute', 'reread']);
+  });
+});
+
+test('an observer hold cannot settle or replay an Implement with a lost reply', async (t) => {
+  const cases = [
+    ['access-unavailable', nativeObservationHold], ['gate-blocked', nativeObservationHold],
+    ['gate-blocked', isolationHold],
+    ['gate-blocked', { version: 1, kind: 'policy', prerequisite: 'policy', evidence: 'policy-gate', missing: 'policy-approval' }],
+    ['scope-changed', { version: 1, kind: 'scope', prerequisite: 'scope', evidence: 'scope-mismatch', missing: 'original-scope' }],
+    ['candidate-changed', { version: 1, kind: 'candidate', prerequisite: 'candidate', evidence: 'candidate-mismatch', missing: 'bound-candidate' }],
+    ['start-unusable'], [],
+  ];
+  for (const [disposition, holdDiagnostic] of cases) await t.test(`${disposition ?? 'generic'}/${holdDiagnostic?.kind ?? 'no diagnostic'}`, async (t) => {
     const h = await harness(t, { loop: true, phaseStart: true, workerRecovery: true, capability: true,
       respond({ attempt, mode, result }) {
         classifyFixture(attempt, result);
         if (attempt.phase !== 'implement') return result;
         if (mode === 'execute') return;
         return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked',
-          disposition, reason: 'Private observation detail', holdDiagnostic: nativeObservationHold };
+          disposition, reason: disposition === 'start-unusable' ? workerStartFailure : 'Private observation detail',
+          ...(holdDiagnostic && { holdDiagnostic }) };
       } });
     await h.invoke({ action: 'start', scope });
-    await h.settle();
+    assert.equal((await h.settle()).status, 'paused');
     h.connect();
     const observed = await h.invoke({ action: 'status', ...select });
     assert.equal(observed.current.status, 'awaiting-evidence');
@@ -2411,6 +2461,26 @@ test('unavailable native observation cannot settle or replay an Implement with a
       ['triage:execute', 'draft-plan:execute', 'plan:execute', 'implement:execute', 'implement:reconcile']);
     assert.equal(h.read('native-run:review:intent'), undefined);
   });
+});
+
+test('a checked draft receipt reconciles a lost Implement reply without another write', async (t) => {
+  const h = await harness(t, { loop: true, phaseStart: true, workerRecovery: true, capability: true,
+    respond({ attempt, mode, result, publications }) {
+      classifyFixture(attempt, result);
+      if (attempt.phase !== 'implement') return result;
+      if (mode === 'execute') {
+        publications.set(attempt.attemptId, result);
+        return;
+      }
+      assert.equal(mode, 'reconcile');
+      return publications.get(attempt.attemptId);
+    } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'implement').map(({ mode }) => mode),
+    ['execute', 'reconcile']);
+  assert.equal(h.publications.size, 1);
+  assert.equal((await h.invoke({ action: 'status', ...select })).result.head, target.head);
 });
 
 test('a substantive private Critique hold is read back with its own verified handoff, not retried', async (t) => {
@@ -2437,28 +2507,20 @@ test('a substantive private Critique hold is read back with its own verified han
   });
 });
 
-test('proof checkpoint continuation cannot waive the original native prerequisite', async (t) => {
+test('a known unsupported proof prerequisite holds before plan publication and cannot produce a checkpoint', async (t) => {
   const prerequisite = { ...isolationPrerequisite, phase: 'proof' };
   const h = await harness(t, { loop: true, privateCritique: true, phaseStart: true, movement: true, capability: true,
-    recoverCheckpoint(prompt) {
-      assert.match(prompt, /Hash the complete, unchanged UTF-8 live issue body/);
-      return { owner: scope.actor, acceptanceSha256: baseBaseline.acceptance };
-    },
     respond({ attempt, result }) {
       classifyFixture(attempt, result, { triage: [prerequisite], draft: [{ ...prerequisite, path: 'native-read-only' }] });
       return result;
     } });
   await h.invoke({ action: 'start', scope: mergeScope });
-  assert.equal((await h.settle()).result.phase, 'proof');
-  const checkpoint = await h.invoke({ action: 'checkpoint', ...select });
-  await h.invoke({ action: 'continue', scope: { ...mergeScope, authorityRef: 'confirmed continuation' }, checkpoint });
   const { result } = await h.settle();
   assert.equal(result.status, 'blocked');
-  assert.equal(result.phase, 'proof');
+  assert.equal(result.phase, 'plan');
   assert.equal(result.diagnostic?.missing, 'runtime-enforcement');
-  assert(!h.calls.some(({ attempt }) => ['proof', 'ship'].includes(attempt.phase)));
-  assert.deepEqual(h.calls.filter(({ attempt }) => ['implement', 'plan'].includes(attempt.phase)).map(({ attempt }) => attempt.attemptId),
-    ['native-run:plan', 'native-run:implement']);
+  assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage', 'draft-plan', 'draft-critique']);
+  await assert.rejects(h.invoke({ action: 'checkpoint', ...select }), /checkpoint|proof/i);
 });
 
 test('batch status correlates a diagnostic with only its held item', async (t) => {
