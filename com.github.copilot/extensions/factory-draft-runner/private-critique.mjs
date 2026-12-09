@@ -6,7 +6,7 @@ import { baseObservation } from './private-base.mjs';
 import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { checkPhaseReply, phaseStartKey, usesPhaseStart, workerStartFailure } from './phase-start.mjs';
 import { bindWorkerDiagnostic, capabilityHold, unavailableHold } from './capability-holds.mjs';
-import { critiqueRoundsVersion, roundAccess, roundReceipt } from './critique-rounds.mjs';
+import { critiqueRoundsVersion, holdRound, roundReceipt } from './critique-rounds.mjs';
 
 export const handoffFailure = 'The private Plan Critique start handoff was unusable before evaluation.';
 export const privateCritiqueVersion = 2;
@@ -199,6 +199,30 @@ async function classifyHandoffFailure(session, attempt, handoff, reviewOwner) {
   return coverageHold;
 }
 
+function critiqueAccessBlocked(events) {
+  const pending = new Set();
+  const reads = new Map();
+  for (const { type, data } of events) {
+    if (type === 'permission.requested') {
+      if (!hasEventId(data?.requestId) || pending.has(data.requestId)) return true;
+      pending.add(data.requestId);
+    } else if (type === 'permission.completed') {
+      if (!pending.delete(data?.requestId) ||
+          !['approved', 'approved-for-session', 'approved-read-only-for-session'].includes(data?.result?.kind)) return true;
+    } else if (type.startsWith('permission.')) return true;
+    else if (type === 'tool.execution_start' && hasEventId(data?.toolCallId)) {
+      if (reads.has(data.toolCallId)) return true;
+      reads.set(data.toolCallId, data);
+    } else if (type === 'tool.execution_complete') {
+      const start = reads.get(data?.toolCallId);
+      reads.delete(data?.toolCallId);
+      if (data?.success === false && !(start?.toolName === 'view' && start.readOnly === true && !start.mcpServerName &&
+          data.error?.code === 'ENOENT' && !data.error.remediation && !data.fileEdits?.length)) return true;
+    }
+  }
+  return pending.size > 0;
+}
+
 export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, dispatch, reviewOwner }) {
   const key = attempt.attemptId;
   const label = `${key}:execute`;
@@ -246,22 +270,25 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
   } catch {
     return block(attempt, hardened ? bindingInvalid : 'The reserved start or current private draft changed during critique.');
   }
-  const checked = normalize(attempt, handoff, response);
+  let checked = normalize(attempt, handoff, response);
   if (hardened && response != null && !checked) return block(attempt,
     response.attemptId !== attempt.attemptId || response.binding !== attempt.binding ||
     response.handoffFingerprint !== handoff.fingerprint ? bindingInvalid : replyInvalid);
   if (!checked || checked.status === 'unknown') return checked;
   if (attempt.privateCritiqueProtocol === critiqueRoundsVersion && checked.receipt?.review &&
       ['revise', 'assess', 'accepted'].includes(checked.receipt.review.verdict)) {
+    let accessBlocked;
     try {
       const { agent } = await settledCritic(ctx.session.workflow, ctx.runId, label);
       const events = await exactAgentEvents(ctx.session, agent.agentId, { classifyForeign: true });
-      if (events.some(({ type, data }) => type.startsWith('permission.') ||
-          type === 'tool.execution_complete' && data?.success === false)) return block(attempt, roundAccess);
+      accessBlocked = critiqueAccessBlocked(events);
+    } catch { accessBlocked = true; }
+    try {
       checkedEntry(journal, `${key}:intent`, attempt.binding);
       checkedDraft(journal, attempt, draftAttempt);
       assert(same(journal.read(`${key}:handoff`), handoff));
-    } catch { return block(attempt, roundAccess); }
+    } catch { return block(attempt, bindingInvalid); }
+    if (accessBlocked) checked = { ...checked, receipt: holdRound(attempt, handoff, checked.receipt) };
   }
   let native;
   if (checked.receipt?.disposition === 'handoff-unusable') {
@@ -319,7 +346,7 @@ function normalize(attempt, handoff, response, saved = false) {
       response.reason.length <= 1024 && !/[\x00-\x1f]/.test(response.reason)) {
       return { ...block(attempt, response.reason), receipt: movement };
     }
-    if (rounds && !saved && !hasDiagnostic && !attempt.inputs['draft-plan'].capabilityAssessment?.prerequisites.length) {
+    if (rounds && !saved && !hasDiagnostic) {
       const receipt = roundReceipt(attempt, handoff, response);
       if (receipt) return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt };
     }

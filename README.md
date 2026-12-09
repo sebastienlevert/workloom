@@ -9,6 +9,14 @@ Browse the [Workloom documentation site](https://sebastienlevert.github.io/workl
 for the full skill catalog and Factory walkthrough. You don't need to install
 Workloom to read the site.
 
+## Which command should I use?
+
+| Starting point | Command and expected result |
+|---|---|
+| One change to implement | [`/implement`](skills/implement/SKILL.md) delivers a draft PR. |
+| An ordered list of issues | [`/factory`](skills/factory/SKILL.md) works through the list in order by default and delivers a draft PR per issue without Ship flags. |
+| An existing PR | [`/ship`](skills/ship/SKILL.md) targets merge by default, but only after the required gates pass. Use `--mode draft` to stop at draft delivery instead. |
+
 ## Skills
 
 | Skill | What it does |

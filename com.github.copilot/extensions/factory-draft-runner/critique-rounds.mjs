@@ -14,6 +14,7 @@ const keys = (value, fields) => value && typeof value === 'object' && !Array.isA
   Object.keys(value).length === fields.length && fields.every((key) => Object.hasOwn(value, key));
 const causePattern = /^[a-z0-9][a-z0-9.-]{0,79}$/;
 const normalize = (value) => value.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+const credentialField = /(?:\b(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?|["'](?:[\w-]*[-_])?(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?["'])\s*[:=]/iu;
 const sensitive = /[\p{Cc}\p{Cf}]|[\uD800-\uDFFF]|(?:\b(?:bearer|basic)\s+\S+|\b(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?\s*[:=]|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA|ASIA|eyJ)[\w-]+)|:\/\/[^/\s]*@|https?:\/\/\S*[?#]\S*(?:[=&]|token)|\x60{3}|(?:system|assistant|user|tool)(?: message| transcript)?:\s|<!--|(?:[A-Za-z]:[\\/]|\/(?:home|Users|tmp|var)\/)\S+/iu;
 const maxRoundBytes = 6000;
 const maxEntries = 12;
@@ -25,7 +26,8 @@ const text = (value, plans, optional = false) => {
   const plain = normalize(value);
   // A copied draft can appear in a larger sentence, not just in a fenced quote.
   const words = plain.toLowerCase().match(/\S+/gu) ?? [];
-  if (sensitive.test(value) || sensitive.test(plain) || /\b(?:raw transcript|verbatim private plan)\b/i.test(plain) ||
+  if (sensitive.test(value) || sensitive.test(plain) || credentialField.test(plain) ||
+      /\b(?:raw transcript|verbatim private plan)\b/i.test(plain) ||
       /\b(?=[A-Za-z0-9_-]{32,}\b)(?![a-f0-9]{40}\b|[a-f0-9]{64}\b)(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]+\b/i.test(plain) ||
       plans.some((plan) => (plain.length >= 32 && plan.includes(plain.toLowerCase())) ||
         words.some((_, index) => index + 8 <= words.length && plan.includes(words.slice(index, index + 8).join(' '))))) return redacted;
@@ -169,6 +171,20 @@ export function roundReceipt(attempt, handoff, response, saved = false) {
     ? digest(attempt.inputs['draft-plan']?.capabilityAssessment) : undefined);
   return { baseSha: handoff.baseSha, planFingerprint: handoff.planFingerprint, accepted: review.verdict === 'accepted',
     source: 'Controller-verified private critique handoff', ...(capabilityCheck !== undefined ? { capabilityCheck } : {}), review };
+}
+
+export function holdRound(attempt, handoff, receipt) {
+  const { findings, advisories, dispositions } = receipt.review;
+  const fields = ({ id, ...item }) => item;
+  const review = canonicalRound({
+    verdict: 'external',
+    findings: findings.map(fields),
+    advisories: advisories.map(fields),
+    dispositions,
+    condition: roundAccess,
+    nextStep: 'Reconcile the exact critique access or settlement evidence before allowing another revision.',
+  }, attempt, handoff, false);
+  return { ...receipt, accepted: false, review };
 }
 
 export function recordRound(state, round) {

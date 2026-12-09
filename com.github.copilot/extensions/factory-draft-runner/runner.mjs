@@ -5,7 +5,8 @@ import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-
 import { githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
-import { coordinationSnapshot, coordinationStale, decisionBalance, decisionRecord, developerPending, verifyCoordinationPin } from './coordination.mjs';
+import { coordinationSnapshot, coordinationStale, decisionBalance, decisionRecord, developerPending, isCoordinatorRejection,
+  usesWorkflowCoordinator, verifyCoordinationPin } from './coordination.mjs';
 import { handoffFailure, privateRetryKey, verifyPrivateOutcome } from './private-critique.mjs';
 import { assertPrivateDraft, critiqueRoundsVersion, recordRound, reviewAccounting, roundBudget, roundExternal, roundStalled, roundUnavailable,
   writerBlocked, writerCondition } from './critique-rounds.mjs';
@@ -721,7 +722,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
 
     if (!feedback) {
       from = ordinal === 1 ? 'review' : 're-review';
-      const priorFindings = binding.coordination?.version === 3 && ordinal > 1
+      const priorFindings = usesWorkflowCoordinator(binding.coordination?.version) && ordinal > 1
         ? [...outstanding].map(([id, finding]) => ({ id, ...finding })) : [];
       yield { ...pass(from, ordinal), ...(priorFindings.length && { priorFindings }) };
       if (binding.panelProtocol) yield pass(ordinal === 1 ? 'publish-review' : 'publish-re-review', ordinal);
@@ -763,7 +764,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
           id: `repair-${ordinal}`, remaining: maximum - consumed,
           actions: [...options.map(([id, item]) => ({ id: `repair-${id}`, kind: 'repair', invariant: item.cause,
             ...(binding.coordination.version >= 2 && { title: item.expected.slice(0, 160) }),
-            ...(binding.coordination.version === 3 && { impact: item.observation.slice(0, 240),
+            ...(usesWorkflowCoordinator(binding.coordination.version) && { impact: item.observation.slice(0, 240),
               correction: item.correction.slice(0, 240) }),
             priorCorrections: groups.get(groupOf(item)) ?? 0, evidence: digest(item.source) })),
             { id: 'hold', kind: 'hold' }],
@@ -831,7 +832,7 @@ function coordinationFrontier(binding, state, inputs, producing, journal) {
   state.recordDisposition = (id, prior, review, ordinal) => {
     const key = `${runId}:finding-disposition:${ordinal}:${id}`;
     const proof = { finding: digest(prior), head: review.head, evidence: digest(review),
-      disposition: pin?.version === 3 ? 'resolved-by-current-review' : 'not-reported-on-current-review' };
+      disposition: usesWorkflowCoordinator(pin?.version) ? 'resolved-by-current-review' : 'not-reported-on-current-review' };
     const saved = journal.read(key);
     if (saved === undefined && state.write && journal.claim(key, proof)) return true;
     return journal.read(key) !== undefined && digest(journal.read(key)) === digest(proof) || saved === undefined && !state.write;
@@ -1538,6 +1539,7 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       timeline.push({ phase, candidate: candidate(inputs), status: verdict?.disposition === 'hold' ? 'blocked' : 'awaiting-evidence',
         reason: verdict?.source === 'developer' && verdict.disposition === 'wait' ? developerPending :
           verdict?.reason === 'stale-evidence' ? coordinationStale :
+          isCoordinatorRejection(verdict?.reason) ? verdict.reason :
           'A verified coordinator decision is required before selecting a repair.' });
       break;
     }
