@@ -271,3 +271,58 @@ the previous state is unknown.
 
 See the [Factory skill](../skills/factory/SKILL.md), [Ship skill](../skills/ship/SKILL.md),
 and [Workloom glossary](../GLOSSARY.md) for the precise contracts and terminology.
+
+## Run offline Factory scenarios
+
+From the repository root, using Node 22 or newer:
+
+```sh
+node scripts/factory-scenarios.mjs clean-draft
+node scripts/factory-scenarios.mjs --all
+```
+
+The scenarios exercise the real [Factory draft runner](../GLOSSARY.md#factory-draft-runner),
+workflow adapter, and journal with a simulated host and skill owners. Each run
+gets a disposable journal that survives only its own simulated restart. The
+runner makes no GitHub or model calls and does not use credentials, permissions,
+or the live scheduler. A matching hold is a test pass, not delivery.
+
+To add a case, copy [clean-draft.json](../tests/fixtures/factory-scenarios/clean-draft.json)
+to a new lower-case, hyphenated name in `tests/fixtures/factory-scenarios`.
+This minimal example defines seven worker outcomes and ten ordered observations:
+
+- `scope` binds a synthetic repository, issue, and base SHA. The driver fixes
+  the endpoint to draft and supplies the synthetic actor, branch and checkout.
+- `protocol` selects risky-plan critique, review panel, and inline or simulated
+  separate validation. `limits` sets the pinned correction budget and independent
+  dispatch and resume ceilings.
+- `outcomes` supplies one row per actual call, in order: `["triage", "pass"]`
+  is a single reply; `["plan", "write"]` commits a simulated effect before
+  replying. A `finding` row adds a cause. Use a numbered attempt for later
+  revisions, and `:lens:engineering` for an individual review lens.
+- `events` lists write attempts whose reply is lost after the effect. Include
+  a matching `["implement@reconcile", "read"]` outcome for each such write.
+- `expected` lists the exact ordered trace and the verified candidate or the
+  phase and reason for a hold. Compare dispatches and effects separately. Do
+  not copy a new trace into expectations before checking it against the case's
+  intended behavior.
+
+For example, `interrupted-write` includes these lines (identities abbreviated):
+
+```text
+dispatch native-run:implement:execute plan=0de87ad…
+write native-run:implement draft-pr pr=12 base=aaaa… head=bbbb… branch=feat/7-scenario plan=0de87ad…
+resume native-run:implement
+dispatch native-run:implement:reconcile plan=0de87ad…
+read native-run:implement pr=12 base=aaaa… head=bbbb… branch=feat/7-scenario plan=0de87ad…
+```
+
+A mismatch stops at the first difference, even if the terminal state would
+match. For example: `clean-draft: response #5: expected review-2; actual native-run:review:execute`.
+Run the printed replay command to retry only that case. The catalog also
+covers a private plan revision, multiple validated repairs, and exhaustion of
+the shared correction budget.
+
+These results test orchestration, journal recovery and simulated write ordering.
+They do not measure model quality or verify live worker file access, host
+permission enforcement, or actual GitHub delivery.
