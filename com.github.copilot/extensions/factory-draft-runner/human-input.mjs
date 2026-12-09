@@ -29,7 +29,7 @@ export async function chooseCoordinationAction(session, snapshot, reserve) {
     answer = await session.ui.elicitation({
       message: `Factory needs a choice for ${snapshot.scope.repository}#${snapshot.scope.issue} ` +
         `(PR #${snapshot.candidate.pr}, head ${snapshot.candidate.head.slice(0, 12)}). ` +
-        'The model route is unavailable. Choose which verified action to take first, or leave the run paused. ' +
+        'The coordinator could not choose. Select a verified action to take first, or leave the run paused. ' +
         'This choice does not grant approval or change delivery requirements.',
       requestedSchema: { type: 'object', required: ['action'], properties: {
         action: { type: 'string', title: 'Next verified action', oneOf: [

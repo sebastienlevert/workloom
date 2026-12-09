@@ -21,15 +21,19 @@ determines which old findings still apply; retain the old evidence and record
 when a finding is no longer reported before moving to proof. The coordinator
 cannot override convergence limits, change a candidate, or route around a gate.
 
-The workflow-local coordinator declaration has no tools. This declaration
-alone does not prove effective route isolation. The adapter must independently
-verify isolation on the exact route before making a decision call. If the
-host cannot verify the route before dispatch, fresh v2 runs ask the developer
-to select one of the verified repairs or eligible read-only lens repeats. A
-single eligible next action requires neither a model call nor a question.
-Live authorization, policy, issue, plan and candidate evidence must still
-match before dispatch. A choice does not grant approval, bypass a gate or
-make an unverified action eligible. Free text is not a selection.
+Fresh v3 runs call the existing workflow-local coordinator with its pinned
+model and reasoning effort, not a separate decision service or session. Its
+role is configured without tools and receives only the bounded snapshot. The
+controller matches the settled native call and the pinned model settings before
+accepting its structured choice. It rechecks live authorization, policy, issue,
+plan and candidate evidence before dispatch. A single eligible next action
+requires neither a model call nor a question.
+
+If the coordinator is unavailable before dispatch, or its call settles without
+a usable answer or explicitly cannot choose, the runner can ask the developer
+to select an eligible repair or verified read-only lens repeat. A foreign or
+invalid structured choice does not authorize dispatch. Neither a developer
+choice nor model prose grants approval, bypasses a gate or creates an action.
 
 An accepted choice continues the same run and consumes one decision slot.
 Canceling, losing the dialog response or lacking interactive UI pauses the
@@ -37,7 +41,7 @@ same run. Resume it from a session with interactive input to answer; each
 activation asks at most once per decision and reuses the original charge.
 A saved choice is not asked again. Stale evidence blocks dispatch, and an
 unresolved model dispatch is reconciled, not sent again via another route.
-Existing v1 runs keep the original hold behavior when the route is unavailable.
+Existing v1 and v2 runs keep their original route checks and escalation behavior.
 
 At most eight decision calls and three read-only lens repeats are reserved
 per issue. A malformed or interrupted proposal spends its reservation and
@@ -48,8 +52,7 @@ unusable output, plus the same live candidate, policy and access. A settled
 substantive hold is not a missing receipt. Only the affected lens repeats,
 once per incident; verified peers and unresolved findings are preserved.
 
-Status uses the same recorded evidence and does not run decisions. The current
-CLI's declaration and ordinary workflow/event APIs do not by themselves
-verify route isolation or complete read-only history. Offline fixtures exercise
-positive and unavailable observations through the registered workflow; they
-do not establish those native capabilities for a live run.
+Status uses the same recorded evidence and does not run decisions. Offline
+fixtures cover coordinator dispatch and escalation through the runner entry
+point; they do not establish that a live host ran the scenarios. The native
+history requirements for read-only lens recovery are unchanged.

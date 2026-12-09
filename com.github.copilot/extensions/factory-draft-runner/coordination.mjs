@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { digest } from './journal.mjs';
 
 const legacyPin = Object.freeze({ version: 1, decisions: 8, lensRepeats: 3 });
-export const coordinationPin = Object.freeze({ ...legacyPin, version: 2 });
+const developerPin = Object.freeze({ ...legacyPin, version: 2 });
+export const coordinationPin = Object.freeze({ ...legacyPin, version: 3 });
 export const coordinatorRole = 'workloom-coordinator-v1';
 export const coordinationUnavailable = 'Decision-only execution could not be independently verified for this host route.';
 export const coordinationPending = 'The original coordinator call is unresolved; it was not repeated.';
@@ -16,7 +17,7 @@ const line = (value, limit) => typeof value === 'string' && value.length <= limi
 const dispositions = ['dispatch', 'wait', 'hold'];
 
 export function verifyCoordinationPin(pin) {
-  assert(pin === undefined || [legacyPin, coordinationPin].some((known) => digest(pin) === digest(known)),
+  assert(pin === undefined || [legacyPin, developerPin, coordinationPin].some((known) => digest(pin) === digest(known)),
     'Unknown Factory coordination protocol or budget');
 }
 
@@ -62,19 +63,26 @@ function checkProposal(snapshot, proposal) {
 }
 
 const same = (a, b) => a !== undefined && digest(a) === digest(b);
+const settledCoordinator = (native) => native && ['completed', 'failed', 'cancelled'].includes(native.status) &&
+  typeof native.agentId === 'string' && native.agentId && typeof native.toolCallId === 'string' && native.toolCallId;
 
 export function decisionRecord(journal, key, snapshot) {
   const claim = journal.read(key);
   const result = journal.read(`${key}:verdict`);
-  if (claim === undefined && result === undefined) return;
+  const escalation = snapshot.version === 3 && journal.read(`${key}:escalation`);
+  if (claim === undefined && result === undefined && !escalation) return;
   assert(same(claim?.snapshot, snapshot) && Number.isSafeInteger(claim.slot) &&
     claim.slot >= 1 && claim.slot <= coordinationPin.decisions,
   'Coordinator reservation no longer matches verified evidence');
-  const developer = claim.source === 'developer';
-  assert(claim.source === undefined || developer && snapshot.version === 2, 'Unknown decision source');
+  if (escalation) assert(claim.source === undefined && escalation.snapshot === snapshot.fingerprint &&
+    settledCoordinator(escalation.native) &&
+    (escalation.proposal === undefined || ['hold', 'wait'].includes(checkProposal(snapshot, escalation.proposal)?.disposition)),
+  'Invalid saved coordinator escalation');
+  const developer = claim.source === 'developer' || Boolean(escalation);
+  assert(claim.source === undefined || developer && snapshot.version >= 2, 'Unknown decision source');
   if (!result && !developer) return { disposition: 'wait', reason: coordinationPending };
   const charge = journal.read(`${claim.runId}:coordination-budget:${claim.slot}`);
-  assert(charge === snapshot.fingerprint || charge === undefined && developer && !result,
+  assert(charge === snapshot.fingerprint || charge === undefined && claim.source === 'developer' && !result,
     'Coordinator verdict has no matching budget charge');
   if (!result) return { disposition: 'wait', source: 'developer', reason: developerPending };
   assert(result.snapshot === snapshot.fingerprint && dispositions.includes(result.verdict?.disposition));
@@ -87,7 +95,9 @@ export function decisionRecord(journal, key, snapshot) {
         { disposition: 'hold', reason: 'stale-evidence' }), 'Invalid saved developer decision');
     return { ...result.verdict, source: 'developer' };
   }
-  if (result.proposal) assert(same(checkProposal(snapshot, result.proposal), result.verdict), 'Invalid saved coordinator verdict');
+  if (result.proposal) assert(same(checkProposal(snapshot, result.proposal), result.verdict) &&
+    (snapshot.version !== 3 || settledCoordinator(result.native) && result.native.status === 'completed' &&
+      result.verdict.disposition === 'dispatch'), 'Invalid saved coordinator verdict');
   else assert(result.verdict.disposition === 'hold' && ['invalid-proposal', 'stale-evidence'].includes(result.verdict.reason));
   return result.verdict;
 }
@@ -118,7 +128,7 @@ export async function decide({ journal, key, runId, snapshot, boundary, prepare,
   if (!saved && prepare) {
     try { invoke = await prepare(key); } catch { /* Observation failed before any model dispatch. */ }
   }
-  const source = invoke ? undefined : 'developer';
+  let source = invoke ? undefined : 'developer';
   if (source && !developer) return { disposition: 'hold', reason: coordinationUnavailable };
   if (source && !snapshot.actions.some(({ kind }) => developerKinds.includes(kind))) return stale;
   if (prepare && !await check()) return stale;
@@ -130,6 +140,33 @@ export async function decide({ journal, key, runId, snapshot, boundary, prepare,
   if (!journal.claim(budgetKey, snapshot.fingerprint) &&
     (!saved || journal.read(budgetKey) !== snapshot.fingerprint))
     return { disposition: 'wait', reason: coordinationPending };
+  if (!source && snapshot.version === 3) {
+    let outcome;
+    try { outcome = await invoke(snapshot, key); } catch { /* Never repeat an uncertain call. */ }
+    signal?.throwIfAborted();
+    if (!settledCoordinator(outcome?.native)) return { disposition: 'wait', reason: coordinationPending };
+    const proposal = outcome.matchesSelection ? outcome.proposal : undefined;
+    const verdict = checkProposal(snapshot, proposal);
+    if (await check()) {
+      signal?.throwIfAborted();
+      if (verdict?.disposition === 'dispatch') {
+        assert(journal.claim(`${key}:verdict`, { snapshot: snapshot.fingerprint, verdict, proposal, native: outcome.native }));
+        return decisionRecord(journal, key, snapshot);
+      }
+      if (proposal != null && !verdict) {
+        assert(journal.claim(`${key}:verdict`, { snapshot: snapshot.fingerprint, verdict: { disposition: 'hold', reason: 'invalid-proposal' } }));
+        return decisionRecord(journal, key, snapshot);
+      }
+      if (!developer) return { disposition: 'hold', reason: coordinationUnavailable };
+      assert(journal.claim(`${key}:escalation`, { snapshot: snapshot.fingerprint, native: outcome.native,
+        ...(verdict && { proposal }) }));
+      source = 'developer';
+    } else {
+      signal?.throwIfAborted();
+      assert(journal.claim(`${key}:verdict`, { snapshot: snapshot.fingerprint, verdict: { disposition: 'hold', reason: 'stale-evidence' } }));
+      return decisionRecord(journal, key, snapshot);
+    }
+  }
   if (source) {
     const pending = { disposition: 'wait', source, reason: developerPending };
     const activation = await developer.activation();

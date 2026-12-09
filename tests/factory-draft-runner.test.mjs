@@ -130,7 +130,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   projectEvents = (events) => events, readEventPage = (page) => page,
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
-  agentic = false, decideAction, observeDecisionRoute, candidateEvidence, observeLens } = {}) {
+  agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -689,10 +689,12 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
           session: { ...human, rpc: { eventLog, model }, workflow: { getRunDetail, getRun }, send: sendFollowUp,
             log: async (message) => { finishReports.push(message); } },
           pause: async (checkpoint) => { throw Object.assign(new Error('Paused'), { code: 'paused', checkpoint }); },
-          agents: { 'workloom-coordinator-v1': { id: 'workflow-restricted-coordinator' } },
+          agents: coordinatorAvailable ? { 'workloom-coordinator-v1': { id: 'workflow-restricted-coordinator' } } : {},
           agent: async (prompt, opts) => {
             if (opts.agent) {
               assert.equal(opts.agent, ctx.agents['workloom-coordinator-v1']);
+              assert.equal(opts.model, profile.selections.coordinator.model);
+              assert.equal(opts.reasoningEffort, profile.selections.coordinator.reasoningEffort);
               const snapshot = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Verified snapshot: '))
                 .slice('Verified snapshot: '.length));
               decisions.push(snapshot);
@@ -1124,7 +1126,6 @@ test('agentic runner makes only evidence-bound choices at real forks', async (t)
     ? { ...receipt, finding: { ...panelFinding, invariant: `Keep ${subject.lens.id} evidence current` } } : receipt;
   for (const selection of [0, 1]) await t.test(`repair choice ${selection + 1}`, async (t) => {
     const h = await harness(t, { ...agentic, lensResponse: twoFindings,
-      observeDecisionRoute: async () => true,
       decideAction: (snapshot) => selectAction(snapshot, snapshot.actions[selection].id),
     });
     await h.invoke({ action: 'start', scope });
@@ -1133,6 +1134,8 @@ test('agentic runner makes only evidence-bound choices at real forks', async (t)
     assert.equal(h.decisions.length, 1);
     assert.equal(h.questions.length, 0);
     assert.equal(snapshot.candidate.head, target.head);
+    assert.equal(h.read('native-run:coordination:repair-1:verdict').native.status, 'completed');
+    assert(snapshot.actions.filter(({ kind }) => kind === 'repair').every(({ title, impact, correction }) => title && impact && correction));
     const [repair] = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
     assert.equal(repair.attempt.inputs.correction.feedback.cause, snapshot.actions[selection].invariant);
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').length, 1);
@@ -1141,11 +1144,11 @@ test('agentic runner makes only evidence-bound choices at real forks', async (t)
     assert.equal(status.coordination.action, snapshot.actions[selection].id);
     assert.equal(status.coordination.remaining, snapshot.remaining.decisions - 1);
   });
-  for (const scenario of ['no-observer', 'forged', 'policy-drift', 'deterministic', 'routine']) {
+  for (const scenario of ['forged', 'policy-drift', 'unknown-settlement', 'deterministic', 'routine']) {
     await t.test(scenario, async (t) => {
       let live = 'a'.repeat(64);
       const h = await harness(t, { ...agentic, lensResponse: scenario === 'routine' ? undefined : twoFindings,
-        observeDecisionRoute: scenario === 'no-observer' ? undefined : async () => true,
+        ...(scenario === 'unknown-settlement' && { projectUsage: (agents) => agents.filter(({ label }) => !label.includes(':coordination:')) }),
         candidateEvidence: async () => live,
         decideAction(snapshot) {
           if (scenario === 'policy-drift') live = 'b'.repeat(64);
@@ -1154,10 +1157,10 @@ test('agentic runner makes only evidence-bound choices at real forks', async (t)
       });
       await h.invoke({ action: 'start', scope, ...(scenario === 'deterministic' ? { coordination: 'deterministic' } : {}) });
       const { status, result } = await h.settle();
-      if (scenario === 'no-observer') {
+      if (scenario === 'unknown-settlement') {
         assert.equal(status, 'paused');
-        assert.equal(h.questions.length, 1);
-        assert.equal(h.decisions.length, 0);
+        assert.equal(h.decisions.length, 1);
+        assert(!h.questions.some(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')));
         assert(!h.calls.some(({ attempt }) => ['correct', 'proof'].includes(attempt.phase)));
         return;
       }
@@ -1208,11 +1211,16 @@ test('agentic runner makes only evidence-bound choices at real forks', async (t)
 });
 
 test('agentic runner resumes a declined or interrupted developer choice and charges it once', async (t) => {
-  for (const scenario of ['decline', 'lost-reply', 'stale', 'no-ui', 'foreign-selection', 'unsupported-route']) await t.test(scenario, async (t) => {
+  for (const scenario of ['decline', 'lost-reply', 'stale', 'no-ui', 'foreign-selection', 'unsupported-route', 'model-hold', 'no-model-reply']) await t.test(scenario, async (t) => {
     let live = 'a'.repeat(64), asked = 0, action;
+    const modelTried = ['model-hold', 'no-model-reply'].includes(scenario);
     const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
       supportsInput: scenario !== 'no-ui', candidateEvidence: async () => live,
-      ...(scenario === 'unsupported-route' && { observeDecisionRoute: async () => false }),
+      coordinatorAvailable: modelTried,
+      decideAction(snapshot) {
+        if (scenario === 'model-hold') return { snapshot: snapshot.fingerprint, action: 'hold',
+          reason: 'The two fixes have competing priorities.', evidenceNeeded: 'Developer prioritization.' };
+      },
       lensResponse(subject, receipt) {
         return subject.candidate.head === target.head && subject.lens.id !== 'security'
           ? { ...receipt, finding: { ...panelFinding, invariant: 'Preserve ' + subject.lens.id + ' evidence' } } : receipt;
@@ -1224,7 +1232,7 @@ test('agentic runner resumes a declined or interrupted developer choice and char
         action = choices[1].const;
         if (++asked === 1) {
           if (scenario === 'lost-reply') return Promise.reject(new Error('Dialog reply lost'));
-          if (scenario === 'decline') return { action: 'decline' };
+          if (scenario === 'decline' || scenario === 'model-hold') return { action: 'decline' };
           if (scenario === 'foreign-selection') return { action: 'accept', content: { action: 'skip-to-merge' } };
         }
         if (scenario === 'stale') live = 'b'.repeat(64);
@@ -1234,17 +1242,19 @@ test('agentic runner resumes a declined or interrupted developer choice and char
     const { runId } = await h.invoke({ action: 'start', scope });
     const first = await h.settle();
     const checkCount = (name) => h.calls.filter(({ attempt }) => attempt.phase === name).length;
-    assert.equal(h.decisions.length, 0);
+    assert.equal(h.decisions.length, modelTried ? 1 : 0);
     if (scenario === 'stale') {
       assert.equal(first.result.status, 'blocked');
       assert.equal(checkCount('correct'), 0);
       return;
     }
-    if (scenario === 'unsupported-route') {
+    if (['unsupported-route', 'no-model-reply'].includes(scenario)) {
       assert.equal(first.result.status, 'verified-draft');
       assert.equal(h.questions.length, 1);
       assert.equal(checkCount('correct'), 1);
       assert.equal(h.starts, 1);
+      assert(h.read('native-run:coordination-budget:1'));
+      assert.equal(h.read('native-run:coordination-budget:2'), undefined);
       return;
     }
     assert.equal(first.status, 'paused');
@@ -1256,6 +1266,7 @@ test('agentic runner resumes a declined or interrupted developer choice and char
     h.connect();
     const resumed = await h.invoke({ action: 'resume', ...select });
     assert.equal(resumed.runId, runId);
+    assert.equal(h.decisions.length, modelTried ? 1 : 0);
     assert.equal(checkCount('plan'), 1);
     assert.equal(checkCount('implement'), 1);
     if (scenario === 'no-ui') {

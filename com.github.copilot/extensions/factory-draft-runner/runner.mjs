@@ -646,7 +646,9 @@ function* feedbackSequence(binding, config, inputs, privateState) {
         const reported = yield { ...pass(from, ordinal), coordinationBoundary: {
           id: `repair-${ordinal}`, remaining: maximum - consumed,
           actions: [...options.map(([id, item]) => ({ id: `repair-${id}`, kind: 'repair', invariant: item.cause,
-            ...(binding.coordination.version === 2 && { title: item.expected.slice(0, 160) }),
+            ...(binding.coordination.version >= 2 && { title: item.expected.slice(0, 160) }),
+            ...(binding.coordination.version === 3 && { impact: item.observation.slice(0, 240),
+              correction: item.correction.slice(0, 240) }),
             priorCorrections: groups.get(item.cause) ?? 0, evidence: digest(item.source) })),
             { id: 'hold', kind: 'hold' }],
           predecessor: digest([...outstanding.keys()]),
