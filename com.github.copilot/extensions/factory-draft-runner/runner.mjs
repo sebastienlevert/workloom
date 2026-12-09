@@ -236,6 +236,15 @@ function validateReceipt(attempt, result) {
     Array.isArray(r.repairOptions) && r.repairOptions.length > 0 && r.repairOptions.length <= 6 &&
     r.repairOptions.every(actionable) && new Set(r.repairOptions.map(repairIdentity)).size === r.repairOptions.length &&
     digest(r.repairOptions[0]) === digest(r.feedback);
+  const validFindingLinks = () => {
+    if (r.findingLinks === undefined) return true;
+    if (!attempt.priorFindings || !r.repairOptions || !r.findingLinks || Array.isArray(r.findingLinks) || typeof r.findingLinks !== 'object') return false;
+    const links = Object.entries(r.findingLinks);
+    const current = new Set(r.repairOptions.map(repairIdentity));
+    return links.length > 0 && new Set(links.map(([, prior]) => prior)).size === links.length &&
+      links.every(([next, prior]) => current.has(next) && !current.has(prior) &&
+        !attempt.priorFindings.some(({ id }) => id === next) && attempt.priorFindings.some(({ id }) => id === prior));
+  };
   const checks = {
     triage: () => exact(['ready', 'title', 'validationMode', 'validationPolicySha256', 'validationInvocation', 'deliveryPolicy',
       'panelPolicy', ...withCapabilities('capabilityAssessment'), ...(baseMovement ? ['privateBase'] : [])]) &&
@@ -302,7 +311,8 @@ function validateReceipt(attempt, result) {
       (r.summary === undefined || bounded(r.summary, 500)),
     revalidate: () => validated() || defect(),
     're-review': () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel',
-      ...(attempt.coordination ? ['repairOptions'] : [])]) && reviewResult() && validRepairOptions(),
+      ...(attempt.coordination ? ['repairOptions'] : []), ...(attempt.priorFindings ? ['findingLinks'] : [])]) &&
+      reviewResult() && validRepairOptions() && validFindingLinks(),
     'publish-re-review': () => publication(inputs['re-review']),
     proof: () => defect() || exact(['pr', 'head', 'commentId', 'url', 'result', 'postMergeChecks']) && current() &&
       commentLink(scope, `pull/${r.pr}`, r) && r.result === 'proven' &&
@@ -590,10 +600,13 @@ function* feedbackSequence(binding, config, inputs, privateState) {
 
   // The same iterator drives execution and status; only journaled outcomes advance it.
   const groups = new Map();
+  const groupAliases = new Map();
+  const groupOf = (cause) => groupAliases.get(cause) ?? cause;
   const findings = new Set();
   const outstanding = new Map();
   const separate = inputs.triage.validationMode === 'separate';
   const groupGate = (cause) => {
+    cause = groupOf(cause);
     const plan = inputs.plan;
     const critique = inputs['draft-critique'];
     return evaluateFactoryProcess(config, {
@@ -623,9 +636,18 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       feedback = inputs[from].feedback;
       if (binding.coordination) {
         const current = inputs[from].repairOptions ?? (feedback ? [feedback] : []);
+        const links = Object.entries(inputs[from].findingLinks ?? {});
+        for (const [next, prior] of links) {
+          const oldGroup = groupOf(outstanding.get(prior).cause);
+          const cause = current.find((item) => repairIdentity(item) === next).cause;
+          if (groupOf(cause) !== oldGroup && (groups.has(groupOf(cause)) || groupAliases.has(cause)))
+            return yield loopHold(from, unresolvedReviewFinding);
+          groupAliases.set(cause, oldGroup);
+        }
+        const linked = new Set(links.map(([, prior]) => prior));
         // Retain old evidence, but only current independent findings can authorize a repair.
         for (const [id, prior] of outstanding) {
-          if (!current.some((item) => repairIdentity(item) === id) &&
+          if (!linked.has(id) && !current.some((item) => repairIdentity(item) === id) &&
             !privateState.recordDisposition(id, prior, inputs[from], ordinal)) {
             return yield loopHold(from, 'The preceding finding disposition could not be recorded.');
           }
@@ -653,7 +675,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
             ...(binding.coordination.version >= 2 && { title: item.expected.slice(0, 160) }),
             ...(binding.coordination.version === 3 && { impact: item.observation.slice(0, 240),
               correction: item.correction.slice(0, 240) }),
-            priorCorrections: groups.get(item.cause) ?? 0, evidence: digest(item.source) })),
+            priorCorrections: groups.get(groupOf(item.cause)) ?? 0, evidence: digest(item.source) })),
             { id: 'hold', kind: 'hold' }],
           predecessor: digest([...outstanding.keys()]),
         } };
@@ -674,7 +696,8 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     }
     consumed++;
     findings.add(finding);
-    groups.set(feedback.cause, (groups.get(feedback.cause) ?? 0) + 1);
+    const group = groupOf(feedback.cause);
+    groups.set(group, (groups.get(group) ?? 0) + 1);
     inputs.correction = { feedback, from, cycle: consumed, maximum, candidate: candidate(inputs).head };
     yield pass('correct', ordinal);
     delete inputs.correction;

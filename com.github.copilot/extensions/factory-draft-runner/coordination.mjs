@@ -117,14 +117,15 @@ const developerKinds = ['repair', 'retry-lens'];
 const eligibleDeveloperAction = (snapshot, action) =>
   snapshot.actions.some((entry) => entry.id === action && developerKinds.includes(entry.kind));
 
-export async function decide({ journal, key, runId, snapshot, boundary, prepare, developer, check, signal }) {
+export async function decide({ journal, key, runId, snapshot, boundary, prepare, reconcile, developer, check, signal }) {
   const saved = decisionRecord(journal, key, snapshot);
-  if (saved && !(saved.disposition === 'wait' && saved.source === 'developer')) return saved;
+  const recovering = saved?.reason === coordinationPending && snapshot.version === 3 && reconcile;
+  if (saved && !recovering && !(saved.disposition === 'wait' && saved.source === 'developer')) return saved;
   if (!saved && !snapshot.remaining.decisions) return { disposition: 'hold', reason: 'Factory decision budget exhausted.' };
   if (!saved && !prepare && !boundary && !developer) return { disposition: 'hold', reason: coordinationUnavailable };
   const stale = { disposition: 'hold', reason: coordinationStale };
   if (!await check()) return stale;
-  let invoke = saved ? undefined : boundary;
+  let invoke = recovering ? reconcile : saved ? undefined : boundary;
   if (!saved && prepare) {
     try { invoke = await prepare(key); } catch { /* Observation failed before any model dispatch. */ }
   }
@@ -144,7 +145,7 @@ export async function decide({ journal, key, runId, snapshot, boundary, prepare,
     let outcome;
     try { outcome = await invoke(snapshot, key); } catch { /* Never repeat an uncertain call. */ }
     signal?.throwIfAborted();
-    if (!settledCoordinator(outcome?.native)) return { disposition: 'wait', reason: coordinationPending };
+    if (!settledCoordinator(outcome?.native) || outcome.unverified) return { disposition: 'wait', reason: coordinationPending };
     const proposal = outcome.matchesSelection ? outcome.proposal : undefined;
     const verdict = checkProposal(snapshot, proposal);
     if (await check()) {

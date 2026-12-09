@@ -166,6 +166,22 @@ function parseReply(content) {
   try { return JSON.parse(block?.[1] ?? content); } catch { return; }
 }
 
+export async function observeCoordinatorResult(session, native) {
+  const events = await exactAgentEvents(session, native.agentId, { classifyForeign: true });
+  const [start] = events;
+  const end = events.at(-1);
+  assert(start?.type === 'subagent.started' && start.data?.toolCallId === native.toolCallId &&
+    end?.type === 'subagent.completed' && end.data?.toolCallId === native.toolCallId &&
+    events.every(({ id, data, type }) => hasId(id) && (data?.parentToolCallId === undefined ||
+      data.parentToolCallId === native.toolCallId) && !type.startsWith('tool.') &&
+      (type !== 'assistant.message' || noTools(data?.toolRequests) &&
+        (noTools(data?.serverTools) || data.serverTools?.provider === 'openai-responses' && Object.keys(data.serverTools).length === 1))) &&
+    new Set(events.map(({ id }) => id)).size === events.length, 'Coordinator history is not attributable');
+  if (native.status !== 'completed') return;
+  const content = events.findLast(({ type }) => type === 'assistant.message')?.data?.content;
+  if (typeof content === 'string' && content.length <= 32768) return parseReply(content);
+}
+
 export async function observedLensReply(session, { runId, label, observed }) {
   const events = await exactAgentEvents(session, observed.agentId, { classifyForeign: true });
   const [start] = events;

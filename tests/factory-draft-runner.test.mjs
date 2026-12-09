@@ -702,7 +702,15 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                 toolCallId: `decision-call-${agents.length}`, status: 'running', startedAt: Date.UTC(2026, 11, 6, 18, 0),
                 model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort } };
               enter(observation);
-              try { return await decideAction?.(snapshot); }
+              try {
+                const proposal = await decideAction?.(snapshot);
+                const { agentId, toolCallId } = observation;
+                agentEvents.push({ agentId, id: `${agentId}-start`, type: 'subagent.started', data: { toolCallId } });
+                if (proposal != null) agentEvents.push({ agentId, id: `${agentId}-reply`, type: 'assistant.message',
+                  data: { content: JSON.stringify(proposal) } });
+                agentEvents.push({ agentId, id: `${agentId}-end`, type: 'subagent.completed', data: { toolCallId } });
+                return proposal;
+              }
               finally {
                 observation.status = 'completed';
                 observation.completedAt = observation.startedAt + 500;
@@ -1225,6 +1233,90 @@ test('agentic runner requires explicit re-review disposition before proof', asyn
         }
         return receipt;
       },
+    });
+
+    test('agentic runner keeps distinct co-grouped repairs and follows explicit open finding links', async (t) => {
+      const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
+        decideAction: (snapshot) => ({ snapshot: snapshot.fingerprint, action: snapshot.actions[0].id,
+          reason: 'Repair the first defect.', evidenceNeeded: 'Independent re-review.' }),
+        lensResponse(subject, receipt) {
+          const second = { ...panelFinding, impact: 'A second defect remains.', correction: 'Repair the second defect.' };
+          if (subject.candidate.head === target.head && subject.lens.id !== 'security')
+            return { ...receipt, finding: subject.lens.id === 'architecture' ? panelFinding : second };
+          if (subject.attempt.endsWith(':re-review-2') && subject.lens.id === 'engineering') {
+            const prior = subject.priorFindings.find(({ correction }) => correction === second.correction);
+            return { ...receipt, finding: { ...second, invariant: 'A refined name for the same second invariant', trigger: 'Updated trigger' },
+              replacesFindingId: prior.id, dispositions: [{ id: prior.id, state: 'open', evidence: 'Still affects this candidate.' }] };
+          }
+          return receipt;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      const { result } = await h.settle();
+      assert.equal(result.status, 'verified-draft');
+      assert.equal(h.decisions.length, 1);
+      assert.equal(h.decisions[0].actions.filter(({ kind }) => kind === 'repair').length, 2);
+      const repairs = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
+      assert.deepEqual(repairs.map(({ attempt }) => attempt.inputs.correction.feedback.correction),
+        [panelFinding.correction, 'Repair the second defect.']);
+      assert.equal(h.keys('native-run:finding-disposition:2:').length, 1);
+    });
+
+    test('agentic runner reconciles a late coordinator settlement without replay or double charge', async (t) => {
+      for (const usable of [true, false]) await t.test(usable ? 'recovered proposal' : 'developer fallback', async (t) => {
+        let visible = false;
+        const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
+          projectUsage: (agents) => agents.filter(({ label }) => visible || !label.includes(':coordination:')),
+          decideAction: (snapshot) => usable ? { snapshot: snapshot.fingerprint, action: snapshot.actions[1].id,
+            reason: 'Address the second defect first.', evidenceNeeded: 'Independent re-review.' } : undefined,
+          lensResponse: (subject, receipt) => subject.candidate.head === target.head && subject.lens.id !== 'security'
+            ? { ...receipt, finding: { ...panelFinding, invariant: 'Verify ' + subject.lens.id } } : receipt,
+          answer(form) {
+            const choice = form.requestedSchema.properties.action?.oneOf[1];
+            return { action: 'accept', content: choice ? { action: choice.const } : { decision: 'hold' } };
+          },
+        });
+
+        test('agentic runner resumes a saved lens repeat after out-of-order peer completion', async (t) => {
+          const engineering = Promise.withResolvers();
+          let interrupted = false;
+          const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
+            async lensResponse(subject, receipt, native) {
+              if (subject.candidate.pr !== target.pr) return receipt;
+              if (subject.lens.id === 'architecture') await engineering.promise;
+              if (subject.lens.id === 'engineering') engineering.resolve();
+              if (subject.lens.id !== 'security' || native.label.includes(':repeat:')) return receipt;
+            },
+            async observeLens(_session, { observed }) {
+              return { ...observed, complete: true, readOnly: true, unusable: true, identity: 'c'.repeat(64) };
+            },
+            afterClaim(key) {
+              if (key.endsWith(':lens:security:repeat:result') && !interrupted) {
+                interrupted = true;
+                throw new Error('Interrupted after saving the repeat');
+              }
+            },
+          });
+          const second = { ...scope, issue: 8, branch: 'feat/8-example', worktree: 'E:\\project\\8-example' };
+          await h.invoke({ action: 'start', scopes: [scope, second], mode: 'parallel', maxAgents: 2 });
+          assert.equal((await h.settle()).status, 'paused');
+          assert(interrupted);
+          const resumed = await h.invoke({ action: 'resume', ...select });
+          assert.equal(resumed.result.status, 'verified-drafts');
+          assert.equal(h.lenses.filter(({ label }) => label.includes(':repeat:')).length, 1);
+          assert.equal(h.calls.filter(({ attempt }) => attempt.scope.issue === scope.issue && attempt.phase === 'publish-review').length, 1);
+        });
+        await h.invoke({ action: 'start', scope });
+        assert.equal((await h.settle()).status, 'paused');
+        assert(!h.questions.some(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')));
+        visible = true;
+        const resumed = await h.invoke({ action: 'resume', ...select });
+        assert.equal(resumed.result.status, 'verified-draft');
+        assert.equal(h.decisions.length, 1);
+        assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 1);
+        assert.equal(h.questions.filter(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')).length, usable ? 0 : 1);
+        assert.equal(h.read('native-run:coordination-budget:2'), undefined);
+      });
     });
     await h.invoke({ action: 'start', scope });
     const { result } = await h.settle();

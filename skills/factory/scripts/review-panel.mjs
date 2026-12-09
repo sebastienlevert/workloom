@@ -75,7 +75,7 @@ export function verifyLens(attempt, receipt) {
   assert(receipt?.version === panelVersion && receipt.binding === attempt.binding && receipt.lens === attempt.lens.id &&
     binding(receipt.candidate) === binding(attempt.candidate) &&
     Object.keys(receipt).every((key) => ['version', 'binding', 'lens', 'candidate', 'summary', 'finding'].includes(key) ||
-      key === 'dispositions' && attempt.priorFindings) &&
+      ['dispositions', 'replacesFindingId'].includes(key) && attempt.priorFindings) &&
     text(receipt.summary, 450), 'Stale, foreign or invalid lens receipt');
   if (receipt.finding !== undefined) {
     const f = receipt.finding;
@@ -91,6 +91,9 @@ export function verifyLens(attempt, receipt) {
         ['resolved', 'open'].includes(item.state) && text(item.evidence, 160)) &&
       new Set(dispositions.map(({ id }) => id)).size === dispositions.length, 'Invalid prior finding dispositions');
   }
+  if (receipt.replacesFindingId !== undefined) assert(receipt.finding &&
+    receipt.dispositions?.some(({ id, state }) => id === receipt.replacesFindingId && state === 'open'),
+  'A replacement must explicitly disposition its prior finding as open');
   return receipt;
 }
 
