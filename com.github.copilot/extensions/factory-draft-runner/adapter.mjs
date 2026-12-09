@@ -795,8 +795,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         { title: parallelPhase }, { title: recoveryPhase }, { title: promotionPhase }),
       limits: { maxConcurrentSubagents: 1 },
     },
-    agents: { [coordinatorRole]: { name: coordinatorRole, prompt: coordinatorPrompt, tools: [],
-      skills: [], mcpServers: {}, infer: false } },
+    agents: { [coordinatorRole]: { name: coordinatorRole, prompt: coordinatorPrompt, tools: [], infer: false } },
     async run(ctx) {
       assert(typeof ctx.runId === 'string' && ctx.runId.length > 0, 'Native run identity is missing');
       const scope = ctx.args?.batch ? undefined : bindScope(ctx.args?.scope);
