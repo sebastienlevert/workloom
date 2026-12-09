@@ -48,6 +48,7 @@ export function projectWorkerTask(attempt, mode) {
   }
   return { attemptId, phase, scope, inputs, binding, ...(planMarker && { planMarker }),
     ...(privateRecovery && { privateRecovery }), ...(implementRecovery && { implementRecovery }),
+    ...(attempt.coordination ? { coordination: attempt.coordination } : {}),
     ...(attempt.capabilityProtocol ? { capabilityProtocol: attempt.capabilityProtocol } : {}) };
 }
 
@@ -163,6 +164,80 @@ export async function settledWorkerEvidence(session, attempt, packet, original, 
 function parseReply(content) {
   const block = /^```json\r?\n([\s\S]+?)\r?\n```\s*$/.exec(content);
   try { return JSON.parse(block?.[1] ?? content); } catch { return; }
+}
+
+export async function observeCoordinatorResult(session, native) {
+  const events = await exactAgentEvents(session, native.agentId, { classifyForeign: true });
+  const [start] = events;
+  const end = events.at(-1);
+  const dialogue = new Set(['assistant.message', 'assistant.message_start', 'assistant.message_delta',
+    'assistant.reasoning', 'assistant.reasoning_delta', 'assistant.streaming_delta', 'assistant.usage']);
+  const expectedEnd = native.status === 'failed' ? 'subagent.failed' : 'subagent.completed';
+  assert(start?.type === 'subagent.started' && start.data?.toolCallId === native.toolCallId &&
+    end?.type === expectedEnd && end.data?.toolCallId === native.toolCallId &&
+    end.data.totalToolCalls === 0 &&
+    (native.status === 'cancelled' ? end.data.cancelled === true : [undefined, false].includes(end.data.cancelled)) &&
+    events.every(({ id, data, type }) => hasId(id) && (data?.parentToolCallId === undefined ||
+      data.parentToolCallId === native.toolCallId) &&
+      (type !== 'assistant.message' || noTools(data?.toolRequests) &&
+        (noTools(data?.serverTools) || data.serverTools?.provider === 'openai-responses' && Object.keys(data.serverTools).length === 1))) &&
+    new Set(events.map(({ id }) => id)).size === events.length, 'Coordinator history is not attributable');
+  const body = events.slice(1, -1);
+  if (body[0]?.type === 'subagent.configured') {
+    const { model, reasoningEffort, contextTier, multiTurn } = body.shift().data ?? {};
+    assert(typeof model === 'string' && model === native.model &&
+      (reasoningEffort === undefined || reasoningEffort === native.reasoningEffort) && typeof multiTurn === 'boolean' &&
+      (contextTier === undefined || hasId(contextTier)));
+    if (body[0]?.type === 'session.model_change') {
+      const selection = body.shift().data;
+      assert(selection?.source === 'agent' && selection.cause === undefined && selection.newModel === model &&
+        (start.data.model === undefined || start.data.model === model) && reasoningEffort === native.reasoningEffort &&
+        selection.reasoningEffort === reasoningEffort && selection.contextTier === contextTier,
+      'Coordinator startup model does not match its configuration');
+    }
+  }
+  let turn, content;
+  const completedTurns = new Set();
+  for (const { type, data } of body) {
+    if (type === 'assistant.turn_start') {
+      assert(!turn && hasId(data?.turnId) && !completedTurns.has(data.turnId) &&
+        (data.model === undefined || data.model === native.model));
+      turn = data.turnId;
+    } else if (type === 'assistant.turn_end') {
+      assert(turn && data?.turnId === turn && (data.model === undefined || data.model === native.model));
+      completedTurns.add(turn);
+      turn = undefined;
+    } else {
+      assert(dialogue.has(type));
+      if (type === 'assistant.message') {
+        assert(data?.turnId === undefined || turn && data.turnId === turn, 'Coordinator reply names a different turn');
+        content = data?.content;
+      }
+    }
+  }
+  assert(!turn, 'Coordinator turn did not settle');
+  if (native.status !== 'completed') return;
+  if (typeof content === 'string' && content.length <= 32768) return parseReply(content);
+}
+
+export async function observedLensReply(session, { runId, label, observed }) {
+  const events = await exactAgentEvents(session, observed.agentId, { classifyForeign: true });
+  const [start] = events;
+  const end = events.at(-1);
+  assert(start?.type === 'subagent.started' && start.data?.toolCallId === observed.toolCallId &&
+    end?.type === 'subagent.completed' && end.data?.toolCallId === observed.toolCallId && end.data.cancelled !== true &&
+    events.every(({ id, data }) => hasId(id) && (data?.parentToolCallId === undefined ||
+      data.parentToolCallId === observed.toolCallId)) && new Set(events.map(({ id }) => id)).size === events.length);
+  const final = events.findLast(({ type }) => type === 'assistant.message');
+  const content = final?.data?.content;
+  if (!noTools(final?.data?.toolRequests) || !noTools(final?.data?.serverTools) ||
+    typeof content !== 'string' || content.length > 32768) return;
+  const reply = parseReply(content);
+  if (reply?.binding === undefined) return;
+  // A positive attributed reply is recoverable; this API cannot certify that
+  // ephemeral permission/tool events were not pruned from a negative history.
+  return { identity: digest([runId, label, observed.agentId, observed.toolCallId, final.id]), reply,
+    agentId: observed.agentId, toolCallId: observed.toolCallId, positiveReply: true };
 }
 
 export function reserveWorkerRecovery(journal, attempt, packet, discrepancy, action, predecessor, original) {

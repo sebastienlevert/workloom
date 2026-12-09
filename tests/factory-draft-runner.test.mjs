@@ -129,7 +129,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
   projectEvents = (events) => events, readEventPage = (page) => page,
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
-  workerRecovery = false, recoveryEvents = (final) => [final], capability = false } = {}) {
+  workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
+  agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -152,7 +153,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     }) }),
   };
   const profile = await pinProfile(model, config);
-  const calls = [], logs = [], finishReports = [], promotions = [], publications = new Map(), lenses = [];
+  const calls = [], logs = [], finishReports = [], promotions = [], publications = new Map(), lenses = [], decisions = [];
   const questions = [];
   const human = { capabilities: { ui: { elicitation: supportsInput } }, ui: {
     async elicitation(form) {
@@ -170,6 +171,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     peak = Math.max(peak, live(agent.runId).length);
   };
   const getRunDetail = async (runId) => ({ runId, status: nativeRuns.get(runId)?.status,
+    terminal: nativeRuns.get(runId)?.terminal,
     startedAt: Date.UTC(2026, 11, 6, 18),
     ...(observePanelCapacity && { approved: panelApproval ?? { maxConcurrentSubagents: limits?.maxConcurrentSubagents ?? 1 } }),
     liveAgentCount: workerRecovery || observePanelCapacity ? live(runId).length : 0,
@@ -187,9 +189,10 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   const nativePhases = [];
   async function settle() {
     try {
-      native = { runId: ctx.runId, status: 'completed', result: await workflow.run(ctx) };
+      native = { runId: ctx.runId, attempt: native.attempt, status: 'completed', result: await workflow.run(ctx) };
     } catch (error) {
-      native = { runId: ctx.runId, status: error.code === 'paused' ? 'paused' : 'halted' };
+      native = { runId: ctx.runId, attempt: native.attempt, status: error.code === 'paused' ? 'paused' : 'halted',
+        ...(error.checkpoint && { terminal: { pauseInfo: { type: 'checkpoint', key: error.checkpoint } } }) };
     }
 
     nativeRuns.set(native.runId, native);
@@ -685,8 +688,34 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
           log(line) { logs.push(line); },
           session: { ...human, rpc: { eventLog, model }, workflow: { getRunDetail, getRun }, send: sendFollowUp,
             log: async (message) => { finishReports.push(message); } },
-          pause: async () => { throw Object.assign(new Error('Paused'), { code: 'paused' }); },
+          pause: async (checkpoint) => { throw Object.assign(new Error('Paused'), { code: 'paused', checkpoint }); },
+          agents: coordinatorAvailable ? { 'workloom-coordinator-v1': { id: 'workflow-restricted-coordinator' } } : {},
           agent: async (prompt, opts) => {
+            if (opts.agent) {
+              assert.equal(opts.agent, ctx.agents['workloom-coordinator-v1']);
+              assert.equal(opts.model, profile.selections.coordinator.model);
+              assert.equal(opts.reasoningEffort, profile.selections.coordinator.reasoningEffort);
+              const snapshot = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Verified snapshot: '))
+                .slice('Verified snapshot: '.length));
+              decisions.push(snapshot);
+              const observation = { runId: ctx.runId, label: opts.label, agentId: `decision-${agents.length}`,
+                toolCallId: `decision-call-${agents.length}`, status: 'running', startedAt: Date.UTC(2026, 11, 6, 18, 0),
+                model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort } };
+              enter(observation);
+              try {
+                const proposal = await decideAction?.(snapshot);
+                const { agentId, toolCallId } = observation;
+                agentEvents.push({ agentId, id: `${agentId}-start`, type: 'subagent.started', data: { toolCallId } });
+                if (proposal != null) agentEvents.push({ agentId, id: `${agentId}-reply`, type: 'assistant.message',
+                  data: { content: JSON.stringify(proposal) } });
+                agentEvents.push({ agentId, id: `${agentId}-end`, type: 'subagent.completed', data: { toolCallId, totalToolCalls: 0 } });
+                return proposal;
+              }
+              finally {
+                observation.status = 'completed';
+                observation.completedAt = observation.startedAt + 500;
+              }
+            }
             if (opts.label.includes(':lens:')) {
               const subject = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound review lens: '))
                 .slice('Bound review lens: '.length));
@@ -700,6 +729,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               const result = { version: 1, lens: subject.lens.id, binding: subject.binding, candidate: subject.candidate,
                 summary: 'The trace covered restart and state ownership.' };
               try {
+                if (subject.priorFindings && subject.lens.id === 'architecture') result.dispositions = subject.priorFindings.map(({ id }) =>
+                  ({ id, state: 'resolved', evidence: 'Verified on corrected fixture head.' }));
                 return lensResponse ? await lensResponse(subject, result, observation) : result;
               } finally {
                 observation.status = 'completed';
@@ -873,7 +904,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             } finally { observation.completedAt = observation.startedAt + 500; observation.status = 'completed'; }
           },
         };
-        native = { runId: ctx.runId, status: 'running' };
+        native = { runId: ctx.runId, attempt: 1, status: 'running' };
         nativeRuns.set(native.runId, native);
         return native;
       },
@@ -882,6 +913,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       resume: async (id, options) => {
         assert.equal(id, native.runId);
         assert.equal(options.logPhaseNames, false);
+        native = { runId: id, status: 'running', attempt: (native.attempt ?? 1) + 1 };
+        nativeRuns.set(id, native);
         return settle();
       },
     },
@@ -894,9 +927,11 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       if (claimed) afterClaim(key, value, storage.pathFor(key));
       return claimed;
     } } : storage;
-    workflow = defineDraftWorkflow(journal);
+    workflow = defineDraftWorkflow(journal, undefined, {
+      observeDecisionRoute, candidateEvidence: candidateEvidence ?? (async () => 'a'.repeat(64)), observeLens,
+    });
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
-      schedulePanels: observePanelCapacity,
+      schedulePanels: observePanelCapacity, coordinationEnabled: agentic,
       privateCritiqueProtocol: privateProtocol,
       phaseStartProtocol: phaseStart ? 1 : 0,
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
@@ -904,7 +939,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       ...(profileReaders ? { profileReaders } : { resolveProfile: async () => profile }) });
   };
   connect();
-  return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, testPrivateCritique,
+  return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, decisions, testPrivateCritique,
     setUnavailable: (modelId, effort) => { unavailable = { modelId, effort }; },
     setMode: (next) => { mode = next; },
     patchResult: (fields) => Object.assign(native.result, fields),
@@ -1090,6 +1125,412 @@ test('parallel runner opens and drains three real lens calls before touching the
     assert.deepEqual([...publication.keys()], [...heads.keys()]);
     assert.equal(new Set(publication.values()).size, 3);
     assert.equal(h.peak, 1);
+  });
+});
+
+test('agentic runner makes only evidence-bound choices at real forks', async (t) => {
+  const agentic = { agentic: true, loop: true, panel: true, observePanelCapacity: true };
+  const selectAction = (snapshot, action) => ({ snapshot: snapshot.fingerprint, action,
+    reason: 'Address the selected verified defect first.', evidenceNeeded: 'Independent review of the corrected head.' });
+  const twoFindings = (subject, receipt) => subject.candidate.head === target.head && subject.lens.id !== 'security'
+    ? { ...receipt, finding: { ...panelFinding, invariant: `Keep ${subject.lens.id} evidence current` } } : receipt;
+  for (const selection of [0, 1]) await t.test(`repair choice ${selection + 1}`, async (t) => {
+    const h = await harness(t, { ...agentic, lensResponse: twoFindings,
+      decideAction: (snapshot) => selectAction(snapshot, snapshot.actions[selection].id),
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).result.status, 'verified-draft');
+    const [snapshot] = h.decisions;
+    assert.equal(h.decisions.length, 1);
+    assert.equal(h.questions.length, 0);
+    assert.equal(snapshot.candidate.head, target.head);
+    assert.equal(h.read('native-run:coordination:repair-1:verdict').native.status, 'completed');
+    assert(snapshot.actions.filter(({ kind }) => kind === 'repair').every(({ title, impact, correction }) => title && impact && correction));
+    const [repair] = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
+    assert.equal(repair.attempt.inputs.correction.feedback.cause, snapshot.actions[selection].invariant);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').length, 1);
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.equal(status.result.status, 'verified-draft');
+    assert.equal(status.coordination.action, snapshot.actions[selection].id);
+    assert.equal(status.coordination.remaining, snapshot.remaining.decisions - 1);
+  });
+  for (const scenario of ['forged', 'policy-drift', 'unknown-settlement', 'deterministic', 'routine']) {
+    await t.test(scenario, async (t) => {
+      let live = 'a'.repeat(64);
+      const h = await harness(t, { ...agentic, lensResponse: scenario === 'routine' ? undefined : twoFindings,
+        ...(scenario === 'unknown-settlement' && { projectUsage: (agents) => agents.filter(({ label }) => !label.includes(':coordination:')) }),
+        candidateEvidence: async () => live,
+        decideAction(snapshot) {
+          if (scenario === 'policy-drift') live = 'b'.repeat(64);
+          return selectAction(snapshot, scenario === 'forged' ? 'skip-to-ship' : snapshot.actions[0].id);
+        },
+      });
+      await h.invoke({ action: 'start', scope, ...(scenario === 'deterministic' ? { coordination: 'deterministic' } : {}) });
+      const { status, result } = await h.settle();
+      if (scenario === 'unknown-settlement') {
+        assert.equal(status, 'paused');
+        assert.equal(h.decisions.length, 1);
+        assert(!h.questions.some(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')));
+        assert(!h.calls.some(({ attempt }) => ['correct', 'proof'].includes(attempt.phase)));
+        return;
+      }
+      const passes = ['deterministic', 'routine'].includes(scenario);
+      assert.equal(result.status, passes ? 'verified-draft' : 'blocked');
+      assert.equal(h.decisions.length, ['forged', 'policy-drift'].includes(scenario) ? 1 : 0);
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, scenario === 'deterministic' ? 1 : 0);
+      assert.equal(h.calls.some(({ attempt }) => attempt.phase === 'proof'), passes);
+    });
+  }
+  await t.test('resume after a recorded verdict does not ask again or repeat publication', async (t) => {
+    let loseReply = true;
+    const h = await harness(t, { ...agentic, lensResponse: twoFindings,
+      observeDecisionRoute: async () => true,
+      decideAction: (snapshot) => selectAction(snapshot, snapshot.actions[1].id),
+      afterClaim(key) {
+        if (loseReply && key.endsWith(':coordination:repair-1:verdict')) {
+          loseReply = false;
+          throw new Error('Simulated interruption after the durable verdict');
+        }
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).status, 'halted');
+    const resumed = await h.invoke({ action: 'resume', ...select });
+    assert.equal(resumed.result.status, 'verified-draft');
+    assert.equal(h.decisions.length, 1);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').length, 1);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 1);
+    assert.equal(h.read('native-run:coordination-budget:2'), undefined);
+  });
+  await t.test('an interrupted coordinator reservation is never replayed', async (t) => {
+    const h = await harness(t, { ...agentic, lensResponse: twoFindings,
+      observeDecisionRoute: async () => true, decideAction: (snapshot) => selectAction(snapshot, snapshot.actions[0].id),
+      afterClaim(key) {
+        if (key === 'native-run:coordination-budget:1') throw new Error('Simulated loss before native dispatch');
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).status, 'halted');
+    const resumed = await h.invoke({ action: 'resume', ...select });
+    assert.equal(resumed.nativeStatus, 'paused');
+    assert.equal(h.decisions.length, 0);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').length, 1);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 0);
+    assert.equal(h.read('native-run:coordination-budget:2'), undefined);
+  });
+});
+
+test('agentic runner requires explicit re-review disposition before proof', async (t) => {
+  for (const assessment of ['omitted', 'conflicting', 'resolved']) await t.test(assessment, async (t) => {
+    const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
+      lensResponse(subject, receipt) {
+        if (subject.candidate.head === target.head && subject.lens.id === 'engineering') {
+          return { ...receipt, finding: panelFinding };
+        }
+        if (subject.priorFindings && assessment === 'omitted') delete receipt.dispositions;
+        if (subject.priorFindings && assessment === 'conflicting' && subject.lens.id === 'engineering') {
+          receipt.dispositions = subject.priorFindings.map(({ id }) => ({ id, state: 'open', evidence: 'Trigger remains.' }));
+        }
+        return receipt;
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result.status, assessment === 'resolved' ? 'verified-draft' : 'blocked');
+    assert.equal(h.calls.some(({ attempt }) => attempt.phase === 'proof'), assessment === 'resolved');
+    if (assessment !== 'resolved') assert.match(result.reason, /explicit current-head disposition/);
+    else {
+      const publication = h.calls.find(({ attempt }) => attempt.phase === 'publish-re-review');
+      assert.match(publication.attempt.inputs['re-review'].panel.body, /Prior finding dispositions:/);
+    }
+  });
+});
+
+test('agentic runner keeps distinct co-grouped repairs and follows explicit open finding links', async (t) => {
+  const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
+    decideAction: (snapshot) => ({ snapshot: snapshot.fingerprint, action: snapshot.actions[0].id,
+      reason: 'Repair the first defect.', evidenceNeeded: 'Independent re-review.' }),
+    lensResponse(subject, receipt) {
+      const second = { ...panelFinding, impact: 'A second defect remains.', correction: 'Repair the second defect.' };
+      if (subject.candidate.head === target.head && subject.lens.id !== 'security')
+        return { ...receipt, finding: subject.lens.id === 'architecture' ? panelFinding : second };
+      if (subject.attempt.endsWith(':re-review-2') && subject.lens.id === 'engineering') {
+        const prior = subject.priorFindings.find(({ correction }) => correction === second.correction);
+        return { ...receipt, finding: { ...second, invariant: 'A refined name for the same second invariant', trigger: 'Updated trigger' },
+          replacesFindingId: prior.id, dispositions: [{ id: prior.id, state: 'open', evidence: 'Still affects this candidate.' }] };
+      }
+      return receipt;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await h.settle();
+  assert.equal(result.status, 'verified-draft');
+  assert.equal(h.decisions.length, 1);
+  assert.equal(h.decisions[0].actions.filter(({ kind }) => kind === 'repair').length, 2);
+  const repairs = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
+  assert.deepEqual(repairs.map(({ attempt }) => attempt.inputs.correction.feedback.correction),
+    [panelFinding.correction, 'Repair the second defect.']);
+  assert.equal(h.keys('native-run:finding-disposition:2:').length, 1);
+});
+
+test('agentic runner preserves correction groups when reviewers reuse a prior cause label', async (t) => {
+  const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
+    decideAction: (snapshot) => ({ snapshot: snapshot.fingerprint, action: snapshot.actions[0].id,
+      reason: 'Repair the leading issue.', evidenceNeeded: 'Independent re-review.' }),
+    lensResponse(subject, receipt) {
+      if (subject.lens.id === 'security') return receipt;
+      const architecture = subject.lens.id === 'architecture';
+      if (subject.candidate.head === target.head) return { ...receipt, finding: { ...panelFinding,
+        invariant: architecture ? 'First invariant' : 'Second invariant', correction: architecture ? 'First fix' : 'Second fix' } };
+      if (!subject.attempt.endsWith(':re-review-2')) return receipt;
+      const prior = subject.priorFindings.find(({ correction }) => correction === (architecture ? 'First fix' : 'Second fix'));
+      return { ...receipt, finding: { ...panelFinding, invariant: architecture ? 'Second invariant' : 'Refined second invariant',
+        trigger: architecture ? 'Refined first trigger' : 'Refined second trigger', correction: prior.correction },
+        replacesFindingId: prior.id, dispositions: [{ id: prior.id, state: 'open', evidence: 'Still applies on this head.' }] };
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  const [, rereview] = h.decisions;
+  const repairs = rereview.actions.filter(({ kind }) => kind === 'repair');
+  assert.deepEqual(repairs.map(({ priorCorrections }) => priorCorrections), [1, 0]);
+  assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 2);
+});
+
+test('agentic runner reconciles a late coordinator settlement without replay or double charge', async (t) => {
+  const lifecycle = ['lifecycle', 'startup-model', 'wrong-startup-model', 'late-model-change', 'mismatched-turn', 'wrong-reply-turn'];
+  const safe = ['proposal', 'fallback', 'lifecycle', 'startup-model', 'failed'];
+  for (const scenario of [...safe, ...lifecycle.filter((name) => !safe.includes(name)),
+    'permission', 'nested-agent', 'cancelled', 'tool-count', 'unknown-count']) await t.test(scenario, async (t) => {
+    const usable = !['fallback', 'failed'].includes(scenario);
+    const unsafe = !safe.includes(scenario);
+    let visible = false;
+    const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
+      projectUsage: (agents) => agents.flatMap((agent) => !agent.label.includes(':coordination:') ? [agent] : !visible ? [] :
+        [{ ...agent, status: scenario === 'failed' ? 'failed' : agent.status }]),
+      projectEvents(events) {
+        return events.flatMap((event) => {
+          if (lifecycle.includes(scenario) && event.type === 'assistant.message' && event.agentId.startsWith('decision-')) {
+            const { model, reasoningEffort } = h.profile.selections.coordinator;
+            const entry = (type, data) => ({ ...event, id: type, type, data });
+            const modelChange = entry('session.model_change', { source: 'agent',
+              newModel: scenario === 'wrong-startup-model' ? 'foreign-model' : model, reasoningEffort, contextTier: 'default' });
+            return [entry('subagent.configured', { model, reasoningEffort, contextTier: 'default', multiTurn: false }),
+              ...(['startup-model', 'wrong-startup-model'].includes(scenario) ? [modelChange] : []),
+              entry('assistant.turn_start', { turnId: '0', model }),
+              ...(scenario === 'late-model-change' ? [modelChange] : []),
+              { ...event, data: { ...event.data, turnId: scenario === 'wrong-reply-turn' ? '1' : '0' } },
+              entry('assistant.turn_end', { turnId: scenario === 'mismatched-turn' ? '1' : '0', model })];
+          }
+          if (event.type !== 'subagent.completed' || !event.agentId.startsWith('decision-')) return [event];
+          if (scenario === 'failed') return [{ ...event, type: 'subagent.failed', data: { ...event.data, error: 'fixture failure' } }];
+          if (['tool-count', 'unknown-count'].includes(scenario))
+            return [{ ...event, data: { ...event.data, totalToolCalls: scenario === 'tool-count' ? 1 : undefined } }];
+          if (scenario === 'cancelled') return [{ ...event, data: { ...event.data, cancelled: true } }];
+          if (!['permission', 'nested-agent'].includes(scenario)) return [event];
+          const type = scenario === 'permission' ? 'permission.requested' : 'subagent.started';
+          return [{ ...event, id: 'unexpected-native-activity', type }, event];
+        });
+      },
+      decideAction: (snapshot) => usable ? { snapshot: snapshot.fingerprint, action: snapshot.actions[1].id,
+        reason: 'Address the second defect first.', evidenceNeeded: 'Independent re-review.' } : undefined,
+      lensResponse: (subject, receipt) => subject.candidate.head === target.head && subject.lens.id !== 'security'
+        ? { ...receipt, finding: { ...panelFinding, invariant: 'Verify ' + subject.lens.id } } : receipt,
+      answer(form) {
+        const choice = form.requestedSchema.properties.action?.oneOf[1];
+        return { action: 'accept', content: choice ? { action: choice.const } : { decision: 'hold' } };
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).status, 'paused');
+    assert(!h.questions.some(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')));
+    visible = true;
+    const resumed = await h.invoke({ action: 'resume', ...select });
+    if (unsafe) {
+      assert.equal(resumed.nativeStatus, 'paused');
+      assert(!h.calls.some(({ attempt }) => ['correct', 'proof'].includes(attempt.phase)));
+      assert(!h.questions.some(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')));
+      assert.equal(h.decisions.length, 1);
+      assert.equal(h.read('native-run:coordination-budget:2'), undefined);
+      return;
+    }
+    assert.equal(resumed.result.status, 'verified-draft');
+    assert.equal(h.decisions.length, 1);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 1);
+    assert.equal(h.questions.filter(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')).length, usable ? 0 : 1);
+    assert.equal(h.read('native-run:coordination-budget:2'), undefined);
+  });
+});
+
+test('agentic runner resumes a saved lens repeat after out-of-order peer completion', async (t) => {
+  const engineering = Promise.withResolvers();
+  let interrupted = false;
+  const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
+    async lensResponse(subject, receipt, native) {
+      if (subject.candidate.pr !== target.pr) return receipt;
+      if (subject.lens.id === 'architecture') await engineering.promise;
+      if (subject.lens.id === 'engineering') engineering.resolve();
+      if (subject.lens.id !== 'security' || native.label.includes(':repeat:')) return receipt;
+    },
+    async observeLens(_session, { observed }) {
+      return { ...observed, complete: true, readOnly: true, unusable: true, identity: 'c'.repeat(64) };
+    },
+    afterClaim(key) {
+      if (key.endsWith(':lens:security:repeat:result') && !interrupted) {
+        interrupted = true;
+        throw new Error('Interrupted after saving the repeat');
+      }
+    },
+  });
+  const second = { ...scope, issue: 8, branch: 'feat/8-example', worktree: 'E:\\project\\8-example' };
+  await h.invoke({ action: 'start', scopes: [scope, second], mode: 'parallel', maxAgents: 2 });
+  assert.equal((await h.settle()).status, 'paused');
+  assert(interrupted);
+  const resumed = await h.invoke({ action: 'resume', ...select });
+  assert.equal(resumed.result.status, 'verified-drafts');
+  assert.equal(h.lenses.filter(({ label }) => label.includes(':repeat:')).length, 1);
+  assert.equal(h.calls.filter(({ attempt }) => attempt.scope.issue === scope.issue && attempt.phase === 'publish-review').length, 1);
+});
+
+test('agentic runner resumes a declined or interrupted developer choice and charges it once', async (t) => {
+  for (const scenario of ['decline', 'lost-reply', 'stale', 'no-ui', 'foreign-selection', 'unsupported-route', 'model-hold', 'no-model-reply']) await t.test(scenario, async (t) => {
+    let live = 'a'.repeat(64), asked = 0, action;
+    const modelTried = ['model-hold', 'no-model-reply'].includes(scenario);
+    const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
+      supportsInput: scenario !== 'no-ui', candidateEvidence: async () => live,
+      coordinatorAvailable: modelTried,
+      decideAction(snapshot) {
+        if (scenario === 'model-hold') return { snapshot: snapshot.fingerprint, action: 'hold',
+          reason: 'The two fixes have competing priorities.', evidenceNeeded: 'Developer prioritization.' };
+      },
+      lensResponse(subject, receipt) {
+        return subject.candidate.head === target.head && subject.lens.id !== 'security'
+          ? { ...receipt, finding: { ...panelFinding, invariant: 'Preserve ' + subject.lens.id + ' evidence' } } : receipt;
+      },
+      answer(form) {
+        assert.match(form.message, /does not grant approval/);
+        const choices = form.requestedSchema.properties.action.oneOf;
+        assert.match(choices[1].title, /Preserve engineering evidence/);
+        action = choices[1].const;
+        if (++asked === 1) {
+          if (scenario === 'lost-reply') return Promise.reject(new Error('Dialog reply lost'));
+          if (scenario === 'decline' || scenario === 'model-hold') return { action: 'decline' };
+          if (scenario === 'foreign-selection') return { action: 'accept', content: { action: 'skip-to-merge' } };
+        }
+        if (scenario === 'stale') live = 'b'.repeat(64);
+        return { action: 'accept', content: { action } };
+      },
+    });
+    const { runId } = await h.invoke({ action: 'start', scope });
+    const first = await h.settle();
+    const checkCount = (name) => h.calls.filter(({ attempt }) => attempt.phase === name).length;
+    assert.equal(h.decisions.length, modelTried ? 1 : 0);
+    if (scenario === 'stale') {
+      assert.equal(first.result.status, 'blocked');
+      assert.equal(checkCount('correct'), 0);
+      return;
+    }
+    if (['unsupported-route', 'no-model-reply'].includes(scenario)) {
+      assert.equal(first.result.status, 'verified-draft');
+      assert.equal(h.questions.length, 1);
+      assert.equal(checkCount('correct'), 1);
+      assert.equal(h.starts, 1);
+      assert(h.read('native-run:coordination-budget:1'));
+      assert.equal(h.read('native-run:coordination-budget:2'), undefined);
+      return;
+    }
+    assert.equal(first.status, 'paused');
+    const waiting = await h.invoke({ action: 'status', ...select });
+    assert.equal(waiting.coordination.state, 'input-required');
+    assert.equal(waiting.attention, 'input-required');
+    assert.match(waiting.report, /A developer choice is needed/);
+    assert.equal(checkCount('correct'), 0);
+    h.connect();
+    const resumed = await h.invoke({ action: 'resume', ...select });
+    assert.equal(resumed.runId, runId);
+    assert.equal(h.decisions.length, modelTried ? 1 : 0);
+    assert.equal(checkCount('plan'), 1);
+    assert.equal(checkCount('implement'), 1);
+    if (scenario === 'no-ui') {
+      assert.equal(resumed.nativeStatus, 'paused');
+      assert.equal(checkCount('correct'), 0);
+      assert.equal(h.questions.length, 0);
+    } else {
+      assert.equal(resumed.result.status, 'verified-draft');
+      assert.equal(resumed.coordination.source, 'developer');
+      assert.equal(resumed.coordination.action, action);
+      assert.equal(resumed.coordination.remaining, 7);
+      assert.equal(checkCount('correct'), 1);
+      assert.equal(h.questions.length, 2);
+    }
+    assert(h.read('native-run:coordination-budget:1'));
+    assert.equal(h.read('native-run:coordination-budget:2'), undefined);
+  });
+});
+
+test('agentic runner offers one repair for corroborated findings while retaining both reports', async (t) => {
+  const h = await harness(t, {
+    agentic: true, loop: true, panel: true, observePanelCapacity: true,
+    lensResponse(subject, receipt) {
+      return subject.candidate.head === target.head && subject.lens.id !== 'security'
+        ? { ...receipt, finding: { ...panelFinding, evidence: 'Corroboration from ' + subject.lens.id } }
+        : receipt;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  const { status, result } = await h.settle();
+  assert.equal(status, 'completed');
+  assert.equal(result.status, 'verified-draft');
+  assert.equal(h.decisions.length, 0);
+  assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 1);
+  const [publication] = h.calls.filter(({ attempt }) => attempt.phase === 'publish-review');
+  assert.match(publication.attempt.inputs.review.panel.body, /Corroboration from architecture/);
+  assert.match(publication.attempt.inputs.review.panel.body, /Corroboration from engineering/);
+});
+
+test('agentic runner selectively recovers one settled review lens and preserves its peers', async (t) => {
+  for (const scenario of ['repeat', 'recover', 'unknown', 'native-unavailable', 'substantive-hold']) await t.test(scenario, async (t) => {
+    const blocked = ['unknown', 'native-unavailable', 'substantive-hold'].includes(scenario);
+    const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
+      observeDecisionRoute: async () => true,
+      observeLens: scenario === 'native-unavailable' ? undefined : async (_session, { subject, observed }) => ({
+        ...observed, complete: scenario !== 'unknown', readOnly: true, identity: 'c'.repeat(64),
+        ...(scenario === 'recover' ? { reply: { version: 1, binding: subject.binding, candidate: subject.candidate,
+          lens: subject.lens.id, summary: 'Recovered exact native review.' } } : { unusable: true }),
+        ...(scenario === 'substantive-hold' ? { reply: { status: 'blocked' } } : {}),
+      }),
+      decideAction(snapshot) {
+        assert.equal(snapshot.receipts.find(({ name }) => name === 'lens-architecture')?.name, 'lens-architecture');
+        assert.equal(snapshot.receipts.find(({ name }) => name === 'lens-engineering')?.name, 'lens-engineering');
+        return { snapshot: snapshot.fingerprint, action: 'retry-security',
+          reason: 'Only the settled Security receipt is missing.', evidenceNeeded: 'Exact Security review receipt.' };
+      },
+      lensResponse: (subject, receipt, native) => subject.lens.id === 'security' && !native.label.includes(':repeat:')
+        ? undefined : receipt,
+    });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result.status, blocked ? 'blocked' : 'verified-draft');
+    assert.deepEqual(h.lenses.map(({ subject }) => subject.lens.id),
+      ['architecture', 'engineering', 'security', ...(scenario === 'repeat' ? ['security'] : [])]);
+    assert.equal(h.decisions.length, 0);
+    assert(!h.questions.some(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')));
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').length, blocked ? 0 : 1);
+  });
+});
+
+test('agentic runner does not add a decision turn to required ready and merge gates', async (t) => {
+  for (const endpoint of ['ready', 'merge']) await t.test(endpoint, async (t) => {
+    const item = endpoint === 'merge' ? mergeScope : { ...scope, endpoint,
+      deliveryPolicy: { baseSha: scope.baseSha, sha256: null, defaultEndpoint: 'draft', selection: 'explicit' } };
+    const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true });
+    await h.invoke({ action: 'start', scope: item });
+    const { result } = await h.settle();
+    assert.equal(result.status, `verified-${endpoint}`);
+    assert.equal(h.decisions.length, 0);
+    const phases = h.calls.map(({ attempt }) => attempt.phase);
+    assert.deepEqual(phases.slice(-3), endpoint === 'merge' ? ['merge-check', 'ship', 'verify-merge'] :
+      ['ready-check', 'ready', 'verify-ready']);
   });
 });
 

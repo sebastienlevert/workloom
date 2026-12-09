@@ -21,6 +21,30 @@ const nextStep = {
 };
 const requestKey = (runId, kind) => `${runId}:human-input:${kind}`;
 
+export async function chooseCoordinationAction(session, snapshot, reserve) {
+  if (session?.capabilities?.ui?.elicitation !== true || !await reserve()) return;
+  const choices = snapshot.actions.filter(({ kind }) => ['repair', 'retry-lens'].includes(kind));
+  let answer;
+  try {
+    answer = await session.ui.elicitation({
+      message: `Factory needs a choice for ${snapshot.scope.repository}#${snapshot.scope.issue} ` +
+        `(PR #${snapshot.candidate.pr}, head ${snapshot.candidate.head.slice(0, 12)}). ` +
+        'The coordinator could not choose. Select a verified action to take first, or leave the run paused. ' +
+        'This choice does not grant approval or change delivery requirements.',
+      requestedSchema: { type: 'object', required: ['action'], properties: {
+        action: { type: 'string', title: 'Next verified action', oneOf: [
+          ...choices.map(({ id, kind, title }, index) => ({ const: id, title: kind === 'retry-lens'
+            ? `Repeat the ${id.slice('retry-'.length)} review lens`
+            : `Repair ${index + 1}: ${title ?? id}` })),
+          { const: 'hold', title: 'Leave paused' },
+        ] },
+      } },
+    });
+  } catch { return; }
+  if (answer?.action === 'accept' && Object.keys(answer.content ?? {}).length === 1 &&
+    choices.some(({ id }) => id === answer.content?.action)) return answer.content.action;
+}
+
 export function pendingInput(journal, runId) {
   return ['blocked', 'reconcile'].some((kind) => {
     const key = requestKey(runId, kind);

@@ -53,7 +53,7 @@ export function reviewPanelPolicy(baseSha, source) {
   return { version: panelVersion, baseSha, policySha256: source === null ? null : hash(source), lenses: normalizeLenses(overrides) };
 }
 
-export function reviewPanelAttempts({ panel, candidate, attempt }) {
+export function reviewPanelAttempts({ panel, candidate, attempt, priorFindings }) {
   assert(panel?.version === panelVersion && sha(candidate?.head) && sha(candidate?.baseSha) &&
     candidate.baseSha === panel.baseSha && Number.isSafeInteger(candidate.pr) && candidate.pr > 0 &&
     text(candidate.repository, 160) && (candidate.host === undefined || githubHost(candidate.host) === candidate.host) &&
@@ -61,8 +61,12 @@ export function reviewPanelAttempts({ panel, candidate, attempt }) {
     (panel.policySha256 === null || /^[a-f0-9]{64}$/.test(panel.policySha256)) &&
     binding(normalizeLenses(panel.lenses)) === binding(panel.lenses), 'Invalid panel binding or incompatible protocol');
   if (panel.policySha256 === null) assert(binding(panel.lenses) === binding(defaults), 'No policy may not override default lenses');
+  if (priorFindings !== undefined) assert(Array.isArray(priorFindings) && priorFindings.length > 0 && priorFindings.length <= 6 &&
+    priorFindings.every(({ id }) => /^[a-f0-9]{64}$/.test(id)) && new Set(priorFindings.map(({ id }) => id)).size === priorFindings.length,
+  'Invalid prior review findings');
   return panel.lenses.map((lens) => {
-    const scope = { version: panelVersion, candidate, attempt, lens, policySha256: panel.policySha256 };
+    const scope = { version: panelVersion, candidate, attempt, lens, policySha256: panel.policySha256,
+      ...(priorFindings && { priorFindings }) };
     return { ...scope, binding: binding(scope) };
   });
 }
@@ -70,7 +74,8 @@ export function reviewPanelAttempts({ panel, candidate, attempt }) {
 export function verifyLens(attempt, receipt) {
   assert(receipt?.version === panelVersion && receipt.binding === attempt.binding && receipt.lens === attempt.lens.id &&
     binding(receipt.candidate) === binding(attempt.candidate) &&
-    Object.keys(receipt).every((key) => ['version', 'binding', 'lens', 'candidate', 'summary', 'finding'].includes(key)) &&
+    Object.keys(receipt).every((key) => ['version', 'binding', 'lens', 'candidate', 'summary', 'finding'].includes(key) ||
+      ['dispositions', 'replacesFindingId'].includes(key) && attempt.priorFindings) &&
     text(receipt.summary, 450), 'Stale, foreign or invalid lens receipt');
   if (receipt.finding !== undefined) {
     const f = receipt.finding;
@@ -78,6 +83,17 @@ export function verifyLens(attempt, receipt) {
       ['invariant', 'trigger', 'impact', 'correction', 'evidence'].every((key) => text(f[key], 160)),
     'A finding requires a concrete invariant, trigger, impact, correction and evidence');
   }
+  if (receipt.dispositions !== undefined) {
+    const dispositions = receipt.dispositions;
+    assert(Array.isArray(dispositions) && dispositions.length <= attempt.priorFindings.length &&
+      dispositions.every((item) => item && Object.keys(item).length === 3 &&
+        attempt.priorFindings.some(({ id }) => id === item.id) &&
+        ['resolved', 'open'].includes(item.state) && text(item.evidence, 160)) &&
+      new Set(dispositions.map(({ id }) => id)).size === dispositions.length, 'Invalid prior finding dispositions');
+  }
+  if (receipt.replacesFindingId !== undefined) assert(receipt.finding &&
+    receipt.dispositions?.some(({ id, state }) => id === receipt.replacesFindingId && state === 'open'),
+  'A replacement must explicitly disposition its prior finding as open');
   return receipt;
 }
 
@@ -115,8 +131,11 @@ export function consolidatePanel(attempts, receipts, ledger) {
     ...reports.map(({ lens, finding: f }) => `  - ${lens}: ${f.trigger}; ${f.impact}. Correction: ${f.correction}. Evidence: ${f.evidence}.`),
   ].join('\n'));
   const { candidate } = attempts[0];
+  const dispositions = attempts.flatMap((attempt) => (byBinding.get(attempt.binding)?.dispositions ?? [])
+    .map(({ id, state, evidence }) => `- ${attempt.lens.id}: ${id.slice(0, 12)} ${state} - ${evidence}`));
   const body = [`Workloom review panel v${panelVersion} on head ${candidate.head}, base ${candidate.baseSha}.`,
-    ...summaries, '', ...(!findings.some(({ actionable }) => actionable) ? ['No actionable findings.'] : []), ...sections].join('\n');
+    ...summaries, '', ...(!findings.some(({ actionable }) => actionable) ? ['No actionable findings.'] : []), ...sections,
+    ...(dispositions.length ? ['', 'Prior finding dispositions:', ...dispositions] : [])].join('\n');
   return { candidate, body, bodySha256: hash(body), findings };
 }
 

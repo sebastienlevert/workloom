@@ -4,7 +4,7 @@ description: >
   Deliver an ordered list of GitHub issues or a bounded --auto triaged backlog
   (default at most five admissions). Run sequentially unless explicit --parallel
   --max-agents N is selected. Use Flight Deck coordinator sessions when selected
-  or verified in use, otherwise use subagents. Select --runner for deterministic
+  or verified in use, otherwise use subagents. Select --runner for native
   single-issue delivery or a compatible explicit draft-only batch. Manual mode
   defaults to one issue and a draft PR. Select --mode draft or --mode ready for
   non-merging delivery. --ship delegates the remaining lifecycle to Ship and
@@ -29,6 +29,7 @@ the [executor contract](references/executor-contract.md), not another batch.
 /factory owner/repo
 /factory owner/repo#123 --mode ready
 /factory owner/repo#123 --runner
+/factory owner/repo#123 --runner --coordination deterministic
 /factory owner/repo#123 --runner --mode draft
 /factory owner/repo#123 --runner --mode ready
 /factory owner/repo#123 --runner --merge
@@ -72,8 +73,14 @@ selected endpoint and explicit finite limits.
 
 The opt-in `--runner` route uses the [trusted-base delivery default](references/ready-runner.md)
 for new starts, falling back to draft when no default is declared. Discover the
-packaged `workloom_factory_runner` tool to run these operations. Follow the
-[deterministic draft runner](references/draft-runner.md) for single issue
+packaged `workloom_factory_runner` tool to run these operations. Fresh runner
+starts use [agentic coordination](references/runner-coordination.md). At a real
+fork the workflow coordinator uses its pinned model. When it cannot choose, the
+runner can ask the developer to select an eligible action and continue the same
+run without waiving gates. An explicit
+`--coordination deterministic` passes `coordination: "deterministic"` to
+the same tool on `start` only; it does not change an existing run. Follow the
+[draft runner contract](references/draft-runner.md) for single issue
 kickoff, `--status`, `--resume` or an explicit `--retry` of an eligible settled
 hold. [Controller-verified phase starts](references/phase-start-v1.md) remove the
 worker's journal dependency on new runs and define the narrow no-effect
@@ -99,7 +106,7 @@ or `--continue`, follow the [shared checkpoint contract](references/shared-check
 To continue a verified draft from this same session, follow the
 [promotion contract](references/merge-runner.md#promote-a-verified-draft).
 Use `--mode draft` or `--mode ready` for an explicit non-merge endpoint.
-Only `--runner --merge` uses the [deterministic merge endpoint](references/merge-runner.md).
+Only `--runner --merge` uses the [guarded merge endpoint](references/merge-runner.md).
 Autopilot does not grant merge consent. Do not combine these controls or also
 enter the model-coordinated path below.
 A repository-only request selects **one issue by default**, through triage in the

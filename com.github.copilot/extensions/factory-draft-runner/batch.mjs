@@ -53,6 +53,7 @@ export async function runBatch(batch, runItem, signal) {
   const failure = settled.find((worker) => worker.status === 'rejected');
   if (failure) throw failure.reason;
   return { status: results.some((item) => item.status === 'interrupted') ? 'interrupted'
+    : results.some((item) => item.status === 'developer-input') ? 'developer-input'
     : results.some((item) => item.status === 'capability-hold') ? 'capability-hold'
     : results.every((item) => item.status === 'verified-draft') ? 'verified-drafts' : 'blocked', items: results };
 }
