@@ -600,13 +600,13 @@ function* feedbackSequence(binding, config, inputs, privateState) {
 
   // The same iterator drives execution and status; only journaled outcomes advance it.
   const groups = new Map();
-  const groupAliases = new Map();
-  const groupOf = (cause) => groupAliases.get(cause) ?? cause;
+  const findingGroups = new Map();
+  const groupOf = (finding) => findingGroups.get(repairIdentity(finding)) ?? finding.cause;
   const findings = new Set();
   const outstanding = new Map();
   const separate = inputs.triage.validationMode === 'separate';
-  const groupGate = (cause) => {
-    cause = groupOf(cause);
+  const groupGate = (finding) => {
+    const cause = groupOf(finding);
     const plan = inputs.plan;
     const critique = inputs['draft-critique'];
     return evaluateFactoryProcess(config, {
@@ -637,13 +637,11 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       if (binding.coordination) {
         const current = inputs[from].repairOptions ?? (feedback ? [feedback] : []);
         const links = Object.entries(inputs[from].findingLinks ?? {});
-        for (const [next, prior] of links) {
-          const oldGroup = groupOf(outstanding.get(prior).cause);
-          const cause = current.find((item) => repairIdentity(item) === next).cause;
-          if (groupOf(cause) !== oldGroup && (groups.has(groupOf(cause)) || groupAliases.has(cause)))
-            return yield loopHold(from, unresolvedReviewFinding);
-          groupAliases.set(cause, oldGroup);
+        const inherited = links.map(([next, prior]) => [next, groupOf(outstanding.get(prior))]);
+        for (const [next, group] of inherited) {
+          if (findingGroups.has(next) && findingGroups.get(next) !== group) return yield loopHold(from, unresolvedReviewFinding);
         }
+        for (const [next, group] of inherited) findingGroups.set(next, group);
         const linked = new Set(links.map(([, prior]) => prior));
         // Retain old evidence, but only current independent findings can authorize a repair.
         for (const [id, prior] of outstanding) {
@@ -663,7 +661,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     }
     if (!feedback) break;
     if (binding.coordination && inputs[from].repairOptions?.length > 1) {
-      const options = [...outstanding].filter(([id, item]) => !findings.has(id) && groupGate(item.cause).action === 'proceed');
+      const options = [...outstanding].filter(([id, item]) => !findings.has(id) && groupGate(item).action === 'proceed');
       if (consumed >= maximum || !options.length) {
         return yield loopHold(from, 'No current panel repair is eligible within the shared correction budget.');
       }
@@ -675,7 +673,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
             ...(binding.coordination.version >= 2 && { title: item.expected.slice(0, 160) }),
             ...(binding.coordination.version === 3 && { impact: item.observation.slice(0, 240),
               correction: item.correction.slice(0, 240) }),
-            priorCorrections: groups.get(groupOf(item.cause)) ?? 0, evidence: digest(item.source) })),
+            priorCorrections: groups.get(groupOf(item)) ?? 0, evidence: digest(item.source) })),
             { id: 'hold', kind: 'hold' }],
           predecessor: digest([...outstanding.keys()]),
         } };
@@ -688,7 +686,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     if (findings.has(finding) || consumed >= maximum) {
       return yield loopHold(from, 'Candidate feedback did not converge or the shared correction budget is exhausted.');
     }
-    const gate = groupGate(feedback.cause);
+    const gate = groupGate(feedback);
     if (gate.action !== 'proceed') {
       return yield loopHold(from, gate.action === 'replan'
         ? `Replan required for ${feedback.cause}. The published plan has no verified atomic update guard; no further source write was started.`
@@ -696,7 +694,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     }
     consumed++;
     findings.add(finding);
-    const group = groupOf(feedback.cause);
+    const group = groupOf(feedback);
     groups.set(group, (groups.get(group) ?? 0) + 1);
     inputs.correction = { feedback, from, cycle: consumed, maximum, candidate: candidate(inputs).head };
     yield pass('correct', ordinal);

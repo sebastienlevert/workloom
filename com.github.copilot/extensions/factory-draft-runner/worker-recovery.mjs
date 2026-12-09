@@ -170,10 +170,14 @@ export async function observeCoordinatorResult(session, native) {
   const events = await exactAgentEvents(session, native.agentId, { classifyForeign: true });
   const [start] = events;
   const end = events.at(-1);
+  const dialogue = new Set(['assistant.message', 'assistant.message_start', 'assistant.message_delta',
+    'assistant.reasoning', 'assistant.reasoning_delta', 'assistant.streaming_delta', 'assistant.usage']);
   assert(start?.type === 'subagent.started' && start.data?.toolCallId === native.toolCallId &&
     end?.type === 'subagent.completed' && end.data?.toolCallId === native.toolCallId &&
+    Boolean(end.data.cancelled) === (native.status === 'cancelled') &&
+    events.slice(1, -1).every(({ type }) => dialogue.has(type)) &&
     events.every(({ id, data, type }) => hasId(id) && (data?.parentToolCallId === undefined ||
-      data.parentToolCallId === native.toolCallId) && !type.startsWith('tool.') &&
+      data.parentToolCallId === native.toolCallId) &&
       (type !== 'assistant.message' || noTools(data?.toolRequests) &&
         (noTools(data?.serverTools) || data.serverTools?.provider === 'openai-responses' && Object.keys(data.serverTools).length === 1))) &&
     new Set(events.map(({ id }) => id)).size === events.length, 'Coordinator history is not attributable');
