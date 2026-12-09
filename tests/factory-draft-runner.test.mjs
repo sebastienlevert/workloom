@@ -708,7 +708,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
                 agentEvents.push({ agentId, id: `${agentId}-start`, type: 'subagent.started', data: { toolCallId } });
                 if (proposal != null) agentEvents.push({ agentId, id: `${agentId}-reply`, type: 'assistant.message',
                   data: { content: JSON.stringify(proposal) } });
-                agentEvents.push({ agentId, id: `${agentId}-end`, type: 'subagent.completed', data: { toolCallId } });
+                agentEvents.push({ agentId, id: `${agentId}-end`, type: 'subagent.completed', data: { toolCallId, totalToolCalls: 0 } });
                 return proposal;
               }
               finally {
@@ -1298,17 +1298,28 @@ test('agentic runner preserves correction groups when reviewers reuse a prior ca
 });
 
 test('agentic runner reconciles a late coordinator settlement without replay or double charge', async (t) => {
-  for (const scenario of ['proposal', 'fallback', 'permission', 'nested-agent', 'cancelled']) await t.test(scenario, async (t) => {
-    const usable = scenario !== 'fallback';
-    const unsafe = !['proposal', 'fallback'].includes(scenario);
+  for (const scenario of ['proposal', 'fallback', 'lifecycle', 'failed', 'permission', 'nested-agent', 'cancelled', 'tool-count', 'unknown-count', 'mismatched-turn']) await t.test(scenario, async (t) => {
+    const usable = !['fallback', 'failed'].includes(scenario);
+    const unsafe = !['proposal', 'fallback', 'lifecycle', 'failed'].includes(scenario);
     let visible = false;
     const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
-      projectUsage: (agents) => agents.filter(({ label }) => visible || !label.includes(':coordination:')),
+      projectUsage: (agents) => agents.flatMap((agent) => !agent.label.includes(':coordination:') ? [agent] : !visible ? [] :
+        [{ ...agent, status: scenario === 'failed' ? 'failed' : agent.status }]),
       projectEvents(events) {
-        if (!unsafe) return events;
         return events.flatMap((event) => {
+          if (['lifecycle', 'mismatched-turn'].includes(scenario) && event.type === 'assistant.message' && event.agentId.startsWith('decision-')) {
+            const model = h.profile.selections.coordinator.model;
+            const entry = (type, data) => ({ ...event, id: type, type, data });
+            return [entry('subagent.configured', { model, multiTurn: false }),
+              entry('assistant.turn_start', { turnId: '0', model }), event,
+              entry('assistant.turn_end', { turnId: scenario === 'lifecycle' ? '0' : '1', model })];
+          }
           if (event.type !== 'subagent.completed' || !event.agentId.startsWith('decision-')) return [event];
+          if (scenario === 'failed') return [{ ...event, type: 'subagent.failed', data: { ...event.data, error: 'fixture failure' } }];
+          if (['tool-count', 'unknown-count'].includes(scenario))
+            return [{ ...event, data: { ...event.data, totalToolCalls: scenario === 'tool-count' ? 1 : undefined } }];
           if (scenario === 'cancelled') return [{ ...event, data: { ...event.data, cancelled: true } }];
+          if (!['permission', 'nested-agent'].includes(scenario)) return [event];
           const type = scenario === 'permission' ? 'permission.requested' : 'subagent.started';
           return [{ ...event, id: 'unexpected-native-activity', type }, event];
         });

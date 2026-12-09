@@ -172,15 +172,37 @@ export async function observeCoordinatorResult(session, native) {
   const end = events.at(-1);
   const dialogue = new Set(['assistant.message', 'assistant.message_start', 'assistant.message_delta',
     'assistant.reasoning', 'assistant.reasoning_delta', 'assistant.streaming_delta', 'assistant.usage']);
+  const expectedEnd = native.status === 'failed' ? 'subagent.failed' : 'subagent.completed';
   assert(start?.type === 'subagent.started' && start.data?.toolCallId === native.toolCallId &&
-    end?.type === 'subagent.completed' && end.data?.toolCallId === native.toolCallId &&
-    Boolean(end.data.cancelled) === (native.status === 'cancelled') &&
-    events.slice(1, -1).every(({ type }) => dialogue.has(type)) &&
+    end?.type === expectedEnd && end.data?.toolCallId === native.toolCallId &&
+    end.data.totalToolCalls === 0 &&
+    (native.status === 'cancelled' ? end.data.cancelled === true : [undefined, false].includes(end.data.cancelled)) &&
     events.every(({ id, data, type }) => hasId(id) && (data?.parentToolCallId === undefined ||
       data.parentToolCallId === native.toolCallId) &&
       (type !== 'assistant.message' || noTools(data?.toolRequests) &&
         (noTools(data?.serverTools) || data.serverTools?.provider === 'openai-responses' && Object.keys(data.serverTools).length === 1))) &&
     new Set(events.map(({ id }) => id)).size === events.length, 'Coordinator history is not attributable');
+  let turn, configured = false, started = false;
+  const completedTurns = new Set();
+  for (const { type, data } of events.slice(1, -1)) {
+    if (type === 'subagent.configured') {
+      assert(!configured && !started && typeof data?.model === 'string' && data.model === native.model &&
+        (data.reasoningEffort === undefined || data.reasoningEffort === native.reasoningEffort) && typeof data.multiTurn === 'boolean');
+      configured = true;
+      continue;
+    }
+    started = true;
+    if (type === 'assistant.turn_start') {
+      assert(!turn && hasId(data?.turnId) && !completedTurns.has(data.turnId) &&
+        (data.model === undefined || data.model === native.model));
+      turn = data.turnId;
+    } else if (type === 'assistant.turn_end') {
+      assert(turn && data?.turnId === turn && (data.model === undefined || data.model === native.model));
+      completedTurns.add(turn);
+      turn = undefined;
+    } else assert(dialogue.has(type));
+  }
+  assert(!turn, 'Coordinator turn did not settle');
   if (native.status !== 'completed') return;
   const content = events.findLast(({ type }) => type === 'assistant.message')?.data?.content;
   if (typeof content === 'string' && content.length <= 32768) return parseReply(content);
