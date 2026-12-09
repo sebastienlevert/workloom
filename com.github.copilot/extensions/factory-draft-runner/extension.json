@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 1,
+  "initialization": "module",
+  "tools": [
+    {
+      "name": "workloom_factory_runner",
+      "description": "List active Workloom workflows in this session, start, inspect or resume an exact run, retry an eligible settled Triage, Plan Critique, private base-drift or no-effect Implement preflight hold, export/adopt a proof checkpoint, or promote a verified single-issue draft under fresh explicit merge authority.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "enum": ["overview", "start", "status", "resume", "retry", "checkpoint", "continue", "promote"] },
+          "checkpoint": { "type": "object" },
+          "retryEvidence": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["issueBodySha256", "issueCreatedAt", "issueLastEditedAt"],
+            "properties": {
+              "issueBodySha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+              "issueCreatedAt": { "type": "string" },
+              "issueLastEditedAt": { "type": ["string", "null"] },
+              "implement": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["issueUrl", "issueOpen", "actor", "actorCanWrite", "baseSha", "pushRepository", "planUrl", "planFingerprint", "planMarker", "destinationFingerprint", "localBranchAbsent", "remoteBranchAbsent", "worktreeAbsent", "branchPullsAbsent", "issuePullsAbsent"],
+                "properties": {
+                  "issueUrl": { "type": "string" },
+                  "issueOpen": { "const": true },
+                  "actor": { "type": "string" },
+                  "actorCanWrite": { "const": true },
+                  "baseSha": { "type": "string" },
+                  "pushRepository": { "type": "string" },
+                  "planUrl": { "type": "string" },
+                  "planFingerprint": { "type": "string" },
+                  "planMarker": { "type": "string" },
+                  "destinationFingerprint": { "type": "string" },
+                  "localBranchAbsent": { "const": true },
+                  "remoteBranchAbsent": { "const": true },
+                  "worktreeAbsent": { "const": true },
+                  "branchPullsAbsent": { "const": true },
+                  "issuePullsAbsent": { "const": true }
+                }
+              }
+            }
+          },
+          "movementEvidence": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["issueBodySha256", "issueCreatedAt", "issueLastEditedAt"],
+            "properties": {
+              "issueBodySha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+              "issueCreatedAt": { "type": "string" },
+              "issueLastEditedAt": { "type": ["string", "null"] }
+            }
+          },
+          "repository": { "type": "string" },
+          "host": { "type": "string" },
+          "issue": { "type": "integer", "minimum": 1 },
+          "scopes": { "type": "array", "minItems": 2, "maxItems": 16, "items": { "type": "object" } },
+          "mode": { "type": "string", "enum": ["sequential", "parallel"] },
+          "maxAgents": { "type": "integer", "minimum": 1, "maximum": 16 },
+          "coordination": {
+            "type": "string",
+            "description": "Fresh starts only: agentic by default; deterministic opts into the original sequence.",
+            "enum": ["agentic", "deterministic"]
+          },
+          "reviewLensConcurrency": { "type": "integer", "minimum": 1, "maximum": 6 },
+          "scope": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["repository", "issue", "actor", "authorityRef", "base", "baseSha", "branch", "worktree", "backend"],
+            "properties": {
+              "repository": { "type": "string" },
+              "host": { "type": "string" },
+              "issue": { "type": "integer", "minimum": 1 },
+              "actor": { "type": "string" },
+              "authorityRef": { "type": "string" },
+              "base": { "type": "string" },
+              "baseSha": { "type": "string" },
+              "branch": { "type": "string" },
+              "worktree": { "type": "string" },
+              "endpoint": { "type": "string", "enum": ["draft", "ready", "merge"] },
+              "deliveryPolicy": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["baseSha", "sha256", "defaultEndpoint"],
+                "properties": {
+                  "baseSha": { "type": "string" },
+                  "sha256": { "type": ["string", "null"] },
+                  "defaultEndpoint": { "type": "string", "enum": ["draft", "ready"] },
+                  "selection": { "type": "string", "enum": ["explicit", "default"] }
+                }
+              },
+              "mergeConsent": { "type": "string", "const": "--runner --merge" },
+              "backend": { "const": "subagent" }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -190,11 +190,20 @@ Normal enforcement remains in place.
   external auto-merge/queue intent needs reconciliation, not adoption as this
   run's successful submission or a conflicting duplicate write.
 
-The expected head does **not** pin the base, policy or check state. Use native
-freshness/queue enforcement for requirements that must hold atomically; if a
-mandatory invariant cannot be enforced by the chosen operation/rules, block
-instead of claiming the head guard guarantees it. Queue admission authorizes the
-native queue's eventual merge under its checks, not a future agent bypass.
+The expected head does **not** pin the base, policy or check state. A verified
+unprotected branch is eligible for normal direct merge if no applicable policy
+or native rule requires a queue or atomic freshness guarantee. A requirement
+to recheck the current base immediately before submission is not, by itself,
+a requirement for atomic base enforcement. Recheck after any ready transition
+and immediately before submitting; if the base or other relevant evidence has
+changed, stop and reassess. Record that direct merge uses an exact head guard
+and fresh preflight, not an atomic base guard.
+
+If an applicable rule or trusted policy requires atomic enforcement, use
+the native mechanism that actually enforces it. If the guarantee cannot be
+verified, block and name the requirement and its source. Unknown policy or
+rules are not evidence that the requirement is absent. Queue admission
+authorizes native processing under its checks, not a future agent bypass.
 
 ## Reconcile and report the actual outcome
 
@@ -244,3 +253,7 @@ canonical terms and aliases; reference the glossary in artifacts and pass its
 term map/revision to other owners. Consultation is read-only. Missing or changed
 terms remain proposals unless document writes are already authorized within scope;
 include needed edits in the task's existing plan/worktree/PR.
+
+<!-- workloom:github-target:v1 -->
+Use the [verified GitHub target](../setup-repo/references/github-target.md)
+for all native rules, direct submission/reconciliation, and queue operations.

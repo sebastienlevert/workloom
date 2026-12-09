@@ -84,13 +84,14 @@ test('available rule data remains inspectable even when another API is a verifie
   assert.equal(classifyNativeRuleAccess(context, reads).status, 'inspection-required');
 });
 
-function reader({ secondLogin = 'owner', writeAccess = true, malformed = false, paginated = false, failedSuccess = false } = {}) {
+function reader({ secondLogin = 'owner', writeAccess = true, malformed = false, paginated = false, failedSuccess = false,
+  host = 'github.com' } = {}) {
   let userReads = 0;
   const endpoints = [];
   const execute = (command, args) => {
     assert.equal(command, 'gh');
     assert.equal(args[args.indexOf('--method') + 1], 'GET');
-    assert.equal(args[args.indexOf('--hostname') + 1], 'github.com');
+    assert.equal(args[args.indexOf('--hostname') + 1], host);
     const endpoint = args.at(-1);
     endpoints.push(endpoint);
     if (endpoint === 'user') return response(200, { login: ++userReads === 1 ? 'owner' : secondLogin });
@@ -126,4 +127,13 @@ test('invalid destination arguments never reach gh', () => {
     { branch: 'main\nbad' }, { branch: '' }]) {
     assert.throws(() => readNativeRuleAccess({ ...options, ...override }, execute), /actual GitHub host/);
   }
+});
+
+test('unavailable private Enterprise rule APIs hold without redirecting to public GitHub', () => {
+  const host = 'git.example.test';
+  const fixture = reader({ host });
+  const result = readNativeRuleAccess({ ...options, host }, fixture.execute);
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.rulesKnownAbsent, false);
+  assert(fixture.endpoints.includes('repos/owner/repo/rules/branches/release%2Fv1'));
 });

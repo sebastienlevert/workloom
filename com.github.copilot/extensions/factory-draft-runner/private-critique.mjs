@@ -1,0 +1,557 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { digest } from './journal.mjs';
+import { verifiedImplementHashProbes } from './implement-start-probes.mjs';
+import { baseObservation } from './private-base.mjs';
+import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
+import { checkPhaseReply, phaseStartKey, usesPhaseStart, workerStartFailure } from './phase-start.mjs';
+import { bindWorkerDiagnostic, capabilityHold, unavailableHold } from './capability-holds.mjs';
+
+export const handoffFailure = 'The private Plan Critique start handoff was unusable before evaluation.';
+export const privateCritiqueVersion = 2;
+export const privateRetryKey = (runId) => `${runId}:private-critique-retry-v1`;
+const handoffDiagnostic = (code, explanation) => `${code}: ${explanation} No retry was authorized.`;
+const bindingInvalid = handoffDiagnostic('handoff-binding-invalid', 'The controller could not verify the attempt and plan revision.');
+const replyInvalid = handoffDiagnostic('terminal-reply-invalid', 'The controller could not verify the matching reviewer failure reply.');
+const rejectedHandoff = (code, explanation) => handoffDiagnostic(code, `The reviewer reported an unusable handoff; ${explanation}`);
+const privateEvidenceReasons = {
+  'reviewer-identity-invalid': 'the reviewer identity or settlement does not match.',
+  'reviewer-cancelled': 'the native reviewer was cancelled.',
+  'review-provenance-mismatch': 'the Review source or content differs from the pinned owner.',
+  'review-provenance-unverified': 'the pinned Review source and content could not be verified.',
+  'permission-activity': 'the controller observed permission activity.',
+  'unexpected-activity': 'the controller could not account for reviewer activity.',
+  'history-completeness-unverified': 'the host did not attest complete event coverage.',
+};
+export const privateCritiqueDiagnostics = [bindingInvalid, replyInvalid,
+  ...Object.entries(privateEvidenceReasons).map(([code, explanation]) => rejectedHandoff(code, explanation))];
+const fullEventHistoryVersion = 1;
+const hashPlanBody = (body) => createHash('sha256').update(body, 'utf8').digest('hex');
+const same = (a, b) => digest(a ?? null) === digest(b ?? null);
+const block = (attempt, reason) => ({ attemptId: attempt.attemptId, binding: attempt.binding, status: 'blocked', reason });
+const hasEventId = (id) => typeof id === 'string' && id.length > 0;
+const noTools = (tools) => tools === undefined || Array.isArray(tools) && !tools.length;
+
+function checkedEntry(journal, key, value) {
+  const entry = journal.readEntry(key);
+  assert(entry?.version === 1 && entry.key === key && entry.value === value && entry.hash === digest(value));
+  return entry;
+}
+
+function checkedDraft(journal, attempt, draftAttempt) {
+  const key = draftAttempt.attemptId;
+  const intent = checkedEntry(journal, `${key}:intent`, draftAttempt.binding);
+  const draft = journal.readEntry(`${key}:result`);
+  const plan = attempt.inputs['draft-plan'];
+  assert(draft?.value?.status === 'passed' && draft.value.attemptId === key &&
+    draft.value.binding === intent.value && same(draft.value.receipt, plan) && plan.baseSha === attempt.scope.baseSha &&
+    typeof plan.body === 'string' && hashPlanBody(plan.body) === plan.fingerprint);
+  return plan;
+}
+
+async function settledCritic(workflow, runId, label, { completedRun = false } = {}) {
+  const detail = await workflow.getRunDetail(runId);
+  assert(detail.runId === runId && (!completedRun || detail.status === 'completed' && detail.liveAgentCount === 0));
+  const matches = detail.agents.filter((agent) => agent.label === label);
+  assert(matches.length === 1);
+  const [agent] = matches;
+  assert(agent.runId === runId && typeof agent.agentId === 'string' && agent.agentId &&
+    typeof agent.toolCallId === 'string' && agent.toolCallId && agent.status === 'completed' &&
+    Number.isSafeInteger(agent.startedAt) && Number.isSafeInteger(agent.completedAt) && agent.completedAt >= agent.startedAt);
+  return { detail, agent };
+}
+
+function onlyOwnerSkillLoad(events, skill) {
+  const skillArgs = (args) => args?.skill === skill && Object.keys(args).length === 1;
+  if (events.length === 0) return true;
+  const [message, start, complete, invoked] = events;
+  if (events.length !== 3 && !(events.length === 4 &&
+    invoked.type === 'skill.invoked' && invoked.data?.name === skill)) return false;
+  const { toolRequests, content, serverTools } = message.data ?? {};
+  if (message.type !== 'assistant.message' || content !== '' || !noTools(serverTools) ||
+    !Array.isArray(toolRequests) || toolRequests.length !== 1) return false;
+  const [request] = toolRequests;
+  return request?.name === 'skill' && request.type === 'function' && skillArgs(request.arguments) &&
+    hasEventId(request.toolCallId) && start.type === 'tool.execution_start' &&
+    start.data?.toolCallId === request.toolCallId && start.data.toolName === 'skill' &&
+    !start.data.mcpServerName && skillArgs(start.data.arguments) &&
+    complete.type === 'tool.execution_complete' && complete.data?.toolCallId === request.toolCallId &&
+    complete.data.success === true && !complete.data.error;
+}
+
+async function settledHandoffFailure(session, attempt, handoff) {
+  const { agent } = await settledCritic(session.workflow, handoff.runId, handoff.label);
+  const events = reviewerActivity(await exactAgentEvents(session, agent.agentId), agent.agentId);
+  const final = events.pop();
+  assert(onlyOwnerSkillLoad(events, 'review') && final?.type === 'assistant.message' && hasEventId(final.id) &&
+    typeof final.data?.content === 'string' && noTools(final.data.toolRequests) && noTools(final.data.serverTools));
+  const reply = normalize(attempt, handoff, JSON.parse(final.data.content));
+  assert(reply?.receipt?.disposition === 'handoff-unusable');
+  return { agentId: agent.agentId, toolCallId: agent.toolCallId, preReviewEventId: final.id,
+    eventHistoryVersion: fullEventHistoryVersion };
+}
+
+async function classifyHandoffFailure(session, attempt, handoff, reviewOwner) {
+  const coverageHold = 'history-completeness-unverified';
+  const identityHold = 'reviewer-identity-invalid';
+  let agent;
+  try {
+    const detail = await session.workflow.getRunDetail(handoff.runId);
+    if (detail.runId !== handoff.runId) return identityHold;
+    const matches = detail.agents.filter(({ label }) => label === handoff.label);
+    if (matches.length !== 1) return identityHold;
+    [agent] = matches;
+    if (agent.runId !== handoff.runId || !hasEventId(agent.agentId) || !hasEventId(agent.toolCallId) ||
+      detail.agents.some((other) => other !== agent &&
+        (other.agentId === agent.agentId || other.toolCallId === agent.toolCallId))) return identityHold;
+    if (agent.status === 'cancelled') return 'reviewer-cancelled';
+    if (agent.status !== 'completed' || !Number.isSafeInteger(agent.startedAt) ||
+      !Number.isSafeInteger(agent.completedAt) || agent.completedAt < agent.startedAt) return identityHold;
+  } catch { return identityHold; }
+
+  let events;
+  try { events = await exactAgentEvents(session, agent.agentId, { classifyForeign: true }); }
+  catch (error) { return error === foreignReviewerEvent ? identityHold : coverageHold; }
+  if (!events.every(({ id }) => hasEventId(id)) || new Set(events.map(({ id }) => id)).size !== events.length)
+    return coverageHold;
+  if (events.some(({ type }) => type === 'permission.requested' || type === 'permission.completed')) return 'permission-activity';
+  if (events.some(({ data }) => data?.parentToolCallId !== undefined && data.parentToolCallId !== agent.toolCallId))
+    return identityHold;
+  const activity = events.filter(({ type, data }) => type !== 'assistant.usage' &&
+    !(type === 'assistant.streaming_delta' && Number.isSafeInteger(data?.totalResponseSizeBytes) &&
+      data.totalResponseSizeBytes >= 0 && Object.keys(data).length === 1));
+  const first = activity[0], last = activity.at(-1);
+  if (first?.type === 'subagent.started' && first.data?.toolCallId !== agent.toolCallId ||
+    last?.type === 'subagent.completed' && last.data?.toolCallId !== agent.toolCallId) return identityHold;
+  if (last?.type === 'subagent.completed' && last.data?.cancelled === true) return 'reviewer-cancelled';
+  if (first?.type !== 'subagent.started' || last?.type !== 'subagent.completed') return coverageHold;
+  if (last.data.cancelled !== undefined && last.data.cancelled !== false) return identityHold;
+
+  const body = activity.slice(1, -1);
+  if (body[0]?.type === 'subagent.configured' || body[0]?.type === 'session.model_change') {
+    const [configured, changed] = body;
+    const { model, reasoningEffort, contextTier, multiTurn } = configured.data ?? {};
+    const selection = changed?.data;
+    if (configured.type !== 'subagent.configured' || changed?.type !== 'session.model_change' ||
+      !hasEventId(model) || model !== attempt.selection?.model ||
+      (first.data.model !== undefined && first.data.model !== model) ||
+      reasoningEffort !== attempt.selection.reasoningEffort ||
+      (contextTier !== undefined && !hasEventId(contextTier)) ||
+      typeof multiTurn !== 'boolean' || selection?.source !== 'agent' || selection.cause !== undefined ||
+      selection.newModel !== model || selection.reasoningEffort !== reasoningEffort ||
+      selection.contextTier !== contextTier) return 'unexpected-activity';
+    body.splice(0, 2);
+  }
+
+  const transcript = [];
+  const turns = new Set(), messages = new Set();
+  let turn, streamed;
+  for (const event of body) {
+    const { type, data } = event;
+    if (type === 'assistant.turn_start') {
+      if (turn || streamed || !hasEventId(data?.turnId) || turns.has(data.turnId)) return 'unexpected-activity';
+      turn = data.turnId;
+      turns.add(turn);
+    } else if (type === 'assistant.turn_end') {
+      if (!turn || streamed || data?.turnId !== turn) return 'unexpected-activity';
+      turn = undefined;
+    } else if (type === 'assistant.message_start') {
+      if (streamed || !hasEventId(data?.messageId) || messages.has(data.messageId)) return 'unexpected-activity';
+      streamed = { id: data.messageId, content: '' };
+    } else if (type === 'assistant.message_delta') {
+      if (!streamed || data?.messageId !== streamed.id || typeof data.deltaContent !== 'string' ||
+        streamed.content.length + data.deltaContent.length > 4096) return 'unexpected-activity';
+      streamed.content += data.deltaContent;
+    } else {
+      if (streamed && (type !== 'assistant.message' || data?.messageId !== streamed.id ||
+        data.content !== streamed.content)) return 'unexpected-activity';
+      if (type === 'assistant.message') {
+        if (!hasEventId(data?.messageId) || messages.has(data.messageId) ||
+          data.turnId !== undefined && data.turnId !== turn) return 'unexpected-activity';
+        messages.add(data.messageId);
+      }
+      streamed = undefined;
+      transcript.push(event);
+    }
+  }
+  if (turn || streamed) return 'unexpected-activity';
+  const final = transcript.pop();
+  if (final?.type !== 'assistant.message' || typeof final.data.content !== 'string' ||
+    final.data.content.length > 4096 || !noTools(final.data.toolRequests) || !noTools(final.data.serverTools)) return 'terminal-reply-invalid';
+  try {
+    const reply = normalize(attempt, handoff, JSON.parse(final.data.content));
+    if (reply?.receipt?.disposition !== 'handoff-unusable') return 'terminal-reply-invalid';
+  } catch { return 'terminal-reply-invalid'; }
+
+  if (!onlyOwnerSkillLoad(transcript, 'review')) return 'unexpected-activity';
+  if (transcript.length) {
+    const [request] = transcript[0].data.toolRequests;
+    if (request.toolCallId === agent.toolCallId || request.mcpServerName || request.mcpToolName) return 'unexpected-activity';
+    // The documented skill.invoked projection is native evidence, not tool response prose.
+    const delivered = transcript[3]?.data;
+    if (!reviewOwner || !hasEventId(delivered?.path) || typeof delivered.content !== 'string')
+      return 'review-provenance-unverified';
+    if (delivered.path !== reviewOwner.path || delivered.content !== reviewOwner.content)
+      return 'review-provenance-mismatch';
+  }
+  // Paged events can omit pruned ephemeral activity even when all visible records match.
+  return coverageHold;
+}
+
+export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, dispatch, reviewOwner }) {
+  const key = attempt.attemptId;
+  const label = `${key}:execute`;
+  const hardened = attempt.privateCritiqueProtocol === privateCritiqueVersion;
+  let handoff;
+  try {
+    const { binding, ...data } = attempt;
+    assert(digest(data) === binding && (hardened || attempt.privateCritiqueProtocol === 1) && draftAttempt.phase === 'draft-plan');
+    const start = checkedEntry(journal, `${key}:intent`, binding);
+    if (mode === 'reconcile') checkedEntry(journal, `${key}:reconcile`, binding);
+    const plan = checkedDraft(journal, attempt, draftAttempt);
+    const payload = { version: 1, runId: ctx.runId, label, mode: 'execute', attemptId: key, binding,
+      baseSha: attempt.scope.baseSha, planFingerprint: plan.fingerprint, start };
+    handoff = { ...payload, fingerprint: digest(payload) };
+    if (mode === 'reconcile') {
+      const saved = journal.read(`${key}:handoff-result`);
+      if (!same(journal.read(`${key}:handoff`), handoff) || saved?.fingerprint !== handoff.fingerprint) return;
+      if (saved.response?.disposition === 'handoff-unusable') {
+        if (hardened) return;
+        const observed = await settledHandoffFailure(ctx.session, attempt, handoff);
+        if (saved.agentId !== observed.agentId || saved.toolCallId !== observed.toolCallId ||
+          saved.preReviewEventId !== observed.preReviewEventId || saved.eventHistoryVersion !== observed.eventHistoryVersion) return;
+      }
+      return normalize(attempt, handoff, saved.response);
+    }
+    assert(journal.claim(`${key}:handoff`, handoff));
+    checkedEntry(journal, `${key}:intent`, binding);
+    checkedDraft(journal, attempt, draftAttempt);
+  } catch {
+    return mode === 'execute' ? block(attempt, hardened ? bindingInvalid :
+      'The controller could not verify the reserved private critique start or current draft.') : undefined;
+  }
+  let response;
+  try { response = await dispatch(handoff, label); }
+  catch (error) {
+    if (!hardened) throw error;
+    ctx.signal?.throwIfAborted();
+    return;
+  }
+  ctx.signal?.throwIfAborted();
+  try {
+    checkedEntry(journal, `${key}:intent`, attempt.binding);
+    checkedDraft(journal, attempt, draftAttempt);
+    if (hardened) assert(same(journal.read(`${key}:handoff`), handoff));
+  } catch {
+    return block(attempt, hardened ? bindingInvalid : 'The reserved start or current private draft changed during critique.');
+  }
+  const checked = normalize(attempt, handoff, response);
+  if (hardened && response != null && !checked) return block(attempt,
+    response.attemptId !== attempt.attemptId || response.binding !== attempt.binding ||
+    response.handoffFingerprint !== handoff.fingerprint ? bindingInvalid : replyInvalid);
+  if (!checked || checked.status === 'unknown') return checked;
+  let native;
+  if (checked.receipt?.disposition === 'handoff-unusable') {
+    if (hardened) {
+      const code = await classifyHandoffFailure(ctx.session, attempt, handoff, reviewOwner);
+      ctx.signal?.throwIfAborted();
+      return block(attempt, code === 'terminal-reply-invalid' ? replyInvalid : rejectedHandoff(code, privateEvidenceReasons[code]));
+    }
+    try { native = await settledHandoffFailure(ctx.session, attempt, handoff); }
+    catch { return block(attempt, 'Native evidence does not verify a matching handoff failure before review activity.'); }
+  }
+  assert(journal.claim(`${key}:handoff-result`, { fingerprint: handoff.fingerprint, response: {
+    attemptId: response.attemptId, binding: response.binding, handoffFingerprint: response.handoffFingerprint,
+    status: checked.status, ...(checked.reason ? { reason: checked.reason } : {}),
+    ...(checked.receipt?.disposition === 'handoff-unusable' ? { disposition: 'handoff-unusable' } : {}),
+    ...(checked.diagnostic ? { holdDiagnostic: Object.fromEntries(
+      Object.entries(checked.diagnostic).filter(([key]) => !['disposition', 'reference'].includes(key))) } : {}),
+    ...(checked.status === 'passed' || checked.receipt?.disposition === 'base-moved' ? { receipt: response.receipt } : {}),
+  }, ...native }), 'Private critique outcome already recorded');
+  return checked;
+}
+
+function normalize(attempt, handoff, response) {
+  const hasDiagnostic = response && Object.hasOwn(response, 'holdDiagnostic');
+  if (response?.attemptId !== attempt.attemptId || response.binding !== attempt.binding ||
+    response.handoffFingerprint !== handoff.fingerprint ||
+    hasDiagnostic && !attempt.capabilityProtocol ||
+    !Object.keys(response).every((key) => ['attemptId', 'binding', 'handoffFingerprint', 'status', 'receipt', 'reason',
+      'disposition', 'holdDiagnostic'].includes(key))) return;
+  if (response.disposition !== undefined) {
+    if (response.disposition !== 'handoff-unusable' || response.status !== 'blocked' ||
+      response.reason !== handoffFailure || response.receipt !== undefined) return;
+    if (hasDiagnostic) {
+      if (attempt.privateCritiqueProtocol === privateCritiqueVersion) return;
+      return block(attempt, unavailableHold);
+    }
+    return { ...block(attempt, handoffFailure), receipt: { version: 1, disposition: response.disposition,
+      handoffFingerprint: handoff.fingerprint } };
+  }
+  if (response.status === 'passed') {
+    if (hasDiagnostic || response.receipt?.planFingerprint !== handoff.planFingerprint || response.receipt.baseSha !== handoff.baseSha) return;
+    return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt: response.receipt };
+  }
+  if (response.status === 'blocked') {
+    const movement = baseObservation(attempt, response.receipt);
+    if (movement && typeof response.reason === 'string' && response.reason.trim() &&
+      response.reason.length <= 1024 && !/[\x00-\x1f]/.test(response.reason)) {
+      return { ...block(attempt, response.reason), receipt: movement };
+    }
+    if (attempt.capabilityProtocol) {
+      const diagnostic = !response.receipt && ['gate-blocked', 'scope-changed', 'candidate-changed']
+        .map((disposition) => bindWorkerDiagnostic(attempt, handoff.fingerprint, response.holdDiagnostic, disposition))
+        .find(Boolean);
+      return diagnostic ? { ...block(attempt, capabilityHold), diagnostic } : block(attempt, unavailableHold);
+    }
+    return block(attempt, 'Private Plan Critique reported a blocker, not a verified handoff failure.');
+  }
+  if (response.status === 'unknown') return { ...block(attempt, 'The original private critique outcome could not be verified.'), status: 'unknown' };
+}
+
+export function verifyPrivateOutcome(journal, attempt, result) {
+  if (attempt.privateCritiqueProtocol === privateCritiqueVersion && result.receipt?.disposition === 'handoff-unusable') return;
+  const key = attempt.attemptId;
+  const handoff = journal.read(`${key}:handoff`);
+  const saved = journal.read(`${key}:handoff-result`);
+  const { fingerprint, ...payload } = handoff ?? {};
+  const runId = key.slice(0, key.lastIndexOf(':')).replace(/:item-[1-9]\d*$/, '');
+  assert(fingerprint && fingerprint === digest(payload) && handoff.version === 1 &&
+    handoff.runId === runId && handoff.binding === attempt.binding &&
+    handoff.attemptId === key && handoff.label === `${key}:execute` && handoff.mode === 'execute' &&
+    same(handoff.start, checkedEntry(journal, `${key}:intent`, attempt.binding)) &&
+    handoff.planFingerprint === attempt.inputs['draft-plan'].fingerprint && handoff.baseSha === attempt.scope.baseSha &&
+    saved?.fingerprint === fingerprint &&
+    (result.status === 'passed' || baseObservation(attempt, result.receipt) ||
+      result.diagnostic || saved.agentId && saved.toolCallId) &&
+    same(normalize(attempt, handoff, saved.response), result), 'The native private critique result does not match its controller-verified handoff.');
+  if (result.status === 'blocked' && result.receipt?.disposition === 'handoff-unusable' &&
+    (saved.eventHistoryVersion !== fullEventHistoryVersion || !hasEventId(saved.preReviewEventId))) return;
+  return { attemptId: key, binding: attempt.binding, handoffFingerprint: fingerprint,
+    planFingerprint: handoff.planFingerprint };
+}
+
+const foreignReviewerEvent = Symbol('foreign reviewer event');
+export async function exactAgentEvents(session, agentId, { classifyForeign = false } = {}) {
+  const read = (query) => session.rpc.eventLog.read(query);
+  const events = [];
+  const cursors = new Set();
+  let cursor;
+  for (let page = 0; page < 10; page++) {
+    const next = await read({ agentIds: [agentId], includeEphemeral: true, max: 100,
+      ...(cursor ? { cursor } : {}) });
+    if (classifyForeign && Array.isArray(next?.events) && next.events.some((event) => event &&
+      hasEventId(event.agentId) && event.agentId !== agentId)) throw foreignReviewerEvent;
+    assert(next.cursorStatus === 'ok' && typeof next.hasMore === 'boolean' && Array.isArray(next.events) &&
+      next.events.every((event) => event.agentId === agentId && !event.checkpoint));
+    if (classifyForeign) assert(next.events.length <= 100);
+    events.push(...next.events);
+    if (!next.hasMore) return events;
+    assert(next.cursor && next.cursor !== cursor);
+    if (classifyForeign) {
+      assert(hasEventId(next.cursor) && next.events.length > 0 && !cursors.has(next.cursor));
+      cursors.add(next.cursor);
+    }
+    cursor = next.cursor;
+  }
+  throw new Error('The exact reviewer evidence exceeded the bounded native read.');
+}
+
+export function reviewerActivity(events, agentId) {
+  assert(events.every(({ id }) => hasEventId(id)) && new Set(events.map(({ id }) => id)).size === events.length);
+  const activity = events.filter(({ type }) =>
+    !['assistant.usage', 'assistant.reasoning_delta', 'assistant.streaming_delta'].includes(type));
+  if (activity[0]?.type === 'subagent.started') assert(activity.shift().data?.toolCallId === agentId);
+  if (activity.at(-1)?.type === 'subagent.completed') assert(activity.pop().data?.toolCallId === agentId);
+  const transcript = [];
+  let streamed;
+  for (const event of activity) {
+    if (event.type === 'assistant.message_start' || event.type === 'assistant.message_delta') {
+      const { messageId, deltaContent } = event.data ?? {};
+      assert(hasEventId(messageId));
+      if (event.type === 'assistant.message_start') assert(!streamed);
+      streamed ??= { messageId, content: '' };
+      assert(streamed.messageId === messageId);
+      if (event.type === 'assistant.message_delta') {
+        assert(typeof deltaContent === 'string');
+        streamed.content += deltaContent;
+      }
+      continue;
+    }
+    if (streamed) {
+      // Stream copies are not separate output only if the next message accounts for them.
+      assert(event.type === 'assistant.message' && event.data?.content === streamed.content);
+      streamed = undefined;
+    }
+    transcript.push(event);
+  }
+  assert(!streamed);
+  return transcript;
+}
+
+export async function verifyLegacyPrivateFailure(session, journal, native, hold) {
+  return verifySettledStartFailure(session, journal, native, hold, 'review');
+}
+
+export async function verifyImplementStartFailure(session, journal, native, hold) {
+  return verifySettledStartFailure(session, journal, native, hold, 'implement');
+}
+
+function withoutProviderMetadata(event) {
+  const tools = event.data?.serverTools;
+  if (event.type !== 'assistant.message' || tools?.provider !== 'openai-responses' ||
+    Object.keys(tools).length !== 1) return event;
+  const { serverTools, ...data } = event.data;
+  return { ...event, data };
+}
+
+async function verifySettledStartFailure(session, journal, native, hold, skill) {
+  const { attempt } = hold;
+  const label = `${attempt.attemptId}:execute`;
+  const { detail, agent } = await settledCritic(session.workflow, native.runId, label, { completedRun: true });
+  assert(detail.agents.every((other) => other === agent || other.runId === native.runId &&
+    Number.isSafeInteger(other.completedAt) && other.completedAt <= agent.startedAt));
+  const activity = reviewerActivity(await exactAgentEvents(session, agent.agentId), agent.agentId);
+  const events = skill === 'implement' && usesPhaseStart(attempt) ? activity.map(withoutProviderMetadata) : activity;
+  const final = events.pop();
+  assert(final?.type === 'assistant.message' && typeof final.data?.content === 'string' &&
+    noTools(final.data.toolRequests) && noTools(final.data.serverTools));
+  const reply = JSON.parse(final.data.content);
+  assert(reply?.attemptId === attempt.attemptId && reply.binding === attempt.binding &&
+    reply.status === 'blocked' && reply.reason === hold.reason);
+  checkedEntry(journal, `${attempt.attemptId}:intent`, attempt.binding);
+  if (usesPhaseStart(attempt)) {
+    const packet = journal.read(phaseStartKey(attempt.attemptId, 'execute'));
+    const checks = events.filter(({ type, data }) => !(type === 'assistant.message' &&
+      data?.content === '' && noTools(data.toolRequests) && noTools(data.serverTools)));
+    const beforeProbes = checks.slice(0, -6);
+    const probes = skill === 'implement' && packet && onlyOwnerSkillLoad(beforeProbes, skill)
+      ? verifiedImplementHashProbes(checks.slice(-6), attempt, packet) : undefined;
+    assert(skill === 'implement' && (onlyOwnerSkillLoad(events, skill) || probes) && hold.reason === workerStartFailure &&
+      reply.disposition === 'start-unusable' && reply.phaseStartFingerprint === packet.fingerprint &&
+      reply.phaseStartFingerprint === hold.stored.phaseStartFingerprint && Object.keys(reply).length === 6);
+    return { agentId: agent.agentId, toolCallId: agent.toolCallId, startEventId: final.id, startedAt: detail.startedAt,
+      ...probes };
+  }
+  assert(Object.keys(reply).length === 4);
+  assert(events.length >= 3);
+  const [message, start, failed] = events.slice(-3);
+  const earlier = events.slice(0, -3);
+  const path = journal.pathFor(`${attempt.attemptId}:intent`);
+  const readsEntry = (args) => args?.path === path && Object.keys(args).length === 1;
+  const { content, toolRequests, serverTools } = message.data ?? {};
+  assert(onlyOwnerSkillLoad(earlier, skill) && message.type === 'assistant.message' && content === '' &&
+    noTools(serverTools) && Array.isArray(toolRequests) && toolRequests.length === 1,
+  'No exact native start-entry read before evaluation.');
+  const [request] = toolRequests;
+  assert(request?.name === 'view' && request.type === 'function' && readsEntry(request.arguments) &&
+    hasEventId(request.toolCallId) && request.toolCallId !== earlier[1]?.data?.toolCallId &&
+    start.type === 'tool.execution_start' && start.data?.toolCallId === request.toolCallId &&
+    start.data.toolName === 'view' && start.data.readOnly === true && !start.data.mcpServerName &&
+    readsEntry(start.data.arguments), 'No exact native start-entry read before evaluation.');
+  assert(failed.type === 'tool.execution_complete' &&
+    failed.data.toolCallId === start.data.toolCallId && failed.data.success === false &&
+    failed.data.error?.code === 'ENOENT' && !failed.data.error.remediation,
+  'The start-entry read did not record a narrow non-permission failure.');
+  return { agentId: agent.agentId, toolCallId: agent.toolCallId, readEventId: failed.id, startedAt: detail.startedAt };
+}
+
+export async function verifySettledBaseMovement(session, journal, native, observed, typed) {
+  const { attempt } = observed;
+  const { scope } = attempt;
+  const label = `${attempt.attemptId}:execute`;
+  const { detail, agent } = await settledCritic(session.workflow, native.runId, label, { completedRun: true });
+  const checkedReply = (step, reply) => {
+    const subject = step.attempt;
+    if (!usesPhaseStart(subject)) return reply;
+    const packet = journal.read(phaseStartKey(subject.attemptId, 'execute'));
+    assert(packet && packet.fingerprint === step.stored?.phaseStartFingerprint);
+    return checkPhaseReply(subject, packet, reply);
+  };
+  let verifiedBy;
+  if (typed) {
+    const verification = typed.attempt;
+    const { agent: verifier } = await settledCritic(session.workflow, native.runId,
+      `${verification.attemptId}:execute`, { completedRun: true });
+    assert(verifier.startedAt >= agent.completedAt);
+    checkedEntry(journal, `${verification.attemptId}:intent`, verification.binding);
+    const reply = reviewerActivity(await exactAgentEvents(session, verifier.agentId), verifier.agentId).at(-1);
+    assert(reply?.type === 'assistant.message' && typeof reply.data?.content === 'string' &&
+      noTools(reply.data.toolRequests) && noTools(reply.data.serverTools));
+    const response = checkedReply(typed, JSON.parse(reply.data.content));
+    assert(response?.attemptId === verification.attemptId && response.binding === verification.binding &&
+      response.status === 'blocked' && response.reason === typed.reason,
+    'The settled verification worker did not corroborate this recoverable hold.');
+    verifiedBy = { agentId: verifier.agentId, toolCallId: verifier.toolCallId, replyEventId: reply.id };
+  }
+  assert(detail.agents.every((other) => other === agent || other.runId === native.runId &&
+    Number.isSafeInteger(other.completedAt) && (other.completedAt <= agent.startedAt || other.agentId === verifiedBy?.agentId)),
+  'The native frontier has later or unexplained workers.');
+  const events = reviewerActivity(await exactAgentEvents(session, agent.agentId), agent.agentId);
+  const final = events.pop();
+  assert(final?.type === 'assistant.message' && typeof final.data?.content === 'string' &&
+    noTools(final.data.toolRequests) && noTools(final.data.serverTools));
+  const reply = checkedReply(observed, JSON.parse(final.data.content));
+  assert(reply?.attemptId === attempt.attemptId && reply.binding === attempt.binding &&
+    reply.status === 'blocked', 'The private hold has no matching native terminal reply.');
+  checkedEntry(journal, `${attempt.attemptId}:intent`, attempt.binding);
+  if (typed) {
+    assert(reply.reason === observed.reason && same(baseObservation(attempt, reply.receipt), observed.receipt),
+      'The native base observation does not match the journal.');
+    return { agentId: agent.agentId, toolCallId: agent.toolCallId, replyEventId: final.id,
+      observedSha: observed.receipt.observedSha, startedAt: detail.startedAt, verifiedBy };
+  }
+
+  assert(reply.reason === observed.reason && Object.keys(reply).length === 4,
+    'The legacy native blocker differs from the journal.');
+  const endpoint = `gh api --hostname ${githubHost(scope.host)} repos/${scope.repository}`;
+  const commands = new Set([
+    [`${endpoint}/branches/${scope.base}`, '.commit.sha'],
+    [`${endpoint}/git/ref/heads/${scope.base}`, '.object.sha'],
+  ].flatMap(([ref, filter]) => [ref, `${ref} --jq ${filter}`, `${ref} --jq '${filter}'`]));
+  const observations = [];
+  const requested = new Map(), active = new Map(), completed = new Set();
+  let verifiedStart = false;
+  const path = journal.pathFor(`${attempt.attemptId}:intent`);
+  const skill = attempt.phase === 'draft-plan' ? 'plan-issue' : 'review';
+  for (const event of events) {
+    const { type, data } = event;
+    if (type === 'tool.execution_start') {
+      const request = requested.get(data?.toolCallId);
+      assert(request && request.name === data.toolName && same(request.arguments, data.arguments) && !data.mcpServerName &&
+        (data.readOnly === true || data.toolName === 'skill' && data.arguments?.skill === skill),
+      'Legacy tool activity was not verified read-only.');
+      requested.delete(data.toolCallId);
+      active.set(data.toolCallId, data);
+    } else if (type === 'tool.execution_complete') {
+      const start = active.get(data?.toolCallId);
+      assert(start && data.success === true && !data.error, 'Legacy read failed or was not paired.');
+      active.delete(data.toolCallId);
+      completed.add(data.toolCallId);
+      if (start.toolName === 'view' && start.arguments?.path === path) verifiedStart = true;
+      if (start.toolName !== 'powershell' || !commands.has(start.arguments?.command?.trim())) continue;
+      const output = data.result?.content ?? data.result;
+      assert(typeof output === 'string' && output.length <= 64 * 1024 && verifiedStart);
+      const trimmed = output.trim();
+      const parsed = /^[a-f0-9]{40}$/.test(trimmed) ? undefined : JSON.parse(trimmed);
+      const observedSha = parsed ? parsed.commit?.sha ?? parsed.object?.sha : trimmed;
+      assert(typeof observedSha === 'string' && /^[a-f0-9]{40}$/.test(observedSha));
+      observations.push({ readEventId: event.id, observedSha });
+    } else if (type === 'assistant.message') {
+      assert(data.content === '' && noTools(data.serverTools) && Array.isArray(data.toolRequests) && data.toolRequests.length,
+        'Legacy activity includes an unexplained reply.');
+      for (const request of data.toolRequests) {
+        const key = request.toolCallId;
+        assert(request.type === 'function' && hasEventId(key) && !requested.has(key) && !active.has(key) && !completed.has(key));
+        requested.set(key, request);
+      }
+    } else {
+      assert(type === 'skill.invoked' && data?.name === skill, 'Legacy activity is not fully verified.');
+    }
+  }
+  assert(requested.size === 0 && active.size === 0 && verifiedStart && observations.length > 0 &&
+    observations.every(({ observedSha }) => observedSha === observations[0].observedSha) &&
+    observations[0].observedSha !== scope.baseSha, 'No exact independent native read corroborates legacy base drift.');
+  return { agentId: agent.agentId, toolCallId: agent.toolCallId, replyEventId: final.id,
+    ...observations.at(-1), startedAt: detail.startedAt };
+}

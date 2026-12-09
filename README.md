@@ -5,6 +5,18 @@
 Workloom weaves focused skills into workflows for building, reviewing, researching,
 and writing with **GitHub Copilot CLI**, **Claude Code**, and **Codex**.
 
+Browse the [Workloom documentation site](https://sebastienlevert.github.io/workloom/)
+for the full skill catalog and Factory walkthrough. You don't need to install
+Workloom to read the site.
+
+## Which command should I use?
+
+| Starting point | Command and expected result |
+|---|---|
+| One change to implement | [`/implement`](skills/implement/SKILL.md) delivers a draft PR. |
+| An ordered list of issues | [`/factory`](skills/factory/SKILL.md) works through the list in order by default and delivers a draft PR per issue without Ship flags. |
+| An existing PR | [`/ship`](skills/ship/SKILL.md) targets merge by default, but only after the required gates pass. Use `--mode draft` to stop at draft delivery instead. |
+
 ## Skills
 
 | Skill | What it does |
@@ -38,6 +50,14 @@ and writing with **GitHub Copilot CLI**, **Claude Code**, and **Codex**.
 | [paper](skills/paper/SKILL.md) | Create interactive HTML papers with an integrated light review. |
 | [video](skills/video/SKILL.md) | Edit and re-edit from immutable original recordings, with lossless motion caches, one high-quality final encode, tracked highlights, reading holds and optional CC speaker scripts. |
 | [research-brief](skills/research-brief/SKILL.md) | Produce source-grounded research for a decision. |
+
+Use [Review](skills/review/SKILL.md) to find defects and regressions in a change.
+Its findings are advisory by default; a clean review is neither proof nor approval.
+Use [Prove](skills/prove/SKILL.md) to demonstrate the requested outcome with observed
+evidence and publish and verify a PR comment for the tested revision. For example,
+for an export fix, Review checks whether the change could drop the last row.
+Prove exports a known two-row sample, checks that both rows appear, and records
+the result in the verified PR comment.
 
 Workloom uses one shared [writing guide](WRITING.md). Technical content combines
 STE-informed clarity with IETF-style requirement levels for skills, issues,
@@ -161,14 +181,97 @@ Confirmation piggybacks on existing reads/replies, not another approval prompt,
 heartbeat loop or worker. An unavailable old-session adapter is reported, not
 silently fixed by reinstalling the plugin or restarting a session.
 
-The editable [Factory config](skills/factory/config.json) is the single source
-of model, reasoning-effort, correction-budget and Flight Deck continuation defaults. The
-[read-only selector](skills/factory/scripts/phase-config.mjs) validates/fingerprints
-the profile and refuses unsupported advertised model/effort combinations.
-See the [phase contract](skills/factory/references/phase-contract.md) for selection,
-handoffs, native capability holds and safe resume. Change the JSON, not duplicated
-model names in skill prose or global settings. New starts pin a profile; active
-or legacy runs do not silently adopt an edited configuration.
+**Opt-in:** `/factory owner/repo#123 --runner` starts the
+[deterministic draft runner](skills/factory/references/draft-runner.md). Code
+dispatches existing Workloom skill workers in order and persists the intent
+and receipt for each stage. A restart reconciles unknown work without
+replaying it. This route uses Copilot's native workflow workers for one
+issue; no Flight Deck child sessions. Choose `--mode draft` or `--mode ready`,
+or use the [trusted-base default](skills/factory/references/ready-runner.md).
+Without a declaration, it stops at a verified draft.
+Use [an ordered draft batch](skills/factory/references/batch-runner.md) for multiple
+issues, sequential by default or with an explicit `--parallel --max-agents N`.
+Explicit [`--runner --merge`](skills/factory/references/merge-runner.md) adds
+an independent readiness check, existing guarded Ship gates, and final merge
+verification. It works in Autopilot without turning that mode into merge consent.
+To continue an already verified draft in its original session, use
+[`--runner --promote --merge`](skills/factory/references/merge-runner.md#promote-a-verified-draft).
+This selects guarded merge for the same PR without rerunning implementation or
+republishing proof. If interrupted before Ship is reserved, `--resume` checks
+merge readiness again before dispatching Ship. After reservation, recovery
+checks the existing Ship outcome without resubmitting. Queue admission alone
+does not verify a merge.
+Each workflow update links the issue and the PR with short Markdown labels
+(or says no PR is published),
+explains the phase's purpose or outcome, and links to the verified plan, draft
+PR, and proof as they arrive. Use the same `--runner`
+invocation with `--status` for an ordered recap, including skipped or blocked
+phases and any attempt still awaiting evidence.
+At finish, Factory posts a plain-language summary in the session: outcome,
+issue link, and the verified PR link. Batches include
+one entry per issue and distinguish holds and items that did not start.
+The finish report and `--status` show native worker start/end times in runner
+host local time and
+reported AI Credits for each step, with recovery attempts listed separately.
+Live updates start with a whole-second local log timestamp such as
+`[2026-12-06T14:45:51]` and report AI Credits without repeating worker times.
+Worker launches show the requested model and reasoning effort; outcomes show
+what the runtime actually used, or say when it wasn't reported.
+Live phase statuses are capitalized and use catalog model names and readable
+thinking labels. Structured status retains the original IDs and values.
+Structured status retains precision and the local offset for machines. Missing
+measurements are marked unavailable, not zero.
+The finish report links the issue and any verified PR and shows each applicable
+phase's outcome, elapsed time, AIC and model in a Markdown table. Live updates
+and the table use the same attempt evidence. They distinguish worker handoffs,
+pending checks and verified outcomes, and link to published evidence when
+available. Secondary review lens rows show their own measurements without
+repeating the finding. Reports omit arbitrary receipt prose, including worker
+summaries, findings and hold reasons, and use a fixed fallback when there is no
+safe detail to display.
+The final row
+reports run wall-clock time and combined measured worker AIC, including recovery
+attempts and labeling partial coverage. Parallel phases are not added into elapsed time.
+For guarded merge, [merge-dependent acceptance](skills/factory/references/split-proof.md)
+can be planned for after merge when trusted policy permits. Pre-merge proof
+and all other merge gates still apply. Factory does not report delivery complete
+until it verifies the deferred checks against the actual merge commit.
+Structured status lists those checks and their verified sources in plan order.
+A `null` check or source means the field was withheld from display, not that
+verification was skipped. To locate the evidence, find the check at the same
+position in the linked plan and follow its read-only verification steps for the
+linked merge commit.
+The deterministic runner distinguishes required gates from advisory signals.
+Repositories can tailor phase evidence with a root `FACTORY.md` on the trusted
+base. See [required gates and project overrides](skills/factory/references/required-checks.md).
+If its trusted-base `FACTORY.md` declares a separate visible validator,
+its invocation and terminal evidence, and allows a draft before the full gate, Factory delegates
+[repository-owned validation](skills/factory/references/candidate-validation.md)
+before review, and repeats it on a corrected head.
+New runs can [reconcile a rejected receipt read-only or route an actionable
+review finding back to Address](skills/factory/references/runner-feedback.md).
+One bounded correction is followed by fresh review and proof on the new head.
+An explicit runner invocation starts without a second confirmation in
+Interactive or Autopilot mode. Plan mode cannot execute. On a hold, the original
+session shows native **Input Required** with
+the affected issue, phase, reason and next step. Unknown effects can only be
+reconciled read-only; the form does not grant approvals or clear required gates.
+After resolving a terminal Triage or Plan Critique hold, use `--runner --retry`
+for one successor in the same session. Keep `--merge` if originally selected.
+A [Plan Critique retry](skills/factory/references/draft-runner.md#retry-a-settled-pre-write-hold)
+uses the corrected original plan comment without reposting it and requires a
+fresh critique before Implement. Factory refuses the retry if a later phase
+was dispatched or the original outcome is uncertain.
+
+The bundled [Factory config](skills/factory/config.json) supplies phase routing,
+correction-budget and Flight Deck continuation defaults. Teams can override
+routing from the target's exact trusted base, and developers can configure a
+personal fallback for one repository. See the
+[configuration examples](docs/factory-guide.md#configure-phase-routing) and
+[phase contract](skills/factory/references/phase-contract.md). The shared
+resolver validates advertised model/effort pairs and pins the source and
+effective selections before launch. Active or legacy runs do not silently
+adopt edited configuration.
 
 `--max-agents` remains a feature cap: N coordinators reserve at most N sequential
 phase workers, for a total child-agent bound of 2N intersected with host limits.
@@ -293,3 +396,35 @@ All twelve themes keep a wide, left-aligned reading frame, native linked
 subsections and light/dark switching. Finished papers have no persona/theme
 dropdowns, collapsibles or footer. The shared runtime handles saved copies,
 embedded-preview anchors and responsive diagrams without external assets.
+
+## Local validation
+
+From the repository root, use Node.js 22 or later and keep Python available
+for Node tests that invoke it. Before opening a PR:
+
+| Command | What it does |
+|---|---|
+| `npm ci` | Installs dependencies from the lockfile. This is setup, not a check. |
+| `npm run validate` | Checks Agent Plugins 1.0.0 root manifest and Agent Skills frontmatter offline, plus host catalog parity, skill discovery, and README catalog links. |
+| `npm run pages:build` | Generates the documentation site in `.pages/workloom/`. |
+| `npm run pages:validate` | Checks generated inventory coverage, revision, internal links, fragments and assets at `/workloom/`. |
+| `npm test` | Runs the Node test suite. |
+| `git diff --check` | Checks the unstaged patch for whitespace errors. Use `git diff --cached --check` after staging. |
+
+The [Validate marketplace workflow](.github/workflows/validate-marketplace.yml)
+also runs checks outside that local sequence. Its Linux packaging job installs
+Chromium and runs `npm run test:paper:browser` with `PAPER_BROWSER=chromium`.
+Its Windows video job installs Python dependencies, checks the toolchain, and
+runs `npm run test:video`. Those checks do not run as part of the default local
+sequence above.
+
+For a local site preview, run `npm run pages:build` and `npm run pages:validate`,
+then run `python -m http.server 8000 --bind 127.0.0.1 --directory .pages` and open
+`http://127.0.0.1:8000/workloom/`. Use a committed checkout to preview the exact
+revision shown on the pages.
+
+The [Workloom Pages workflow](.github/workflows/pages.yml) validates PRs without
+publishing. It builds every push to `main`, publishes only a validated artifact
+for the current tip, and links each page to its source revision. When behavior
+changes, update the authoritative `SKILL.md` or [Factory guide](docs/factory-guide.md)
+in the same PR, even when the behavior changed outside `skills/`.
