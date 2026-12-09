@@ -51,6 +51,14 @@ Workloom to read the site.
 | [video](skills/video/SKILL.md) | Edit and re-edit from immutable original recordings, with lossless motion caches, one high-quality final encode, tracked highlights, reading holds and optional CC speaker scripts. |
 | [research-brief](skills/research-brief/SKILL.md) | Produce source-grounded research for a decision. |
 
+Use [Review](skills/review/SKILL.md) to find defects and regressions in a change.
+Its findings are advisory by default; a clean review is neither proof nor approval.
+Use [Prove](skills/prove/SKILL.md) to demonstrate the requested outcome with observed
+evidence and publish and verify a PR comment for the tested revision. For example,
+for an export fix, Review checks whether the change could drop the last row.
+Prove exports a known two-row sample, checks that both rows appear, and records
+the result in the verified PR comment.
+
 Workloom uses one shared [writing guide](WRITING.md). Technical content combines
 STE-informed clarity with IETF-style requirement levels for skills, issues,
 ADRs, plans, specs and other technical records. Replies, papers and research
@@ -76,6 +84,18 @@ All current skills consult shared vocabulary for repository-backed work and
 reuse it in questions, artifacts and handoffs. Missing terms do not grant writes:
 authorized updates stay in the task's existing plan/worktree/PR.
 Workloom's own [GLOSSARY.md](GLOSSARY.md) demonstrates the connected format.
+
+Example handoff (illustrative):
+
+- [Source issue](GLOSSARY.md#source-issue): Add a link in the setup guide so
+  readers can jump straight to the Configuration heading.
+- [Plan comment](GLOSSARY.md#plan-comment) on that issue: Add the link to the
+  setup guide, then click it in the rendered guide to check where it lands.
+- [Verification evidence](GLOSSARY.md#verification-evidence): On example revision
+  `a1b2c3d`, I clicked the link in the rendered guide. It landed on Configuration.
+
+That result shows what passed on the tested revision. It does not grant
+permission to expand scope or merge.
 
 `/clarify adr <decision>`, `/clarify epic <outcome>`, or
 `/clarify issue <problem>` asks small, dependency-aware question rounds, challenges
