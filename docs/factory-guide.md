@@ -1,0 +1,273 @@
+# Run Workloom Factory
+
+Factory turns an issue or a finite set of issues into verified PR outcomes. A
+**Factory batch** coordinates the work. Each admitted issue gets one **feature
+executor** (also called a feature coordinator), its own task worktree and plan
+comment, and one PR. The coordinator uses bounded **phase workers** for
+implementation, review, and other delivery steps.
+
+These examples are requests to the installed Workloom skill, not shell commands.
+Replace `owner/repo`, issue numbers, and batch IDs with yours. In GitHub Copilot
+CLI, select `/workloom:factory` to invoke the bundled skill. See the [Factory
+reference](../skills/factory/SKILL.md) for its complete option contract. This
+guide covers the bundled Factory entry point at the source revision below; a
+proposed workflow or unavailable backend is not supported execution.
+
+## Start with one issue
+
+```text
+/factory owner/repo#123
+```
+
+Use an open issue in a repository you can access. Factory verifies the target
+and eligibility, then coordinates planning, implementation, review and proof.
+With no delivery flags, it stops at a verified **draft PR**. Check the returned
+batch ID, issue, plan comment, draft PR and validation evidence. A running
+executor or a pushed branch alone is not a completed item.
+
+On GitHub Enterprise, select the repository using its real host or verified
+Git remote. Factory binds all [issue, PR and API operations](../skills/setup-repo/references/github-target.md)
+to that host. GitHub.com and Enterprise runs can coexist without sharing
+reservations, including when their repository names and issue IDs match.
+
+## Configure phase routing
+
+Both Factory routes use the same order when a new run starts:
+
+1. `.workloom/factory.json` at the exact trusted base commit of the target
+   repository. Commit this file to the target base to share it with the team.
+2. `~/.workloom/<host>/<owner>/<repo>/factory.json`, only when the repository
+   file is verified absent. Use the canonical hostname and repository names,
+   for example `~/.workloom/github.com/owner/repo/factory.json`.
+3. The [bundled defaults](../skills/factory/config.json), only when both
+   locations are verified absent.
+
+Factory never creates either file. The sources do not mix, and an unsafe,
+unreadable or invalid file blocks rather than falling back. Omit any role to
+keep its bundled entry. A role you supply replaces that whole entry: include
+`model` and `reasoningEffort`, and omit `escalationEffort` if the role should not
+have an escalation. This partial example replaces only `planning`:
+
+```json
+{
+  "version": 1,
+  "phases": {
+    "planning": { "model": "gpt-6.2-sol", "reasoningEffort": "high" }
+  }
+}
+```
+
+This complete example shows all six roles. Check the native host's advertised
+selectable model catalog and supported reasoning levels before using these
+example IDs and levels. An unsupported default or escalation blocks launch.
+
+```json
+{
+  "version": 1,
+  "phases": {
+    "coordinator":    { "model": "gpt-6.2-sol", "reasoningEffort": "low" },
+    "planning":       { "model": "gpt-6.2-astra", "reasoningEffort": "high", "escalationEffort": "xhigh" },
+    "implementation": { "model": "gpt-6.2-sol", "reasoningEffort": "high" },
+    "review":         { "model": "gpt-6.1-terra", "reasoningEffort": "high", "escalationEffort": "xhigh" },
+    "proof":          { "model": "gpt-6-luna", "reasoningEffort": "medium", "escalationEffort": "high" },
+    "delivery":       { "model": "gpt-6.2-sol", "reasoningEffort": "low" }
+  }
+}
+```
+
+The [phase-worker contract](../skills/factory/references/phase-contract.md#phase-ownership)
+maps operations to roles for regular subagents and Flight Deck; the
+[runner mapping](../skills/factory/references/draft-runner.md#repository-phase-routing)
+covers its extra validation, review publication and delivery operations. These
+are not additional configuration keys. The file configures routing only, not
+permissions, delivery, process policies or budgets. Factory pins the chosen
+profile before launch. Edits affect new runs, not a resumed run's selections.
+
+If the deterministic runner cannot launch a worker with its pinned model and
+reasoning level, it pauses instead of substituting another pair. Once the pair
+is available again, use `--runner --resume` on the original issue in the same
+session. The runner keeps its original profile and reuses completed phase and
+review lens results. It does not replay an uncertain write.
+
+New single-issue deterministic runs can
+[correct a malformed worker reply in the same run](../skills/factory/references/worker-recovery-v1.md)
+without restarting upstream phases. A corrected review publication requires
+positive native evidence that the original attempt made no write. If a write
+may have happened, Factory only verifies the existing effect.
+
+A settled Triage retry can have one separate Implement-only successor under
+fresh explicit `--runner --retry` authority. Factory requires the unchanged
+accepted plan, current original scope, and exact settled native evidence that
+the worker stopped before any implementation effect. It can verify the bounded
+historical packet-hash checks without running the captured commands; other
+shell activity is not eligible. The new worker receives a checked reply token,
+then verifies the original plan and live gates before writing. No Triage or
+Plan publication repeats, and the selected delivery endpoint does not change.
+
+## Choose the endpoint and execution mode separately
+
+| Request | Endpoint |
+| --- | --- |
+| `/factory owner/repo#123` | Draft without Ship. |
+| `/factory owner/repo#123 --ship --mode draft` | Draft after [Ship](../skills/ship/SKILL.md) review and proof; no readying or merge. |
+| `/factory owner/repo#123 --ship --mode ready` | Ready for review, not merged. `--mode ready` without Ship also selects ready, through Factory's own path. |
+| `/factory owner/repo#123 --ship` | Guarded merge through Ship. `--merge` implies `--ship --merge`; legacy `--mode merge` selects the same endpoint. Native and repository gates still apply. |
+| `/factory owner/repo#123 --runner --mode ready` | The deterministic runner verifies the same PR, then marks it ready for review without approving or merging it. |
+
+The deterministic runner also accepts `--mode draft` and explicit `--merge`.
+With neither option, it uses the [trusted-base `FACTORY.md` default](../skills/factory/references/ready-runner.md),
+or draft when no default is set. A repository default cannot authorize a merge.
+
+New runs use a [review panel](../skills/factory/references/review-panel.md):
+Architecture challenges the design, Engineering checks correctness, and
+Security reviews trust boundaries defensively. Factory publishes one combined
+COMMENT on the exact candidate. The repository can configure lenses; advisory
+feedback does not block a passing delivery gate.
+
+On a new run, `--review-lens-concurrency 1` keeps reviews serial; the default
+requests up to three simultaneous read-only lenses. This does not change
+`--max-agents`, which controls feature admission. A parallel runner batch can
+use spare capacity within its existing native worker ceiling only if the host
+explicitly approves concurrent workers. A total worker allowance is not a
+concurrency limit. Single-issue and sequential runner starts retain their
+one-worker ceiling. A model coordinator uses the worker slots its parent
+reserves for its admitted feature generation. When a later feature refills
+that slot, it inherits the same capacity only after the prior grant settles.
+Without verified capacity, stay serial where safe; unresolved worker ownership
+holds the item. The [scheduling contract](../skills/factory/references/review-scheduling.md)
+also applies after corrections, and resumed runs preserve their original pin.
+
+New deterministic runs [loop back on actionable feedback](../skills/factory/references/feedback-loop.md).
+The planning owner corrects private drafts before publication. After draft PR
+publication, a demonstrated defect goes back to the same authoring owner and
+the corrected head gets fresh verification. Ambiguous writes, external
+blockers, or exhausted budgets remain holds.
+
+Before publishing a new runner plan, Factory compares the independent Triage
+assessment and private-plan inventory of [execution prerequisites](../skills/factory/references/capability-holds-v1.md).
+New model-coordinated admissions pin the same `capabilityProtocol: 1` through
+executor and phase starts. Resuming a verified legacy run does not change its
+planning order or existing fingerprints.
+A required native capability triggers critique even with no recorded risk
+signals; a feature that will implement the capability does not need it to
+exist today. For example, “Worker reports: Decision-only execution.
+Declaration validation is not runtime enforcement” directs the host owner to
+provide supported read-only evidence for that phase. The hold, progress and
+final report distinguish the worker's observation from verified evidence.
+A settled native-access hold can report the missing read-only observation
+and the host owner's next action, including when a corrected read returns a
+diagnosis bound to its verified correction start. A recovery worker's hold
+does not settle a previous write or authorize a replay.
+The deterministic runner does not have an independent, attempt-bound native
+verifier for these prerequisites. If a checked private plan declares one, the
+runner holds before reserving Plan, even if the draft calls its path
+`native-read-only`. The consuming-phase guard still covers already published
+plans and phases reached before publication, such as private base revalidation.
+If refreshed Triage first identifies a prerequisite of base revalidation, Factory holds the
+transition, including when it recovers a saved passing receipt. A declared
+verification path, a checked plan hash, and a worker attestation are not runtime
+proof. A prior dispatch without a settled result remains unresolved and is not
+replayed.
+Missing detail stays unavailable; neither a diagnostic nor its reference
+grants permissions, validates enforcement, or authorizes a retry.
+
+Use an explicit ordered list to run a batch. Sequential is the default; adding
+`--sequential` is equivalent. An unfinished item pauses the next admission.
+
+```text
+/factory owner/repo#123 owner/repo#124
+```
+
+Use explicit parallel execution only for independent work, and provide a
+positive finite `--max-agents`:
+
+```text
+/factory owner/repo#123 owner/repo#124 --parallel --max-agents 2
+```
+
+Parallel does not grant merge authority. Waiting or unverified-cleanup
+executors still use a slot. When merge is selected, Factory grants one
+exclusive turn for submission to the shared branch.
+
+For dynamic selection, use a bounded triaged backlog in one repository:
+
+```text
+/factory owner/repo --auto --limit 3
+```
+
+`--auto` is merge-only and accepts no explicit issue list. Without `--limit`,
+it admits at most five new issues. That total differs from both the parallel
+slot cap and the per-issue correction budget. Factory selects again from
+current eligible work only under its admission and verified-release rules.
+
+## Know who is running and who needs input
+
+- **Native subagents:** Factory uses the host's completion notifications and
+  the original parent verifies the executor's result. It does not add a
+  polling schedule.
+- **Flight Deck selected or verified in use:** Factory uses one coordinator
+  session per admitted issue and one bounded checkpoint in the original
+  Factory parent to reconcile those sessions. The checkpoint is not a
+  completion signal and does not automatically close sessions.
+- **Selected host path unavailable:** Keep the batch ID and read the exact
+  hold. An advertised but unusable Flight Deck backend is not permission to
+  silently fall back to subagents. If parent continuation is unavailable, the
+  batch pauses for supported resume.
+
+For example, if the status identifies a required repository approval, ask the
+eligible reviewer to review the exact PR; don't reply with a new merge flag
+or start another batch. If a coordinator requests missing acceptance context,
+answer the scoped request in the original Factory parent. Tool permissions
+and required independent reviews remain separate from delivery intent.
+
+## Check status, recover, or stop
+
+Use `/workloom:factory --status` with no issue or batch ID to check what is
+active in this Copilot CLI session. The read-only snapshot shows one row per
+verified native Factory run, including one row for a [Factory batch](../GLOSSARY.md#factory-batch):
+
+| Issue | PR | Current step | Status | AI credits used so far | Elapsed |
+| --- | --- | --- | --- | --- | --- |
+| #123 | — | Implement | Running | 1.2 (native total) | 1m 30s |
+| #124; #125 | #42; — | #124: Review; #125: Plan | Waiting for input | Unavailable | 2m 4s |
+
+The snapshot includes running runs, runs waiting for input or launch approval,
+and paused, halted or error runs that the host says can resume. It excludes
+completed runs (even those that completed with a blocker), cancelled and
+nonresumable runs, superseded attempts, other sessions, and legacy coordinators
+without a native run. A batch shows a bounded sample of its active or held
+items and a queued count, not one row per issue. If no active or held items
+are verified, the Issue column shows up to three queued issue links. If there
+are no queued items, it shows up to three verified batch member links instead.
+In either case, it counts any additional issues. If the list is incomplete,
+the report says so and keeps the rows it could verify.
+
+Elapsed time is measured from the recorded run start to observation. AI
+credits use the exact native run total or measured direct-worker usage when
+the total is unavailable. Partial coverage and unmeasured values are labeled.
+The command never starts, resumes or watches work.
+
+Use `/factory owner/repo#123 --runner --status` for one issue's details. The
+legacy batch controls below are unchanged.
+
+```text
+/factory status <batch-id>
+/factory resume <batch-id>
+/factory stop <batch-id>
+```
+
+Status is read-only. Check the exact issue and slot for the executor, PR and
+pending gate. For example, if the merge submission response was lost, inspect
+that PR and resume the **same** batch from its original authorized session.
+Resume reconciles the existing executor and candidate before new work. Queue
+admission is not merge; verify the native merged state and merge commit, and
+check source-issue closure where applicable. Never submit the merge again just
+because the response was missing.
+
+Stop marks that batch inactive and asks its exact executors to stop new writes
+and reconcile their owned jobs or queue intent. It preserves delivered work and
+worktrees. Silence does not prove cleanup, so do not start a replacement while
+the previous state is unknown.
+
+See the [Factory skill](../skills/factory/SKILL.md), [Ship skill](../skills/ship/SKILL.md),
+and [Workloom glossary](../GLOSSARY.md) for the precise contracts and terminology.

@@ -1,20 +1,16 @@
 ---
 name: factory
 description: >
-  Coordinate a finite ordered list or bounded --auto triaged backlog sequentially
-  by default, or in explicit parallel mode with --max-agents N,
-  with one feature coordinator and fresh configurable phase agents per feature:
-  Flight Deck coordinator sessions when selected or verified in use, regular subagents
-  otherwise. Flight Deck runs arm one bounded parent checkpoint. Model/effort and
-  continuation profiles live in config.json. --auto selects fresh eligible issues
-  within the execution cap, default at most five admissions. Default manual mode is one
-  issue and draft delivery; --ship
-  delegates the post-implementation lifecycle to Ship with gated merge by default,
-  unless an explicit draft/ready endpoint is selected; --merge implies
-  --ship --merge for policy-gated issue-to-merge delivery. Preserve legacy
-  --mode draft|ready|merge. Reuse slots only after verified endpoint and cleanup;
-  coordinate shared-branch merges serially. No implicit or unbounded concurrency,
-  self-approval, policy bypass or unbounded queue.
+  Deliver an ordered list of GitHub issues or a bounded --auto triaged backlog
+  (default at most five admissions). Run sequentially unless explicit --parallel
+  --max-agents N is selected. Use Flight Deck coordinator sessions when selected
+  or verified in use, otherwise use subagents. Select --runner for native
+  single-issue delivery or a compatible explicit draft-only batch. Manual mode
+  defaults to one issue and a draft PR. Select --mode draft or --mode ready for
+  non-merging delivery. --ship delegates the remaining lifecycle to Ship and
+  defaults to gated merge unless a non-merging endpoint is selected. Use --merge
+  or legacy --mode merge for policy-gated issue-to-merge delivery. Never imply
+  unbounded concurrency, self-approval or policy bypass.
 ---
 
 # Software delivery factory
@@ -32,6 +28,22 @@ the [executor contract](references/executor-contract.md), not another batch.
 ```text
 /factory owner/repo
 /factory owner/repo#123 --mode ready
+/factory owner/repo#123 --runner
+/factory owner/repo#123 --runner --coordination deterministic
+/factory owner/repo#123 --runner --mode draft
+/factory owner/repo#123 --runner --mode ready
+/factory owner/repo#123 --runner --merge
+/factory owner/repo#123 owner/repo#124 --runner
+/factory owner/repo#123 owner/repo#124 --runner --parallel --max-agents 2
+/factory owner/repo#123 --review-lens-concurrency 1
+/workloom:factory --status
+/factory owner/repo#123 --runner --status
+/factory owner/repo#123 --runner --resume
+/factory owner/repo#123 --runner --retry
+/factory owner/repo#123 --runner --retry --merge
+/factory owner/repo#123 --runner --checkpoint
+/factory owner/repo#123 --runner --continue [--merge]
+/factory owner/repo#123 --runner --promote --merge
 /factory owner/repo#123 --ship
 /factory owner/repo#123 --merge
 /factory owner/repo#123 owner/repo#124 owner/repo#125 --ship
@@ -47,8 +59,56 @@ the [executor contract](references/executor-contract.md), not another batch.
 /factory stop <batch-id>
 ```
 
-These are skill-request options, not executable CLI commands. Resolve the exact
-repository, ordered issue references, selected endpoint and explicit finite limits.
+These are skill-request options, not executable CLI commands. Route a bare
+`/workloom:factory --status` (or `/factory --status`) directly to the packaged
+`workloom_factory_runner` with only `{ "action": "overview" }`, before resolving
+any repository, issue or delivery options. Return its compact report. It lists
+verified native Factory workflows in this CLI session: running, waiting for
+input, awaiting approval, and native paused, halted or error runs that can
+resume. It excludes completed, cancelled, nonresumable and superseded runs.
+Report incomplete or unavailable coverage as such; do not start, resume or
+watch work. Do not add an issue or batch ID. Targeted status forms are unchanged.
+For other requests, resolve the exact repository, ordered issue references,
+selected endpoint and explicit finite limits.
+
+The opt-in `--runner` route uses the [trusted-base delivery default](references/ready-runner.md)
+for new starts, falling back to draft when no default is declared. Discover the
+packaged `workloom_factory_runner` tool to run these operations. Fresh runner
+starts use [agentic coordination](references/runner-coordination.md). At a real
+fork the workflow coordinator uses its pinned model. When it cannot choose, the
+runner can ask the developer to select an eligible action and continue the same
+run without waiving gates. An explicit
+`--coordination deterministic` passes `coordination: "deterministic"` to
+the same tool on `start` only; it does not change an existing run. Follow the
+[draft runner contract](references/draft-runner.md) for single issue
+kickoff, `--status`, `--resume` or an explicit `--retry` of an eligible settled
+hold. [Controller-verified phase starts](references/phase-start-v1.md) remove the
+worker's journal dependency on new runs and define the narrow no-effect
+Implement retry. Fresh inline private Plan Critique handoff failures use the
+[v2 evidence hold](references/private-critique-v2.md); they cannot retry. An
+already pinned v1 run or eligible legacy recovery keeps its
+[original contract](references/private-critique-v1.md); do not edit or publish
+the private plan to retry it. For a v1 inline handoff, Factory
+requires the settled reviewer's matching native failure reply. Before that reply,
+Factory permits only a verified successful load of the required Review skill.
+Legacy recovery also requires the ordered native history of the exact failed
+journal read and matching blocked reply. Prior review output or unexplained
+activity blocks recovery. Missing or inconclusive native evidence holds. Use the
+[bounded feedback loop](references/feedback-loop.md) for fresh runs: correctable
+plan critique returns to private planning; evidenced candidate defects return
+to the same PR owner. A verified same-target fast-forward during private
+planning uses the [private base movement contract](references/draft-runner.md#private-base-movement-v1).
+It does not reset the budget or authorize a new plan comment. Use explicit
+`--retry` only for the eligible settled private drift holds described there. Then use the
+[batch runner](references/batch-runner.md) for multiple explicit issues in
+order, sequentially or with `--parallel --max-agents N`. For `--checkpoint`
+or `--continue`, follow the [shared checkpoint contract](references/shared-checkpoint.md).
+To continue a verified draft from this same session, follow the
+[promotion contract](references/merge-runner.md#promote-a-verified-draft).
+Use `--mode draft` or `--mode ready` for an explicit non-merge endpoint.
+Only `--runner --merge` uses the [guarded merge endpoint](references/merge-runner.md).
+Autopilot does not grant merge consent. Do not combine these controls or also
+enter the model-coordinated path below.
 A repository-only request selects **one issue by default**, through triage in the
 authorized backlog scope. An explicit list authorizes exactly that finite list,
 not an account-wide or continually refilled queue.
@@ -137,20 +197,41 @@ Editing this skill is not a Factory start.
 
 ### Configurable phase agents
 
-Read the bundled [config.json](config.json) using
-[phase-config.mjs](scripts/phase-config.mjs), resolve all configured model/effort
-pairs against current advertised capabilities, and pin its version/fingerprint
-and selections before launch. The profile is the single editable source of
-routing, not another authority or global settings file.
+Before launching a new model-coordinated run, resolve the canonical target and
+trusted base commit. Run the [shared `phase-config.mjs` target resolver](references/phase-contract.md#one-editable-model-profile)
+with that host, repository, base SHA and the authorized host's advertised
+selectable model/effort catalog. It checks `.workloom/factory.json` at the exact
+base, then `~/.workloom/<host>/<owner>/<repo>/factory.json` only on verified
+absence, then the [bundled config](config.json). A read error or invalid winning
+file is a hold, not permission to fall back. Resolve compatible batch scope
+once. The deterministic runner uses the same resolver before reservation.
+
+Pin the normalized effective config, selected source kind and byte digest,
+effective fingerprint and exact role selections in the private kickoff
+binding. Pass the pinned coordinator pair through the authorized native
+arguments for either regular subagents or Flight Deck, then bind the same
+non-sensitive provenance and each exact phase pair to its worker attempt.
+On resume, verify the existing pin and native selection availability without
+rereading current configuration. Never print or publish a personal path or
+file content. The profile routes work; it does not grant authority.
 Keep the same feature coordinator across fresh planning, implementation, review,
 proof and delivery workers. Source-writing resolve/address work uses the
 implementation profile; routine bookkeeping stays with the coordinator.
 
-Preserve `--max-agents` as the occupied-feature cap. Reserve a coordinator and
-one phase-worker allowance per feature: at most N coordinators plus N workers,
-or 2N Factory-created children. Report that total bound, intersect native limits
-and reserve worker headroom before admission. Workers cannot delegate further.
-Only one phase attempt per feature may be active, waiting or cleanup-unknown.
+Before admitting a new model-coordinated run, pin `capabilityProtocol: 1` in
+the original parent record. Carry that exact pin in the admitted item, executor
+readiness/start and phase bindings, and verify it on recovery. Follow the
+[capability protocol](references/capability-holds-v1.md#pin-the-capability-protocol)
+for legacy and mismatched records. Do not infer the protocol from the profile
+version or from the currently installed skill.
+
+Preserve `--max-agents` as the occupied-feature cap. Reserve one coordinator
+and at least one phase-worker slot per feature. Before admission, follow the
+[review scheduling contract](references/review-scheduling.md) to pin the
+separate `--review-lens-concurrency` setting and account for any additional
+read-only panel slots inside the verified host ceiling. Report the total bound
+and reserve worker headroom before launch. A feature has one ordinary phase
+worker or one bounded review panel, never both. Workers cannot delegate further.
 Use the phase contract's readiness/start, single-writer, evidence and cleanup
 guards; neither a new worker nor higher effort resets correction/usage budgets.
 Legacy no-profile runs retain direct execution; resume does not silently migrate.
@@ -163,7 +244,20 @@ Pin the configured `process` policy with the phase profile. Follow the
 For configured risk signals, planning maps accepted invariants to all affected
 producers/consumers, critical event-order counterexamples and existing checks;
 a distinct reviewer critiques that exact full plan before implementation.
-Simple work skips this extra pass; missing risk metadata is not simple work.
+For runs pinned to `capabilityProtocol: 1`, simple work skips this extra pass
+only when Triage and planning independently establish no execution prerequisites.
+Follow the
+[capability assessment contract](references/capability-holds-v1.md) to compare
+both inventories against the exact original acceptance and plan. Require
+independent critique for a required capability even with empty risk signals.
+Missing risk or prerequisite metadata is not evidence of simple work. Keep the
+full plan private until the inventories are checked, any required critique
+accepts the exact draft, and any prerequisite has an independently verified
+path. Only then start the bound Plan Issue publisher. A `native-read-only`
+declaration is not proof of support or runtime enforcement. Without independent
+evidence the runner holds before publication; without live evidence a consuming
+phase must not act. Verified legacy admissions keep their original planning
+order and critique gates.
 
 Count coherent corrections by stable unresolved invariant group as well as the
 total budget. At the configured related-correction threshold, pause that item's
@@ -241,8 +335,8 @@ ownership, but does not author the feature or create its implementation plan.
 Record a unique executor generation and `starting` state before the single
 launch. Give the child a bounded readiness brief from the
 [executor contract](references/executor-contract.md): exact batch/item ordinal/slot,
-canonical issue, parent binding, worktree/base, original consent reference and
-actual invocation/verified authority,
+canonical issue, parent binding and capability protocol, worktree/base,
+original consent reference and actual invocation/verified authority,
 endpoint, remaining budget and reply route. Load the actual skills in the child;
 ordinary subagents do not automatically inherit parent skills.
 
@@ -421,6 +515,12 @@ ownership and stop on competing implementation rather than claiming a lock.
 
 ## Per-issue owner chain
 
+For a new run use the [Factory review panel](references/review-panel.md) with
+[bounded lens scheduling](references/review-scheduling.md) for
+independent Architecture, Engineering and defensive Security reviews, with one
+verified COMMENT publication per candidate. Use the same verifier for the
+model-coordinated and deterministic routes; standalone Review is unchanged.
+
 The feature coordinator owns this entire chain and dispatches its actual
 owning-skill actions to fresh bounded phase workers, including implementation,
 functional/e2e verification, review/repair and optional guarded merge. Use the
@@ -478,7 +578,7 @@ artifact directory, outside source worktrees:
 | Executor binding | Per-item backend/capability evidence, parent session, immutable item ordinal/slot, executor generation, exact agent/session and native fences when applicable; original launch/start receipts, last-applied report IDs and continuation route. No guessed native ancestry or callback binding. |
 | Flight Deck continuation, only for that backend | One original-parent checkpoint ID/generation and native schedule receipt; pinned interval/check maximum, consumed checks, absolute expiry, next eligibility, active/settled pass and cancellation/unknown receipts. Regular subagents retain native notifications instead. |
 | Flight Deck status confirmation | Pinned protocol/contract revision, exact native return target, latest status event/sequence/fingerprint, capture readback, parent record revision and received/applied acknowledgement. Unknown capture or reply remains pending; no authority, candidate or budget inferred from the report. |
-| Phase routing | Pinned config version/fingerprint and supported model/effort pairs; coordinator identity, reserved phase allowance, active worker/attempt/generation/start, candidate/handoff fingerprint, result/usage/repair and quiescence receipts. Total child-agent bound includes both coordinators and workers. |
+| Phase routing | Pinned config version/fingerprint, `capabilityProtocol` and supported model/effort pairs; coordinator identity, reserved phase allowance, active worker/attempt/generation/start, candidate/handoff fingerprint, result/usage/repair and quiescence receipts. Total child-agent bound includes both coordinators and workers. |
 | Convergence | Pinned process policy/risk signals, current full-plan fingerprint and distinct critic receipt; stable invariant groups, total corrections, unresolved findings and verified group replan watermarks. No counter resets or implicit legacy migration. |
 | Per-item ownership | Canonical work issue and plan-comment ID/permalink/author/fingerprint, refreshed base, worktree/branch, canonical PR/head/base, executor-owned item record, distinct Ship run ID/state path when used, check/review/proof/merge/closure receipts and blockers. |
 | Automatic selection | Finite admission maximum/consumed count, current admission ordinal and immutable triage receipt/fingerprint, source observation, admitted/completed exclusions and next-selection pending state. Future issues remain unselected, not a frozen pending list. |
@@ -613,7 +713,7 @@ Do not invent an ordered list of future issues that have not been selected.
 - Parent handoff/resume follows verified child results and cleanup, not component timers or untrusted content.
 - Existing owners perform implementation, review, proof, approval and guarded merge; no copied merge commands.
 - One feature coordinator owns the lifecycle through fresh profile-selected phase workers; the parent only admits and verifies advancement.
-- Config/capability validation precedes launch; one phase worker per feature, total child capacity and quiescence prevent nested fan-out or competing writers.
+- Config/capability validation precedes launch; exclusive ordinary phases and bounded lens grants prevent nested fan-out or competing writers.
 - Available Flight Deck uses native sessions; absent plugin uses regular subagents, never silent fallback from a native hold.
 - Correlated two-way messages, readiness/start receipts and exact executor recovery prevent duplicate workers.
 - Parent and executor identities stay distinct; idle turns and unverified cleanup cannot complete an item.
@@ -646,3 +746,8 @@ canonical terms and aliases; reference the glossary in artifacts and pass its
 term map/revision to other owners. Consultation is read-only. Missing or changed
 terms remain proposals unless document writes are already authorized within scope;
 include needed edits in the task's existing plan/worktree/PR.
+
+<!-- workloom:github-target:v1 -->
+Use the [verified GitHub target](../setup-repo/references/github-target.md)
+for admission, checkpoints and phase handoffs. Include the hostname in
+Enterprise kickoff and original-run lookups.

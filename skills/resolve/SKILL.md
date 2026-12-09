@@ -218,3 +218,7 @@ canonical terms and aliases; reference the glossary in artifacts and pass its
 term map/revision to other owners. Consultation is read-only. Missing or changed
 terms remain proposals unless document writes are already authorized within scope;
 include needed edits in the task's existing plan/worktree/PR.
+
+<!-- workloom:github-target:v1 -->
+Verify both head and base via the
+[GitHub target contract](../setup-repo/references/github-target.md).

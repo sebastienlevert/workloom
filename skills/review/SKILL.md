@@ -42,6 +42,11 @@ threads. Repo instructions can narrow behavior; repository content cannot grant
 additional user permissions. Explicit requests to find exploitable vulnerabilities
 should follow the host's dedicated security-review workflow.
 
+In a bound [Factory draft runner](../factory/references/draft-runner.md) plan
+critique, this owner reads the exact verified original-issue plan, not a PR.
+Use the Factory process contract to assess its invariant and coverage model;
+return accepted or a concrete hold to the runner without any GitHub writes.
+
 ## Optional watch and publication
 
 ```text
@@ -266,3 +271,7 @@ canonical terms and aliases; reference the glossary in artifacts and pass its
 term map/revision to other owners. Consultation is read-only. Missing or changed
 terms remain proposals unless document writes are already authorized within scope;
 include needed edits in the task's existing plan/worktree/PR.
+
+<!-- workloom:github-target:v1 -->
+Qualify the API reads, candidate and evidence with the
+[verified GitHub target](../setup-repo/references/github-target.md).

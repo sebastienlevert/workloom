@@ -94,6 +94,11 @@ relevant input hashes, check artifacts and selected media in the session
 directory. Run its bundled checker before publication (`captured` phase) and
 after readback (`--published`). It performs no new scenario/test execution.
 
+For a bound [Factory draft runner](../factory/references/draft-runner.md) attempt,
+include `<!-- workloom:factory-proof:<attemptId> -->` in the owned proof comment
+and cover it in the existing readback. On read-only recovery, verify the exact
+candidate and original proof; do not create or replace a comment.
+
 ## 3. Publish strong proof on the PR
 
 Use one concise conversation comment, separate from the code-review COMMENT.
@@ -188,3 +193,7 @@ canonical terms and aliases; reference the glossary in artifacts and pass its
 term map/revision to other owners. Consultation is read-only. Missing or changed
 terms remain proposals unless document writes are already authorized within scope;
 include needed edits in the task's existing plan/worktree/PR.
+
+<!-- workloom:github-target:v1 -->
+Use the [verified GitHub target](../setup-repo/references/github-target.md)
+for proof and asset readback. Report unavailable Enterprise upload as a hold.

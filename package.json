@@ -5,11 +5,16 @@
   "scripts": {
     "test": "node --test",
     "validate": "node scripts/validate-marketplace.mjs",
+    "pages:build": "node scripts/pages.mjs build",
+    "pages:validate": "node scripts/pages.mjs validate",
     "test:paper:browser": "node --test tests/paper-browser.test.mjs tests/paper-themes.test.mjs",
     "test:video": "python skills/video/scripts/test_video.py"
   },
   "engines": { "node": ">=22" },
   "devDependencies": {
+    "github-slugger": "^2.0.0",
+    "markdown-it": "^14.1.0",
+    "parse5": "^7.3.0",
     "playwright": "1.64.0"
   },
   "dependencies": {
