@@ -182,16 +182,23 @@ export async function observeCoordinatorResult(session, native) {
       (type !== 'assistant.message' || noTools(data?.toolRequests) &&
         (noTools(data?.serverTools) || data.serverTools?.provider === 'openai-responses' && Object.keys(data.serverTools).length === 1))) &&
     new Set(events.map(({ id }) => id)).size === events.length, 'Coordinator history is not attributable');
-  let turn, configured = false, started = false;
-  const completedTurns = new Set();
-  for (const { type, data } of events.slice(1, -1)) {
-    if (type === 'subagent.configured') {
-      assert(!configured && !started && typeof data?.model === 'string' && data.model === native.model &&
-        (data.reasoningEffort === undefined || data.reasoningEffort === native.reasoningEffort) && typeof data.multiTurn === 'boolean');
-      configured = true;
-      continue;
+  const body = events.slice(1, -1);
+  if (body[0]?.type === 'subagent.configured') {
+    const { model, reasoningEffort, contextTier, multiTurn } = body.shift().data ?? {};
+    assert(typeof model === 'string' && model === native.model &&
+      (reasoningEffort === undefined || reasoningEffort === native.reasoningEffort) && typeof multiTurn === 'boolean' &&
+      (contextTier === undefined || hasId(contextTier)));
+    if (body[0]?.type === 'session.model_change') {
+      const selection = body.shift().data;
+      assert(selection?.source === 'agent' && selection.cause === undefined && selection.newModel === model &&
+        (start.data.model === undefined || start.data.model === model) && reasoningEffort === native.reasoningEffort &&
+        selection.reasoningEffort === reasoningEffort && selection.contextTier === contextTier,
+      'Coordinator startup model does not match its configuration');
     }
-    started = true;
+  }
+  let turn, content;
+  const completedTurns = new Set();
+  for (const { type, data } of body) {
     if (type === 'assistant.turn_start') {
       assert(!turn && hasId(data?.turnId) && !completedTurns.has(data.turnId) &&
         (data.model === undefined || data.model === native.model));
@@ -200,11 +207,16 @@ export async function observeCoordinatorResult(session, native) {
       assert(turn && data?.turnId === turn && (data.model === undefined || data.model === native.model));
       completedTurns.add(turn);
       turn = undefined;
-    } else assert(dialogue.has(type));
+    } else {
+      assert(dialogue.has(type));
+      if (type === 'assistant.message') {
+        assert(data?.turnId === undefined || turn && data.turnId === turn, 'Coordinator reply names a different turn');
+        content = data?.content;
+      }
+    }
   }
   assert(!turn, 'Coordinator turn did not settle');
   if (native.status !== 'completed') return;
-  const content = events.findLast(({ type }) => type === 'assistant.message')?.data?.content;
   if (typeof content === 'string' && content.length <= 32768) return parseReply(content);
 }
 

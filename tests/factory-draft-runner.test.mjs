@@ -1298,21 +1298,29 @@ test('agentic runner preserves correction groups when reviewers reuse a prior ca
 });
 
 test('agentic runner reconciles a late coordinator settlement without replay or double charge', async (t) => {
-  for (const scenario of ['proposal', 'fallback', 'lifecycle', 'failed', 'permission', 'nested-agent', 'cancelled', 'tool-count', 'unknown-count', 'mismatched-turn']) await t.test(scenario, async (t) => {
+  const lifecycle = ['lifecycle', 'startup-model', 'wrong-startup-model', 'late-model-change', 'mismatched-turn', 'wrong-reply-turn'];
+  const safe = ['proposal', 'fallback', 'lifecycle', 'startup-model', 'failed'];
+  for (const scenario of [...safe, ...lifecycle.filter((name) => !safe.includes(name)),
+    'permission', 'nested-agent', 'cancelled', 'tool-count', 'unknown-count']) await t.test(scenario, async (t) => {
     const usable = !['fallback', 'failed'].includes(scenario);
-    const unsafe = !['proposal', 'fallback', 'lifecycle', 'failed'].includes(scenario);
+    const unsafe = !safe.includes(scenario);
     let visible = false;
     const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
       projectUsage: (agents) => agents.flatMap((agent) => !agent.label.includes(':coordination:') ? [agent] : !visible ? [] :
         [{ ...agent, status: scenario === 'failed' ? 'failed' : agent.status }]),
       projectEvents(events) {
         return events.flatMap((event) => {
-          if (['lifecycle', 'mismatched-turn'].includes(scenario) && event.type === 'assistant.message' && event.agentId.startsWith('decision-')) {
-            const model = h.profile.selections.coordinator.model;
+          if (lifecycle.includes(scenario) && event.type === 'assistant.message' && event.agentId.startsWith('decision-')) {
+            const { model, reasoningEffort } = h.profile.selections.coordinator;
             const entry = (type, data) => ({ ...event, id: type, type, data });
-            return [entry('subagent.configured', { model, multiTurn: false }),
-              entry('assistant.turn_start', { turnId: '0', model }), event,
-              entry('assistant.turn_end', { turnId: scenario === 'lifecycle' ? '0' : '1', model })];
+            const modelChange = entry('session.model_change', { source: 'agent',
+              newModel: scenario === 'wrong-startup-model' ? 'foreign-model' : model, reasoningEffort, contextTier: 'default' });
+            return [entry('subagent.configured', { model, reasoningEffort, contextTier: 'default', multiTurn: false }),
+              ...(['startup-model', 'wrong-startup-model'].includes(scenario) ? [modelChange] : []),
+              entry('assistant.turn_start', { turnId: '0', model }),
+              ...(scenario === 'late-model-change' ? [modelChange] : []),
+              { ...event, data: { ...event.data, turnId: scenario === 'wrong-reply-turn' ? '1' : '0' } },
+              entry('assistant.turn_end', { turnId: scenario === 'mismatched-turn' ? '1' : '0', model })];
           }
           if (event.type !== 'subagent.completed' || !event.agentId.startsWith('decision-')) return [event];
           if (scenario === 'failed') return [{ ...event, type: 'subagent.failed', data: { ...event.data, error: 'fixture failure' } }];
