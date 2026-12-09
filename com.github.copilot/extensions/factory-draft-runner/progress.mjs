@@ -1,4 +1,5 @@
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
+import { unresolvedReviewFinding } from './runner.mjs';
 import { phaseDiagnostics } from './phase-start.mjs';
 import { privateCritiqueDiagnostics } from './private-critique.mjs';
 import { recoveryExhausted, recoveryHold, recoveryPending } from './worker-recovery.mjs';
@@ -128,6 +129,7 @@ const unavailableReason = 'No safe blocker detail is available.';
 // Match fixed controller messages only; worker prose is not display evidence.
 const displayableHoldReasons = new Set([
   ...phaseDiagnostics,
+  unresolvedReviewFinding,
   coordinationStale, developerPending,
   capabilityHold, unavailableHold, unresolvedCapability,
   recoveryExhausted, recoveryHold, recoveryPending,

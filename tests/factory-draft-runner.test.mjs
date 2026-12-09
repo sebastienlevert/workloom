@@ -721,6 +721,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
               const result = { version: 1, lens: subject.lens.id, binding: subject.binding, candidate: subject.candidate,
                 summary: 'The trace covered restart and state ownership.' };
               try {
+                if (subject.priorFindings && subject.lens.id === 'architecture') result.dispositions = subject.priorFindings.map(({ id }) =>
+                  ({ id, state: 'resolved', evidence: 'Verified on corrected fixture head.' }));
                 return lensResponse ? await lensResponse(subject, result, observation) : result;
               } finally {
                 observation.status = 'completed';
@@ -1207,6 +1209,32 @@ test('agentic runner makes only evidence-bound choices at real forks', async (t)
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').length, 1);
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 0);
     assert.equal(h.read('native-run:coordination-budget:2'), undefined);
+  });
+});
+
+test('agentic runner requires explicit re-review disposition before proof', async (t) => {
+  for (const assessment of ['omitted', 'conflicting', 'resolved']) await t.test(assessment, async (t) => {
+    const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
+      lensResponse(subject, receipt) {
+        if (subject.candidate.head === target.head && subject.lens.id === 'engineering') {
+          return { ...receipt, finding: panelFinding };
+        }
+        if (subject.priorFindings && assessment === 'omitted') delete receipt.dispositions;
+        if (subject.priorFindings && assessment === 'conflicting' && subject.lens.id === 'engineering') {
+          receipt.dispositions = subject.priorFindings.map(({ id }) => ({ id, state: 'open', evidence: 'Trigger remains.' }));
+        }
+        return receipt;
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result.status, assessment === 'resolved' ? 'verified-draft' : 'blocked');
+    assert.equal(h.calls.some(({ attempt }) => attempt.phase === 'proof'), assessment === 'resolved');
+    if (assessment !== 'resolved') assert.match(result.reason, /explicit current-head disposition/);
+    else {
+      const publication = h.calls.find(({ attempt }) => attempt.phase === 'publish-re-review');
+      assert.match(publication.attempt.inputs['re-review'].panel.body, /Prior finding dispositions:/);
+    }
   });
 });
 

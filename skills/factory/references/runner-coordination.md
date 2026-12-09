@@ -17,8 +17,9 @@ At a real fork the controller supplies bounded scope, evidence fingerprints,
 candidate, policy, remaining allowance and an enumerated action set. For
 example, a choice between current actionable panel findings changes which
 finding Address sees first. An independent re-review on the next candidate
-determines which old findings still apply; retain the old evidence and record
-when a finding is no longer reported before moving to proof. The coordinator
+determines which old findings still apply. In v3, silence does not clear an old
+finding: a required reviewer must give a current-candidate disposition with
+evidence, with no opposing required reviewer, before it can be cleared. The coordinator
 cannot override convergence limits, change a candidate, or route around a gate.
 
 Fresh v3 runs call the existing workflow-local coordinator with its pinned

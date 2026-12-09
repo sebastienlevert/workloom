@@ -19,6 +19,7 @@ import { capabilityHold, inventoryDiagnostic, missingInventory, projectDiagnosti
 
 export const dispatchCapabilityHold = Symbol('dispatch capability hold');
 export const dispatchDeveloperInput = Symbol('dispatch developer choice');
+export const unresolvedReviewFinding = 'A previous finding lacks an explicit current-head disposition from an independent reviewer.';
 
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const fingerprint = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -380,6 +381,7 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof, validationPr
     ...(capabilityProtocol ? { capabilityProtocol } : {}),
     ...(capabilityProtocol && checkpointSeedFingerprint && phase.id === 'plan' ? { seededCapability: true } : {}),
     ...(implementRecovery ? { implementRecovery } : {}), ...(coordination ? { coordination } : {}) };
+  if (phase.priorFindings?.length) attempt.priorFindings = phase.priorFindings;
   attempt.binding = digest(attempt);
   return attempt;
 }
@@ -614,7 +616,9 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     }
     if (!feedback) {
       from = ordinal === 1 ? 'review' : 're-review';
-      yield pass(from, ordinal);
+      const priorFindings = binding.coordination?.version === 3 && ordinal > 1
+        ? [...outstanding].map(([id, finding]) => ({ id, ...finding })) : [];
+      yield { ...pass(from, ordinal), ...(priorFindings.length && { priorFindings }) };
       if (binding.panelProtocol) yield pass(ordinal === 1 ? 'publish-review' : 'publish-re-review', ordinal);
       feedback = inputs[from].feedback;
       if (binding.coordination) {
@@ -713,7 +717,8 @@ function coordinationFrontier(binding, state, inputs, producing, journal) {
   const { runId, coordination: pin } = binding;
   state.recordDisposition = (id, prior, review, ordinal) => {
     const key = `${runId}:finding-disposition:${ordinal}:${id}`;
-    const proof = { finding: digest(prior), head: review.head, evidence: digest(review), disposition: 'not-reported-on-current-review' };
+    const proof = { finding: digest(prior), head: review.head, evidence: digest(review),
+      disposition: pin?.version === 3 ? 'resolved-by-current-review' : 'not-reported-on-current-review' };
     const saved = journal.read(key);
     if (saved === undefined && state.write && journal.claim(key, proof)) return true;
     return journal.read(key) !== undefined && digest(journal.read(key)) === digest(proof) || saved === undefined && !state.write;
