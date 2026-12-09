@@ -57,6 +57,7 @@
           "repository": { "type": "string" },
           "host": { "type": "string" },
           "issue": { "type": "integer", "minimum": 1 },
+          "critiquePage": { "type": "integer", "minimum": 1, "description": "Read one full private critique page for the exact issue in this run, with action status." },
           "scopes": { "type": "array", "minItems": 2, "maxItems": 16, "items": { "type": "object" } },
           "mode": { "type": "string", "enum": ["sequential", "parallel"] },
           "maxAgents": { "type": "integer", "minimum": 1, "maximum": 16 },

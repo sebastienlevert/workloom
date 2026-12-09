@@ -920,7 +920,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     },
   };
   let controller;
-  const connect = (privateProtocol = privateCritique === 'default' ? undefined : privateCritique ? 1 : 0) => {
+  const connect = (privateProtocol = privateCritique === 'current' ? undefined : privateCritique === 'default' ? 2 : privateCritique ? 1 : 0) => {
     const storage = openJournal(path);
     journal = afterClaim ? { ...storage, claim(key, value) {
       const claimed = storage.claim(key, value);
@@ -1829,6 +1829,169 @@ test('a base-only charge cannot fund a candidate repair, and old-base critique i
 test('private Plan Critique handoff and recovery', async (t) => {
   const { testPrivateCritique } = await harness(t);
   await testPrivateCritique(t);
+});
+
+const privateEntry = (cause, observation, evidence = null) => ({
+  cause, observation, impact: 'This leaves an observable acceptance condition untested.',
+  resolution: 'Add a check that distinguishes this behavior from the fallback.', evidence,
+});
+const round = (result, verdict, { findings = [], advisories = [], dispositions = [], condition = null, nextStep = null } = {}) => ({
+  ...result, receipt: { ...result.receipt, accepted: verdict === 'accepted',
+    review: { verdict, findings, advisories, dispositions, condition, nextStep } },
+});
+const accountingFor = (attempt, state = 'resolved') => (attempt.inputs.privatePlanning?.open ?? []).map(({ id }) =>
+  ({ id, state, evidence: 'The current revision has a separate invocation and assertion for this condition.' }));
+
+test('private critique rounds preserve the second objection and reconcile one exact publication', async (t) => {
+  const prose = 'Fixture-only proof is insufficient: the recovery scenario needs a supported host observation.';
+  let lose = true;
+  const h = await harness(t, { loop: true, risky: true, phaseStart: true, movement: true, capability: true, workerRecovery: true,
+    privateCritique: 'current', correctionLimit: 2,
+    afterClaim(key) {
+      if (lose && key === 'native-run:plan:result') { lose = false; throw new Error('Lost activation after publication'); }
+    },
+    respond({ attempt, result, mode, publications }) {
+      const { phase, attemptId, inputs } = attempt;
+      classifyFixture(attempt, result);
+      if (phase === 'draft-plan') {
+        result.receipt.accounting = accountingFor(attempt);
+        if (attemptId.endsWith('-3')) {
+          assert.equal(inputs.privatePlanning.consumed, 2);
+          assert.equal(inputs.privatePlanning.latest.findings[0].observation, prose);
+          assert.equal(inputs.privatePlanning.open.length, 3);
+        }
+      }
+      if (phase === 'draft-critique') {
+        if (attemptId.endsWith('-2')) return privateBlock(attempt, prose);
+        if (attemptId.endsWith('-3')) return round(result, 'accepted', { dispositions: accountingFor(attempt),
+          advisories: [privateEntry('diagnostics', 'Link the observed diagnostic in follow-up documentation.')] });
+        return round(result, 'revise', { findings: [
+          privateEntry('coverage', 'The first plan does not observe activity coverage.', 'Fixture review, case A'),
+          privateEntry('fallback', 'The fallback is not distinguished from terminal success.'),
+        ], advisories: [privateEntry('documentation', 'Mention that the offline regression is limited.') ] });
+      }
+      if (phase === 'plan') {
+        assert.equal(inputs['draft-plan'].accounting, undefined);
+        assert.equal(inputs['draft-critique'].review, undefined);
+        assert.equal(inputs.privatePlanning, undefined);
+        if (mode === 'reconcile') return publications.get('original');
+        assert(!publications.has('original'));
+        assert.match(inputs['draft-plan'].body, /<!-- workloom:plan:native-run:plan -->/);
+        assert.equal(result.receipt.fingerprint, inputs['draft-critique'].planFingerprint);
+        publications.set('original', result);
+      }
+      if (phase === 'implement') assert.equal(inputs['draft-critique'].review, undefined);
+      return result;
+    } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).status, 'halted');
+  const status = await h.invoke({ action: 'status', ...select });
+  assert.equal(status.critiquePages, 3);
+  const page = await h.invoke({ action: 'status', ...select, critiquePage: 2 });
+  assert(page.report.includes(prose));
+  assert.match(page.report, /Unavailable: reviewer did not supply evidence/);
+  assert.match(page.report, /assess the objection as stated/);
+  assert.equal(h.logs.some((line) => line.includes(prose)), true);
+  h.connect();
+  const settled = await h.invoke({ action: 'resume', ...select });
+  assert.equal(settled.result.status, 'verified-draft');
+  assert.deepEqual(await h.invoke({ action: 'status', ...select, critiquePage: 2 }), page);
+  assert.equal(h.publications.size, 1);
+  assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-plan').length, 3);
+  assert.equal(h.calls.filter(({ attempt, mode }) => attempt.phase === 'plan' && mode === 'execute').length, 1);
+});
+
+test('private critique rounds resume an interrupted result or revision without dispatching it twice', async (t) => {
+  for (const suffix of ['draft-critique:handoff-result', 'draft-plan-2:result']) {
+    await t.test(suffix, async (t) => {
+      let interrupted = false;
+      const h = await harness(t, { loop: true, risky: true, privateCritique: 'current', phaseStart: true,
+        afterClaim(key) {
+          if (!interrupted && key === `native-run:${suffix}`) {
+            interrupted = true;
+            throw new Error('Lost activation after durable claim');
+          }
+        },
+        respond({ attempt, result, publications }) {
+          if (attempt.phase === 'draft-plan') {
+            result.receipt.accounting = accountingFor(attempt);
+            if (attempt.attemptId.endsWith('-2')) assert.equal(attempt.inputs.privatePlanning.consumed, 1);
+          }
+          if (attempt.phase === 'draft-critique') {
+            if (attempt.attemptId.endsWith('-2')) return round(result, 'accepted', { dispositions: accountingFor(attempt) });
+            return round(result, 'revise', { findings: [privateEntry('coverage', 'The plan overlooks the original recovery case.')] });
+          }
+          if (attempt.phase === 'plan') {
+            assert.equal(publications.size, 0);
+            publications.set('plan', result);
+          }
+          return result;
+        } });
+      await h.invoke({ action: 'start', scope });
+      assert.equal((await h.settle()).status, 'halted');
+      h.connect();
+      assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-plan').length, 2);
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique').length, 2);
+      assert.equal(h.publications.size, 1);
+    });
+  }
+});
+
+test('private critique rounds hold without dropping bounded reviews or spending extra corrections', async (t) => {
+  for (const kind of ['external', 'writer', 'repeated', 'budget', 'oversize', 'missing-disposition', 'stale', 'permission']) {
+    await t.test(kind, async (t) => {
+      const finding = privateEntry('coverage', 'The plan does not observe activity coverage.',
+        'Authorization: Bearer example-credential');
+      const second = privateEntry('fallback', 'The fallback is not distinguished from terminal success.');
+      const h = await harness(t, { loop: true, risky: true, privateCritique: 'current', correctionLimit: kind === 'repeated' ? 3 : 1,
+        projectEvents: (events) => kind === 'permission' ? [...events,
+          { type: 'permission.completed', id: 'denied', agentId: 'agent-3' }] : events,
+        respond({ attempt, result }) {
+          const { phase, attemptId, inputs } = attempt;
+          if (phase === 'draft-plan') {
+            if (kind === 'writer' && attemptId.endsWith('-2')) {
+              assert.equal(inputs.privatePlanning.latest.findings[0].evidence, '[Redacted: sensitive or private detail]');
+              return { ...result, receipt: { baseSha: scope.baseSha,
+                writerHold: { condition: 'No external trace is available.', nextStep: 'Provide the trace through the authorized source.' } } };
+            }
+            result.receipt.accounting = accountingFor(attempt);
+          }
+          if (phase !== 'draft-critique') return result;
+          if (kind === 'permission') return privateBlock(attempt, 'Could not read the required observation.');
+          if (kind === 'external') return round(result, 'external', { findings: [finding, second],
+            condition: 'The approved live host is unavailable.', nextStep: 'Provide a supported host observation.' });
+          if (kind === 'oversize') return round(result, 'revise',
+            { findings: [{ ...finding, observation: 'a'.repeat(1025) }] });
+          if (kind === 'stale') return round({ ...result, receipt: { ...result.receipt, planFingerprint: planHash } }, 'accepted');
+          if (attemptId.endsWith('-2')) {
+            if (kind === 'missing-disposition') return round(result, 'accepted');
+            const renamed = { ...finding, cause: 'relabeled-coverage' };
+            return round(result, 'revise', {
+              findings: [second, renamed, ...(kind === 'budget' ? [privateEntry('new', 'Another test does not cover the hold.')] : [])],
+              dispositions: accountingFor(attempt, 'open'), advisories: [privateEntry('note', 'Advisory does not buy a revision.')],
+            });
+          }
+          return round(result, 'revise', { findings: [finding, second] });
+        } });
+      await h.invoke({ action: 'start', scope });
+      assert.equal((await h.settle()).result.status, 'blocked');
+      assert.equal(h.calls.some(({ attempt }) => ['plan', 'implement'].includes(attempt.phase)), false);
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-plan').length,
+        ['writer', 'repeated', 'budget', 'missing-disposition'].includes(kind) ? 2 : 1);
+      const first = await h.invoke({ action: 'status', ...select, critiquePage: 1 });
+      assert(!first.report.includes('example-credential'));
+      assert(!JSON.stringify(h.read('native-run:draft-critique:handoff-result') ?? null).includes('example-credential'));
+      if (kind === 'external') assert.match(first.report, /Provide a supported host observation/);
+      if (kind === 'oversize') assert.match(first.report, /could not be represented safely/);
+      if (kind === 'writer') {
+        const second = await h.invoke({ action: 'status', ...select, critiquePage: 2 });
+        assert.match(second.report, /No external trace is available/);
+      }
+      if (kind === 'stale' || kind === 'permission') assert.equal(first.totalPages, 0);
+      else if (kind !== 'oversize') assert.match(first.report, /Redacted: sensitive or private detail/);
+    });
+  }
 });
 
 test('controller-verified starts let isolated workers publish the accepted bytes and deliver once', async (t) => {

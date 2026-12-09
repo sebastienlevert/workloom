@@ -15,7 +15,8 @@ import { bindScope, issueKey, implementRetryKey, phases, phasesFor, feedbackPhas
   privatePredecessor, readPrivateRecovery, implementPredecessor, readImplementRecovery, selectPinnedPhase,
   dispatchCapabilityHold, dispatchDeveloperInput, repairIdentity, unresolvedReviewFinding } from './runner.mjs';
 import { bindCheckpoint, checkpointAcceptance, privateRecoveryCheckpointVersion } from './checkpoint.mjs';
-import { describeProgress, displayHoldReason, displayPostMergeEvidence, formatFinish, formatOverview, formatStatus, localTimestamp,
+import { critiquePageEntry, describeProgress, displayHoldReason, displayPostMergeEvidence, formatCritiquePage,
+  formatFinish, formatOverview, formatStatus, localTimestamp,
   logEntry, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { chooseCoordinationAction, escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
@@ -24,6 +25,7 @@ import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promot
   readPromotion, revalidatePromotion } from './promotion.mjs';
 import { dispatchPrivateCritique, handoffFailure, privateCritiqueVersion, verifyImplementStartFailure, verifyLegacyPrivateFailure,
   verifySettledBaseMovement } from './private-critique.mjs';
+import { critiqueRoundsVersion } from './critique-rounds.mjs';
 import { baseMovementVersion, baseRevalidation, scopeAtBase } from './private-base.mjs';
 import { phaseHoldKinds, PhaseStartError, workerStartFailure } from './phase-start.mjs';
 import { observedLensReply, observeCoordinatorResult, projectWorkerTask, recoveryInstruction, settledWorkerEvidence, verifiedRecoveryKeys,
@@ -493,11 +495,14 @@ function ownerInstructions(endpoint, feedback, splitProof, checks, validation, f
   if (feedbackProtocol) instructions['feedback-loop'] = ownerVersion(readFileSync(
     new URL('../../../skills/factory/references/feedback-loop.md', import.meta.url), 'utf8'), baseMovement);
   if (privateCritiqueProtocol) {
-    assert([1, privateCritiqueVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
-    const path = new URL(`../../../skills/factory/references/private-critique-v${privateCritiqueProtocol}.md`, import.meta.url);
+    assert([1, privateCritiqueVersion, critiqueRoundsVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
+    const path = new URL(`../../../skills/factory/references/private-critique-v${Math.min(privateCritiqueProtocol, privateCritiqueVersion)}.md`, import.meta.url);
     const file = lstatSync(path);
     assert(file.isFile() && file.size <= 32768, 'Bundled private critique instructions unavailable');
     instructions['private-critique'] = readFileSync(path, 'utf8');
+    if (privateCritiqueProtocol === critiqueRoundsVersion) {
+      instructions['critique-rounds'] = readFileSync(new URL('../../../skills/factory/references/private-critique-v3.md', import.meta.url), 'utf8');
+    }
   }
   if (phaseStartProtocol) {
     const path = new URL('../../../skills/factory/references/phase-start-v1.md', import.meta.url);
@@ -627,7 +632,9 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff, pa
     're-review': 'Review the new exact candidate after its required validation. Use the same disposition as Review; further actionable findings can be corrected within the pinned budget. No writes.',
   })[phase.id];
   const loopFields = !attempt.feedbackProtocol ? '' : ({
-    'draft-critique': ', feedback when not accepted, optional advisory string',
+    'draft-critique': attempt.privateCritiqueProtocol === critiqueRoundsVersion ? ', review: the complete v3 report (see private critique rounds contract)' :
+      ', feedback when not accepted, optional advisory string',
+    'draft-plan': attempt.critiqueRounds ? ', accounting: ordered private disposition for every open finding (empty on initial draft); OR only baseSha and writerHold when an external condition prevents revision' : '',
     review: ', feedback when not clean, optional advisory string',
     're-review': ', feedback when not clean, optional advisory string',
     validate: ' OR only baseSha, pr, head, validationPolicySha256, feedback when a demonstrated in-scope source defect prevents success',
@@ -736,6 +743,7 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff, pa
     ...(attempt.capabilityProtocol ? [instructions['capability-holds']] : []),
     ...(handoff || privateRecovery ? [`Private critique contract (operator-only steps do not grant worker authority):\n${instructions['private-critique']}`] : []),
     ...(instructions['feedback-loop'] ? [instructions['feedback-loop']] : instructions['runner-feedback'] ? [instructions['runner-feedback']] : []),
+    ...(attempt.critiqueRounds || attempt.privateCritiqueProtocol === critiqueRoundsVersion ? [instructions['critique-rounds']] : []),
     `Owning skill from the installed Workloom package:\n${instructions[phase.skill]}`,
     `Runner contract from the same package:\n${instructions['draft-runner']}`,
     ...(instructions['ready-runner'] ? [`Ready-only endpoint overlay:\n${instructions['ready-runner']}`] : []),
@@ -848,7 +856,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         phaseStartProtocol === 1 && (feedbackProtocol === 1 || kickoff.binding.promotion?.plan?.capabilityAssessment ||
           kickoff.binding.checkpoint && kickoff.binding.localReceipts?.plan?.capabilityAssessment),
       'Incompatible capability diagnostics protocol');
-      assert(privateCritiqueProtocol === undefined || [1, privateCritiqueVersion].includes(privateCritiqueProtocol) && feedbackProtocol === 1 &&
+      assert(privateCritiqueProtocol === undefined || [1, privateCritiqueVersion, critiqueRoundsVersion].includes(privateCritiqueProtocol) && feedbackProtocol === 1 &&
         !kickoff.binding.checkpoint && !kickoff.binding.critiqueRecovery && !kickoff.binding.promotion,
       'Incompatible private critique protocol');
       assert(!privateRecovery || privateRecovery.version === 1 && privateCritiqueProtocol === 1 &&
@@ -864,7 +872,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         ownerInstructions(scope?.endpoint ?? 'draft', feedback, splitProof, kickoff.binding.requiredChecksOnly,
           validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, baseMovement, capabilityProtocol),
         kickoff.binding.owners, !(scope ?? batch?.issues[0])?.host);
-      const reviewOwner = privateCritiqueProtocol === privateCritiqueVersion ? {
+      const reviewOwner = privateCritiqueProtocol >= privateCritiqueVersion ? {
         path: fileURLToPath(new URL('../../../skills/review/SKILL.md', import.meta.url)),
         content: instructions.review,
       } : undefined;
@@ -1375,16 +1383,18 @@ const deliveryEvidence = (promotion, receipt) => ({
   binding: receipt.binding,
 });
 
-function itemView(native, scope, profile, journal, usage, binding, history, promotion) {
+function itemView(native, scope, profile, journal, usage, binding, history, promotion, critiquePage) {
   const issue = `${githubRoot(scope)}/issues/${scope.issue}`;
   const summary = { issue, endpoint: scope.endpoint, ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) };
-  let timeline;
+  let timeline, privateReviewPages;
   const frontier = {};
   try {
-    timeline = readTimeline({
+    const entries = readTimeline({
       binding,
       config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal, history, promotion, frontier,
-    }).map((entry) => describeProgress(entry, scope, native.status, usage));
+    });
+    privateReviewPages = entries.flatMap((entry) => critiquePageEntry(entry) ?? []);
+    timeline = entries.map((entry) => describeProgress(entry, scope, native.status, usage));
   } catch {
     // A concurrent journal write can be incomplete at the instant of a read.
     return { ...summary, timelineStatus: 'unavailable; could not verify current journal receipts' };
@@ -1392,10 +1402,11 @@ function itemView(native, scope, profile, journal, usage, binding, history, prom
   const current = timeline.find((item) => !['passed', 'skipped', 'retrying'].includes(item.status));
   return { ...summary, ...(binding.baseMovement ? { baseSha: frontier.base } : {}),
     ...(binding.coordination ? { coordination: { version: binding.coordination.version, ...frontier.coordination } } : {}),
-    timeline, current: current ?? null };
+    ...(privateReviewPages.length ? { critiquePages: privateReviewPages.length,
+      ...(critiquePage && { privateReviewPages }) } : {}), timeline, current: current ?? null };
 }
 
-async function statusView(native, kickoff, journal, workflow, usage) {
+async function statusView(native, kickoff, journal, workflow, usage, critiquePage) {
   const { scope, profile, batch, retryOf, promotion, critiqueRecovery, privateRecovery, implementRecovery, movementRecovery } = kickoff.binding;
   usage ??= await readUsage(workflow, native.runId);
   const summary = { asOf: localTimestamp(Date.now()), ...compact(native),
@@ -1423,7 +1434,7 @@ async function statusView(native, kickoff, journal, workflow, usage) {
       const history = readPromotion(journal, promotion);
       const receipt = promotionRecovery(journal, native.runId, kickoff);
       const item = itemView(native, scope, profile, journal, usage, workflowBinding(kickoff, native.runId),
-        history, receipt && deliveryEvidence(promotion, receipt));
+        history, receipt && deliveryEvidence(promotion, receipt), critiquePage);
       const shipId = `${native.runId}:ship`;
       const submission = readSubmission(journal, shipId);
       const verifies = item.timeline?.some(({ phase, status }) => phase === 'Verify merged outcome' && status === 'passed');
@@ -1451,7 +1462,8 @@ async function statusView(native, kickoff, journal, workflow, usage) {
         movementRecovery ? movementPredecessor(journal, scope, movementRecovery).history : undefined;
     } catch { return { ...summary, timelineStatus: 'unavailable; could not verify the recovery predecessor' }; }
     const { checkpoint } = kickoff.binding;
-    const item = itemView(native, scope, profile, journal, usage, workflowBinding(kickoff, native.runId), privateHistory);
+    const item = itemView(native, scope, profile, journal, usage, workflowBinding(kickoff, native.runId), privateHistory,
+      undefined, critiquePage);
     if (checkpoint && (native.result?.phase === 'checkpoint' || native.status === 'running' &&
       journal.read(`${native.runId}:checkpoint-recovery:result`) === undefined)) {
       const blocked = native.result?.phase === 'checkpoint';
@@ -1464,7 +1476,8 @@ async function statusView(native, kickoff, journal, workflow, usage) {
     return { ...summary, ...item, ...(native.status === 'completed' ? { result: displayResult(native.result, item.current) } : {}) };
   }
   const items = batch.issues.map((item, ordinal) => itemView(
-    native, item, profile, journal, usage, workflowBinding(kickoff, batchItemId(native.runId, ordinal), item)));
+    native, item, profile, journal, usage, workflowBinding(kickoff, batchItemId(native.runId, ordinal), item),
+    undefined, undefined, critiquePage));
   return { ...summary, mode: batch.mode, concurrency: batch.concurrency,
     items, ...(native.status === 'completed' ? { result: displayResult(native.result, undefined, items) } : {}) };
 }
@@ -1909,11 +1922,11 @@ async function bindImplementRetry(session, native, kickoff, journal, scope, evid
 
 export function createController({ session, journal, workflow,
   profileReaders, resolveProfile = (target) => pinProfile(session.rpc?.model, undefined, { ...profileReaders, target }),
-  feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = privateCritiqueVersion, phaseStartProtocol = 1,
+  feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = critiqueRoundsVersion, phaseStartProtocol = 1,
   baseMovement = baseMovementVersion, workerRecoveryProtocol = workerRecoveryVersion, capabilityProtocol = capabilityVersion,
   schedulePanels = true, coordinationEnabled = true, now = Date.now }) {
   assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
-  assert([0, 1, privateCritiqueVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
+  assert([0, 1, privateCritiqueVersion, critiqueRoundsVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
   assert(workerRecoveryProtocol === 0 || workerRecoveryProtocol === workerRecoveryVersion, 'Unknown worker recovery protocol');
   assert(capabilityProtocol === 0 || capabilityProtocol === capabilityVersion, 'Unknown capability diagnostics protocol');
   return async function handle(args, invocation) {
@@ -1923,6 +1936,8 @@ export function createController({ session, journal, workflow,
       return overview(session.workflow, journal, invocation.signal, now);
     }
     assert(['start', 'status', 'resume', 'retry', 'checkpoint', 'continue', 'promote'].includes(args?.action), 'Unknown runner action');
+    assert(args.critiquePage === undefined || args.action === 'status' &&
+      Number.isSafeInteger(args.critiquePage) && args.critiquePage > 0, 'Critique pages require exact-run status');
     const start = args.action === 'start';
     assert(args.coordination === undefined || start && ['agentic', 'deterministic'].includes(args.coordination),
       'Coordination selection is allowed only on a fresh runner start');
@@ -1976,7 +1991,8 @@ export function createController({ session, journal, workflow,
         return statusView(await session.workflow.resume(run.runId, { notifyOnComplete: true, logPhaseNames: false }),
           promoted, journal, session.workflow);
       }
-      const status = await statusView(native, promoted, journal, session.workflow);
+      const status = await statusView(native, promoted, journal, session.workflow, undefined, args.critiquePage);
+      if (args.critiquePage) return formatCritiquePage(status, args.critiquePage);
       return { ...status, report: formatStatus(status, promoted.binding.profile?.modelNames) };
     }
     const { legacyKey, continuationKey, recoveryRetryKey, readinessRetryKey, shipRetryKey, ship,
@@ -2263,7 +2279,11 @@ export function createController({ session, journal, workflow,
           return { status: 'blocked', reason: 'The one replacement for this issue is already reserved.', runId: native.runId };
         }
         if (args.action !== 'resume') {
-          const status = await statusView(native, existing, journal, session.workflow);
+          const status = await statusView(native, existing, journal, session.workflow, undefined, args.critiquePage);
+          if (args.critiquePage) {
+            const item = status.items?.find(({ issue }) => issue === `${githubRoot(target)}/issues/${target.issue}`) ?? status;
+            return formatCritiquePage({ ...item, runId: status.runId }, args.critiquePage);
+          }
           return args.action === 'status' ? { ...status, report: formatStatus(status, existing.binding.profile?.modelNames) } : status;
         }
         assert(!legacyAdoption || ownerAdoption, 'Legacy claim-based continuation cannot resume');

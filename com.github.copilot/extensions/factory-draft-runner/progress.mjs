@@ -2,6 +2,7 @@ import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs
 import { unresolvedReviewFinding } from './runner.mjs';
 import { phaseDiagnostics } from './phase-start.mjs';
 import { privateCritiqueDiagnostics } from './private-critique.mjs';
+import { roundAccess, roundBudget, roundExternal, roundStalled, roundUnavailable, writerBlocked } from './critique-rounds.mjs';
 import { recoveryExhausted, recoveryHold, recoveryPending } from './worker-recovery.mjs';
 import { capabilityHold, projectDiagnostic, unavailableHold, unresolvedCapability } from './capability-holds.mjs';
 import { coordinationStale, developerPending } from './coordination.mjs';
@@ -136,6 +137,7 @@ const displayableHoldReasons = new Set([
   'The private critique retry is already reserved or its predecessor evidence changed.',
   'The private critique result lacks its verified handoff receipt.',
   'Plan feedback did not converge or the shared correction budget is exhausted.',
+  roundAccess, roundBudget, roundExternal, roundStalled, roundUnavailable, writerBlocked,
   'Candidate feedback did not converge or the shared correction budget is exhausted.',
   'The finding requires correction before proof',
   'No current recovered-plan verification before a new Implement dispatch.',
@@ -204,7 +206,11 @@ function selectOutcome(entry, scope, nativeStatus, draft, diagnostic) {
   let detail;
   let note;
   if (status === 'passed') {
-    if (id === 'draft-critique' && receipt?.accepted === false && receipt.feedback) {
+    if (id === 'draft-critique' && receipt?.review) {
+      detail = `Private critique round ${receipt.review.revision}: ${receipt.review.verdict}. Full report in this run's critique pages.`;
+    } else if (id === 'draft-plan' && receipt?.writerHold) {
+      detail = writerBlocked;
+    } else if (id === 'draft-critique' && receipt?.accepted === false && receipt.feedback) {
       detail = 'Actionable critique returned the private plan. A new revision and independent critique are needed before publication.';
     } else if (id === 'draft-plan' && attempt?.inputs['draft-critique']?.accepted === false) {
       detail = 'Recorded a revised private plan after actionable critique; it still needs independent acceptance.';
@@ -393,7 +399,48 @@ export function logProgress(ctx, scope, entry, usage, modelNames) {
   // A visibility failure must not change execution or receipt handling.
   try {
     ctx.log(`${logStamp()} ${issue} | ${pr} | ${item.phase}: ${capitalize(item.status)}. ${item.detail}${model}${measurement}${links ? ` ${links}` : ''}`);
+    const review = critiquePageEntry(entry);
+    if (review) for (const line of critiquePageLines(review)) ctx.log(line);
   } catch { /* The native run and local journal remain authoritative. */ }
+}
+
+export function critiquePageEntry({ attempt, phase, receipt }) {
+  if (phase.id === 'draft-critique') return receipt?.review;
+  if (!receipt?.writerHold) return;
+  return { attemptId: attempt.attemptId, binding: attempt.binding, issue: attempt.scope.issue, baseSha: attempt.scope.baseSha,
+    revision: attempt.inputs.privatePlanning.revision, planFingerprint: attempt.inputs['draft-plan'].fingerprint,
+    verdict: 'writer-hold', ...receipt.writerHold, findings: [], advisories: [], dispositions: [],
+    outstanding: attempt.inputs.privatePlanning.open.map(({ id }) => id) };
+}
+
+export function formatCritiquePage(status, page) {
+  const { privateReviewPages: pages, ...view } = status;
+  const item = pages?.[page - 1];
+  return { runId: view.runId, issue: view.issue, page, totalPages: pages?.length ?? 0,
+    ...(item ? { report: critiquePageLines(item).join('\n') } :
+      { report: view.timelineStatus ?? 'No verified private critique at this page.' }) };
+}
+
+function critiquePageLines(item) {
+  const { revision, planFingerprint, verdict, attemptId, issue, baseSha, binding, handoffFingerprint, findings, advisories,
+    dispositions, condition, nextStep, outstanding } = item;
+  const plain = (value) => escapeProse(value).replace(/https?:\/\//gi, (prefix) => prefix.replace(':', '&#58;'));
+  return [
+    `Issue #${issue} · private plan revision ${revision} (${planFingerprint}) · ${verdict}`,
+    `Attempt: ${escapeProse(attemptId)}; base: ${baseSha}; binding: ${binding}${handoffFingerprint ? `; handoff: ${handoffFingerprint}` : ''}`,
+    ...[[findings, 'Finding'], [advisories, 'Advisory']].flatMap(([items, label]) => items.flatMap(
+      ({ id, cause, observation, impact, resolution, evidence }) => [
+        `${label} ${escapeProse(cause)} (${id})`,
+        `  Observation: ${plain(observation)}`,
+        `  Impact: ${plain(impact)}`,
+        `  Resolution: ${plain(resolution)}`,
+        `  Evidence: ${plain(evidence)}`,
+      ])),
+    ...dispositions.map(({ id, state, evidence }) => `Finding ${id}: ${state}. Evidence: ${plain(evidence)}`),
+    ...(outstanding.length ? [`Outstanding finding IDs: ${outstanding.join(', ')}`] : []),
+    ...(condition ? [`Unmet condition: ${plain(condition)}`] : []),
+    ...(nextStep ? [`Next step: ${plain(nextStep)}`] : []),
+  ];
 }
 
 const outcomeLabel = {
@@ -483,6 +530,8 @@ export function formatStatus(status, modelNames) {
   }[status.mergeState];
   return [`Factory status: ${capitalize(status.nativeStatus)}${status.result?.status ? ` — ${outcomeLabel[status.result.status] ?? status.result.status}` : ''}${status.attention === 'input-required' ? ' — Input required' : ''}`,
     ...(mergeState ? [`Merge: ${mergeState}.`] : []),
+    ...(status.items ?? [status]).flatMap(({ issue, critiquePages }) => critiquePages
+      ? [`Issue #${issue.split('/').at(-1)} has ${critiquePages} private critique page(s). Read via this issue's exact-run status with critiquePage (starting at 1).`] : []),
     '', ...header, ...rows].join('\n');
 }
 
