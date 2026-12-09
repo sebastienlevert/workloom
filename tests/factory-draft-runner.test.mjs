@@ -1128,6 +1128,16 @@ test('parallel runner opens and drains three real lens calls before touching the
   });
 });
 
+test('Factory registers a decision-only coordinator with the workflow agent SDK fields', () => {
+  const { agents } = defineDraftWorkflow({});
+  assert.deepEqual(Object.keys(agents), ['workloom-coordinator-v1']);
+  const coordinator = agents['workloom-coordinator-v1'];
+  const { prompt, ...registration } = coordinator;
+  assert.equal(typeof prompt, 'string');
+  assert(prompt.trim());
+  assert.deepEqual(registration, { name: 'workloom-coordinator-v1', tools: [], infer: false });
+});
+
 test('agentic runner makes only evidence-bound choices at real forks', async (t) => {
   const agentic = { agentic: true, loop: true, panel: true, observePanelCapacity: true };
   const selectAction = (snapshot, action) => ({ snapshot: snapshot.fingerprint, action,

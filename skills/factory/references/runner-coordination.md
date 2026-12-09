@@ -24,8 +24,10 @@ cannot override convergence limits, change a candidate, or route around a gate.
 
 Fresh v3 runs call the existing workflow-local coordinator with its pinned
 model and reasoning effort, not a separate decision service or session. Its
-role is configured without tools and receives only the bounded snapshot. The
-controller matches the settled native call and the pinned model settings before
+role uses the workflow-local SDK declaration with `tools: []` and
+`infer: false`, not the general custom-agent `skills` or `mcpServers` fields.
+It receives only the bounded snapshot. The controller matches the settled
+native call and the pinned model settings before
 accepting its structured choice. It rechecks live authorization, policy, issue,
 plan and candidate evidence before dispatch. A single eligible next action
 requires neither a model call nor a question.
