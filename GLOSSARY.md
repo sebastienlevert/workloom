@@ -27,7 +27,7 @@ tracked by issue59, not permission to launch or merge work.
 **Definition:** A reusable, discoverable instruction entry that owns a focused task.
 **Scope:** Workloom's bundled skills, not a native host command with a coincidentally similar name.
 **Relationships:** Invoked by a [workflow](#workflow); may act as an [owner skill](#owner-skill).
-**Code mappings:** `SKILL.md` frontmatter `name`, checked against its directory by `skillName`.
+**Code mappings:** `SKILL.md` frontmatter `name`, checked against its directory by `readSkillInventory`.
 **Status:** Documented.
 **Evidence:** [Catalog](https://github.com/sebastienlevert/workloom/blob/b892dac2f2a5cb54a4305b2b14bc1eb7e04719c0/README.md), [discovery validator](https://github.com/sebastienlevert/workloom/blob/b892dac2f2a5cb54a4305b2b14bc1eb7e04719c0/scripts/validate-marketplace.mjs).
 
@@ -238,6 +238,20 @@ tracked by issue59, not permission to launch or merge work.
 **Status:** Documented.
 **Evidence:** [Executor contract](https://github.com/sebastienlevert/workloom/blob/34b537e87e2b77c45d83e0c21c6fdc46075865ef/skills/factory/references/executor-contract.md).
 
+### Factory draft runner
+**Definition:** The native workflow that dispatches existing Workloom skill workers for a bound issue and advances only on matching durable receipts, including a verified draft before any selected ready or merge endpoint.
+**Relationships:** Implements a bounded [Factory batch](#factory-batch) through native workers while retaining the existing [plan comment](#plan-comment) and [draft PR](#draft-pr) contracts.
+**Distinctions:** It is not a second implementation or merge policy. An interrupted dispatch is reconciled read-only, not automatically replayed; a journal receipt does not grant [authority](#authority).
+**Status:** Proposed.
+**Evidence:** [Draft runner issue](https://github.com/sebastienlevert/workloom/issues/78).
+
+### Runner coordinator
+**Definition:** The decision-only role for one agentic Factory runner item. It proposes an action only when current verified evidence supports more than one eligible choice.
+**Relationships:** Works within the [Factory draft runner](#factory-draft-runner) and its pinned scope and budget; it does not perform [phase worker](#phase-worker) effects.
+**Distinctions:** A proposal does not confer authority, qualify a receipt, or authorize replay. The controller owns verification and dispatch.
+**Status:** Documented.
+**Evidence:** [Agentic runner issue](https://github.com/sebastienlevert/workloom/issues/125) and its [accepted implementation plan](https://github.com/sebastienlevert/workloom/issues/125#issuecomment-7531569790).
+
 ### Phase worker
 **Definition:** A fresh child agent executing one explicitly started, candidate-bound delivery phase for a persistent feature coordinator.
 **Relationships:** Belongs to a [feature executor](#feature-executor), uses a [phase profile](#phase-profile), returns [verification evidence](#verification-evidence) and preserves [authority](#authority).
@@ -261,11 +275,11 @@ tracked by issue59, not permission to launch or merge work.
 **Evidence:** [Status confirmation work issue](https://github.com/sebastienlevert/workloom/issues/74).
 
 ### Phase profile
-**Definition:** The versioned, fingerprinted model/default-effort/escalation mapping and correction-budget default from Factory's bundled config.json, with execution settings resolved against advertised host capabilities.
+**Definition:** The versioned, fingerprinted model/default-effort/escalation mapping resolved against advertised host capabilities. Trusted-base routing overrides take precedence over personal per-repository routing; omitted roles keep the bundled defaults.
 **Relationships:** Selects execution settings for [phase workers](#phase-worker) and their [feature executor](#feature-executor), reported by [task usage](#task-usage-report).
-**Distinctions:** Defaults are not permission or merge consent; a changed file never resets or enlarges an active run's recorded budget or pinned selection.
-**Status:** Proposed.
-**Evidence:** [Phase-agent work issue](https://github.com/sebastienlevert/workloom/issues/68), [implementation plan](https://github.com/sebastienlevert/workloom/issues/68#issuecomment-7444138938).
+**Distinctions:** Routing overrides cannot change the bundled correction, process, or continuation settings. A profile is not permission or merge consent, and edits do not change an active run's pin.
+**Status:** Documented.
+**Evidence:** [Repository routing work issue](https://github.com/sebastienlevert/workloom/issues/120), [implementation plan](https://github.com/sebastienlevert/workloom/issues/120#issuecomment-7484320759).
 
 ### Invariant group
 **Definition:** A stable acceptance/state guarantee connecting related findings across coherent correction batches, including those whose individual tests pass.

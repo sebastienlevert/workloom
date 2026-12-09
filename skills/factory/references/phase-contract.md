@@ -10,28 +10,33 @@ Standalone owners and legacy no-profile runs keep their direct execution.
 
 ## One editable model profile
 
-[config.json](../config.json) is the single source of model IDs, default reasoning
-effort and optional higher effort. Edit that file to change routing; do not copy
-model names into skill prose, worker frontmatter or global CLI settings.
-
-The dependency-free reader performs no network access, installation or execution:
+[config.json](../config.json) provides all six role defaults and the bundled
+process, continuation and budget settings. A new kickoff selects one optional
+routing source: `.workloom/factory.json` at the verified target's exact trusted
+base, then `~/.workloom/<host>/<owner>/<repo>/factory.json`, then bundled defaults.
+Do not combine the repository and personal files. Invalid, unsafe or
+unreadable input blocks; only verified absence allows fallback.
 
 ```text
-node <toolkit>\skills\factory\scripts\phase-config.mjs
-node <toolkit>\skills\factory\scripts\phase-config.mjs <config.json> <capabilities.json>
-node <toolkit>\skills\factory\scripts\phase-config.mjs <config.json> <capabilities.json> <phase> --escalate
+node <toolkit>\skills\factory\scripts\phase-config.mjs --target <host> <owner/repo> <trusted-base-sha> <capabilities.json>
 ```
 
-Inspection alone returns `capabilitiesChecked: false`, never launch readiness.
-For resolution, supply the host's current advertised model metadata in bounded
+Run the resolver under normal tool permissions. It uses host-qualified `gh`
+reads and, only when applicable, the authenticated user's home. It never reads
+the orchestrator's or candidate's config as the trusted repository file.
+Supply the host's current advertised selectable model metadata in bounded
 session-local JSON: `{"models":[{"id":"<exact ID>","reasoningEfforts":["<supported level>"]}]}`.
 Do not assume model names, aliases or effort support. Missing/ambiguous models
 or unsupported default/escalation efforts block before the first launch; never
 silently choose another model, provider or effort. The canonical fingerprint
-ignores whitespace/key ordering, not changes to effective routing.
+ignores whitespace/key ordering, not changes to effective routing. The source
+SHA-256 covers the exact selected bytes. See the [configuration examples](../../../docs/factory-guide.md#configure-phase-routing).
 
-Bind the actual authorized invocation's model/effort requirements, profile path,
-version, fingerprint and resolved selections before creating the coordinator.
+Bind the actual authorized invocation's model/effort requirements, canonical
+target/base, source kind, byte digest, effective fingerprint and resolved role
+selections before creating either kind of coordinator. Keep the effective
+config and binding private. Never retain a personal source path or raw file
+in worker prompts, logs, GitHub publications or exported checkpoints.
 Use native model/effort parameters only when user/persistent instructions and
 host policy authorize those overrides. Otherwise require verified matching
 native agent/profile settings; an unsupported override is a hold, not permission
@@ -39,10 +44,13 @@ to edit settings or run another CLI. Configuration is routing data, not authorit
 Current native receipts must corroborate the requested model/effort; a child
 report alone is not proof of native selection.
 
-Pin the resolved profile for the run. Resume does not reread an edited file as
-new authority. A routing change requires explicit owner intent, prior quiescence,
-validated capabilities and a newly recorded binding, retaining consumed budgets
-and original scope/consent. No-profile legacy runs stay on their original direct
+Use the same resolved pin for the run's whole lifecycle. Resume and
+reconciliation do not reread sources, select alternatives or rewrite old
+attempts. Verify that the host still supports the original pair before a
+worker launch. The deterministic runner checks before reserving the dispatch
+for each worker, including each review-panel lens. If the pair is unavailable,
+hold without reserving that worker's intent. New, authorized invocations
+resolve current sources. No-profile legacy runs stay on their original direct
 executor path until an explicit, quiescent migration.
 
 The same file also holds `limits.correctionCycles`. New admissions select that
@@ -55,7 +63,7 @@ repairs. Configuration changes do not enlarge an existing repair allowance.
 | Profile key | Bounded owning-skill work |
 |---|---|
 | `coordinator` | Item state, parent communication and Ship sequencing/checkpoint; no feature authoring. |
-| `planning` | Selected-issue readiness, optional investigation, verification plan and the original issue's full `plan-issue` comment. No implementation edits. |
+| `planning` | Selected-issue readiness, optional investigation, verification plan, and bound publication of the original issue's full `plan-issue` comment. No implementation edits. |
 | `implementation` | `implement` and its initial validation/draft; later source-writing `resolve` or `address` work under the same issue/PR and repair budget. |
 | `review` | `review` and authorized `post`; advisory findings or COMMENT, not source fixes or approval. |
 | `proof` | `prove`, reusing valid tests and capturing only missing acceptance evidence. No source fixes or scheduler. |
@@ -67,33 +75,53 @@ still owns that attempt. No worker delegates further.
 The coordinator does metadata bookkeeping and observations itself; it does not
 create a worker per API call, probe or tool, or repeat an unchanged completed phase.
 
-Planning publishes the full plan on the original issue. Implementation invokes
-plan-issue to recover/verify that exact receipt before edits; it does not publish
-a second planning comment. Contract/ADR prerequisites retain their existing
-owners and separate acceptance; their creation alone does not unblock the item.
+For model-coordinated bindings pinned to `capabilityProtocol: 1`, start planning
+in private draft mode with no GitHub writes. The coordinator compares
+independent Triage and draft assessments against the exact original acceptance,
+base and full private plan under the [capability contract](capability-holds-v1.md). Missing/mismatched
+assessments, unclassified prerequisites or a path that has not been
+independently verified hold publication. `native-read-only` only declares a path.
+If either inventory requires a capability or the pinned process
+policy requires critique, obtain a distinct read-only critic's accepted receipt
+for those exact inputs before authorizing publication.
+
+Only then bind and start the Plan Issue publisher through the planning profile.
+Bind the full draft fingerprint, original issue/acceptance and base, both
+assessments and the accepted critique when required. Before any POST, the
+publisher independently checks the live original acceptance and base, the
+exact private draft bytes, the assessments and applicable critique receipt, and
+live prerequisites for publication. An unassessed prerequisite in the draft
+or changed or uncertain inputs hold publication. Read back an existing
+identical comment instead of posting it again. Do not publish a proposal as a
+substitute for the gate. Existing runs keep their pinned planning contract.
+
+Implementation invokes plan-issue to recover/verify the exact published receipt
+before edits; it does not publish a second planning comment. Contract/ADR
+prerequisites retain separate owners and acceptance; their creation alone does
+not unblock the item.
 
 For a pinned process policy, the `review` profile also performs the bounded
 read-only plan critique from the [process contract](process-contract.md), not
 `post` or a premature PR review. Planning and critic attempts remain sequential.
-Verify the exact plan/source and distinct worker identities; renew the same full
-comment if the critique changes it. Reuse valid plan critique, not repeated
-review calls or another pipeline merely because the phase changed.
+Verify the exact plan/source and distinct worker identities. In capability-aware
+planning, critique changes go back to the private draft and require refreshed
+acceptance before publication. Reuse valid critique, not repeated review calls
+or another pipeline merely because the phase changed.
 
 ## Bound launch, handoff and cleanup
 
 The parent still admits only feature coordinators. Each occupied feature slot
-reserves one coordinator and one phase-worker allowance. For feature cap N,
-Factory-created children are bounded by **N coordinators + N workers = 2N**;
-the already-running Factory parent is not a newly created child. Intersect
-stricter host limits before admission, counting existing owned work and reserving
-worker headroom. Do not launch N coordinators and then discover no worker can run.
-Report both the occupied-feature cap and total child-agent bound at kickoff.
+reserves one coordinator and at least one worker allowance. The legacy bound
+is **N coordinators + N workers = 2N**. For a fresh scheduling pin, use the
+[parallel review allocation](review-scheduling.md) within verified host
+capacity. The already-running parent is not a newly created child. Reserve
+headroom before admission and report the feature cap and total child bound.
 
-Keep one active phase worker per feature, including starting, waiting, blocked
-and cleanup-unknown attempts. Do not overlap reviewers/proof writers with an
-implementation attempt, count only visibly running processes, release an unknown
-worker, or bypass the bound through deeper nesting. Read-only phases are also
-sequential initially; distinct admitted features may overlap within their caps.
+Keep one ordinary worker or one bounded read-only panel per feature, including
+starting, waiting, blocked and cleanup-unknown attempts. Keep legacy phases
+serial. For a pinned panel, hold every reserved slot until native settlement;
+do not overlap that panel with authoring, proof, or Post. Distinct admitted
+features may overlap within their grants.
 
 With Flight Deck, keep one ordinary native coordinator session per worktree and
 use advertised phase subagents inside it, not another Flight Deck/Copilot session
@@ -121,7 +149,8 @@ bounded handoff:
 Phase readiness: batch/item/slot <binding>; coordinator <ID/generation>.
 Phase/attempt <key/ID/generation>; owning skill/operation <bounded scope>.
 Original issue/plan/PR <exact references>; worktree <prepared path>.
-Candidate <head/base>; profile <version/fingerprint>; model/effort <resolved pair>.
+Candidate <head/base>; profile <version/effective fingerprint/source kind/source SHA-256>; role/model/effort <pinned selection>.
+Capability protocol <capabilityProtocol pinned in the verified admission>.
 Original request/consent <reference, actor/access, scope and selected endpoint>.
 Remaining/consumed corrections <counts>; usage <original start and native binding>.
 Evidence <receipt references/findings/input hashes>; return route <coordinator>.
@@ -129,10 +158,15 @@ Load this phase contract and required owners. Report ready; make no writes befor
 ```
 
 Load required skills in the worker; parent loading is not inheritance. Verify the
-parent and coordinator are active and still own this admitted item. The first
-turn performs no writes. Record the native worker identity, requested/effective
-model/effort and readiness receipt, then send one bound start. Unknown creation
-or start remains reserved; reconcile the exact ID/receipt before another launch.
+parent and coordinator are active and still own this admitted item. Bind the
+original `capabilityProtocol` into the handoff fingerprint, verify the same pin at
+start and on recovery, and return it with the phase receipt. Hold on a missing
+or mismatched child pin under a current admission or on an unknown version.
+Keep verified legacy fingerprints and the original planning order unchanged.
+The first turn performs no writes. Record the native worker identity, requested
+and effective model/effort, and readiness receipt. Then send one bound start.
+Unknown creation or start remains reserved; reconcile the exact ID/receipt
+before another launch.
 Do not automatically replay, replace or adopt an uncertain attempt.
 
 Only the started worker owns its bounded phase actions; coordinator and siblings
