@@ -8,6 +8,8 @@ import { digest } from './journal.mjs';
 import { coordinationSnapshot, coordinationStale, decisionBalance, decisionRecord, developerPending, isCoordinatorRejection,
   usesWorkflowCoordinator, verifyCoordinationPin } from './coordination.mjs';
 import { handoffFailure, privateRetryKey, verifyPrivateOutcome } from './private-critique.mjs';
+import { assertPrivateDraft, critiqueRoundsVersion, recordRound, reviewAccounting, roundBudget, roundExternal, roundStalled, roundUnavailable,
+  writerBlocked, writerCondition } from './critique-rounds.mjs';
 import { baseObservation, baseRevalidation, baseTransitionKey, recordBaseTransition, sameBaseBaseline, sameTriageRequirements,
   scopeAtBase, validBaseBaseline, verifyTransitionFrontier } from './private-base.mjs';
 import { assessmentUnattributed, checkedPhaseEntry, checkPhaseReply, PhaseStartError, phaseResultFailure, phaseStart, phaseStartFailure,
@@ -144,7 +146,7 @@ const actionable = (value) => value && typeof value === 'object' && !Array.isArr
 
 function validateReceipt(attempt, result) {
   const { phase, scope, inputs, critiqueRecovery, feedbackProtocol, panelProtocol, privateRecovery, privateCritiqueProtocol,
-    checkpointAcceptanceSha256, baseMovement, planMarker, capabilityProtocol, seededCapability } = attempt;
+    checkpointAcceptanceSha256, baseMovement, planMarker, capabilityProtocol, seededCapability, critiqueRounds } = attempt;
   assert(result && result.attemptId === attempt.attemptId && result.binding === attempt.binding &&
     ['passed', 'blocked', 'unknown'].includes(result.status) &&
     keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt', ...(capabilityProtocol ? ['diagnostic'] : [])]),
@@ -167,6 +169,10 @@ function validateReceipt(attempt, result) {
   assert(r && typeof r === 'object' && !Array.isArray(r) && r.baseSha === scope.baseSha,
     'Receipt is stale, incomplete or has a different base');
   const exact = (keys) => keysAre(r, ['baseSha', ...keys]);
+  if (phase === 'draft-plan' && critiqueRounds && r.writerHold !== undefined) {
+    assert(inputs['draft-plan'] && inputs.privatePlanning?.open?.length && exact(['writerHold']), 'Unexpected writer hold');
+    return { status: 'passed', receipt: { baseSha: r.baseSha, writerHold: writerCondition(r.writerHold, attempt) } };
+  }
   if (phase === 'revalidate-base') {
     const { movement, triage } = inputs;
     const observedSha = movement.observation.observedSha;
@@ -259,7 +265,8 @@ function validateReceipt(attempt, result) {
         ? fingerprint(r.validationPolicySha256) && bounded(r.validationInvocation, 512)
         : r.validationMode === (attempt.validationProtocol ? 'inline' : undefined) &&
           r.validationPolicySha256 === undefined && r.validationInvocation === undefined),
-    'draft-plan': () => exact(['body', 'fingerprint', 'riskSignals', 'postMergeChecks', ...withCapabilities('capabilityAssessment')]) &&
+    'draft-plan': () => exact(['body', 'fingerprint', 'riskSignals', 'postMergeChecks', ...(critiqueRounds ? ['accounting'] : []),
+      ...withCapabilities('capabilityAssessment')]) &&
       feedbackProtocol && (!capabilityProtocol || validAssessment(r.capabilityAssessment,
         { draft: true, acceptance: inputs.triage.capabilityAssessment.acceptanceSha256 })) &&
       typeof r.body === 'string' && Buffer.byteLength(r.body) <= 24000 && r.body.trim().length > 0 &&
@@ -272,11 +279,14 @@ function validateReceipt(attempt, result) {
       Array.isArray(r.riskSignals) && new Set(r.riskSignals).size === r.riskSignals.length &&
       r.riskSignals.every((value) => ['concurrency', 'lifecycle', 'process-boundary'].includes(value)),
     'draft-critique': () => exact(['planFingerprint', 'source', 'accepted', 'feedback', 'advisory', 'acceptanceSha256',
+      ...(privateCritiqueProtocol === critiqueRoundsVersion ? ['review'] : []),
       ...withCapabilities('capabilityCheck')]) &&
       (!capabilityProtocol || matchesAssessment()) &&
       feedbackProtocol && r.planFingerprint === inputs['draft-plan'].fingerprint && bounded(r.source, 512) && advisory() &&
       r.acceptanceSha256 === privateRecovery?.issueBodySha256 &&
-      (r.accepted === true && r.feedback === undefined || r.accepted === false && actionable(r.feedback)),
+      (privateCritiqueProtocol === critiqueRoundsVersion
+        ? r.review && r.accepted === (r.review.verdict === 'accepted') && r.feedback === undefined && r.advisory === undefined
+        : r.accepted === true && r.feedback === undefined || r.accepted === false && actionable(r.feedback)),
     plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals', 'postMergeChecks', 'acceptanceSha256',
       ...withCapabilities('capabilityCheck'), ...withCapabilities('capabilityAssessment')]) &&
       (!capabilityProtocol || matchesAssessment() && (r.capabilityAssessment === undefined ||
@@ -343,6 +353,11 @@ function validateReceipt(attempt, result) {
         }) : r.postMergeEvidence === undefined),
   };
   assert(checks[phase](), `Incomplete or mismatched ${phase} receipt`);
+  if (phase === 'draft-plan' && critiqueRounds) {
+    assertPrivateDraft(r.body, attempt);
+    const accounting = reviewAccounting(r.accounting, attempt);
+    return { status: 'passed', receipt: { ...r, accounting } };
+  }
   if (phase === 'triage' && !bounded(r.title, 180)) {
     const { title, ...receipt } = r;
     return { status: 'passed', receipt };
@@ -384,6 +399,7 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof, validationPr
     ...(validationProtocol ? { validationProtocol } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}),
     ...(feedbackProtocol ? { feedbackProtocol } : {}), ...(panelProtocol ? { panelProtocol } : {}),
     ...(privateCritiqueProtocol && phase.id === 'draft-critique' ? { privateCritiqueProtocol } : {}),
+    ...(privateCritiqueProtocol === critiqueRoundsVersion && phase.id === 'draft-plan' ? { critiqueRounds: true } : {}),
     ...(privateRecovery ? { privateRecovery } : {}),
     ...(baseMovement ? { baseMovement, planMarker: `${movementRecovery?.runId ?? runId}:plan` } : {}),
     ...(checkpointAcceptanceSha256 && phase.id === 'plan' ? { checkpointAcceptanceSha256 } : {}),
@@ -429,14 +445,20 @@ export function seedCheckpoint({ binding, config, select, journal, receipts, che
   }
 }
 
-const historyInputs = (history, promotion) => ({
-  ...Object.fromEntries(history.filter(({ phase, status }) => status === 'passed' && phase.id !== 'draft-plan')
-    .map(({ phase, receipt }) => [phase.id, receipt])),
-  ...(promotion ? { promotion } : {}),
-});
+const hasPublishedPlan = (history) => history.some(({ phase, status }) => phase.id === 'plan' && status === 'passed');
+const historyReceipt = (phase, receipt, published) => phase === 'draft-critique' && receipt.review && published
+  ? publicCritiqueReceipt(receipt) : receipt;
+function historyInputs(history, promotion) {
+  const published = hasPublishedPlan(history);
+  return {
+    ...Object.fromEntries(history.filter(({ phase, status }) => status === 'passed' && phase.id !== 'draft-plan')
+      .map(({ phase, receipt }) => [phase.id, historyReceipt(phase.id, receipt, published)])),
+    ...(promotion ? { promotion } : {}),
+  };
+}
 
 function acceptReceipt(inputs, attempt, receipt) {
-  inputs[attempt.phase] = receipt;
+  if (attempt.phase !== 'draft-plan' || !receipt.writerHold) inputs[attempt.phase] = receipt;
   if (attempt.phase === 'merge-check' && !attempt.attemptId.endsWith(':merge-check')) {
     inputs.mergeReadinessAttemptId = attempt.attemptId;
   }
@@ -450,6 +472,15 @@ const loopHold = (id, holdReason, diagnostic, from) => ({ ...loopPhase(id), hold
 export const repairIdentity = (feedback) => digest([feedback.cause, feedback.observation, feedback.expected, feedback.correction]);
 const blockedCapability = (diagnostic) => ({ status: 'blocked', reason: capabilityHold, diagnostic });
 
+function projectPrivateProducer(producing, name, receipt) {
+  const origin = producing.get(name);
+  if (origin) producing.set(name, { ...origin, receiptHash: digest(receipt) });
+}
+
+function publicCritiqueReceipt({ review, ...receipt }) {
+  return receipt;
+}
+
 function* feedbackSequence(binding, config, inputs, privateState) {
   const maximum = config.limits.correctionCycles;
   let consumed = 0;
@@ -458,6 +489,16 @@ function* feedbackSequence(binding, config, inputs, privateState) {
   const findingsHistory = [];
   const recovery = binding.privateRecovery;
   const movementRecovery = binding.movementRecovery;
+  const rounds = binding.privateCritiqueProtocol === critiqueRoundsVersion;
+  const reviewState = { open: new Map(), causes: new Map(), seen: new Set(), latest: null };
+  const limit = config.process.replanAfterRelatedCorrections;
+  const noteRound = (round) => recordRound(reviewState, round);
+  const reserveRound = ({ causes, repeated }) => {
+    if (consumed >= maximum) return roundBudget;
+    if (repeated || causes.some((cause) => (planGroups.get(cause) ?? 0) >= limit)) return roundStalled;
+    for (const cause of causes) planGroups.set(cause, (planGroups.get(cause) ?? 0) + 1);
+    consumed++;
+  };
   let revision = recovery?.revision ?? movementRecovery?.frontier.revision ?? 1;
   let publications = 0, movements = movementRecovery?.frontier.movements ?? 0;
   let charge = movementRecovery?.frontier.charge;
@@ -473,10 +514,11 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     return true;
   };
   const snapshot = () => ({ revision, movements, consumed, charge: charge ?? null, transition: transition ?? null,
-    findings: [...findingsHistory] });
+    findings: [...findingsHistory],
+    ...(rounds ? { open: [...reviewState.open.values()], latest: reviewState.latest } : {}) });
   const planInputs = () => {
     privateState.frontier = snapshot();
-    if (binding.baseMovement) inputs.privatePlanning = privateState.frontier;
+    if (binding.baseMovement || rounds) inputs.privatePlanning = privateState.frontier;
   };
   function* advance() {
     const { attempt, receipt: observation } = privateState.movement;
@@ -538,8 +580,24 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       if (phase.id === 'draft-critique' && receipt?.feedback) {
         assert(recordFinding(receipt.feedback), 'Prior private plan feedback exceeded the pinned policy');
       }
+      if (rounds && phase.id === 'draft-critique' && receipt?.review) {
+        const record = noteRound(receipt.review);
+        if (['revise', 'assess'].includes(receipt.review.verdict))
+          assert(!reserveRound(record), 'Prior private review exceeded the pinned policy');
+      }
     }
   } else if (movementRecovery) {
+    if (rounds) {
+      for (const { phase, receipt } of privateState.history) {
+        if (phase.id !== 'draft-critique' || !receipt?.review) continue;
+        const record = noteRound(receipt.review);
+        if (['revise', 'assess'].includes(receipt.review.verdict)) {
+          assert(!reserveRound(record), 'Prior private review exceeded the pinned policy');
+        }
+      }
+      assert(digest([...reviewState.open.values()]) === digest(movementRecovery.frontier.open) &&
+        digest(reviewState.latest) === digest(movementRecovery.frontier.latest), 'Prior private review frontier changed');
+    }
     for (const finding of movementRecovery.frontier.findings) {
       assert(recordFinding(finding), 'Prior private feedback exceeded the pinned policy');
     }
@@ -553,6 +611,9 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     planInputs();
     if (revision !== recovery?.revision) {
       yield pass('draft-plan', revision);
+      if (privateState.writerHold) {
+        return yield loopHold('draft-plan', writerBlocked);
+      }
       if (privateState.movement) {
         if (!(yield* advance())) return;
         continue;
@@ -578,7 +639,20 @@ function* feedbackSequence(binding, config, inputs, privateState) {
         continue;
       }
       const critique = inputs['draft-critique'];
-      if (!critique.accepted) {
+      if (rounds) {
+        const record = noteRound(critique.review);
+        const cause = { external: roundExternal, unavailable: roundUnavailable }[critique.review.verdict] ??
+          (!critique.accepted ? reserveRound(record) : undefined);
+        if (cause) {
+          planInputs();
+          return yield loopHold('draft-critique', cause);
+        }
+        if (!critique.accepted) {
+          revision++;
+          charge = `${binding.runId}:${pass('draft-plan', revision).attemptName}`;
+          continue;
+        }
+      } else if (!critique.accepted) {
         if (!recordFinding(critique.feedback)) {
           return yield loopHold('draft-critique', 'Plan feedback did not converge or the shared correction budget is exhausted.');
         }
@@ -587,13 +661,30 @@ function* feedbackSequence(binding, config, inputs, privateState) {
         continue;
       }
     }
+    if (rounds) planInputs();
     const unavailable = assessment && assessment.prerequisites.find(({ path }) => path === 'unavailable');
     if (unavailable) {
       const source = privateState.lastAttempt;
       return yield loopHold('draft-critique', capabilityHold, unavailablePathDiagnostic(source, unavailable.capability), source);
     }
+    const privateDraft = rounds ? inputs['draft-plan'] : undefined;
+    if (rounds) {
+      delete inputs.privatePlanning;
+      const { accounting, ...draft } = inputs['draft-plan'];
+      projectPrivateProducer(privateState.producing, 'draft-plan', draft);
+      inputs['draft-plan'] = draft;
+      if (inputs['draft-critique']?.review) {
+        const receipt = publicCritiqueReceipt(inputs['draft-critique']);
+        projectPrivateProducer(privateState.producing, 'draft-critique', receipt);
+        inputs['draft-critique'] = receipt;
+      }
+    }
     yield pass('plan', ++publications);
     if (!privateState.movement) break;
+    if (privateDraft) {
+      inputs['draft-plan'] = privateDraft;
+      projectPrivateProducer(privateState.producing, 'draft-plan', privateDraft);
+    }
     if (!(yield* advance())) return;
   }
 
@@ -630,6 +721,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       yield pass(from, ordinal);
       feedback = inputs[from].feedback;
     }
+
     if (!feedback) {
       from = ordinal === 1 ? 'review' : 're-review';
       const priorFindings = usesWorkflowCoordinator(binding.coordination?.version) && ordinal > 1
@@ -843,9 +935,11 @@ function rememberVerifiedProducer(journal, producing, attempt, stored, receipt, 
 
 function phaseProducers(history, journal, binding, promotion) {
   const producing = new Map();
+  const published = hasPublishedPlan(history);
   for (const { attempt, stored, receipt, mode, status } of history) {
     if (attempt && stored && receipt && (status === 'passed' || baseObservation(attempt, receipt))) {
-      rememberVerifiedProducer(journal, producing, attempt, stored, receipt, mode,
+      const projected = historyReceipt(attempt.phase, receipt, published);
+      rememberVerifiedProducer(journal, producing, attempt, stored, projected, mode,
         status === 'passed' ? attempt.phase : 'base-observation');
     }
 
@@ -877,7 +971,7 @@ const reconcilingWrite = (attempt, mode) =>
 function checkedOutcome(journal, attempt, stored, mode, binding, producing) {
   if (!usesPhaseStart(attempt)) {
     const result = validateReceipt(attempt, stored);
-    if (result.diagnostic) {
+    if (result.diagnostic || attempt.privateCritiqueProtocol === critiqueRoundsVersion && result.receipt?.review) {
       assert(attempt.privateCritiqueProtocol);
       verifyPrivateOutcome(journal, attempt, stored);
     }
@@ -1402,7 +1496,10 @@ export async function runFactory({ binding, config, select, journal, checkDispat
       try { verifyPrivateOutcome(journal, attempt, result); }
       catch { return { status: 'blocked', phase: phase.id, reason: 'The private critique result lacks its verified handoff receipt.' }; }
     }
-    if (phase.id === 'draft-plan') privateState.draftAttempt = attempt;
+    if (phase.id === 'draft-plan') {
+      privateState.draftAttempt = attempt;
+      privateState.writerHold = checked.receipt.writerHold;
+    }
     rememberVerifiedProducer(journal, producing, attempt, result, checked.receipt, mode);
     acceptReceipt(inputs, attempt, checked.receipt);
   }
@@ -1507,7 +1604,10 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       timeline.push(entry);
       if (outcome.status === 'passed') {
         privateState.lastAttempt = attempt;
-        if (phase.id === 'draft-plan') privateState.draftAttempt = attempt;
+        if (phase.id === 'draft-plan') {
+          privateState.draftAttempt = attempt;
+          privateState.writerHold = outcome.receipt.writerHold;
+        }
         rememberVerifiedProducer(journal, producing, attempt, stored, outcome.receipt, mode);
         acceptReceipt(inputs, attempt, outcome.receipt);
       } else if (movement) {

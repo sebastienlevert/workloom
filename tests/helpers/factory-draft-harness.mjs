@@ -406,9 +406,17 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
               }
               if (!handoff || !response) return response;
               const reply = { handoffFingerprint: rejectHandoff?.(handoff) ?? handoff.fingerprint, ...response };
-              if (response.disposition === 'handoff-unusable' || response.receipt?.disposition === 'base-moved') {
-                agentEvents.push(...typedEvents({ agentId: observation.agentId, type: 'assistant.message',
-                  id: `reply-${observation.agentId}`, data: { content: JSON.stringify(reply) } }, { attempt, observation }));
+              if (attempt.privateCritiqueProtocol === 3 || response.disposition === 'handoff-unusable' ||
+                  response.receipt?.disposition === 'base-moved') {
+                const { agentId, toolCallId } = observation;
+                const final = { agentId, type: 'assistant.message',
+                  id: `reply-${agentId}`, data: { content: JSON.stringify(reply) } };
+                const events = typedEvents(final, { attempt, observation });
+                if (attempt.privateCritiqueProtocol === 3 && !response.disposition && !response.receipt?.disposition) {
+                  agentEvents.push({ agentId, id: `start-${agentId}`, type: 'subagent.started', data: { toolCallId } },
+                    ...events, { agentId, id: `end-${agentId}`, type: 'subagent.completed',
+                      data: { toolCallId, totalToolCalls: events.filter(({ type }) => type === 'tool.execution_start').length } });
+                } else agentEvents.push(...events);
               }
               return reply;
             } finally { observation.completedAt = observation.startedAt + 500; observation.status = 'completed'; }
@@ -430,7 +438,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     },
   };
   let controller;
-  const connect = (privateProtocol = privateCritique === 'default' ? undefined : privateCritique ? 1 : 0,
+  const connect = (privateProtocol = privateCritique === 'current' ? undefined : privateCritique === 'default' ? 2 : privateCritique ? 1 : 0,
     assessmentSupport = nativeAssessmentSupport) => {
     const storage = openJournal(path);
     journal = afterClaim ? { ...storage, claim(key, value) {
