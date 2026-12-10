@@ -68,8 +68,12 @@ and optional `guidance`):
   The last repair can still be reviewed, proved, and delivered. Same-item
   resumes and follow-ups keep the original allowance and bounded evidence.
   Uncertain worker effects must be reconciled rather than replayed or refunded.
-  Legacy runs retain their iteration accounting. Status reports repair usage,
-  full and delta panels, and reasons for widening separately.
+  Recovery holds on uncommitted changes, a pending merge, or a checkout that
+  does not match or cleanly descend from the retained outcome. Fetch and push
+  destinations must both match the admitted GitHub repository.
+  Legacy runs retain their iteration accounting; a same-item follow-up holds
+  if the original iteration maximum cannot be verified. Status reports repair
+  usage, full and delta panels, and reasons for widening separately.
 - **Rich host-session progress logs (`v2/progress.mjs`):** Emits timestamped,
   clickable, secret-redacted Markdown milestones at entry and every phase
   transition, ending with a v1-style summary table (`Phase | Status | Summary |

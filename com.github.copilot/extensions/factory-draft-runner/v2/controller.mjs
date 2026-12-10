@@ -236,13 +236,29 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       'Separate admission requires distinct authority, branch and worktree.');
     }
     const legacy = !previousItem && latestMatches && latest.record && !latest.record.repairItem;
+    let legacyMaximum;
+    if (legacy) {
+      const maxima = [...new Set([latest.record.legacyMaximum, latest.reservation?.legacyMaximum,
+        previousNative?.result?.iterationMaximum, previousNative?.args?.maxIterations]
+        .filter((value) => value !== undefined))];
+      if (maxima.length !== 1 || !Number.isSafeInteger(maxima[0]) || maxima[0] < 1 || maxima[0] > 10) {
+        return {
+          engine: 'v2',
+          status: 'blocked',
+          runId: latest.record.runId,
+          nativeStatus: previousNative.status,
+          issue: `${githubRoot(scope)}/issues/${scope.issue}`,
+          endpoint: latest.record.scope.endpoint,
+          report: 'Same-item continuation held: the original legacy iteration maximum is missing, invalid, or inconsistent.',
+        };
+      }
+      [legacyMaximum] = maxima;
+    }
     const repairItem = previousItem
       ? { ...previousItem.repairItem, predecessor: previousItem.runId, attempt: nextAttempt }
       : legacy ? undefined : { key: `${baseKey}:item-${nextAttempt}`, maximum: resolveCorrectionBudget(readFactoryConfig(),
         args.maxIterations === undefined ? {} : { maximum: args.maxIterations, consumed: 0 }).maximum,
         admission: nextAttempt, attempt: nextAttempt };
-    const legacyMaximum = legacy ? latest.record.legacyMaximum ?? previousNative?.result?.iterationMaximum ??
-      previousNative?.args?.maxIterations ?? 5 : undefined;
     const predecessorRunIds = legacy ? [...(latest.record.predecessorRunIds ?? []), latest.record.runId] : undefined;
     const inheritedLenses = previousItem?.reviewLenses ?? (legacy ? previousNative?.args?.reviewLenses : undefined);
     const reviewLenses = args.reviewLenses ?? inheritedLenses;

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { githubHost, githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
+import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
@@ -190,6 +190,7 @@ export function createReality({
       isDraft: Boolean(pr.draft),
       mergeable: pr.mergeable,
       headSha: pr.head?.sha,
+      headRef: pr.head?.ref,
       baseSha: pr.base?.sha,
       baseRef: pr.base?.ref,
       headRepoFullName: pr.head?.repo?.full_name ?? null,
@@ -213,15 +214,36 @@ export function createReality({
     return repoDir ?? dirname(worktree);
   }
 
+  async function verifyOrigin(cwd, signal) {
+    for (const [kind, flags] of [['fetch', []], ['push', ['--push']]]) {
+      let target;
+      try {
+        const { stdout } = await exec('git', ['--no-pager', 'remote', 'get-url', ...flags, '--all', 'origin'], { cwd, signal });
+        target = parseGitHubRemote(stdout.replace(/\r?\n$/, ''));
+      } catch {
+        signal?.throwIfAborted();
+      }
+      if (target?.host !== host || target.repository !== repository.toLowerCase()) {
+        throw new Error(`Checkout origin ${kind} destination does not match the admitted GitHub repository.`);
+      }
+    }
+  }
+
+  async function verifyWorktree({ worktree, branch, signal }) {
+    if (await git(worktree, ['rev-parse', '--show-prefix'], { signal }) !== '' ||
+        await git(worktree, ['branch', '--show-current'], { signal }) !== branch) {
+      throw new Error('Checkout root or branch does not match the admitted worktree.');
+    }
+    await verifyOrigin(worktree, signal);
+  }
+
   async function ensureWorktree({ worktree, branch, base, signal }) {
     if (existsSync(join(worktree, '.git'))) {
-      const current = await git(worktree, ['branch', '--show-current'], { signal });
-      if (current !== branch) {
-        throw new Error(`Worktree ${worktree} is on branch "${current}", expected "${branch}"`);
-      }
+      await verifyWorktree({ worktree, branch, signal });
       return { worktree, reused: true };
     }
     const baseRepo = await resolveBaseRepo(worktree, signal);
+    await verifyOrigin(baseRepo, signal);
     await git(baseRepo, ['fetch', 'origin', '--prune', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
     let branchExists = false;
     try {
@@ -236,7 +258,8 @@ export function createReality({
     return { worktree, reused: false };
   }
 
-  async function syncBase({ worktree, base, signal }) {
+  async function syncBase({ worktree, branch, base, signal }) {
+    await verifyWorktree({ worktree, branch, signal });
     await git(worktree, ['fetch', 'origin', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
     const baseSha = await git(worktree, ['rev-parse', `refs/remotes/origin/${base}`], { signal });
     let headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
@@ -266,13 +289,13 @@ export function createReality({
   async function worktreeState({ worktree, baseSha, signal }) {
     const headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
     const branch = await git(worktree, ['branch', '--show-current'], { signal });
-    const countRaw = await git(worktree, ['rev-list', '--count', `${baseSha}..HEAD`], { signal });
-    const dirtyRaw = await git(worktree, ['status', '--porcelain=v1'], { signal });
+    const countRaw = baseSha ? await git(worktree, ['rev-list', '--count', `${baseSha}..HEAD`], { signal }) : null;
+    const dirtyRaw = await git(worktree, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'], { signal });
     const dirtyFiles = dirtyRaw ? dirtyRaw.split(/\r?\n/).filter(Boolean) : [];
     const conflictsRaw = await git(worktree, ['diff', '--name-only', '--diff-filter=U'], { signal });
     const conflictFiles = conflictsRaw ? conflictsRaw.split(/\r?\n/).filter(Boolean) : [];
     const mergeHead = await readMergeHead(worktree, signal);
-    return { branch, headSha, commitsAhead: Number(countRaw) || 0, dirtyFiles, conflictFiles, mergeHead };
+    return { branch, headSha, ...(baseSha ? { commitsAhead: Number(countRaw) || 0 } : {}), dirtyFiles, conflictFiles, mergeHead };
   }
 
   function readMergeHead(worktree, signal) {
@@ -449,6 +472,7 @@ export function createReality({
   }
 
   async function pushBranch({ worktree, branch, signal }) {
+    await verifyWorktree({ worktree, branch, signal });
     const headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
     await git(worktree, ['push', 'origin', `HEAD:refs/heads/${branch}`], { signal });
     const remoteSha = await readRemoteRef(branch, signal);
@@ -893,6 +917,7 @@ export function createReality({
     findPrByBranch,
     readPr,
     ensureWorktree,
+    verifyWorktree,
     syncBase,
     worktreeState,
     readDiff,

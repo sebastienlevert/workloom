@@ -6,7 +6,7 @@ import test from 'node:test';
 
 import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
-import { handleV2Action } from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
+import { handleV2Action, v2IssueKey } from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
 import { defineAutonomousWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
 import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
@@ -111,6 +111,7 @@ function makeFakeReality(overrides = {}) {
         baseRepoFullName: 'octo/demo', ...state.pr, baseSha: state.baseSha };
     },
     async ensureWorktree() { return { worktree: 'E:\\octo\\42-autonomous', branch: 'feat/42-autonomous', created: false }; },
+    async verifyWorktree() { await overrides.verifyWorktree?.(state); },
     async syncBase() {
       state.syncCalls++;
       if (overrides.syncBase) return overrides.syncBase(state);
@@ -123,6 +124,7 @@ function makeFakeReality(overrides = {}) {
         commitsAhead: state.commitsAhead,
         dirtyFiles: state.dirtyFiles,
         conflictFiles: state.conflictFiles,
+        mergeHead: state.mergeHead,
       };
     },
     async readDiff(params) { return overrides.readDiff ? overrides.readDiff(state, params) : state.diff; },
@@ -1290,6 +1292,143 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
   const resolvePrior = (prompt) => [...prompt.matchAll(/^- \[([a-f0-9]{16})\] architecture:/gm)].map(([, id]) => ({
     id, status: 'verified-resolved', evidence: 'Traced the affected caller and verified the resume sequence on this revision.',
   }));
+
+  test('createReality.readPr projects the REST branch and both repositories for ownership checks', async () => {
+    const scope = makeScope();
+    const reality = createReality({
+      ...scope,
+      exec: async (file, args) => {
+        assert.equal(file, 'gh');
+        assert.ok(args.includes('repos/octo/demo/pulls/101'));
+        return { stdout: JSON.stringify({
+          number: 101, state: 'open', draft: true,
+          head: { ref: scope.branch, sha: HEAD_SHA_1, repo: { full_name: 'octo/demo' } },
+          base: { ref: scope.base, sha: BASE_SHA, repo: { full_name: 'octo/demo' } },
+        }) };
+      },
+    });
+    const { headRef, headSha, headRepoFullName, baseRef, baseSha, baseRepoFullName } = await reality.readPr(101);
+    assert.deepEqual([headRef, headSha, headRepoFullName, baseRef, baseSha, baseRepoFullName],
+      [scope.branch, HEAD_SHA_1, 'octo/demo', scope.base, BASE_SHA, 'octo/demo']);
+  });
+
+  test('createReality refuses Git writes to a mismatched origin or a distinct push destination', async (t) => {
+    const scope = makeScope({ host: 'github.example.com' });
+    const fetchUrl = 'https://github.example.com/Octo/Demo.git';
+    const pushUrl = 'git@github.example.com:octo/demo.git';
+    for (const [name, fetch, push, denied] of [
+      ['verified enterprise origin', fetchUrl, pushUrl, null],
+      ['wrong repository', 'https://github.example.com/other/demo.git', pushUrl, 'fetch'],
+      ['wrong push host', fetchUrl, 'git@github.com:octo/demo.git', 'push'],
+      ['multiple push URLs', fetchUrl, `${pushUrl}\nhttps://github.example.com/other/demo.git`, 'push'],
+    ]) await t.test(name, async () => {
+      const effects = [];
+      const reality = createReality({
+        ...scope,
+        exec: async (file, args) => {
+          if (file === 'gh') return { stdout: JSON.stringify({ object: { sha: HEAD_SHA_1 } }) };
+          const [, command, option] = args;
+          if (command === 'remote') {
+            assert.ok(args.includes('--all'));
+            return { stdout: `${args.includes('--push') ? push : fetch}\n` };
+          }
+          if (command === 'rev-parse') {
+            if (args.includes('MERGE_HEAD')) throw Object.assign(new Error('No pending merge'), { code: 1 });
+            return { stdout: option === '--show-prefix' ? '\n' : option === 'HEAD' ? HEAD_SHA_1 : BASE_SHA };
+          }
+          if (command === 'branch') return { stdout: scope.branch };
+          if (command === 'fetch' || command === 'push') { effects.push(command); return { stdout: '' }; }
+          if (command === 'merge-base') return { stdout: '' };
+          throw new Error(`Unexpected git command: ${command}`);
+        },
+      });
+      if (denied) {
+        for (const action of [reality.syncBase, reality.pushBranch]) {
+          await assert.rejects(action(scope), new RegExp(`origin ${denied} destination`));
+        }
+        assert.deepEqual(effects, []);
+      } else {
+        await reality.syncBase(scope);
+        assert.equal(await reality.pushBranch(scope), HEAD_SHA_1);
+        assert.deepEqual(effects, ['fetch', 'push']);
+      }
+    });
+  });
+
+  test('#183 legacy continuation preserves a recorded maximum or holds before admission', async (t) => {
+    for (const [source, limits, expected] of [
+      ['native argument', { args: { maxIterations: 1 } }, 1],
+      ['retained result', { result: { iterationMaximum: 2 } }, 2],
+      ['missing evidence', {}, null],
+      ['disagreeing evidence', { args: { maxIterations: 1 }, result: { iterationMaximum: 5 } }, null],
+    ]) await t.test(source, async () => {
+      const scope = makeScope({ host: undefined, issue: 164 });
+      const fx = beginRepairScenario({ scope });
+      const runId = 'legacy-run';
+      fx.journal.claim(v2IssueKey(scope), { version: 2, engine: 'v2', scope, runId });
+      fx.runs.set(runId, { runId, status: 'completed', ...limits });
+      const following = await fx.start({ maxIterations: 9 });
+      if (expected === null) {
+        assert.equal(following.status, 'blocked');
+        assert.match(following.report, /original legacy iteration maximum/);
+        assert.equal(fx.runs.size, 1);
+        assert.deepEqual(fx.journal.keysWithPrefix(`${v2IssueKey(scope)}:attempt-`), []);
+      } else {
+        const args = fx.runs.get(following.runId).args;
+        assert.equal(args.maxIterations, expected);
+        assert.deepEqual(args.predecessorRunIds, [runId]);
+        assert.equal(args.repairItem, undefined);
+      }
+    });
+  });
+
+  test('#183 recovery holds before sync or repair on unattributed checkout changes', async (t) => {
+    for (const [name, changes, blocker] of [
+      ['same-head dirt', { dirtyFiles: [' M user-edit.mjs'] }, /uncommitted changes/],
+      ['descendant with dirt', { headSha: HEAD_SHA_2, dirtyFiles: ['?? user-notes.md'] }, /uncommitted changes/],
+      ['pending merge', { mergeHead: BASE_SHA_2 }, /pending merge/],
+      ['wrong origin', { wrongOrigin: true }, /origin push destination/],
+      ['changed branch', { branch: 'another-branch' }, /checkout does not match/i],
+    ]) await t.test(name, async () => {
+      const fx = beginRepairScenario({
+        verifyWorktree(state) {
+          if (state.wrongOrigin) throw new Error('Checkout origin push destination does not match the admitted GitHub repository.');
+        },
+      });
+      const first = await fx.run(await fx.start(), async (_prompt, { label }) => {
+        assert.match(label, /^v2:build:/);
+        buildHead(fx.state);
+        return { ...doneWriting, done: false, blocked: true, reason: 'Waiting for a prerequisite.' };
+      });
+      assert.equal(first.status, 'blocked');
+      assert.equal(fx.state.pr, null);
+      const syncs = fx.state.syncCalls;
+      Object.assign(fx.state, changes);
+      const result = await fx.run(await fx.start(), async (_prompt, { label }) => assert.fail(`Unexpected dispatch: ${label}`));
+      assert.equal(result.status, 'blocked');
+      assert.match(result.blocker, blocker);
+      assert.equal(fx.state.syncCalls, syncs);
+      assert.equal(result.repairs.consumed, 0);
+      assert.equal(fx.state.pr, null);
+    });
+  });
+
+  test('#183 worktree changes during validation are not sent to a cleanup worker', async () => {
+    const fx = beginRepairScenario({
+      runValidation(state) {
+        state.dirtyFiles = ['?? user-notes.md'];
+        return { ok: false, failedCommand: 'npm test', outputTail: 'Test failed.' };
+      },
+    });
+    const result = await fx.run(await fx.start(), async (_prompt, { label }) => {
+      assert.match(label, /^v2:build:/);
+      return buildHead(fx.state);
+    });
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /Checkout changed before sync or repair/);
+    assert.equal(result.repairs.consumed, 0);
+    assert.equal(fx.state.pr, null);
+  });
 
   test('#183 one repair buys one common-cause Address and exact delta verification, not a second audit', async () => {
     const diffs = [];

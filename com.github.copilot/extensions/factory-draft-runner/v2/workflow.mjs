@@ -416,6 +416,22 @@ export function defineAutonomousWorkflow({
           throw new CandidateHold(`${label}: ${boundedText(error.message ?? String(error), 450)}`);
         }
       };
+      const checkout = { worktree: scope.worktree, branch: scope.branch, signal: ctx.signal };
+      const readCheckout = (baseSha) => reality.worktreeState({ ...checkout, baseSha });
+      const syncCheckout = () => reality.syncBase({ ...checkout, base: scope.base });
+      const requireUnchangedCheckout = async (expected, baseSha, action) => {
+        const current = await readCheckout(baseSha);
+        if (current.branch !== scope.branch || checkoutFingerprint(current) !== checkoutFingerprint(expected)) {
+          throw new CandidateHold(`Checkout changed before ${action}; reconcile its state before another write.`);
+        }
+      };
+      const requireCleanRecovery = async () => {
+        const current = await readCheckout();
+        if (!isCleanCheckout(current)) {
+          throw new CandidateHold('Checkout has uncommitted changes or a pending merge; reconcile them before recovery writes.');
+        }
+        return current;
+      };
       let existingPr = await reality.findPrByBranch(scope.branch, ctx.signal);
       if (item && existingPr && existingPr.state !== 'open' && existingPr.state !== 'merged') {
         throw new CandidateHold('The admitted branch has a closed PR; reconcile the original destination before another write.');
@@ -467,17 +483,18 @@ export function defineAutonomousWorkflow({
         }
         // Resolve any interrupted source claim before an operation that can change HEAD.
         const uncertain = itemEvidence.writes.filter((write) => !itemEvidence.outcomes.has(write.ordinal));
+        if (uncertain.length) await reality.verifyWorktree(checkout);
         for (const write of uncertain) {
           await observed('Uncertain corrective effects', async () => {
             const detail = await ctx.session?.workflow?.getRunDetail(write.runId);
             const agents = detail?.agents?.filter((agent) => agent.label === write.label);
-            const current = await reality.worktreeState({ worktree: scope.worktree, baseSha: write.baseSha, signal: ctx.signal });
+            const current = await requireCleanRecovery();
             assert(detail?.runId === write.runId && detail.liveAgentCount === 0 && agents?.length === 1 &&
               agents[0].runId === write.runId && ['completed', 'failed', 'cancelled'].includes(agents[0].status) &&
               Number.isSafeInteger(agents[0].startedAt) && Number.isSafeInteger(agents[0].completedAt) &&
               agents[0].startedAt >= write.claimedAt && agents[0].completedAt >= agents[0].startedAt &&
               agents[0].agentId && agents[0].toolCallId &&
-              isCleanCheckout(current) && current.branch === scope.branch && current.headSha !== write.headSha &&
+              current.branch === scope.branch && current.headSha !== write.headSha &&
               (!existingPr || [write.headSha, write.prHead, current.headSha].includes(existingPr.headSha)) &&
               await reality.isAncestor({ worktree: scope.worktree, fromSha: write.headSha, toSha: current.headSha, signal: ctx.signal }),
             `Source batch ${write.ordinal} (${write.label}) has no attributable settled checkout effect; do not replay or refund it.`);
@@ -489,28 +506,27 @@ export function defineAutonomousWorkflow({
         refreshEvidence();
       }
 
-      await reality.ensureWorktree({
-        worktree: scope.worktree,
-        branch: scope.branch,
-        base: scope.base,
-        signal: ctx.signal,
-      });
+      if (itemEvidence?.writes.length) {
+        await reality.verifyWorktree(checkout);
+      } else {
+        await reality.ensureWorktree({ ...checkout, base: scope.base });
+      }
 
-      if (item && itemEvidence.writes.length) {
-        const current = await reality.worktreeState({ worktree: scope.worktree, baseSha: scope.baseSha, signal: ctx.signal });
-        const lastWrite = itemEvidence.outcomes.get(itemEvidence.writes.at(-1).ordinal);
-        if (current.branch !== scope.branch || !lastWrite ||
-            (current.headSha !== lastWrite.headSha && !await observed('Could not verify retained checkout ancestry', () =>
-              reality.isAncestor({ worktree: scope.worktree, fromSha: lastWrite.headSha, toSha: current.headSha, signal: ctx.signal })))) {
-          throw new CandidateHold('The checkout no longer descends from the last observed source batch.');
+      if (item) {
+        const current = await requireCleanRecovery();
+        if (itemEvidence.writes.length) {
+          const lastWrite = itemEvidence.outcomes.get(itemEvidence.writes.at(-1).ordinal);
+          if (current.branch !== scope.branch || !lastWrite ||
+              (current.headSha === lastWrite.headSha
+                ? checkoutFingerprint(current) !== lastWrite.checkout
+                : !await observed('Could not verify retained checkout ancestry', () =>
+                  reality.isAncestor({ ...checkout, fromSha: lastWrite.headSha, toSha: current.headSha })))) {
+            throw new CandidateHold('Checkout does not match or cleanly descend from the last observed source batch; reconcile before recovery writes.');
+          }
         }
       }
-      const initialSync = await reality.syncBase({ worktree: scope.worktree, base: scope.base, signal: ctx.signal });
-      const initialWt = await reality.worktreeState({
-        worktree: scope.worktree,
-        baseSha: initialSync.baseSha,
-        signal: ctx.signal,
-      });
+      const initialSync = await syncCheckout();
+      const initialWt = await readCheckout(initialSync.baseSha);
       if (item && existingPr?.state === 'open' && existingPr.headSha !== initialWt.headSha &&
           !await observed('Could not verify existing published candidate ancestry', () =>
             reality.isAncestor({ worktree: scope.worktree, fromSha: existingPr.headSha, toSha: initialWt.headSha, signal: ctx.signal }))) {
@@ -737,6 +753,7 @@ export function defineAutonomousWorkflow({
       let pr = existingPr?.state === 'open' ? existingPr : null;
       let headSha = initialWt.headSha;
       let baseSha = initialSync.baseSha;
+      let observedCheckout = initialWt;
       let reviewUrl = null;
       let proofUrl = null;
       let lastBlocker = '';
@@ -836,8 +853,9 @@ export function defineAutonomousWorkflow({
         }
 
         // 3b. Sync with latest target branch (skip if MERGE_HEAD conflicts are already pending resolution)
+        if (item) await requireUnchangedCheckout(observedCheckout, baseSha, 'sync or repair');
         if (nextTask !== 'resolve-conflicts') {
-          const sync = await reality.syncBase({ worktree: scope.worktree, base: scope.base, signal: ctx.signal });
+          const sync = await syncCheckout();
           baseSha = sync.baseSha;
           headSha = sync.headSha;
           if (sync.status === 'merged') {
@@ -850,7 +868,7 @@ export function defineAutonomousWorkflow({
         }
 
         // 3c. Determine whether Build (initial implementation) or Address (repairs/comments/conflicts) is due
-        let wt = await reality.worktreeState({ worktree: scope.worktree, baseSha, signal: ctx.signal });
+        let wt = observedCheckout = await readCheckout(baseSha);
         if (item && nextTask === 'fix-review' && repairInputs?.baseSha !== baseSha) {
           reporter.logPhase('Review', 'pending', 'Base changed before repair; reassessing without a source dispatch.', { pr, headSha });
           nextTask = null;
@@ -939,7 +957,8 @@ export function defineAutonomousWorkflow({
               continue;
             }
             const ordinal = isBuild ? 0 : repairs.consumed + 1;
-            if (wt.branch !== scope.branch) candidateHold('Checkout branch does not match the admitted item before dispatch.');
+            await reality.verifyWorktree(checkout);
+            await requireUnchangedCheckout(wt, baseSha, 'source dispatch');
             ctx.signal?.throwIfAborted();
             const sourceClaim = { ordinal, label, runId: ctx.runId, claimedAt: now(), headSha: wt.headSha, baseSha,
               prHead: pr?.headSha ?? null };
@@ -951,7 +970,8 @@ export function defineAutonomousWorkflow({
               if (isHardAbort(error)) throw error;
               dispatchError = error;
             }
-            wt = await reality.worktreeState({ worktree: scope.worktree, baseSha, signal: ctx.signal });
+            await reality.verifyWorktree(checkout);
+            wt = observedCheckout = await readCheckout(baseSha);
             headSha = wt.headSha;
             lastCandidate.headSha = headSha;
             if (wt.branch !== scope.branch) candidateHold('Worker changed checkout ownership; reconcile the claimed source batch.');
@@ -971,6 +991,7 @@ export function defineAutonomousWorkflow({
               headSha: wt.headSha, checkout: checkoutFingerprint(wt) });
             refreshEvidence();
           } else {
+            await reality.verifyWorktree(checkout);
             workerResult = await dispatch();
           }
 
@@ -1082,9 +1103,11 @@ export function defineAutonomousWorkflow({
         // 3d. Recheck target freshness right before pushing
         const validatedHead = headSha;
         const validatedBase = baseSha;
-        const prePushSync = await reality.syncBase({ worktree: scope.worktree, base: scope.base, signal: ctx.signal });
+        if (item) await requireUnchangedCheckout(wt, baseSha, 'pre-push sync');
+        const prePushSync = await syncCheckout();
         baseSha = prePushSync.baseSha;
         headSha = prePushSync.headSha;
+        if (item) observedCheckout = await readCheckout(baseSha);
         if (prePushSync.status === 'conflicts') {
           nextTask = 'resolve-conflicts';
           taskDetails = `Target ${scope.base} moved and conflicted in:\n${prePushSync.conflictFiles.join('\n')}`;
