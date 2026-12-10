@@ -12,8 +12,8 @@ import { assertPrivateDraft, critiqueRoundsVersion, recordRound, reviewAccountin
   writerBlocked, writerCondition } from './critique-rounds.mjs';
 import { baseObservation, baseRevalidation, baseTransitionKey, recordBaseTransition, sameBaseBaseline, sameTriageRequirements,
   scopeAtBase, validBaseBaseline, verifyTransitionFrontier } from './private-base.mjs';
-import { checkedPhaseEntry, checkPhaseReply, PhaseStartError, phaseResultFailure, phaseStart, phaseStartFailure,
-  phaseStartKey, rememberProducer, usesPhaseStart, verifyPhaseStart, workerStartFailure } from './phase-start.mjs';
+import { assessmentUnattributed, checkedPhaseEntry, checkPhaseReply, PhaseStartError, phaseResultFailure, phaseStart, phaseStartFailure,
+  phaseStartKey, rememberProducer, usesNativeAssessment, usesPhaseStart, verifyPhaseStart, workerStartFailure } from './phase-start.mjs';
 import { checkWorkerReservation, readOnlyRecovery, recoveryExhausted, recoveryHold, recoveryPacket, recoveryPending,
   replyDiscrepancy, reserveWorkerRecovery, reviewPublication, verifiedRecoveryKeys, verifyRecoveredOutcome } from './worker-recovery.mjs';
 import { capabilityHold, inventoryDiagnostic, missingInventory, projectDiagnostic, publicationCapabilityDiagnostic,
@@ -391,7 +391,7 @@ export const selectPinnedPhase = (profile, phase) => profile.profileSource
 
 function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol,
   panelProtocol, privateCritiqueProtocol, privateRecovery, checkpointAcceptanceSha256, baseMovement, movementRecovery,
-  phaseStartProtocol, implementRecovery, workerRecoveryProtocol, capabilityProtocol, checkpointSeedFingerprint, coordination, panelIntake },
+  phaseStartProtocol, implementRecovery, workerRecoveryProtocol, capabilityProtocol, checkpointSeedFingerprint, coordination, panelIntake, nativeAssessment },
   phase, inputs, select,
   id = phase.attemptName ?? phase.id) {
   const attempt = { attemptId: `${runId}:${id}`, phase: phase.id, scope, configFingerprint,
@@ -404,6 +404,7 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof, validationPr
     ...(baseMovement ? { baseMovement, planMarker: `${movementRecovery?.runId ?? runId}:plan` } : {}),
     ...(checkpointAcceptanceSha256 && phase.id === 'plan' ? { checkpointAcceptanceSha256 } : {}),
     ...(phaseStartProtocol ? { phaseStartProtocol } : {}),
+    ...(phase.id === 'assess' && nativeAssessment !== undefined ? { nativeAssessment } : {}),
     ...(workerRecoveryProtocol ? { workerRecoveryProtocol } : {}),
     ...(capabilityProtocol ? { capabilityProtocol } : {}),
     ...(capabilityProtocol && checkpointSeedFingerprint && phase.id === 'plan' ? { seededCapability: true } : {}),
@@ -1350,6 +1351,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
         try { verifyPhaseStart(journal, attempt, mode, runId, producing); }
         catch { return attempt.workerRecoveryProtocol ? { startFailure: true } : undefined; }
         raw = response;
+        if (response === assessmentUnattributed) return response;
         if (response == null) return;
         const checked = checkPhaseReply(attempt, packet, response);
         return checked ?? {
@@ -1358,13 +1360,14 @@ export async function runFactory({ binding, config, select, journal, checkDispat
       };
       let response = await invoke();
       signal?.throwIfAborted();
+      if (response === assessmentUnattributed) return hold(phaseResultFailure);
       if (packetBound && response?.startFailure) {
         return reconcilingWrite(attempt, mode) ? hold(unresolvedCapability) : hold(phaseStartFailure, 'blocked');
       }
       if (panel && response?.[dispatchCapabilityHold]) return pauseForCapability(response[dispatchCapabilityHold], mode);
       if (panel && response?.[dispatchDeveloperInput]) return { status: 'developer-input', phase: phase.id, reason: developerPending };
       let verifiedRecovery;
-      if (attempt.workerRecoveryProtocol && packet && mode === 'execute') {
+      if (attempt.workerRecoveryProtocol && packet && mode === 'execute' && !usesNativeAssessment(attempt, mode)) {
         const corrected = await correctWorker({ journal, attempt, packet, raw, observeWorker, signal,
           progress: (recovery) => progress({ phase, attempt, mode, status: 'retrying', recovery }),
           invoke: async (correction, verify) => {

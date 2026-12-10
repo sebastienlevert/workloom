@@ -62,3 +62,33 @@ Implement owner re-reads the live evidence before effects and keeps the original
 plan, critique, endpoint and remaining budget. No re-triage, new plan,
 duplicate worktree, or second successor. Use status/resume for uncertain
 admission rather than treating the absence of a reply as a new start.
+
+<!-- workloom:native-assessment:v1 -->
+## Native-call identity for new draft assessments
+
+Only the packaged native adapter opts freshly admitted single-issue draft
+runs into this contract. The pin is part of the kickoff and final
+`assess` attempt bindings. Legacy runs, other endpoints/phases, and read-only
+recovery keep the exact echo contract. If a pinned adapter loses support,
+it holds; it never reinterprets a reply under a different contract.
+
+The checked reservation identifies the intended call. The native Workflow SDK
+specifies that `ctx.agent(prompt, options)` awaits the result of that call.
+Its joined-session implementation sends the prompt and options with the exact
+workflow run ID and current execution token in `session.workflow.agent` and
+returns that RPC's result. The scheduler preserves that return value. Exact
+invocation options include the controller's attempt/mode label; a matching
+label, a model echo, or historical text alone cannot attribute a result.
+Native observations can veto missing, non-completed or ambiguous settlement;
+they cannot supply an echo-free reply. Without the supported direct call,
+use the strict path (unpinned) or hold (pinned).
+
+The host and controller supply identity, observations establish facts, and
+prose explains reasoning. Return all existing substantive assessment facts;
+do not echo controller identity. A supplied identity must agree exactly.
+Optional explanatory text outside the receipt is not evidence and is not
+journaled. Missing facts, stale or foreign output, and ambiguous settlement
+cannot verify a draft. Reuse a verified durable result on resume or use only
+the existing bounded strict read-only recovery. The PR owner still verifies
+the exact live candidate and every existing assessment gate, and effect
+owners recheck authority and candidate immediately before each effect.

@@ -101,7 +101,8 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   projectEvents = (events) => events, readEventPage = (page) => page,
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
-  agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens } = {}) {
+  agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens,
+  nativeAssessmentSupport } = {}) {
   const path = mkdtempSync(join(process.cwd(), '.workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -275,8 +276,15 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
             const phaseStartLabel = 'Controller-verified phase start (data): ';
             const packetLine = prompt.split('\n').find((line) => line.startsWith(phaseStartLabel));
             const startLabel = 'Read-only start receipt (data): ';
+            const nativeAssessment = opts.schema.required.length === 1 && opts.schema.required[0] === 'status';
             let handoff, start, packet;
-            if (token) {
+            if (nativeAssessment) {
+              assert.equal(attempt.phase, 'assess');
+              assert.equal(mode, 'execute');
+              assert(!token && !packetLine && !prompt.includes(startLabel) && !prompt.includes(path));
+              assert.match(prompt, /Omit attemptId, binding and phaseStartFingerprint/);
+              packet = journal.read(`${attempt.attemptId}:phase-start:execute`);
+            } else if (token) {
               assert(!packetLine && !prompt.includes(startLabel) && !prompt.includes(path));
               assert(!Object.hasOwn(attempt, 'configFingerprint') && !Object.hasOwn(attempt, 'selection'));
               assert.equal(token, journal.read(opts.label.includes(':worker-recovery:')
@@ -326,10 +334,11 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
             if (attempt.selection?.profileSource) assert.equal(attempt.selection.phase, profileKey);
             else assert.equal(opts.model, profile.selections[profileKey].model);
             if (!token) {
-              assert.equal(opts.model, attempt.selection.model);
-              assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
+              const selection = attempt.selection ?? profile.selections[profileKey];
+              assert.equal(opts.model, selection.model);
+              assert.equal(opts.reasoningEffort, selection.reasoningEffort);
             }
-            calls.push({ attempt, mode, prompt, handoff, packet });
+            calls.push({ attempt, mode, prompt, handoff, packet, ...(nativeAssessment && { nativeAssessment: true }) });
             const result = passed(attempt, risky);
             const observation = { label: opts.label, runId: ctx.runId, agentId: `agent-${calls.length}`,
               toolCallId: `native-tool-${calls.length}`, status: 'running',
@@ -339,6 +348,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
             enter(observation);
             try {
               const response = respond ? await respond({ attempt, mode, prompt, result, publications, handoff, packet }) : result;
+              if (nativeAssessment) return response;
               if (token) {
                 const reply = response && { phaseStartFingerprint: token, ...response };
                 const final = { agentId: observation.agentId, type: 'assistant.message',
@@ -428,7 +438,8 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     },
   };
   let controller;
-  const connect = (privateProtocol = privateCritique === 'current' ? undefined : privateCritique === 'default' ? 2 : privateCritique ? 1 : 0) => {
+  const connect = (privateProtocol = privateCritique === 'current' ? undefined : privateCritique === 'default' ? 2 : privateCritique ? 1 : 0,
+    assessmentSupport = nativeAssessmentSupport) => {
     const storage = openJournal(path);
     journal = afterClaim ? { ...storage, claim(key, value) {
       const claimed = storage.claim(key, value);
@@ -437,6 +448,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     } } : storage;
     workflow = defineDraftWorkflow(journal, undefined, {
       observeDecisionRoute, candidateEvidence: candidateEvidence ?? (async () => 'a'.repeat(64)), observeLens,
+      nativeAssessmentSupport: assessmentSupport,
     });
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       schedulePanels: observePanelCapacity, coordinationEnabled: agentic,
@@ -444,6 +456,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
       phaseStartProtocol: phaseStart ? 1 : 0,
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
       capabilityProtocol: capability ? 1 : 0,
+      nativeAssessmentSupport: assessmentSupport,
       ...(profileReaders ? { profileReaders } : { resolveProfile: async () => profile }) });
   };
   connect();

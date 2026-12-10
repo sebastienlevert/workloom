@@ -2199,6 +2199,142 @@ test('separate validation cannot run without bound policy or advance on invalid 
   }
 });
 
+test('native draft assessment journals only the attributable substantive outcome', async (t) => {
+  let canonical;
+  for (const variant of ['echo-free', 'explanation', 'matching echoes', 'hold', 'legacy', 'scheduled']) {
+    await t.test(variant, async (t) => {
+      const supported = variant !== 'legacy';
+      const h = await harness(t, { phaseStart: true, loop: true, workerRecovery: true,
+        nativeAssessmentSupport: supported ? 1 : undefined,
+        ...(variant === 'scheduled' && { panel: true, observePanelCapacity: true }),
+        respond({ attempt, result, packet }) {
+          if (attempt.phase !== 'assess') return result;
+          if (variant === 'hold') return { status: 'blocked', disposition: 'candidate-changed', reason: 'Unbounded wording '.repeat(200) };
+          const reply = { status: result.status, receipt: result.receipt };
+          if (variant === 'matching echoes') return { ...reply, attemptId: attempt.attemptId, binding: attempt.binding,
+            phaseStartFingerprint: packet.fingerprint };
+          if (variant === 'explanation') return { ...reply, explanation: 'Private explanation '.repeat(100), reason: 'Optional detail' };
+          return variant === 'legacy' ? result : reply;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      const { result } = await h.settle();
+      const call = h.calls.find(({ attempt }) => attempt.phase === 'assess');
+      const saved = h.read('native-run:assess:result');
+      assert.equal(Boolean(call.nativeAssessment), supported);
+      assert.equal(h.read(issueKey(scope)).binding.nativeAssessment, supported ? 1 : undefined);
+      assert.equal(saved.phaseStartFingerprint, h.read('native-run:assess:phase-start:execute').fingerprint);
+      assert.equal(saved.binding, h.read('native-run:assess:intent'));
+      assert(h.calls.filter(({ attempt }) => attempt.phase !== 'assess').every(({ nativeAssessment, prompt }) =>
+        !nativeAssessment && prompt.includes('Controller-checked reply token:')));
+      if (variant === 'hold') {
+        assert.equal(result.status, 'blocked');
+        assert.equal(saved.status, 'blocked');
+        assert.match(saved.reason, /^phase-candidate-changed:/);
+        assert(!JSON.stringify(saved).includes('Unbounded wording'));
+      } else {
+        assert.equal(result.status, 'verified-draft');
+        assert.equal(result.head, target.head);
+        assert.equal(result.base, target.baseSha);
+        canonical ??= saved;
+        if (['explanation', 'matching echoes'].includes(variant)) assert.deepEqual(saved, canonical);
+      }
+    });
+  }
+});
+
+test('native draft assessment cannot promote foreign, ambiguous or incomplete evidence', async (t) => {
+  const invalid = {
+    attemptId: 'foreign:assess',
+    binding: 'e'.repeat(64),
+    phaseStartFingerprint: 'e'.repeat(64),
+    'foreign native call': null,
+    'duplicate native settlement': null,
+    'missing validation': null,
+    'missing closing link': null,
+    'missing proof': null,
+    'stale head': null,
+    'stale base': null,
+    'prose-only': null,
+  };
+  for (const [variant, foreign] of Object.entries(invalid)) {
+    await t.test(variant, async (t) => {
+      const h = await harness(t, { phaseStart: true, loop: true, workerRecovery: true, nativeAssessmentSupport: 1,
+        projectUsage(agents) {
+          const observed = agents.find(({ label, status }) => label.endsWith(':assess:execute') && status === 'completed');
+          if (!observed) return agents;
+          if (variant === 'duplicate native settlement') return [...agents, { ...observed, agentId: 'another' }];
+          if (variant === 'foreign native call') return agents.map((agent) => agent === observed ? { ...agent, runId: 'another' } : agent);
+          return agents;
+        },
+        respond({ attempt, mode, result }) {
+          if (variant === 'missing validation' && attempt.phase === 'implement') {
+            delete result.receipt.validation;
+            return result;
+          }
+          if (attempt.phase !== 'assess') return result;
+          if (mode !== 'execute') return null;
+          const { receipt, status } = result;
+          if (foreign) return { status, receipt, [variant]: foreign };
+          if (variant === 'missing closing link') delete receipt.closingIssue;
+          if (variant === 'missing proof') delete receipt.proofCommentId;
+          if (variant === 'stale head') receipt.head = '1'.repeat(40);
+          if (variant === 'stale base') receipt.baseSha = '1'.repeat(40);
+          if (variant === 'prose-only') return { status, explanation: 'All checks passed for this draft.' };
+          return { status, receipt };
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      const first = await h.settle();
+      assert.notEqual(first.result?.status, 'verified-draft');
+      const second = first.status === 'paused' ? await h.invoke({ action: 'resume', ...select }) : first;
+      assert.notEqual(second.result?.status, 'verified-draft');
+      assert.notEqual(h.read('native-run:assess:result')?.status, 'passed');
+      const writes = h.calls.filter(({ attempt, mode }) => mode === 'execute' &&
+        ['plan', 'implement', 'proof', 'ready', 'ship'].includes(attempt.phase)).map(({ attempt }) => attempt.phase);
+      assert.deepEqual(writes, variant === 'missing validation' ? ['plan', 'implement'] : ['plan', 'implement', 'proof']);
+    });
+  }
+});
+
+test('native draft assessment resumes before or after durable claim without repeating effects', async (t) => {
+  for (const variant of ['lost return', 'saved result', 'lost support']) {
+    await t.test(variant, async (t) => {
+      let interrupted = false;
+      const h = await harness(t, { phaseStart: true, loop: true, workerRecovery: true, nativeAssessmentSupport: 1,
+        afterClaim(key) {
+          if (key === 'native-run:assess:result' && variant !== 'lost return' && !interrupted) {
+            interrupted = true;
+            throw new Error('Parent interrupted after durable claim');
+          }
+        },
+        respond({ attempt, mode, result, prompt }) {
+          if (attempt.phase !== 'assess') return result;
+          if (mode === 'reconcile') {
+            assert.match(prompt, /Read-only recovery/);
+            assert.match(prompt, /Echo the token in phaseStartFingerprint/);
+            return result;
+          }
+          if (variant === 'lost return') throw new Error('Native result lost');
+          return { status: result.status, receipt: result.receipt };
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      assert.notEqual((await h.settle()).result?.status, 'verified-draft');
+      h.connect(undefined, variant === 'lost support' ? 0 : 1);
+      const resumed = await h.invoke({ action: 'resume', ...select });
+      assert.equal(resumed.result.status, variant === 'lost support' ? 'blocked' : 'verified-draft');
+      if (variant !== 'lost support') {
+        assert.equal(resumed.result.head, target.head);
+        assert.equal(resumed.result.base, target.baseSha);
+      }
+      assert.deepEqual(h.calls.map(({ attempt, mode }) => `${attempt.phase}:${mode}`),
+        ['triage:execute', 'draft-plan:execute', 'plan:execute', 'implement:execute', 'review:execute', 'proof:execute',
+          'assess:execute', ...(variant === 'lost return' ? ['assess:reconcile'] : [])]);
+    });
+  }
+});
+
 test('parent restart after draft creation recovers read-only without dispatching a second writer', async (t) => {
   const h = await harness(t, {
     respond({ attempt, mode, prompt, result, publications }) {
