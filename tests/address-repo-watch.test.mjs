@@ -360,6 +360,65 @@ test('feedback outside an owned checkpoint resets cadence without expanding reco
   }
 });
 
+test('a new confirmed conflict resets cadence even when worktree ownership is unknown', () => {
+  const h = harness();
+  h.start();
+  h.quiet();
+  for (let i = 0; i < 4; i++) { h.due(); h.quiet(); }
+  const last = h.state.lastComplete;
+  for (const actionable of [true, false]) {
+    h.due();
+    h.step('discover', { numbers: [8] });
+    h.inspect(8, { conflict: true }, [], { worktree: undefined });
+    const result = h.step('finish');
+    assert.equal(result.actionable, actionable);
+    assert.equal(result.complete, false);
+    assert.equal(h.state.lastComplete, last);
+    assert.equal(h.state.prs[8].lastComplete, null);
+    assert.equal(h.activate(), '1h');
+  }
+  assert.equal(h.owners.length, 0);
+});
+
+test('a held checkpoint records changed feedback and new conflicts without changing its recovery evidence', () => {
+  for (const owned of [true, false]) {
+    const h = harness();
+    const sources = [{ id: 'comment1', author: 'reviewer' }];
+    h.start();
+    h.step('discover', { numbers: [8] });
+    const { request } = h.inspect(8, { sources }, [finding(['comment1'])]);
+    const checkpoint = {
+      id: 'checkpoint-1', worktree: fingerprint('worktree'), state: fingerprint('pending correction'),
+      run: h.state.run, revision: fingerprint(request.revision),
+    };
+    h.settle('pending', { checkpoint });
+    h.step('finish');
+    h.activate();
+    for (let i = 0; i < 4; i++) { h.due(); h.quiet(); }
+    const last = h.state.lastComplete;
+    const lastPR = h.state.prs[8].lastComplete;
+    const changed = fingerprint('new evidence on the same feedback');
+    for (const actionable of [true, false]) {
+      h.due();
+      h.step('discover', { numbers: [8] });
+      const result = h.inspect(8, { sources, conflict: true }, [finding(['comment1'], 'actionable', changed)],
+        { worktree: owned ? { kind: 'owned-checkpoint', checkpoint } : undefined });
+      assert.equal(result.action, 'next-pr');
+      assert.equal(h.state.prs[8].hold, owned ? 'owner-checkpoint' : 'worktree-unverified');
+      assert.deepEqual(h.state.prs[8].checkpoint, checkpoint);
+      assert.deepEqual(h.state.prs[8].checkpointAttempt.keys, [stable]);
+      assert.equal(h.state.prs[8].findings[stable].evidence, stable);
+      assert.equal(h.state.prs[8].lastComplete, lastPR);
+      const finish = h.step('finish');
+      assert.equal(finish.actionable, actionable);
+      assert.equal(finish.complete, false);
+      assert.equal(h.state.lastComplete, last);
+      assert.equal(h.activate(), '1h');
+    }
+    assert.equal(h.owners.length, 1);
+  }
+});
+
 test('unchanged conflicts and blockers do not reset; an exact owned checkpoint can resume but a lookalike cannot', () => {
   const h = harness();
   h.start();
