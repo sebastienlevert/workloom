@@ -8,6 +8,8 @@ import { capabilityHold, projectDiagnostic, unavailableHold, unresolvedCapabilit
 import { coordinationStale, coordinatorRejection, developerPending } from './coordination.mjs';
 import { reportedHoldAction, reportedHoldText } from './reported-hold.mjs';
 import { reservedCheckout } from './hold-checkout.mjs';
+import { checkpointHold } from './checkpoint.mjs';
+import { boundedReportRead } from './reporting-budget.mjs';
 
 const narrative = {
   triage: ['Check the exact issue, ownership, and checkout prerequisites before planning.',
@@ -24,6 +26,8 @@ const narrative = {
     'A separate reviewer accepted the exact plan and its verification coverage.'],
   'verify-recovered-plan': ['Recheck the recovered plan, issue and destination before Implement.',
     'The plan, issue and destination still match the accepted recovery.'],
+  checkpoint: ['Verify the original issue, plan, checkout and saved draft read-only.',
+    'Verified the saved draft read-only.'],
   implement: ['Implement only the bound plan in the reserved worktree; validate and push one draft.',
     'The implementation worker validated the candidate and published a draft. Review and proof are still required.'],
   validate: ['Run the repository gate on the frozen draft.', 'The exact draft passed the repository gate.'],
@@ -67,8 +71,8 @@ export function localTimestamp(value) {
 export async function readUsage(workflow, runId) {
   const labels = new Map();
   try {
-    const detail = await workflow.getRunDetail(runId);
-    if (detail.runId !== runId || !Array.isArray(detail.agents)) return labels;
+    const detail = await boundedReportRead(() => workflow.getRunDetail(runId));
+    if (detail?.runId !== runId || !Array.isArray(detail.agents)) return labels;
     const agentIds = new Map(), callIds = new Map();
     for (const agent of detail.agents) {
       if (agent.runId !== runId || typeof agent.label !== 'string') continue;
@@ -158,6 +162,7 @@ const displayableHoldReasons = new Set([
   'The target advance changed effective delivery, validation or panel requirements.',
 ]);
 function holdReason(id, reason) {
+  if (id === 'checkpoint') return checkpointHold(reason)?.reason;
   if (id === 'draft-critique' && privateCritiqueDiagnostics.includes(reason)) return reason;
   if (['review', 're-review'].includes(id) && isPanelHoldReason(reason)) return reason;
   if (displayableHoldReasons.has(reason)) return reason;
@@ -205,7 +210,8 @@ function holdGuidance(entry, scope, observation) {
   return {
     checkout: 'Reserved branch ' + escapeProse(checkout.branch) +
       (checkout.name ? ', worktree ' + escapeProse(checkout.name) : ', worktree identifier unavailable') + ': ' + state + '.',
-    next: escapeProse([reportedHoldAction(entry.reportedHold), entry.diagnostic && projectDiagnostic(entry.diagnostic)?.action]
+    next: escapeProse([entry.phase.id === 'checkpoint' && checkpointHold(entry.reason)?.action,
+      reportedHoldAction(entry.reportedHold), entry.diagnostic && projectDiagnostic(entry.diagnostic)?.action]
       .filter(Boolean).join(' ') || holdNext[entry.phase.id] || 'Inspect this run and resolve the verified prerequisite before continuing.'),
   };
 }
@@ -317,7 +323,7 @@ function selectOutcome(entry, scope, nativeStatus, draft, diagnostic) {
       Object.hasOwn(pending, status) ? pending[status] : 'No verified outcome is available for this entry.';
   }
   return {
-    detail: escapeProse(diagnostic || entry.reportedHold ? `${prefix}${detail}` : clip(`${prefix}${detail}`)),
+    detail: escapeProse(diagnostic || entry.reportedHold || id === 'checkpoint' ? `${prefix}${detail}` : clip(`${prefix}${detail}`)),
     ...(note ? { reason: escapeProse(entry.reportedHold ? note : clip(note)) } : reason ? { reason: unavailableReason } : {}),
   };
 }

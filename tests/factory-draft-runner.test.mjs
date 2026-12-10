@@ -128,7 +128,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   panel = false, lensResponse, observePanelCapacity = false, panelApproval, loop = false, correctionLimit, privateCritique = false,
   legacyReadFailure, rejectHandoff,
   typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
-  projectEvents = (events) => events, readEventPage = (page) => page,
+  projectEvents = (events) => events, readEventPage = (page) => page, observeDetail = (detail) => detail,
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
   agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens, now } = {}) {
@@ -171,7 +171,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     agents.push(agent);
     peak = Math.max(peak, live(agent.runId).length);
   };
-  const getRunDetail = async (runId) => ({ runId, status: nativeRuns.get(runId)?.status,
+  const getRunDetail = async (runId) => observeDetail({ runId, status: nativeRuns.get(runId)?.status,
     terminal: nativeRuns.get(runId)?.terminal,
     startedAt: Date.UTC(2026, 11, 6, 18),
     ...(observePanelCapacity && { approved: panelApproval ?? { maxConcurrentSubagents: limits?.maxConcurrentSubagents ?? 1 } }),
@@ -2676,7 +2676,18 @@ test('same-session continuation reuses original receipts after a settled read-on
   await h.invoke({ action: 'continue', scope: continuation, checkpoint });
   const retry = { ...continuation, authorityRef: 'second-handoff' };
   await assert.rejects(h.invoke({ action: 'continue', scope: retry, checkpoint }), /did not settle/);
-  assert.match((await h.settle()).result.reason, /clean checkout/);
+  const { result: held } = await settleWithoutInput(h);
+  assert.equal(held.phase, 'checkpoint');
+  assert.match(held.reason, /clean checkout/);
+  assert.equal(h.finishReports.at(-1), held.report);
+  for (const report of [held.report, (await h.invoke({ action: 'status', ...select })).report]) {
+    assert.match(report, /Recover shared checkpoint.*Blocked.*clean checkout/);
+    assert.match(report, /Preserve local changes.*existing draft branch at its exact head/);
+    assert.match(report, /--runner --continue --merge/);
+    assert.match(report, /PR #12/);
+    assert.doesNotMatch(report, /No safe blocker detail|--runner --retry|--runner --resume/);
+  }
+  assert.equal(h.questions.length, 0);
   await assert.rejects(h.invoke({ action: 'continue', scope: { ...retry, worktree: 'F:\\other' }, checkpoint }),
     /scope differs/);
   h.connect();
@@ -3758,7 +3769,7 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
       /Add verifiable acceptance criteria/],
     'legacy permission denial': ['triage', 'Permission denied while trying to read the issue.',
       { disposition: 'access-unavailable', holdDiagnostic: denied }, /denied read access/, /Restore the required access/],
-    'structured permission denial': ['triage', 'See currentBlocker.', { disposition: 'access-unavailable',
+    'structured permission denial': ['triage', 'Could not update the original issue.', { disposition: 'access-unavailable',
       holdDiagnostic: denied, currentBlocker: { kind: 'issue-access-denied', access: 'write' } },
     /denied write access/, /Restore the required access/],
     'legacy suite flake': ['implement', 'pnpm test failed due to a pre-existing Storybook flake in WorkIqConnectionCard.stories.tsx.',
@@ -3776,9 +3787,13 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
       currentBlocker: { kind: 'test-gate', coverage: 'full', manager: 'pnpm', script: 'test', component: 'test:component',
         category: 'storybook', cause: 'suspected-flake' } },
     /full pnpm test failed in pnpm test:component \(suspected Storybook flake\)/, /obtain a passing full gate/],
-    'public check identifier': ['implement', 'See currentBlocker.', { disposition: 'gate-blocked', holdDiagnostic: validationHold,
-      currentBlocker: { kind: 'current-prerequisite', domain: 'validation', summary: 'ArchitectureCheck failed the dependency rule' } },
-    /ArchitectureCheck failed the dependency rule/, /obtain passing validation/],
+    'architecture check': ['implement', 'ArchitectureCheck failed the dependency rule.', { disposition: 'gate-blocked', holdDiagnostic: validationHold,
+      currentBlocker: { kind: 'current-prerequisite', code: 'architecture-dependency-rule' } },
+    /architecture check failed a dependency rule/, /obtain passing validation/],
+    'integration database': ['implement', 'Integration tests failed because the database is unavailable', {
+      disposition: 'gate-blocked', holdDiagnostic: validationHold,
+      currentBlocker: { kind: 'current-prerequisite', code: 'integration-database-unavailable' } },
+    /Integration tests failed because the database is unavailable/, /Restore the test database.*obtain passing validation/],
   };
   for (const [name, [phase, reason, diagnostic, detail, action]] of Object.entries(tests)) await t.test(name, async (t) => {
     const h = await harness(t, { loop: true, phaseStart: true, capability: true, respond({ attempt, result, prompt }) {
@@ -3797,6 +3812,41 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
     const status = await h.invoke({ action: 'status', ...select });
     assert.match(status.result.reason, detail);
     assert.doesNotMatch(JSON.stringify([h.logs, status, h.read(`native-run:${phase}:result`)]), /WorkIqConnectionCard/);
+    assert.equal(h.questions.length, 0);
+  });
+});
+
+test('Implement preflight holds settle when optional native history or usage cannot be read', async (t) => {
+  for (const hanging of ['events', 'detail']) await t.test(hanging, async (t) => {
+    const never = new Promise(() => {});
+    let detailUnavailable = false;
+    let reads = 0;
+    const h = await harness(t, { phaseStart: true, loop: true, privateCritique: true, risky: true,
+      readEventPage(page) {
+        if (hanging !== 'events') return page;
+        reads++;
+        return never;
+      },
+      respond({ attempt, result }) {
+        if (attempt.phase !== 'implement') return result;
+        detailUnavailable = true;
+        return { ...privateBlock(attempt, workerStartFailure), disposition: 'start-unusable' };
+      },
+      observeDetail(detail) {
+        if (hanging !== 'detail' || !detailUnavailable) return detail;
+        reads++;
+        return never;
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await settleWithoutInput(h);
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.phase, 'implement');
+    assert.match(result.report, /The checked start was unusable before phase work/);
+    assert.match(result.report, /--runner --status/);
+    assert.doesNotMatch(result.report, /--runner --retry/);
+    assert.deepEqual(h.finishReports, [result.report]);
+    assert(reads > 0);
     assert.equal(h.questions.length, 0);
   });
 });
@@ -3882,11 +3932,17 @@ test('untrusted, ambiguous and oversized worker reasons do not become display ev
     ['Policy approval is required but was granted.'],
     ['Policy approval is required. It was granted.'],
     ['See currentBlocker.', { kind: 'acceptance-missing', note: 'kiwileak' }],
+    ['kiwileak coverage is below 82.5% threshold.'],
+    ['The plan is missing a kiwileak test.'],
     ...['Missing token kiwileak', 'Missing check kiwileak.test', 'Missing C:\\kiwileak', 'Missing kiwileak\n',
+      'kiwileak failed', 'Missing kiwileak',
       'Required check did not fail', 'Check failed but recovered',
       'Missing ' + 'kiwileak '.repeat(20)].map((summary) => ['See currentBlocker.',
       { kind: 'current-prerequisite', domain: 'validation', summary }]),
     ['Full pnpm test failed. The rerun passed.', report],
+    ['Blocked.', { kind: 'current-prerequisite', code: 'kiwileak' }],
+    ['Blocked.', { kind: 'current-prerequisite', code: 'architecture-dependency-rule', threshold: 72 }],
+    ['Blocked.', { kind: 'current-prerequisite', code: 'coverage-threshold-not-met', threshold: 'kiwileak' }],
   ]) {
     const h = await harness(t, { phaseStart: true, respond: ({ attempt }) =>
       ({ ...privateBlock(attempt, reason), ...(currentBlocker && { currentBlocker }) }) });
@@ -3894,7 +3950,7 @@ test('untrusted, ambiguous and oversized worker reasons do not become display ev
     const { result } = await h.settle();
     assert.equal(result.status, 'blocked');
     assert.equal(h.read('native-run:triage:result').reportedHold, undefined);
-    assert.doesNotMatch(JSON.stringify([result, await h.invoke({ action: 'status', ...select })]),
+    assert.doesNotMatch(JSON.stringify([result, h.logs, h.read('native-run:triage:result'), await h.invoke({ action: 'status', ...select })]),
       /kiwileak|pnpm|missing policy approval|acceptance criteria are missing/);
   }
 });
@@ -3907,8 +3963,8 @@ test('private critique projects only substantive evidence from the exact handoff
         if (attempt.phase !== 'draft-critique') return result;
         if (variant === 'structured') {
           assert.match(prompt, /current-prerequisite/);
-          return { ...privateBlock(attempt, 'See currentBlocker.'), holdDiagnostic: reviewHold,
-            currentBlocker: { kind: 'current-prerequisite', domain: 'review', summary: 'Plan is missing a reconnect test' } };
+          return { ...privateBlock(attempt, 'Plan is missing a reconnect test.'), holdDiagnostic: reviewHold,
+            currentBlocker: { kind: 'current-prerequisite', code: 'reconnect-test-missing' } };
         }
         return { ...privateBlock(attempt, variant === 'private' ? coverageGap + ' The passcode is kiwileak.' : coverageGap),
           ...(variant === 'classified' ? { holdDiagnostic: reviewHold } : {}),
@@ -3922,7 +3978,7 @@ test('private critique projects only substantive evidence from the exact handoff
     const saved = h.read(key);
     const projected = !['private', 'foreign'].includes(variant);
     assert.equal(saved?.reportedHold?.slots.kind, !projected ? undefined : variant === 'structured' ? 'current-prerequisite' : 'resume-coverage');
-    const expected = variant === 'structured' ? /Private Plan Critique worker reports: Plan is missing a reconnect test/
+    const expected = variant === 'structured' ? /Private Plan Critique worker reports: The plan is missing a reconnect test/
       : /Private Plan Critique worker reports missing coverage.*followed by resume/;
     if (projected) assert.match(result.report, expected);
     if (variant === 'classified') assert.match(result.report, /Review gate not satisfied/);

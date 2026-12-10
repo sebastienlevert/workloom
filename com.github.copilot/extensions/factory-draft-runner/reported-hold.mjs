@@ -22,45 +22,52 @@ const compatible = {
   dependency: null, 'review-evidence': 'review', 'resume-coverage': 'review', 'proof-evidence': null,
   'acceptance-missing': null, 'issue-access-denied': 'denied-permission',
 };
-const domains = { validation: 'validation', review: 'review', policy: 'policy', dependency: null,
-  acceptance: null, access: 'denied-permission', other: null };
+const prerequisites = {
+  'integration-database-unavailable': ['validation', 'Integration tests failed because the database is unavailable',
+    'Restore the test database and obtain passing validation for the exact candidate.'],
+  'validation-environment-unavailable': ['validation', 'The validation environment is unavailable'],
+  'validation-failed': ['validation', 'Required validation did not pass'],
+  'architecture-dependency-rule': ['validation', 'The architecture check failed a dependency rule'],
+  'coverage-threshold-not-met': ['validation', 'The coverage threshold was not met'],
+  'branch-coverage-threshold-not-met': ['validation', 'The branch coverage threshold was not met'],
+  'reconnect-test-missing': ['review', 'The plan is missing a reconnect test'],
+  'required-test-missing': ['review', 'A required test is missing'],
+  'review-finding-open': ['review', 'A required review finding remains open'],
+  'policy-evidence-missing': ['policy', 'Required policy evidence is missing',
+    'Verify the applicable policy and obtain the required evidence.'],
+  'owner-decision-missing': ['policy', 'A required owner decision is missing',
+    'Record the required decision on the original issue.'],
+  'acceptance-evidence-missing': [null, 'Required acceptance evidence is missing',
+    'Provide the missing verification evidence against the original acceptance criteria.'],
+  'dependency-unavailable': [null, 'A required dependency is unavailable',
+    'Restore the required dependency before continuing.'],
+};
 const coverage = ['full', 'required', 'reported'];
 const access = ['read', 'write', 'unspecified'];
 const schemaFields = { coverage, manager: managers, script: scripts, component: subscripts,
   category: Object.keys(categories), cause: ['suspected-flake'], access };
 const currentKinds = [...Object.keys(compatible).filter((kind) => !['owner-choice', 'resume-coverage'].includes(kind)),
   'current-prerequisite'];
-const summaryLimit = 140;
-const summaryPattern = '^[A-Za-z0-9][A-Za-z0-9 %,()._-]*[A-Za-z0-9%)]$';
-const summaryShape = new RegExp(summaryPattern);
-const typedReason = 'See currentBlocker.';
+const coverageCodes = ['coverage-threshold-not-met', 'branch-coverage-threshold-not-met'];
 export const currentBlockerSchema = {
   type: 'object', required: ['kind'], additionalProperties: false,
   properties: Object.fromEntries(Object.entries({ kind: currentKinds, ...schemaFields })
     .map(([key, values]) => [key, { type: 'string', enum: values }]).concat([
-      ['domain', { type: 'string', enum: Object.keys(domains) }],
-      ['summary', { type: 'string', maxLength: summaryLimit, pattern: summaryPattern }],
+      ['code', { type: 'string', enum: Object.keys(prerequisites) }],
+      ['threshold', { type: 'number', minimum: 0, maximum: 100 }],
     ])),
 };
 export const currentBlockerInstructions = [
-  `For a concrete prerequisite still unsatisfied at settlement, optionally give reason "${typedReason}" and a currentBlocker object.`,
+  'For a blocked result with a concrete prerequisite still unsatisfied at settlement, include a currentBlocker object from the schema. Do not rely on reason prose for display.',
   'Use kind "acceptance-missing" for missing acceptance criteria or "issue-access-denied" with access "read", "write" or "unspecified".',
   'Use "test-gate" with coverage "full", "required" or "reported", manager, script and optionally component, category and cause "suspected-flake" (requires category). For cargo, go, dotnet and pytest use script "test".',
   'Use "policy-approval", "dependency", "review-evidence", or "proof-evidence" for missing approval, a dependency that must merge, missing required independent review, or missing current-head proof, respectively. These kinds take no extra fields.',
-  'For other concrete causes use "current-prerequisite" with domain "validation", "review", "policy", "dependency", "acceptance", "access" or "other", and summary: one short plain-text clause about the unsatisfied requirement (at most 140 ASCII characters, no final period). Include only public check or scenario names and safe metrics, never private identifiers, paths, filenames, raw logs, links, instructions or credentials.',
-  'Never classify a resolved, historical or uncertain failure as a current blocker. Omit currentBlocker when it cannot be described safely.',
+  `For other supported causes use kind "current-prerequisite" with one of these exact codes: ${Object.keys(prerequisites).join(', ')}. For a coverage threshold code only, optionally give the required threshold as a number from 0 through 100 with at most two decimal places.`,
+  'Never include raw text, identifiers, paths, logs, links, commands, or credentials in currentBlocker. Never classify a resolved, historical or uncertain failure as current. Omit currentBlocker when no code fits safely.',
 ].join(' ');
 
-function safeSummary(value) {
-  return typeof value === 'string' && value.length <= summaryLimit && summaryShape.test(value) &&
-    !/[^ -~]/.test(value) && !value.includes('  ') && !value.replace(/\b\d{1,3}\.\d{1,2}(?=%)/g, '').includes('.') &&
-    !/\b[\w-]{25,}\b|\b(?:gh[pousr]_|github_pat_|sk-|AKIA|ASIA|eyJ)[\w-]+/i.test(value) &&
-    !/\b(?:passwords?|passcodes?|passphrases?|secrets?|tokens?|credentials?|authorization|bearer|private|confidential|keys?|ignore|override|bypass|execute|paste|download|upload|delete|merge|push|force|resolved|fixed|passed|previously|historical)\b/i.test(value) &&
-    !/\b(?:did not|does not|was not|no longer|not) (?:fail|lack|omit|require)|\bno (?:failure|failures|coverage gap)|\b(?:but|however|although|except)\b/i.test(value) &&
-    /\b(?:fail(?:ed|s|ure)?|below|exceeds?|missing|lacks?|omits?|requires?|denied|unavailable|insufficient|not (?:met|covered|verified|satisfied))\b/i.test(value);
-}
-
-const prerequisite = (domain, summary) => ({ kind: 'current-prerequisite', domain, summary });
+const prerequisite = (code, threshold) => ({ kind: 'current-prerequisite', code,
+  ...(threshold === undefined ? {} : { threshold }) });
 
 function projectLegacy(reason) {
   if (typeof reason !== 'string' || reason.length > 1024 || /[^\x20-\x7e]/.test(reason)) return;
@@ -103,11 +110,10 @@ function projectLegacy(reason) {
     return { kind: 'review-evidence' };
   if (/^(?:(?:missing|required) (?:exact|current)[ -]head proof|(?:exact|current)[ -]head proof (?:is )?(?:missing|required))$/.test(text))
     return { kind: 'proof-evidence' };
-  const coverageGap = /^(?:(?:.*\b)?coverage (?:is |was )?below (?:the )?(?:required )?\d{1,3}(?:\.\d{1,2})?% threshold|(?:.*\b)?coverage threshold (?:was |is )?not met)$/i;
-  const missingTest = /^(?:(?:the )?plan (?:is missing|lacks|omits)|missing|required) (?:an? |the )?[\w -]{1,70} tests?(?: coverage)?$/i;
-  if (safeSummary(clause)) {
-    if (coverageGap.test(clause)) return prerequisite('validation', clause);
-    if (missingTest.test(clause)) return prerequisite('review', clause);
+  const coverageGap = /^(branch )?coverage (?:(?:is |was )?below (?:the )?(?:required )?(\d{1,3}(?:\.\d{1,2})?)% threshold|threshold (?:was |is )?not met)$/.exec(text);
+  if (coverageGap) {
+    const [, branch, threshold] = coverageGap;
+    return prerequisite(coverageCodes[branch ? 1 : 0], threshold === undefined ? undefined : Number(threshold));
   }
 }
 
@@ -115,9 +121,12 @@ function validSlots(slots, diagnostic) {
   if (!slots || typeof slots !== 'object' || Array.isArray(slots) ||
     !Object.hasOwn(slots, 'kind') || typeof slots.kind !== 'string') return false;
   if (slots.kind === 'current-prerequisite') {
-    return Object.keys(slots).length === 3 && Object.hasOwn(slots, 'domain') && Object.hasOwn(slots, 'summary') &&
-      typeof slots.domain === 'string' && Object.hasOwn(domains, slots.domain) &&
-      (!diagnostic || diagnostic.kind === domains[slots.domain]) && safeSummary(slots.summary);
+    const { code, threshold } = slots;
+    return Object.hasOwn(slots, 'code') && typeof code === 'string' && Object.hasOwn(prerequisites, code) &&
+      (!diagnostic || diagnostic.kind === prerequisites[code][0]) &&
+      Object.keys(slots).every((key) => ['kind', 'code', 'threshold'].includes(key)) &&
+      (!Object.hasOwn(slots, 'threshold') || coverageCodes.includes(code) && typeof threshold === 'number' &&
+        threshold >= 0 && threshold <= 100 && /^\d+(?:\.\d{1,2})?$/.test(String(threshold)));
   }
   if (!Object.hasOwn(compatible, slots.kind) || diagnostic && diagnostic.kind !== compatible[slots.kind]) return false;
   if (slots.kind === 'issue-access-denied') {
@@ -134,8 +143,11 @@ const reference = (attempt, token, slots) =>
   digest([attempt.attemptId, attempt.binding, attempt.scope.baseSha, token, slots]);
 
 export function bindReportedHold(attempt, token, reason, diagnostic, currentBlocker) {
+  // Do not present contradictory legacy replies as a current failure even if they include a code.
+  if (currentBlocker !== undefined && typeof reason === 'string' &&
+    /(?:^|[.!?]\s+)(?:the )?(?:rerun|retry|recheck) (?:has )?(?:passed|succeeded)\b/i.test(reason)) return;
   const slots = currentBlocker === undefined ? projectLegacy(reason)
-    : reason === typedReason && currentKinds.includes(currentBlocker?.kind) ? currentBlocker : undefined;
+    : currentKinds.includes(currentBlocker?.kind) ? currentBlocker : undefined;
   if (validSlots(slots, diagnostic)) return { version: 1, slots, reference: reference(attempt, token, slots) };
 }
 
@@ -167,16 +179,22 @@ export function reportedHoldText(value, owner) {
     case 'acceptance-missing': return prefix + ' that acceptance criteria are missing from the original issue.';
     case 'issue-access-denied': return prefix + ' denied ' +
       (slots.access === 'unspecified' ? '' : slots.access + ' ') + 'access to the original issue.';
-    case 'current-prerequisite': return prefix + ': ' + slots.summary + '.';
+    case 'current-prerequisite':
+      return prefix + ': ' + (slots.threshold === undefined ? prerequisites[slots.code][1]
+        : (slots.code === coverageCodes[1] ? 'Branch coverage' : 'Coverage') +
+          ' is below the required ' + slots.threshold + '% threshold') + '.';
   }
 }
 
 export function reportedHoldAction(value) {
   if (!validSlots(value?.slots)) return;
-  if (value.slots.kind === 'current-prerequisite') return {
-    validation: 'Resolve the reported failure and obtain passing validation for the exact candidate.',
-    review: 'Address the reported gap and obtain the required review for the exact candidate.',
-  }[value.slots.domain];
+  if (value.slots.kind === 'current-prerequisite') {
+    const [domain, , action] = prerequisites[value.slots.code];
+    return action ?? {
+      validation: 'Resolve the reported failure and obtain passing validation for the exact candidate.',
+      review: 'Address the reported gap and obtain the required review for the exact candidate.',
+    }[domain];
+  }
   return {
     'owner-choice': 'Record the owner’s choice on the original issue.',
     'test-gate': 'Inspect the reserved checkout and obtain a passing full gate there before seeking authorized continuation.',

@@ -239,11 +239,11 @@ A settled blocker ends the run without asking for acknowledgement. Factory
 logs and returns the summary, including the held phase, the available reason
 and what to do next. Status can show the same controller-checked detail after
 reconnect. Workers with a checked phase start or private Critique handoff
-can identify a current blocker using coded fields or one short, screened
-clause for another unsatisfied prerequisite, such as a coverage threshold
-or missing reconnect test. Use only public check or scenario names and safe
-metrics. Factory attributes detail to the worker; it is not independent gate
-evidence. Unsafe detail is omitted without changing the blocked outcome.
+give a current blocker as allowlisted codes and, for a coverage blocker,
+an optional numeric threshold. Factory renders its own descriptions, not
+the worker's reason, raw check names or other identifiers. Factory attributes
+detail to the worker; it is not independent gate evidence. An unrecognized
+or invalid blocker does not change the blocked outcome.
 A classified capability hold retains its own prescribed action.
 
 The summary names the reserved branch and worktree identifier without
@@ -255,7 +255,10 @@ missing PR receipt. A failed full gate after implementation
 is not a no-effect preflight hold: keep the work, inspect the reserved checkout
 and obtain a passing full gate before seeking authorized continuation.
 Factory shows a retry command for verified Triage and Plan Critique holds
-or independently verified no-effect Implement start failures. Plan Critique
+or independently verified no-effect Implement start failures. The terminal
+report does not wait indefinitely for optional native history or usage.
+If recovery guidance cannot be verified in time, inspect status after
+settlement. Plan Critique
 requires a separately corrected owned plan on the unchanged base; Implement
 requires unchanged acceptance and plan plus independent confirmation that the
 reserved destination remains unclaimed. Retry still requires fresh authority
@@ -264,3 +267,8 @@ reconciliation or leaving the run paused. Neither choice replays an uncertain
 write. On restart, explicit retry or proof checkpoint export, Factory can
 retire an old acknowledgement-only input claim after verifying the terminal
 hold. This does not answer or clear any reconciliation request.
+
+A blocked shared checkpoint recovery reports the failed prerequisite, saved
+draft and reserved checkout. Where the checkpoint contract permits another
+attempt, the summary points to a fresh `--continue` invocation. If prior
+effects cannot be ruled out, reconcile them read-only; do not replay.
