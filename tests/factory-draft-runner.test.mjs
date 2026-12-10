@@ -3622,61 +3622,79 @@ async function settleWithoutInput(h) {
   } finally { clearTimeout(timeout); }
 }
 
-test('controller holds report the blocked phase for single issues and whole batches', async (t) => {
-  for (const phase of ['routing-pin', 'native-ownership']) {
-    for (const batch of [false, true]) await t.test(phase + '/' + (batch ? 'batch' : 'single'), async (t) => {
-      const h = await harness(t, {
-        answer: () => new Promise(() => {}),
-        ...(phase === 'routing-pin' ? { projectProfile: (profile) => ({ ...profile, profileSource: {
-          version: 1, host: 'github.com', repository: scope.repository, baseSha: 'f'.repeat(40),
-          source: 'repository', sha256: 'b'.repeat(64),
-        } }) } : {
-          panel: true, observePanelCapacity: true,
-          observeDetail: (detail) => ({ ...detail, liveAgentCount: 1 }),
-        }),
-      });
-      const other = { ...scope, issue: 8, branch: 'feat/8', worktree: 'E:\\project\\8' };
-      await h.invoke({ action: 'start', ...(batch ? { scopes: [scope, other] } : { scope }) });
-      let terminal = await settleWithoutInput(h);
-      if (phase === 'native-ownership') {
-        assert.equal(terminal.status, 'paused');
-        assert.equal(terminal.terminal.pauseInfo.key, 'panel-scheduling-v1:native-ownership');
-        h.connect();
-        const resumed = await h.invoke({ action: 'resume', ...select });
-        const report = h.finishReports[0];
-        assert.match(report, /Cannot account for prior native workers/);
-        terminal = { status: resumed.nativeStatus, result: { ...resumed.result, report } };
-      }
-      const { status, result } = terminal;
-      assert.equal(status, 'completed');
-      assert.equal(result.status, 'blocked');
-      assert.equal(result.phase, phase);
-      const reason = phase === 'routing-pin' ? /routing pin does not match the reserved scope and selections/
-        : /Cannot account for prior native workers/;
-      const next = phase === 'routing-pin' ? /Verify the original routing source/
-        : /Reconcile the prior native workers and their outcomes read-only/;
-      assert.match(result.report, reason);
-      assert.match(result.report, next);
-      assert.match(result.report, /Reserved branch feat\/7-example/);
-      assert.doesNotMatch(result.report, /--retry|--resume/);
-      if (batch) {
-        assert.deepEqual(result.items.map(({ issue, status, phase }) => [issue, status, phase]),
-          [7, 8].map((issue) => [issue, 'blocked', result.phase]));
-        assert.match(result.report, /Reserved branch feat\/8/);
-      }
-      assert.deepEqual(h.finishReports, [result.report]);
-      assert.equal(h.questions.length, 0);
-      assert.equal(h.calls.length, 0);
-      h.connect();
-      const after = await h.invoke({ action: 'status', ...select });
-      for (const { current } of after.items ?? [after]) {
-        assert.equal(current.phaseId, phase);
-        assert.match(current.reason, reason);
-        assert.match(current.next, next);
-      }
-      assert.match(after.report, reason);
+test('terminal routing holds report the blocked phase for single issues and whole batches', async (t) => {
+  for (const batch of [false, true]) await t.test(batch ? 'batch' : 'single', async (t) => {
+    const h = await harness(t, { answer: () => new Promise(() => {}),
+      projectProfile: (profile) => ({ ...profile, profileSource: { version: 1, host: 'github.com',
+        repository: scope.repository, baseSha: 'f'.repeat(40), source: 'repository', sha256: 'b'.repeat(64) } }),
     });
+    const other = { ...scope, issue: 8, branch: 'feat/8', worktree: 'E:\\project\\8' };
+    await h.invoke({ action: 'start', ...(batch ? { scopes: [scope, other] } : { scope }) });
+    const { status, result } = await settleWithoutInput(h);
+    assert.equal(status, 'completed');
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.phase, 'routing-pin');
+    const reason = /routing pin does not match the reserved scope and selections/;
+    const next = /Verify the original routing source/;
+    assert.match(result.report, reason);
+    assert.match(result.report, next);
+    assert.match(result.report, /Reserved branch feat\/7-example/);
+    assert.doesNotMatch(result.report, /--retry|--resume/);
+    if (batch) {
+      assert.deepEqual(result.items.map(({ issue, status, phase }) => [issue, status, phase]),
+        [7, 8].map((issue) => [issue, 'blocked', result.phase]));
+      assert.match(result.report, /Reserved branch feat\/8/);
+    }
+    assert.deepEqual(h.finishReports, [result.report]);
+    assert.equal(h.questions.length, 0);
+    assert.equal(h.calls.length, 0);
+    h.connect();
+    const after = await h.invoke({ action: 'status', ...select });
+    for (const { current } of after.items ?? [after]) {
+      assert.equal(current.phaseId, 'routing-pin');
+      assert.match(current.reason, reason);
+      assert.match(current.next, next);
+    }
+    assert.match(after.report, reason);
+  });
+});
+
+test('native ownership timeouts remain resumable without dispatching or asking for input', { timeout: 20_000 }, async (t) => {
+  const never = new Promise(() => {});
+  let observation = 'missing';
+  const h = await harness(t, { panel: true, observePanelCapacity: true, observeDetail: (detail) => {
+    if (detail.status !== 'running') return detail;
+    if (observation === 'missing') return never;
+    if (observation === 'live') return { ...detail, liveAgentCount: 1 };
+    if (observation === 'foreign') return { ...detail, agents: [{ runId: 'another-run', status: 'completed' }] };
+    if (observation === 'settled slowly') {
+      observation = 'settled';
+      return new Promise((resolve) => setTimeout(() => resolve(detail), 1200));
+    }
+    return detail;
+  } });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).terminal?.pauseInfo.key, 'panel-scheduling-v1:native-ownership');
+  assert.equal(h.claim('panel-ownership-pause:native-run', true), true); // A reservation paused by an older runner can still recover.
+  for (const unavailable of ['missing', 'live', 'foreign']) {
+    observation = unavailable;
+    h.connect();
+    const resumed = await h.invoke({ action: 'resume', ...select });
+    assert.equal(resumed.nativeStatus, 'paused');
+    assert.equal(resumed.current.phaseId, 'native-ownership');
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.match(status.report, /Cannot account for prior native workers/);
+    assert.match(status.report, /\/factory github\.com\/test-owner\/project#7 --runner --resume/);
+    assert.equal(h.calls.length, 0);
+    assert.equal(h.questions.length, 0);
+    assert.deepEqual(h.finishReports, []);
   }
+  observation = 'settled slowly';
+  h.connect();
+  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+  assert.equal(h.starts, 1);
+  assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'implement').length, 1);
+  assert.equal(h.finishReports.length, 1);
 });
 
 test('batch status correlates a diagnostic with only its held item', async (t) => {
@@ -3906,11 +3924,18 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
     'structured permission denial': ['triage', 'See currentBlocker.', { disposition: 'access-unavailable',
       holdDiagnostic: denied, currentBlocker: { kind: 'issue-access-denied', access: 'write' } },
     /denied write access/, /Restore the required access/],
+    'legacy dependency issue': ['triage', 'The implementation depends on issue #42 being merged.', {},
+      /dependency issue &#35;42 in this repository must merge first/, /Verify that dependency issue &#35;42 has been resolved/],
+    'structured dependency issue': ['triage', 'See currentBlocker.', { currentBlocker: { kind: 'dependency', dependencyIssue: 42 } },
+      /dependency issue &#35;42 in this repository must merge first/, /Verify that dependency issue &#35;42 has been resolved/],
+    'legacy database connection refused': ['implement', 'PostgreSQL connection was refused.',
+      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /PostgreSQL connection was refused/,
+      /Restore the reported service connection/],
     'legacy suite flake': ['implement', 'pnpm test failed due to a pre-existing Storybook flake in WorkIqConnectionCard.stories.tsx.',
-      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /pnpm test failed \(suspected Storybook flake\)/,
+      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /pnpm test failed \(suspected Storybook flake\) in WorkIqConnectionCard\.stories\.tsx/,
       /obtain a passing full gate/],
     'nested component flake': ['implement', 'pnpm test failed because test:component had a pre-existing Storybook flake in WorkIqConnectionCard.stories.tsx.',
-      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /pnpm test failed in pnpm test:component \(suspected Storybook flake\)/,
+      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /pnpm test failed in pnpm test:component \(suspected Storybook flake\) in WorkIqConnectionCard\.stories\.tsx/,
       /obtain a passing full gate/],
     'coverage threshold': ['implement', 'Branch coverage is below the required 82.5% threshold.',
       { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /Branch coverage is below the required 82\.5% threshold/,
@@ -3919,8 +3944,9 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
       /required cargo test failed/, /obtain a passing full gate/],
     'structured suite flake': ['implement', 'See currentBlocker.', { disposition: 'gate-blocked', holdDiagnostic: validationHold,
       currentBlocker: { kind: 'test-gate', coverage: 'full', manager: 'pnpm', script: 'test', component: 'test:component',
-        category: 'storybook', cause: 'suspected-flake' } },
-    /full pnpm test failed in pnpm test:component \(suspected Storybook flake\)/, /obtain a passing full gate/],
+        category: 'storybook', cause: 'suspected-flake', testFile: 'WorkIqConnectionCard.stories.tsx' } },
+    /full pnpm test failed in pnpm test:component \(suspected Storybook flake\) in WorkIqConnectionCard\.stories\.tsx/,
+    /obtain a passing full gate/],
     'architecture check': ['implement', 'ArchitectureCheck failed the dependency rule.', { disposition: 'gate-blocked', holdDiagnostic: validationHold,
       currentBlocker: { kind: 'current-prerequisite', code: 'architecture-dependency-rule' } },
     /architecture check failed a dependency rule/, /obtain passing validation/],
@@ -3950,13 +3976,28 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
     h.connect();
     const status = await h.invoke({ action: 'status', ...select });
     assert.match(status.result.reason, detail);
-    assert.doesNotMatch(JSON.stringify([h.logs, status, h.read(`native-run:${phase}:result`)]), /WorkIqConnectionCard/);
+    assert.match(h.logs.join('\n'), detail);
+    assert.doesNotMatch(JSON.stringify(h.read(`native-run:${phase}:result`)), /WorkIqConnectionCard|dependencyIssue|postgresql/i);
     if (phase === 'implement') {
       assert.doesNotMatch(result.report, /--retry|--resume/);
       assert.doesNotMatch(JSON.stringify(h.read(`native-run:${phase}:result`)), detail);
     }
     assert.equal(h.questions.length, 0);
   });
+});
+
+test('an unprojectable blocker points to its bound phase attempt without quoting the worker', async (t) => {
+  const reason = 'The required package mirror is unreachable at private.kiwileak.';
+  const h = await harness(t, { phaseStart: true, respond: ({ attempt }) => privateBlock(attempt, reason) });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await settleWithoutInput(h);
+  const status = await h.invoke({ action: 'status', ...select });
+  const lookup = /inspect the native workflow history for the original phase attempt native-run:triage read-only/;
+  assert.equal(result.status, 'blocked');
+  assert.match(result.report, lookup);
+  assert.match(status.report, lookup);
+  assert.doesNotMatch(JSON.stringify([result, status, h.logs]), /kiwileak/);
+  assert.equal(h.questions.length, 0);
 });
 
 test('Implement preflight holds settle when optional native history or usage cannot be read', async (t) => {
@@ -4114,6 +4155,13 @@ test('untrusted, ambiguous and oversized worker reasons do not become display ev
     ['The issue is closed but the owner reopened it.'],
     ['Cannot connect because ghp_kiwileak expired.'],
     ['Cannot connect to private.kiwileak.'],
+    ['PostgreSQL connection was refused at private.kiwileak.'],
+    ['The implementation depends on issue #42 being merged, but it was already merged.'],
+    ['See currentBlocker.', { kind: 'dependency', dependencyIssue: 'owner/kiwileak#42' }],
+    ['See currentBlocker.', { kind: 'current-prerequisite', code: 'service-connection-refused', service: 'private.kiwileak' }],
+    ['See currentBlocker.', { ...report, category: 'storybook', testFile: 'C:\\private\\kiwileak.stories.tsx' }],
+    ['See currentBlocker.', { ...report, category: 'storybook', testFile: 'ghp_kiwileak.stories.tsx' }],
+    ['See currentBlocker.', { ...report, category: 'storybook', testFile: 'Render_ghp_kiwileak.stories.tsx' }],
     ...['Missing token kiwileak', 'Missing check kiwileak.test', 'Missing C:\\kiwileak', 'Missing kiwileak\n',
       'kiwileak failed', 'Missing kiwileak',
       'Required check did not fail', 'Check failed but recovered',

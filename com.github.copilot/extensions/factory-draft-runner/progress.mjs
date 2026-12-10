@@ -223,6 +223,10 @@ const holdNext = {
 
 function holdGuidance(entry, scope, observation) {
   const checkout = observation ?? reservedCheckout(scope, entry.phase.id === 'triage' ? 'reserved' : 'not-verified');
+  const attemptId = entry.attempt?.attemptId;
+  const reference = !entry.reportedHold && (entry.attempt?.phaseStartProtocol || entry.attempt?.privateCritiqueProtocol) &&
+    typeof attemptId === 'string' && /^[a-z0-9][a-z0-9:_-]{1,159}$/i.test(attemptId) &&
+    `If available, inspect the native workflow history for the original phase attempt ${attemptId} read-only.`;
   const state = {
     reserved: 'reserved; not inspected',
     missing: 'checkout path missing; branch publication not inferred',
@@ -238,7 +242,8 @@ function holdGuidance(entry, scope, observation) {
       Object.hasOwn(predecessorHolds, entry.phase.id) && entry.reason === predecessorHolds[entry.phase.id] &&
         'Reconcile the original run and reserved successor read-only; do not replay or start another write.',
       reportedHoldAction(entry.reportedHold), entry.diagnostic && projectDiagnostic(entry.diagnostic)?.action]
-      .filter(Boolean).join(' ') || holdNext[entry.phase.id] || 'Inspect this run and resolve the verified prerequisite before continuing.'),
+      .filter(Boolean).join(' ') || holdNext[entry.phase.id] || 'Inspect this run and resolve the verified prerequisite before continuing.') +
+      (reference ? ' ' + escapeProse(reference) : ''),
   };
 }
 

@@ -239,10 +239,12 @@ A settled blocker ends the run without asking for acknowledgement. Factory
 logs and returns the summary, including the held phase, the available reason
 and what to do next. Status can show the same controller-checked detail after
 reconnect. Workers with a checked phase start or private Critique handoff
-give a current blocker as allowlisted codes and, for a coverage blocker,
-an optional numeric threshold. Factory renders fixed messages and omits
-free-form reasons, raw check names and other identifiers from blocker reports.
-When no code fits, it shows the safe fallback. Factory attributes this detail
+give a current blocker as allowlisted codes with bounded fields where applicable:
+a coverage threshold, same-repository dependency issue number, service type for
+a refused connection, or shareable Storybook test basename. Factory omits
+free-form reasons, raw logs, hosts, and paths. When no detail can be shared safely,
+it points to the bound phase attempt for read-only inspection in the native
+workflow history, if available. Factory attributes the reported detail
 to the worker and stores it separately from the gate receipts. It does not authorize
 retry or change the blocked outcome.
 A classified capability hold retains its own prescribed action.
@@ -259,8 +261,11 @@ and obtain a passing full gate before seeking authorized continuation.
 Factory shows a retry command for verified Triage and Plan Critique holds
 or independently verified no-effect Implement start failures. The terminal
 report does not wait indefinitely for optional native history or usage.
-Invalid routing pins and unresolved controller-level worker ownership also
-settle with per-issue guidance and do not authorize a retry or write replay.
+Invalid routing pins settle with per-issue guidance and do not authorize a retry
+or write replay. Unverified native worker ownership pauses without a question.
+Use `--runner --resume` in the original session to recheck ownership read-only;
+another unavailable or unsettled observation leaves the same reservation
+resumable without dispatching workers.
 If recovery guidance cannot be verified in time, inspect status after
 settlement. Plan Critique
 requires a separately corrected owned plan on the unchanged base; Implement

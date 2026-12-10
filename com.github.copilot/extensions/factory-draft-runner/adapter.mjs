@@ -44,6 +44,8 @@ const coordinatorPrompt = 'Select exactly one eligible action from the bounded v
   'Explain why and name the evidence still needed. Do not request tools, permissions, delegation or arbitrary operations.';
 const parallelPhase = 'Run parallel batch';
 const recoveryPhase = checkpointPhase.title;
+const panelOwnershipPauseKey = 'panel-scheduling-v1:native-ownership';
+const terminalWorkerStates = new Set(['completed', 'failed', 'cancelled']);
 const owners = [...new Set(phases.filter(({ skill }) => !['ship', 'address', 'candidate-validation', 'post'].includes(skill)).map(({ skill }) => skill))];
 const issueTitleField = 'title: the exact issue title (one line, at most 180 characters)';
 const fields = {
@@ -183,11 +185,30 @@ const terminalWorker = (detail, runId, label) => {
   const [agent] = matches;
   if (matches.length === 1 && agent.runId === runId && agent.agentId && agent.toolCallId &&
     detail.agents.filter((other) => other.agentId === agent.agentId || other.toolCallId === agent.toolCallId).length === 1 &&
-    ['completed', 'failed', 'cancelled'].includes(agent.status) && Number.isSafeInteger(agent.completedAt)) {
+    terminalWorkerStates.has(agent.status) && Number.isSafeInteger(agent.completedAt)) {
     return { agentId: agent.agentId, toolCallId: agent.toolCallId, status: agent.status,
       model: agent.model?.resolved, reasoningEffort: agent.reasoningEffort?.resolved };
   }
 };
+
+async function inspectPanelOwnership(inspect, signal) {
+  signal?.throwIfAborted();
+  let finish, timeout;
+  try {
+    const stopped = new Promise((resolve) => {
+      finish = () => resolve(undefined);
+      signal?.addEventListener('abort', finish, { once: true });
+      timeout = setTimeout(finish, 5000);
+    });
+    const detail = await Promise.race([inspect(), stopped]);
+    signal?.throwIfAborted();
+    if (detail?.liveAgentCount === 0 && detail.agents.every((agent) => agent?.runId === detail.runId &&
+      terminalWorkerStates.has(agent.status))) return detail;
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', finish);
+  }
+}
 
 function recordLensFormat(journal, key, subject, native, reason) {
   const record = { binding: subject.binding, native, reason };
@@ -1192,17 +1213,11 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
       };
       let scheduling;
       if (panelScheduling) {
-        const settledWorkers = (detail) => detail?.liveAgentCount === 0 &&
-          detail.agents.every(({ status }) => ['completed', 'failed', 'cancelled'].includes(status));
-        let detail = await boundedReportRead(inspect);
-        if (!settledWorkers(detail)) {
-          const pauseKey = 'panel-scheduling-v1:native-ownership';
-          // A restarted activation gets one read-only recheck, not another indefinite pause.
-          if (detail?.terminal?.pauseInfo?.key === pauseKey ||
-            !journal.claim(`panel-ownership-pause:${ctx.runId}`, true)) return controllerBlocked('native-ownership');
-          await ctx.pause(pauseKey);
-          detail = await boundedReportRead(inspect);
-          if (!settledWorkers(detail)) return controllerBlocked('native-ownership');
+        let detail;
+        while (!(detail = await inspectPanelOwnership(inspect, ctx.signal))) {
+          const item = scope ?? batch.issues[0];
+          logEntry(ctx, item, 'Pausing before dispatch', controllerHolds['native-ownership'].reason + ' ' + panelOwnershipNext(item));
+          await ctx.pause(panelOwnershipPauseKey);
         }
         const capacityKey = `panel-capacity:${ctx.runId}`;
         const proposed = runnerPanelCapacity(panelScheduling, detail).aggregateLimit;
@@ -1228,7 +1243,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             const live = await inspect();
             return live && runnerPanelCapacity(panelScheduling, live).aggregateLimit >= capacity.aggregateLimit &&
               live.agents.every(({ label, status, runId }) => runId === ctx.runId &&
-                (['completed', 'failed', 'cancelled'].includes(status) || activeLabels.has(label)));
+                (terminalWorkerStates.has(status) || activeLabels.has(label)));
           } };
         try {
           ctx.log(`Review lenses: requested ${capacity.requested}, effective ceiling ${capacity.effective}, aggregate ${capacity.aggregateLimit}` +
@@ -1471,6 +1486,8 @@ function matchesTerminalHold(result, timeline) {
 }
 
 const factoryCommand = (scope, option) => '`/factory ' + githubRepoArg(scope) + '#' + scope.issue + ' --runner ' + option + '`';
+const panelOwnershipNext = (scope) => 'Once native worker ownership can be checked, recheck it read-only with ' +
+  factoryCommand(scope, '--resume') + '. Do not start another run or replay a write.';
 
 function checkpointEntry(checkpoint, reason) {
   return { phase: checkpointPhase, status: 'blocked', reason, candidate: { pr: checkpoint.pr, head: checkpoint.head } };
@@ -1612,6 +1629,7 @@ async function statusView(native, kickoff, journal, workflow, usage, session) {
     ...(promotion ? { promotedFrom: promotion.runId } : {}),
     ...(kickoff.binding.checkpoint ? { continuedFrom: kickoff.binding.checkpoint.runId } : {}),
     ...(native.status === 'running' && pendingInput(journal, native.runId) ? { attention: 'input-required' } : {}) };
+  let ownershipPaused = false;
   if (kickoff.binding.panelScheduling) {
     let detail;
     try {
@@ -1619,9 +1637,11 @@ async function statusView(native, kickoff, journal, workflow, usage, session) {
       if (observed?.runId === native.runId) detail = observed;
     } catch { /* Show the bounded fallback without claiming an effective approval. */ }
     summary.reviewScheduling = runtimePanelCapacity(kickoff.binding.panelScheduling, detail, journal.read(`panel-capacity:${native.runId}`));
-    const pause = detail?.terminal?.pauseInfo;
+    const pause = native.terminal?.pauseInfo ?? detail?.terminal?.pauseInfo;
     if (native.status === 'paused' && pause?.type === 'checkpoint' && pause.key?.startsWith(developerPausePrefix))
       summary.attention = 'input-required';
+    ownershipPaused = native.status === 'paused' && native.canResume !== false && pause?.type === 'checkpoint' &&
+      pause.key === panelOwnershipPauseKey;
   }
   const controllerHold = native.status === 'completed' && controllerHoldEntry(native.result);
   if (controllerHold) {
@@ -1634,6 +1654,14 @@ async function statusView(native, kickoff, journal, workflow, usage, session) {
     return batch ? { ...summary, mode: batch.mode, concurrency: batch.concurrency, items }
       : { ...summary, ...items[0] };
   }
+  const withOwnershipPause = (view, item) => {
+    if (!ownershipPaused) return view;
+    const phase = controllerHolds['native-ownership'];
+    const current = { issue: { number: item.issue, url: view.issue }, pr: view.current?.pr ?? null,
+      phaseId: 'native-ownership', phase: phase.title, status: 'paused', reason: phase.reason, detail: phase.reason,
+      next: panelOwnershipNext(item), usage: [] };
+    return { ...view, current, timeline: [...(view.timeline ?? []), current] };
+  };
   if (!batch) {
     if (promotion) {
       let history;
@@ -1696,10 +1724,11 @@ async function statusView(native, kickoff, journal, workflow, usage, session) {
     }
     const item = await itemView(native, scope, profile, journal, usage, workflowBinding(kickoff, native.runId),
       privateHistory, undefined, kickoff, session);
-    return { ...summary, ...item, ...(native.status === 'completed' ? { result: displayResult(native.result, item.current) } : {}) };
+    return { ...summary, ...withOwnershipPause(item, scope),
+      ...(native.status === 'completed' ? { result: displayResult(native.result, item.current) } : {}) };
   }
-  const items = await Promise.all(batch.issues.map((item, ordinal) => itemView(
-    native, item, profile, journal, usage, workflowBinding(kickoff, batchItemId(native.runId, ordinal), item))));
+  const items = await Promise.all(batch.issues.map(async (item, ordinal) => withOwnershipPause(await itemView(
+    native, item, profile, journal, usage, workflowBinding(kickoff, batchItemId(native.runId, ordinal), item)), item)));
   return { ...summary, mode: batch.mode, concurrency: batch.concurrency,
     items, ...(native.status === 'completed' ? { result: displayResult(native.result, undefined, items) } : {}) };
 }

@@ -6,17 +6,21 @@ const subscripts = ['test:component', 'test:unit', 'test:integration', 'test:e2e
 const scripts = [...subscripts, 'test', 'validate', 'lint', 'typecheck', 'build'];
 const categories = { storybook: 'Storybook', unit: 'unit', integration: 'integration',
   browser: 'browser', 'end-to-end': 'end-to-end', component: 'component' };
+const services = { postgresql: 'PostgreSQL', mysql: 'MySQL', sqlite: 'SQLite', redis: 'Redis', mongodb: 'MongoDB' };
+const storyFile = /^[A-Za-z][A-Za-z0-9_-]{0,63}\.stories\.[jt]sx?$/;
+const shareableStoryFile = (name) => typeof name === 'string' && storyFile.test(name) &&
+  !/(?:gh[pousr]_|github_pat_|xox[baprs]-|(?:^|[_-])(?:sk-|eyJ|AKIA|ASIA))/i.test(name);
 const command = (options = scripts) => '(' + packageManagers.join('|') + ')\\s+(?:run\\s+)?(' + options.join('|') + ')';
 const category = '(' + Object.keys(categories).join('|') + ')';
 const testGate = new RegExp('^(?:(full|required)\\s+)?(?:test(?:\\s+(?:suite|gate))?\\s*\\(?\\s*)?' +
   command() + '(?:\\s*\\))?\\s+(?:has\\s+)?(?:failed|did not pass)' +
   '(?:\\s+(?:in|at|during|on)\\s+' + command(subscripts) + ')?' +
   '(?:\\s+\\(' + category + '\\s+(?:test|suite|check)\\)|\\s+due to (?:a |an )?(?:pre-existing )?' +
-  category + '\\s+(flake|failure)(?: in [a-z0-9_-]{1,80}\\.stories\\.[jt]sx?)?)?$');
+  category + '\\s+(flake|failure)(?: in ([a-z0-9_-]{1,80}\\.stories\\.[jt]sx?))?)?$');
 const nestedFlakePattern = new RegExp('^(?:(full|required) )?' + command() +
   ' (?:failed|did not pass) because (?:' + command(subscripts) + '|(' + subscripts.join('|') + ')) ' +
   '(?:had|hit|encountered) (?:an? )?(?:pre-existing )?' + category + ' (flake|failure)' +
-  '(?: in [a-z0-9_-]{1,80}\\.stories\\.[jt]sx?)?$');
+  '(?: in ([a-z0-9_-]{1,80}\\.stories\\.[jt]sx?))?$');
 const compatible = {
   'test-gate': 'validation', 'owner-choice': 'policy', 'policy-approval': 'policy',
   dependency: null, 'review-evidence': 'review', 'resume-coverage': 'review', 'proof-evidence': null,
@@ -25,6 +29,8 @@ const compatible = {
 const prerequisites = {
   'integration-database-unavailable': ['validation', 'Integration tests failed because the database is unavailable',
     'Restore the test database and obtain passing validation for the exact candidate.'],
+  'service-connection-refused': ['validation', null,
+    'Restore the reported service connection and recheck the original prerequisite.'],
   'validation-environment-unavailable': ['validation', 'The validation environment is unavailable'],
   'validation-failed': ['validation', 'Required validation did not pass'],
   'architecture-dependency-rule': ['validation', 'The architecture check failed a dependency rule'],
@@ -60,15 +66,18 @@ export const currentBlockerSchema = {
     .map(([key, values]) => [key, { type: 'string', enum: values }]).concat([
       ['code', { type: 'string', enum: Object.keys(prerequisites) }],
       ['threshold', { type: 'number', minimum: 0, maximum: 100 }],
+      ['service', { type: 'string', enum: Object.keys(services) }],
+      ['dependencyIssue', { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER }],
+      ['testFile', { type: 'string', pattern: storyFile.source, maxLength: 76 }],
     ])),
 };
 export const currentBlockerInstructions = [
   'For a concrete prerequisite still unsatisfied at settlement, give a currentBlocker object from the schema and set reason to "See currentBlocker.". If no code fits, omit currentBlocker; do not put private evidence in reason.',
   'Use kind "acceptance-missing" for missing acceptance criteria or "issue-access-denied" with access "read", "write" or "unspecified".',
-  'Use "test-gate" with coverage "full", "required" or "reported", manager, script and optionally component, category and cause "suspected-flake" (requires category). For cargo, go, dotnet and pytest use script "test".',
-  'Use "policy-approval", "dependency", "review-evidence", or "proof-evidence" for missing approval, a dependency that must merge, missing required independent review, or missing current-head proof, respectively. These kinds take no extra fields.',
-  `For other supported causes use kind "current-prerequisite" with one of these exact codes: ${Object.keys(prerequisites).join(', ')}. For a coverage threshold code only, optionally give the required threshold as a number from 0 through 100 with at most two decimal places.`,
-  'Never include raw text, identifiers, paths, logs, links, commands, or credentials in currentBlocker. Never classify a resolved, historical or uncertain failure as current. Omit currentBlocker when no code fits safely.',
+  'Use "test-gate" with coverage "full", "required" or "reported", manager, script and optionally component, category and cause "suspected-flake" (requires category). For cargo, go, dotnet and pytest use script "test". With category "storybook", optionally give testFile: the shareable repository test basename ending in .stories.js, .jsx, .ts or .tsx, not a path.',
+  'Use "dependency" for a dependency that must merge; optionally give dependencyIssue as the verified issue number in the original repository only. Use "policy-approval", "review-evidence", or "proof-evidence" for missing approval, missing required independent review, or missing current-head proof. Those three kinds take no extra fields.',
+  `For other supported causes use kind "current-prerequisite" with one of these exact codes: ${Object.keys(prerequisites).join(', ')}. For "service-connection-refused", give service from the schema, never a hostname or instance. For a coverage threshold code only, optionally give the required threshold as a number from 0 through 100 with at most two decimal places.`,
+  'Never include raw text, private identifiers, paths, logs, links, commands, or credentials in currentBlocker. Never classify a resolved, historical or uncertain failure as current. Omit currentBlocker when no code fits safely.',
 ].join(' ');
 
 const prerequisite = (code, threshold) => ({ kind: 'current-prerequisite', code,
@@ -81,18 +90,22 @@ function projectLegacy(reason) {
   const text = clause.toLowerCase();
   const gate = testGate.exec(text);
   if (gate) {
-    const [, extent, manager, script, componentManager, component, suite, causalSuite, cause] = gate;
+    const [, extent, manager, script, componentManager, component, suite, causalSuite, cause, file] = gate;
     if (componentManager && componentManager !== manager) return;
+    const testFile = file && clause.slice(-file.length);
     return { kind: 'test-gate', coverage: extent ?? 'reported', manager, script, ...(component && { component }),
       ...(suite || causalSuite ? { category: suite ?? causalSuite } : {}),
-      ...(cause === 'flake' && { cause: 'suspected-flake' }) };
+      ...(cause === 'flake' && { cause: 'suspected-flake' }),
+      ...(causalSuite === 'storybook' && shareableStoryFile(testFile) && { testFile }) };
   }
   const nestedFlake = nestedFlakePattern.exec(text);
   if (nestedFlake) {
-    const [, extent, manager, script, componentManager, qualified, bare, suite, cause] = nestedFlake;
+    const [, extent, manager, script, componentManager, qualified, bare, suite, cause, file] = nestedFlake;
     if (componentManager && componentManager !== manager) return;
+    const testFile = file && clause.slice(-file.length);
     return { kind: 'test-gate', coverage: extent ?? 'reported', manager, script, component: qualified ?? bare,
-      category: suite, ...(cause === 'flake' && { cause: 'suspected-flake' }) };
+      category: suite, ...(cause === 'flake' && { cause: 'suspected-flake' }),
+      ...(suite === 'storybook' && shareableStoryFile(testFile) && { testFile }) };
   }
   const nativeTest = /^(?:(full|required) )?(cargo test|go test|dotnet test|pytest) (?:failed|did not pass)$/.exec(text);
   if (nativeTest) return { kind: 'test-gate', coverage: nativeTest[1] ?? 'reported', manager: nativeTest[2].split(' ')[0], script: 'test' };
@@ -111,6 +124,8 @@ function projectLegacy(reason) {
     return { kind: 'policy-approval' };
   if (/^(?:blocking )?dependenc(?:y|ies) (?:must merge first|(?:is|are|remain(?:s)?) (?:open|unmerged))$/.test(text))
     return { kind: 'dependency' };
+  const dependency = /^(?:(?:the )?implementation depends on issue #([1-9]\d{0,15}) being merged|issue #([1-9]\d{0,15}) must merge first)$/.exec(text);
+  if (dependency) return { kind: 'dependency', dependencyIssue: Number(dependency[1] ?? dependency[2]) };
   if (/^(?:(?:missing|required|pending) (?:independent )?review (?:evidence|receipt)|(?:independent )?review (?:evidence|receipt) (?:is )?(?:missing|required|pending))$/.test(text))
     return { kind: 'review-evidence' };
   if (/^(?:(?:missing|required) (?:exact|current)[ -]head proof|(?:exact|current)[ -]head proof (?:is )?(?:missing|required))$/.test(text))
@@ -118,6 +133,9 @@ function projectLegacy(reason) {
   if (/^(?:the )?(?:original )?issue is closed$/.test(text)) return prerequisite('issue-closed');
   if (text === 'integration tests failed because the database is unavailable')
     return prerequisite('integration-database-unavailable');
+  const refused = /^([a-z]{1,16}) connection (?:was |is )?refused$/.exec(text);
+  if (refused && Object.hasOwn(services, refused[1]))
+    return { ...prerequisite('service-connection-refused'), service: refused[1] };
   if (/^(?:the )?plan is missing a reconnect test$/.test(text)) return prerequisite('reconnect-test-missing');
   if (/^(?:the )?architecture ?check failed (?:a|the) dependency rule$/.test(text))
     return prerequisite('architecture-dependency-rule');
@@ -137,9 +155,11 @@ function validSlots(slots, diagnostic) {
     !Object.hasOwn(slots, 'kind') || typeof slots.kind !== 'string') return false;
   if (slots.kind === 'current-prerequisite') {
     const { code, threshold } = slots;
-    return Object.hasOwn(slots, 'code') && typeof code === 'string' && Object.hasOwn(prerequisites, code) &&
-      (!diagnostic || diagnostic.kind === prerequisites[code][0]) &&
-      Object.keys(slots).every((key) => ['kind', 'code', 'threshold'].includes(key)) &&
+    if (!Object.hasOwn(slots, 'code') || typeof code !== 'string' || !Object.hasOwn(prerequisites, code) ||
+      diagnostic && diagnostic.kind !== prerequisites[code][0]) return false;
+    if (code === 'service-connection-refused') return Object.keys(slots).length === 3 &&
+      Object.hasOwn(slots, 'service') && typeof slots.service === 'string' && Object.hasOwn(services, slots.service);
+    return Object.keys(slots).every((key) => ['kind', 'code', 'threshold'].includes(key)) &&
       (!Object.hasOwn(slots, 'threshold') || coverageCodes.includes(code) && typeof threshold === 'number' &&
         threshold >= 0 && threshold <= 100 && /^\d+(?:\.\d{1,2})?$/.test(String(threshold)));
   }
@@ -147,10 +167,14 @@ function validSlots(slots, diagnostic) {
   if (slots.kind === 'issue-access-denied') {
     return Object.keys(slots).length === 2 && Object.hasOwn(slots, 'access') && access.includes(slots.access);
   }
+  if (slots.kind === 'dependency' && Object.hasOwn(slots, 'dependencyIssue'))
+    return Object.keys(slots).length === 2 && Number.isSafeInteger(slots.dependencyIssue) && slots.dependencyIssue > 0;
   if (slots.kind !== 'test-gate') return Object.keys(slots).length === 1;
   return ['coverage', 'manager', 'script'].every((key) => Object.hasOwn(slots, key)) &&
-    Object.keys(slots).every((key) => key === 'kind' || key !== 'access' && Object.hasOwn(schemaFields, key) &&
-      schemaFields[key].includes(slots[key])) && (slots.cause === undefined || slots.category !== undefined) &&
+    Object.keys(slots).every((key) => key === 'kind' || (key === 'testFile'
+      ? slots.category === 'storybook' && shareableStoryFile(slots.testFile)
+      : key !== 'access' && Object.hasOwn(schemaFields, key) && schemaFields[key].includes(slots[key]))) &&
+    (slots.cause === undefined || slots.category !== undefined) &&
       (packageManagers.includes(slots.manager) || slots.script === 'test' && slots.component === undefined);
 }
 
@@ -198,18 +222,21 @@ export function reportedHoldText(value, owner) {
       return prefix + ': ' + (slots.coverage === 'reported' ? '' : slots.coverage + ' ') + cmd(slots.script) + ' failed' +
         (slots.component ? ' in ' + cmd(slots.component) : '') +
         (slots.category ? ' (' + (slots.cause ? 'suspected ' : '') + categories[slots.category] +
-          (slots.cause ? ' flake)' : ' test)') : '') + '.';
+          (slots.cause ? ' flake)' : ' test)') : '') + (slots.testFile ? ' in ' + slots.testFile : '') + '.';
     }
     case 'owner-choice': return prefix + ' an unresolved owner decision: one confirmation for all eligible requests in the bounded recovery window, or separate approval for each held request.';
     case 'resume-coverage': return prefix + ' missing coverage of an interrupted write followed by resume.';
     case 'policy-approval': return prefix + ' missing policy approval or maintainer sign-off.';
-    case 'dependency': return prefix + ' a blocking dependency that must merge first.';
+    case 'dependency': return prefix + (slots.dependencyIssue
+      ? ' that dependency issue #' + slots.dependencyIssue + ' in this repository must merge first.'
+      : ' a blocking dependency that must merge first.');
     case 'review-evidence': return prefix + ' missing required independent review evidence.';
     case 'proof-evidence': return prefix + ' missing exact-head proof.';
     case 'acceptance-missing': return prefix + ' that acceptance criteria are missing from the original issue.';
     case 'issue-access-denied': return prefix + ' denied ' +
       (slots.access === 'unspecified' ? '' : slots.access + ' ') + 'access to the original issue.';
     case 'current-prerequisite':
+      if (slots.code === 'service-connection-refused') return prefix + ': ' + services[slots.service] + ' connection was refused.';
       return prefix + ': ' + (slots.threshold === undefined ? prerequisites[slots.code][1]
         : (slots.code === coverageCodes[1] ? 'Branch coverage' : 'Coverage') +
           ' is below the required ' + slots.threshold + '% threshold') + '.';
@@ -218,6 +245,10 @@ export function reportedHoldText(value, owner) {
 
 export function reportedHoldAction(value) {
   if (!validSlots(value?.slots)) return;
+  if (value.slots.kind === 'test-gate' && value.slots.testFile)
+    return 'Inspect the reported Storybook test in the reserved checkout and obtain a passing full gate there before seeking authorized continuation.';
+  if (value.slots.kind === 'dependency' && value.slots.dependencyIssue)
+    return 'Verify that dependency issue #' + value.slots.dependencyIssue + ' has been resolved by its required merge before continuing.';
   if (value.slots.kind === 'current-prerequisite') {
     const [domain, , action] = prerequisites[value.slots.code];
     return action ?? {
