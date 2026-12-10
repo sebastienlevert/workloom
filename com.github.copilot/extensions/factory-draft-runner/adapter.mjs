@@ -20,7 +20,8 @@ import { bindCheckpoint, checkpointAcceptance, checkpointBlock, checkpointHold, 
 import { controllerHolds, describeProgress, displayHoldReason, displayPostMergeEvidence, formatFinish, formatOverview, formatStatus, localTimestamp,
   logEntry, logProgress, predecessorHolds, readUsage } from './progress.mjs';
 import { batchItemId, batchItemResult, bindBatch, runBatch } from './batch.mjs';
-import { chooseCoordinationAction, escalateHold, executionModeHold, pendingInput, settleLegacyBlockedInput } from './human-input.mjs';
+import { chooseCoordinationAction, escalateHold, executionModeHold, legacyAcknowledgementSettled, pendingInput,
+  settleLegacyBlockedInput } from './human-input.mjs';
 import { observeHoldCheckout } from './hold-checkout.mjs';
 import { boundedReportRead } from './reporting-budget.mjs';
 import { currentBlockerInstructions, currentBlockerSchema } from './reported-hold.mjs';
@@ -1013,7 +1014,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             !['promotion', checkpointPhase.id].includes(result.phase) && !predecessorHoldPhase(result) && !controllerHoldEntry(result)) {
             settleLegacyBlockedInput(journal, ctx.runId, () => {
               const held = items.filter(({ result }) => result.status === 'blocked');
-              return held.length > 0 && held.every(({ result, timeline }) => matchesTerminalHold(result, timeline));
+              return held.length > 0 && held.every(({ result, timeline }) => matchesTerminalReport(result, terminalEntry(timeline)));
             });
           }
           if (!batch && !checkpoint) Object.assign(items[0], await retryGuidance(ctx.session, kickoff, journal,
@@ -1080,8 +1081,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
           const prior = readPrivateRecovery(journal, scope, privateRecovery);
           const { hold } = prior;
           assert(native.runId === privateRecovery.runId && native.status === 'completed' &&
-            native.result?.status === 'blocked' && native.result.phase === 'draft-critique' &&
-            native.result.reason === hold.reason && !native.result.inputRequired && !pendingInput(journal, native.runId));
+            matchesTerminalHold(native.result, hold) && terminalInputClear(native, journal, prior.original.binding, hold));
           const observed = await verifyLegacyPrivateFailure(ctx.session, journal, native, hold);
           assert(digest(observed) === privateRecovery.nativeEvidenceFingerprint);
           history = prior.history;
@@ -1478,11 +1478,30 @@ function controllerHoldEntry(result) {
   return { phase: { id: phase, title: controllerHolds[phase].title }, status, reason };
 }
 
-function matchesTerminalHold(result, timeline) {
-  const current = timeline.find(({ status }) => !['passed', 'skipped', 'retrying'].includes(status));
-  return result?.status === 'blocked' && result.inputRequired !== true && current?.status === 'blocked' &&
-    current.phase.id === result.phase && current.reason === result.reason &&
+const terminalEntry = (timeline) => timeline.find(({ status }) => !['passed', 'skipped', 'retrying'].includes(status));
+
+function matchesTerminalHold(result, current) {
+  return result?.status === 'blocked' && current?.status === 'blocked' &&
+    current.phase.id === result.phase && current.reason === result.reason;
+}
+
+function matchesTerminalReport(result, current) {
+  return matchesTerminalHold(result, current) &&
     (!current.reportedHold || current.reportedHold.reference === result.reportedHoldRef);
+}
+
+function verifiedLegacyAcknowledgement(native, journal, binding, hold) {
+  const { runId, result } = native;
+  // The old unavailable form wrote both markers before returning inputRequired.
+  return native.status === 'completed' && binding.humanInput === true && result?.inputRequired === true &&
+    result.coordinationHold === undefined && matchesTerminalHold(result, hold) &&
+    result.reportedHoldRef === hold.reportedHold?.reference &&
+    legacyAcknowledgementSettled(journal, runId);
+}
+
+function terminalInputClear(native, journal, binding, hold) {
+  return native.result?.inputRequired === true ? verifiedLegacyAcknowledgement(native, journal, binding, hold)
+    : !pendingInput(journal, native.runId);
 }
 
 const factoryCommand = (scope, option) => '`/factory ' + githubRepoArg(scope) + '#' + scope.issue + ' --runner ' + option + '`';
@@ -1516,14 +1535,15 @@ function checkpointFollowUp(binding, reason) {
 async function retryGuidance(session, kickoff, journal, native, timeline, { finishing = false } = {}) {
   const { scope, retryOf, checkpoint, promotion, implementRecovery } = kickoff.binding;
   const { runId, result } = native;
+  const hold = terminalEntry(timeline);
   if (!scope || checkpoint || promotion || implementRecovery || native.status !== 'completed' ||
-    !matchesTerminalHold(result, timeline) || pendingInput(journal, runId) ||
+    !matchesTerminalReport(result, hold) || !terminalInputClear(native, journal, kickoff.binding, hold) ||
     retryOf && result.phase !== 'implement') return;
   const successor = retryOf ? implementRetryKey(scope) : `${issueKey(scope)}:retry`;
   if (journal.read(successor)) return;
   let prerequisite;
   try {
-    if (settledTriageHold(native, journal, timeline[0])) {
+    if (settledTriageHold(native, kickoff, journal, timeline[0])) {
       prerequisite = 'After resolving the blocker and rechecking the original scope, use ';
     } else if (result.phase === 'critique') {
       bindCritiqueRetry(native, kickoff, journal, scope, timeline);
@@ -1531,7 +1551,7 @@ async function retryGuidance(session, kickoff, journal, native, timeline, { fini
         'and checking that the destination is unclaimed, use ';
     } else if (result.phase === 'implement' && session) {
       const prior = inspectImplementPredecessor(journal, scope, runId, kickoff.fingerprint);
-      assertSettledImplement(native, journal, runId, prior.hold);
+      assertSettledImplement(native, journal, runId, prior);
       verifyImplementOwners(kickoff.binding, scope);
       const observed = await boundedReportRead(async () => {
         await verifyInitialTriageHold(session, journal, scope, prior);
@@ -1589,13 +1609,15 @@ async function itemView(native, scope, profile, journal, usage, binding, history
   const issue = `${githubRoot(scope)}/issues/${scope.issue}`;
   const summary = { issue, endpoint: scope.endpoint, ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) };
   let timeline;
+  let legacyAcknowledgement;
   const frontier = {};
   try {
     const entries = readTimeline({
       binding,
       config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal, history, promotion, frontier,
     });
-    const active = entries.find((entry) => !['passed', 'skipped', 'retrying'].includes(entry.status));
+    const active = terminalEntry(entries);
+    legacyAcknowledgement = kickoff && verifiedLegacyAcknowledgement(native, journal, kickoff.binding, active);
     const checkout = shouldObserveCheckout({ status: active?.status, phase: active?.phase.id })
       ? await observeHoldCheckout(scope) : undefined;
     const retry = kickoff && await retryGuidance(session, kickoff, journal, native, entries);
@@ -1611,9 +1633,15 @@ async function itemView(native, scope, profile, journal, usage, binding, history
     // A concurrent journal write can be incomplete at the instant of a read.
     return { ...summary, timelineStatus: 'unavailable; could not verify current journal receipts' };
   }
-  const current = timeline.find((item) => !['passed', 'skipped', 'retrying'].includes(item.status));
+  const current = terminalEntry(timeline);
+  let result = native.result;
+  if (legacyAcknowledgement) {
+    const { inputRequired: _legacy, ...settled } = result;
+    result = settled;
+  }
   return { ...summary, ...(binding.baseMovement ? { baseSha: frontier.base } : {}),
     ...(binding.coordination ? { coordination: { version: binding.coordination.version, ...frontier.coordination } } : {}),
+    ...(kickoff && native.status === 'completed' ? { result: displayResult(result, current) } : {}),
     timeline, current: current ?? null };
 }
 
@@ -1724,8 +1752,7 @@ async function statusView(native, kickoff, journal, workflow, usage, session) {
     }
     const item = await itemView(native, scope, profile, journal, usage, workflowBinding(kickoff, native.runId),
       privateHistory, undefined, kickoff, session);
-    return { ...summary, ...withOwnershipPause(item, scope),
-      ...(native.status === 'completed' ? { result: displayResult(native.result, item.current) } : {}) };
+    return { ...summary, ...withOwnershipPause(item, scope) };
   }
   const items = await Promise.all(batch.issues.map(async (item, ordinal) => withOwnershipPause(await itemView(
     native, item, profile, journal, usage, workflowBinding(kickoff, batchItemId(native.runId, ordinal), item)), item)));
@@ -1989,7 +2016,7 @@ function readinessReceipts(native, kickoff, journal, checkpoint, shipRetry = fal
   const hold = timeline.find(({ phase }) => phase.id === (shipRetry ? 'ship' : 'merge-check'));
   const receipts = Object.fromEntries(timeline.filter(({ phase, status }) => status === 'passed' && phase.id !== 'merge-check')
     .map(({ phase, receipt }) => [phase.id, receipt]));
-  assert(!pendingInput(journal, native.runId) && hold?.status === 'blocked' && hold.reason === native.result.reason &&
+  assert(matchesTerminalHold(native.result, hold) && terminalInputClear(native, journal, kickoff.binding, hold) &&
     (shipRetry ? ['verify-merge'] : ['ship', 'verify-merge']).every((phase) => journal.read(`${native.runId}:${phase}:intent`) === undefined &&
       journal.read(`${native.runId}:${phase}:result`) === undefined &&
       journal.read(`${native.runId}:${phase}:reconcile`) === undefined) &&
@@ -2000,26 +2027,26 @@ function readinessReceipts(native, kickoff, journal, checkpoint, shipRetry = fal
   return receipts;
 }
 
-function settledTriageHold(native, journal, triage) {
+function settledTriageHold(native, kickoff, journal, triage) {
   if (native.status !== 'completed' || native.result?.status !== 'blocked' || native.result.phase !== 'triage' ||
-    pendingInput(journal, native.runId)) return false;
-  return triage?.phase.id === 'triage' && triage.status === 'blocked' && triage.reason === native.result.reason;
+    !terminalInputClear(native, journal, kickoff.binding, triage)) return false;
+  return matchesTerminalHold(native.result, triage);
 }
 
 function canRetry(native, kickoff, journal) {
   if (native.status !== 'completed' || native.result?.status !== 'blocked' || native.result.phase !== 'triage') return false;
-  return settledTriageHold(native, journal, checkpointTimeline(native, kickoff, journal)[0]);
+  return settledTriageHold(native, kickoff, journal, checkpointTimeline(native, kickoff, journal)[0]);
 }
 
 function bindCritiqueRetry(native, kickoff, journal, scope, timeline) {
   const { runId, result } = native;
+  const [triage, plan, hold] = timeline ?? checkpointTimeline(native, kickoff, journal);
   assert(typeof runId === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(runId) && kickoff.binding.scope.baseSha === scope.baseSha &&
     !kickoff.binding.checkpoint && !kickoff.binding.retryOf && native.status === 'completed' &&
-    result?.status === 'blocked' && result.phase === 'critique' && result.inputRequired !== true &&
-    !pendingInput(journal, runId), 'Critique retry requires a settled original hold with no pending input and the exact original base');
-  const [triage, plan, hold] = timeline ?? checkpointTimeline(native, kickoff, journal);
+    result?.status === 'blocked' && result.phase === 'critique' && terminalInputClear(native, journal, kickoff.binding, hold),
+  'Critique retry requires a settled original hold with no pending input and the exact original base');
   assert(triage?.phase.id === 'triage' && triage.status === 'passed' && plan?.phase.id === 'plan' && plan.status === 'passed' &&
-    hold?.phase.id === 'critique' && hold.status === 'blocked' && hold.reason === result.reason,
+    matchesTerminalHold(result, hold),
   'Native Critique hold does not match the pinned Triage, Plan and Critique records');
   assert(phases.slice(phases.findIndex(({ id }) => id === 'critique') + 1).every(({ id }) =>
     ['intent', 'result', 'reconcile'].every((suffix) => journal.read(`${runId}:${id}:${suffix}`) === undefined)),
@@ -2029,10 +2056,10 @@ function bindCritiqueRetry(native, kickoff, journal, scope, timeline) {
 
 async function bindLegacyPrivateRetry(session, native, kickoff, journal, scope, evidence) {
   const { runId, result } = native;
-  assert(native.status === 'completed' && result?.status === 'blocked' && result.phase === 'draft-critique' &&
-    result.inputRequired !== true && !pendingInput(journal, runId), 'Private critique retry requires a completed original hold and no pending input.');
   const { original, timeline, draft, hold } = privatePredecessor(journal, scope, runId, kickoff.fingerprint);
-  assert(!original.binding.privateCritiqueProtocol && hold.reason === result.reason,
+  assert(native.status === 'completed' && result?.status === 'blocked' && result.phase === 'draft-critique' &&
+    terminalInputClear(native, journal, original.binding, hold), 'Private critique retry requires a completed original hold and no pending input.');
+  assert(!original.binding.privateCritiqueProtocol && matchesTerminalHold(result, hold),
     'The original private hold does not match its legacy journal, or its retry allowance was already handled.');
   const { feedback, splitProof, requiredChecksOnly, validationProtocol, feedbackProtocol, panelProtocol, owners } = original.binding;
   pinnedOwnerInstructions(ownerInstructions(scope.endpoint, feedback, splitProof, requiredChecksOnly,
@@ -2112,8 +2139,7 @@ async function bindMovementRetry(session, native, kickoff, journal, requested, e
   const { scope } = binding;
   const prior = movementFrontier(journal, kickoff, runId);
   const { hold, trigger, revalidation, typed, timeline, frontier, draft } = prior;
-  assert(native.status === 'completed' && result?.status === 'blocked' && result.inputRequired !== true &&
-    result.phase === hold.phase.id && result.reason === hold.reason &&
+  assert(native.status === 'completed' && matchesTerminalHold(result, hold) && terminalInputClear(native, journal, binding, hold) &&
     scope.authorityRef !== requested.authorityRef &&
     digest(scopeAtBase(requested, scope.baseSha, scope.deliveryPolicy)) === digest({ ...scope, authorityRef: requested.authorityRef }),
   'The settled native hold, original scope or explicit retry authority does not match.');
@@ -2144,20 +2170,18 @@ async function bindMovementRetry(session, native, kickoff, journal, requested, e
     ...(legacy ? { legacy } : {}), ...(draft ? { draft } : {}) } };
 }
 
-function assertSettledImplement(native, journal, runId, hold) {
-  assert(native.runId === runId && native.status === 'completed' && native.result?.status === 'blocked' &&
-    native.result.phase === 'implement' && native.result.reason === hold.reason &&
-    native.result.inputRequired !== true && !pendingInput(journal, runId));
+function assertSettledImplement(native, journal, runId, { hold, original }) {
+  assert(native.runId === runId && native.status === 'completed' && matchesTerminalHold(native.result, hold) &&
+    terminalInputClear(native, journal, original.binding, hold));
 }
 
 async function verifyImplementRecovery(session, native, journal, scope, recovery) {
   const prior = readImplementRecovery(journal, scope, recovery);
-  assertSettledImplement(native, journal, recovery.runId, prior.hold);
+  assertSettledImplement(native, journal, recovery.runId, prior);
   assert(Boolean(recovery.afterTriageRetry) === prior.triageReplacement);
   await verifyInitialTriageHold(session, journal, scope, prior);
   assert(digest(await verifyImplementStartFailure(session, journal, native, prior.hold)) === recovery.nativeEvidenceFingerprint);
-  readImplementRecovery(journal, scope, recovery);
-  assertSettledImplement(native, journal, recovery.runId, prior.hold);
+  assertSettledImplement(native, journal, recovery.runId, readImplementRecovery(journal, scope, recovery));
   return prior;
 }
 
@@ -2179,7 +2203,7 @@ function verifyImplementOwners(binding, scope) {
 async function bindImplementRetry(session, native, kickoff, journal, scope, evidence) {
   const { runId } = native;
   const prior = implementPredecessor(journal, scope, runId, kickoff.fingerprint);
-  assertSettledImplement(native, journal, runId, prior.hold);
+  assertSettledImplement(native, journal, runId, prior);
   await verifyInitialTriageHold(session, journal, scope, prior);
   verifyImplementOwners(kickoff.binding, scope);
   const observed = await verifyImplementStartFailure(session, journal, native, prior.hold);
@@ -2424,7 +2448,7 @@ export function createController({ session, journal, workflow, workflowV2,
         assert(checkpoint.planRunId === planRunId, 'Checkpoint does not match the original plan owner');
         assert((checkpoint.version === privateRecoveryCheckpointVersion) === Boolean(predecessor.binding.privateRecovery),
           'Checkpoint version does not match the original plan recovery');
-        assert(!pendingInput(journal, native.runId) && proof?.status === 'blocked' && proof.reason === native.result.reason &&
+        assert(matchesTerminalHold(native.result, proof) && terminalInputClear(native, journal, predecessor.binding, proof) &&
           !timeline.some(({ phase, receipt }) => phase.id === 'correct' && receipt) &&
           localReceipts.plan?.commentId === checkpoint.plan && localReceipts.plan?.fingerprint === checkpoint.planHash &&
           localReceipts.implement?.pr === checkpoint.pr && localReceipts.implement?.head === checkpoint.head &&
@@ -2495,10 +2519,10 @@ export function createController({ session, journal, workflow, workflowV2,
         const proof = timeline.find(({ phase }) => phase.id === 'proof');
         assert(plan && draft && proof?.status === 'blocked' && proof.reason === native.result.reason &&
           !timeline.some(({ phase, receipt }) => phase.id === 'correct' && receipt), 'No unambiguous settled proof checkpoint');
-        if (existing.binding.humanInput) {
-          settleLegacyBlockedInput(journal, native.runId, () => matchesTerminalHold(native.result, timeline));
+        if (existing.binding.humanInput && native.result.inputRequired !== true) {
+          settleLegacyBlockedInput(journal, native.runId, () => matchesTerminalReport(native.result, terminalEntry(timeline)));
         }
-        assert(!pendingInput(journal, native.runId), 'No settled pre-merge proof hold');
+        assert(terminalInputClear(native, journal, existing.binding, proof), 'No settled pre-merge proof hold');
         const view = await statusView(native, existing, journal, session.workflow);
         const steps = view.timeline.flatMap(({ usage }) => usage);
         const credits = steps.reduce((sum, entry) => sum + (entry.nanoAiu ?? 0), 0);
@@ -2531,9 +2555,10 @@ export function createController({ session, journal, workflow, workflowV2,
           return { status: 'blocked', reason: 'Retry requires a fresh invocation for the same single-issue scope.' };
         }
         // A previous runtime may have completed the hold without retiring its old acknowledgement.
-        if (native.status === 'completed' && native.result?.status === 'blocked' && existing.binding.humanInput) {
+        if (native.status === 'completed' && native.result?.status === 'blocked' && native.result.inputRequired !== true &&
+          existing.binding.humanInput) {
           settleLegacyBlockedInput(journal, native.runId, () =>
-            matchesTerminalHold(native.result, checkpointTimeline(native, existing, journal)));
+            matchesTerminalReport(native.result, terminalEntry(checkpointTimeline(native, existing, journal))));
         }
         if (movementRequested) {
           try {

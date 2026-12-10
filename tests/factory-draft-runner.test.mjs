@@ -962,10 +962,10 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     claim: (key, value) => journal.claim(key, value),
     keys: (prefix) => journal.keysWithPrefix(prefix),
     reviseNative(id, update) { nativeRuns.set(id, update(nativeRuns.get(id))); },
-    recordLegacyCritique(item, { phaseRecords = [], nativeStatus = 'completed', nativeResult = {}, plan = {} } = {}) {
+    recordLegacyCritique(item, { phaseRecords = [], nativeStatus = 'completed', nativeResult = {}, plan = {}, humanInput } = {}) {
       const runId = 'legacy-critique';
       const key = `kickoff:${item.repository}#${item.issue}`;
-      const binding = { scope: item, profile, feedback: true };
+      const binding = { scope: item, profile, feedback: true, ...(humanInput && { humanInput }) };
       const fingerprint = digest(binding);
       journal.claim(key, { version: 1, fingerprint, binding });
       journal.claim(`${key}:native`, { fingerprint, runId });
@@ -2157,10 +2157,10 @@ test('phase packets reject changed reservations and only reconcile an uncertain 
 });
 
 test('explicit Implement preflight retry keeps the original plan and has at most one writer', async (t) => {
-  for (const variant of ['legacy', 'inline', 'stale-recovery', 'permission', 'extra-activity', 'competing-work', 'later-intent', 'lost-admission']) {
+  for (const variant of ['legacy', 'inline', 'unavailable-ack', 'stale-recovery', 'permission', 'extra-activity', 'competing-work', 'later-intent', 'lost-admission']) {
     await t.test(variant, async (t) => {
       let writes = 0;
-      const h = await harness(t, { phaseStart: ['inline', 'stale-recovery'].includes(variant), loop: true, privateCritique: true, risky: true,
+      const h = await harness(t, { phaseStart: ['inline', 'stale-recovery', 'unavailable-ack'].includes(variant), loop: true, privateCritique: true, risky: true,
         failAdmission: (count) => variant === 'lost-admission' && count === 2,
         legacyReadFailure: variant === 'permission' ? 'EACCES' : 'ENOENT',
         legacyEvents: (events) => variant === 'extra-activity' ? [
@@ -2189,9 +2189,16 @@ test('explicit Implement preflight retry keeps the original plan and has at most
       else assert.match(held.report, guidance);
       const plan = h.read('native-run:plan:result').receipt;
       if (variant === 'later-intent') h.claim('native-run:proof:intent', plan.fingerprint);
+      if (variant === 'unavailable-ack') {
+        h.claim('native-run:human-input:blocked', { version: 1 });
+        h.claim('native-run:human-input:blocked:settled', { version: 1 });
+        h.patchResult({ inputRequired: true });
+        h.connect();
+      }
       const status = await h.invoke({ action: 'status', ...select });
       if (['permission', 'extra-activity', 'later-intent'].includes(variant)) assert.equal(status.current?.followUp, undefined);
       else assert.match(status.current.followUp, guidance);
+      if (variant === 'unavailable-ack') assert.equal(status.result.inputRequired, undefined);
       const retry = { ...structuredClone(freshPrivateRetry), retryEvidence: { ...privateEvidence, implement: {
         issueUrl: 'https://github.com/test-owner/project/issues/7', issueOpen: true, actor: scope.actor, actorCanWrite: true,
         baseSha: scope.baseSha, pushRepository: 'https://github.com/test-owner/project',
@@ -2207,7 +2214,7 @@ test('explicit Implement preflight retry keeps the original plan and has at most
         return;
       }
       const admission = await h.invoke(retry);
-      if (!['legacy', 'inline', 'stale-recovery'].includes(variant)) {
+      if (!['legacy', 'inline', 'unavailable-ack', 'stale-recovery'].includes(variant)) {
         assert.equal(admission.status, 'blocked');
         assert.equal(h.starts, 1);
         assert.equal(writes, 1);
@@ -2936,10 +2943,16 @@ test('explicit Critique retry recovers the original plan read-only and dispatche
   for (const item of [scope, mergeScope]) {
     const fixture = recoveryFixture();
     const h = await harness(t, fixture);
-    const predecessor = h.recordLegacyCritique(item, { plan: blockedPlan });
+    const unavailable = item.endpoint === 'merge';
+    const predecessor = h.recordLegacyCritique(item, { plan: blockedPlan, ...(unavailable && {
+      humanInput: true, nativeResult: { inputRequired: true }, phaseRecords: [
+        ['human-input:blocked', { version: 1 }], ['human-input:blocked:settled', { version: 1 }],
+      ],
+    }) });
     const snapshots = predecessor.saved();
     h.connect();
     const held = await h.invoke({ action: 'status', ...select });
+    assert.equal(held.result.inputRequired, undefined);
     assert.match(held.current.followUp, /correcting the existing owned plan.*same base.*--runner --retry/);
     assert.equal(held.current.followUp.includes('--merge'), item.endpoint === 'merge');
     const retry = { action: 'retry', scope: { ...item, authorityRef: 'user-turn-2' } };
@@ -2969,12 +2982,17 @@ test('explicit Critique retry recovers the original plan read-only and dispatche
 });
 
 test('Critique retry refuses disputed predecessors, pending input, scope drift and all downstream evidence', async (t) => {
+  const ack = ['human-input:blocked', { version: 1 }];
+  const ackSettled = ['human-input:blocked:settled', { version: 1 }];
   for (const invalid of [
     { nativeStatus: 'running' },
     { nativeStatus: 'halted' },
     { nativeResult: { reason: 'A different settled outcome' } },
     { nativeResult: { status: 'interrupted' } },
     { nativeResult: { inputRequired: true } },
+    ...[[ack], [ackSettled], [ack, ackSettled, ['human-input:reconcile', { version: 1 }]]].map((phaseRecords) =>
+      ({ humanInput: true, nativeResult: { inputRequired: true }, phaseRecords })),
+    { humanInput: true, nativeResult: { inputRequired: true, reason: 'A different settled outcome' }, phaseRecords: [ack, ackSettled] },
     { phaseRecords: [['human-input:blocked', { version: 1 }]] },
     ...['implement:intent', 'implement:result', 'proof:reconcile'].map((key) => ({ phaseRecords: [[key, true]] })),
   ]) {
@@ -2982,6 +3000,7 @@ test('Critique retry refuses disputed predecessors, pending input, scope drift a
     h.recordLegacyCritique(scope, invalid);
     assert.equal((await h.invoke({ action: 'status', ...select })).current?.followUp, undefined);
     assert.equal((await h.invoke({ action: 'retry', scope: { ...scope, authorityRef: 'user-turn-2' } })).status, 'blocked');
+    assert.equal(h.read('legacy-critique:human-input:reconcile:settled'), undefined);
     assert.equal(h.starts, 0);
   }
   const h = await harness(t);
@@ -3911,7 +3930,7 @@ test('incompatible display detail never interrupts a settled scope or candidate 
   });
 });
 
-test('ordinary Triage and Implement blockers identify the missing evidence and next step', async (t) => {
+test('ordinary terminal blockers identify the missing evidence and next step', async (t) => {
   const denied = { version: 1, kind: 'denied-permission', prerequisite: 'native-phase-access',
     evidence: 'permission-denied', missing: 'authorized-access' };
   const tests = {
@@ -3932,10 +3951,10 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
       { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /PostgreSQL connection was refused/,
       /Restore the reported service connection/],
     'legacy suite flake': ['implement', 'pnpm test failed due to a pre-existing Storybook flake in WorkIqConnectionCard.stories.tsx.',
-      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /pnpm test failed \(suspected Storybook flake\) in WorkIqConnectionCard\.stories\.tsx/,
+      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /pnpm test failed \(suspected Storybook flake\)\./,
       /obtain a passing full gate/],
     'nested component flake': ['implement', 'pnpm test failed because test:component had a pre-existing Storybook flake in WorkIqConnectionCard.stories.tsx.',
-      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /pnpm test failed in pnpm test:component \(suspected Storybook flake\) in WorkIqConnectionCard\.stories\.tsx/,
+      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /pnpm test failed in pnpm test:component \(suspected Storybook flake\)\./,
       /obtain a passing full gate/],
     'coverage threshold': ['implement', 'Branch coverage is below the required 82.5% threshold.',
       { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /Branch coverage is below the required 82\.5% threshold/,
@@ -3944,8 +3963,8 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
       /required cargo test failed/, /obtain a passing full gate/],
     'structured suite flake': ['implement', 'See currentBlocker.', { disposition: 'gate-blocked', holdDiagnostic: validationHold,
       currentBlocker: { kind: 'test-gate', coverage: 'full', manager: 'pnpm', script: 'test', component: 'test:component',
-        category: 'storybook', cause: 'suspected-flake', testFile: 'WorkIqConnectionCard.stories.tsx' } },
-    /full pnpm test failed in pnpm test:component \(suspected Storybook flake\) in WorkIqConnectionCard\.stories\.tsx/,
+        category: 'storybook', cause: 'suspected-flake' } },
+    /full pnpm test failed in pnpm test:component \(suspected Storybook flake\)\./,
     /obtain a passing full gate/],
     'architecture check': ['implement', 'ArchitectureCheck failed the dependency rule.', { disposition: 'gate-blocked', holdDiagnostic: validationHold,
       currentBlocker: { kind: 'current-prerequisite', code: 'architecture-dependency-rule' } },
@@ -3959,6 +3978,20 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
       /TypeScript compilation is blocked by a missing declaration/, /obtain passing validation/],
     'runtime requirement': ['implement', 'Node 22 is required but Node 20 is installed',
       { disposition: 'gate-blocked' }, /The installed Node.js version does not meet the requirement/, /Use the repository-required Node.js version/],
+    'proof evidence with validation diagnostic': ['proof', 'See currentBlocker.',
+      { disposition: 'gate-blocked', holdDiagnostic: validationHold, currentBlocker: { kind: 'proof-evidence' } },
+      /missing exact-head proof.*Validation gate not satisfied/, /Recover the proof for the exact candidate head/],
+    'dependency with validation diagnostic': ['implement', 'The implementation depends on issue #42 being merged.',
+      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /dependency issue &#35;42.*Validation gate not satisfied/,
+      /Verify that dependency issue &#35;42 has been resolved/],
+    'exhausted disk space': ['implement', 'See currentBlocker.', { disposition: 'gate-blocked', holdDiagnostic: validationHold,
+      currentBlocker: { kind: 'resource-condition', resource: 'disk-space', condition: 'exhausted' } },
+      /runner has insufficient disk space/, /Free or allocate space for the reserved checkout/],
+    'legacy disk space error': ['implement', 'ENOSPC: no space left on device', { disposition: 'gate-blocked' },
+      /runner has insufficient disk space/, /Free or allocate space for the reserved checkout/],
+    'out-of-sync lockfile prevents npm ci': ['implement', '`npm ci` failed because package-lock.json is out of sync with package.json.',
+      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /package lockfile is out of sync with the dependency manifest/,
+      /Reconcile the lockfile with the dependency manifest.*rerun the required install and validation/],
   };
   for (const [name, [phase, reason, diagnostic, detail, action]] of Object.entries(tests)) await t.test(name, async (t) => {
     const h = await harness(t, { loop: true, phaseStart: true, capability: true, respond({ attempt, result, prompt }) {
@@ -3977,7 +4010,8 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
     const status = await h.invoke({ action: 'status', ...select });
     assert.match(status.result.reason, detail);
     assert.match(h.logs.join('\n'), detail);
-    assert.doesNotMatch(JSON.stringify(h.read(`native-run:${phase}:result`)), /WorkIqConnectionCard|dependencyIssue|postgresql/i);
+    assert.doesNotMatch(JSON.stringify([result, status, h.logs, h.read(`native-run:${phase}:result`)]), /WorkIqConnectionCard/);
+    assert.doesNotMatch(JSON.stringify(h.read(`native-run:${phase}:result`)), /dependencyIssue|postgresql/i);
     if (phase === 'implement') {
       assert.doesNotMatch(result.report, /--retry|--resume/);
       assert.doesNotMatch(JSON.stringify(h.read(`native-run:${phase}:result`)), detail);
@@ -3998,6 +4032,39 @@ test('an unprojectable blocker points to its bound phase attempt without quoting
   assert.match(status.report, lookup);
   assert.doesNotMatch(JSON.stringify([result, status, h.logs]), /kiwileak/);
   assert.equal(h.questions.length, 0);
+});
+
+test('Storybook hold reporting omits untrusted basenames from new and historical reports', async (t) => {
+  for (const [reason, testFile] of [
+    ['See currentBlocker.', 'f83b5a5d2394be8b3307e260834c959f.stories.tsx'],
+    ['pnpm test failed due to a Storybook flake in CustomerEscalationAtlas.stories.tsx.', 'CustomerEscalationAtlas.stories.tsx'],
+  ]) await t.test(testFile, async (t) => {
+    const gate = { kind: 'test-gate', coverage: 'reported', manager: 'pnpm', script: 'test',
+      category: 'storybook', cause: 'suspected-flake' };
+    const h = await harness(t, { phaseStart: true, respond: ({ attempt, result }) => attempt.phase === 'implement'
+      ? { ...privateBlock(attempt, reason), disposition: 'gate-blocked',
+        ...(reason === 'See currentBlocker.' && { currentBlocker: { ...gate, testFile } }) } : result });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await settleWithoutInput(h);
+    const control = h.read('native-run:implement:result');
+    const key = digest(control);
+    const { slots } = h.journal().holdReports.read(key);
+    assert.deepEqual(slots, gate);
+    const expected = /pnpm test failed \(suspected Storybook flake\)\./;
+    assert.match(result.report, expected);
+    assert(!JSON.stringify([result, control, h.logs]).includes(testFile));
+
+    const oldSlots = { ...slots, testFile };
+    const reference = digest([control.attemptId, control.binding, scope.baseSha, control.phaseStartFingerprint, oldSlots]);
+    const oldDetail = { version: 1, slots: oldSlots, reference };
+    writeFileSync(h.journal().holdReports.pathFor(key), JSON.stringify({ version: 1, key, hash: digest(oldDetail), value: oldDetail }));
+    h.patchResult({ reportedHoldRef: reference, report: `An old report included ${testFile}` });
+    h.connect();
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.match(status.result.reason, expected);
+    assert.match(status.report, expected);
+    assert(!JSON.stringify(status).includes(testFile));
+  });
 });
 
 test('Implement preflight holds settle when optional native history or usage cannot be read', async (t) => {
@@ -4159,9 +4226,10 @@ test('untrusted, ambiguous and oversized worker reasons do not become display ev
     ['The implementation depends on issue #42 being merged, but it was already merged.'],
     ['See currentBlocker.', { kind: 'dependency', dependencyIssue: 'owner/kiwileak#42' }],
     ['See currentBlocker.', { kind: 'current-prerequisite', code: 'service-connection-refused', service: 'private.kiwileak' }],
-    ['See currentBlocker.', { ...report, category: 'storybook', testFile: 'C:\\private\\kiwileak.stories.tsx' }],
-    ['See currentBlocker.', { ...report, category: 'storybook', testFile: 'ghp_kiwileak.stories.tsx' }],
-    ['See currentBlocker.', { ...report, category: 'storybook', testFile: 'Render_ghp_kiwileak.stories.tsx' }],
+    ['See currentBlocker.', { kind: 'resource-condition', resource: 'package-registry', condition: 'unavailable', host: 'kiwileak' }],
+    ['See currentBlocker.', { kind: 'resource-condition', resource: 'kiwileak', condition: 'missing' }],
+    ['See currentBlocker.', { kind: 'resource-condition', resource: 'disk-space', condition: 'missing' }],
+    ['The disk was full but space has been restored.', { kind: 'resource-condition', resource: 'disk-space', condition: 'exhausted' }],
     ...['Missing token kiwileak', 'Missing check kiwileak.test', 'Missing C:\\kiwileak', 'Missing kiwileak\n',
       'kiwileak failed', 'Missing kiwileak',
       'Required check did not fail', 'Check failed but recovered',

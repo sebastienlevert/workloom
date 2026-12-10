@@ -908,8 +908,8 @@ function checkedOutcome(journal, attempt, stored, mode, binding, producing) {
   if (result.diagnostic) assert(verifyWorkerDiagnostic(attempt, result.diagnostic, diagnosticToken), phaseResultFailure);
   const outcome = validateReceipt(attempt, result);
   const detail = readReportedHold(journal, attempt, stored, diagnosticToken) ??
-    (outcome.status === 'blocked' && !outcome.receipt && verifyReportedHold(attempt, legacyDetail, outcome.diagnostic, diagnosticToken)
-      ? legacyDetail : undefined);
+    (outcome.status === 'blocked' && !outcome.receipt
+      ? verifyReportedHold(attempt, legacyDetail, outcome.diagnostic, diagnosticToken) : undefined);
   return detail ? { ...outcome, reportedHold: detail } : outcome;
 }
 

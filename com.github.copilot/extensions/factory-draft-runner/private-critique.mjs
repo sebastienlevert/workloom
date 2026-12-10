@@ -335,8 +335,8 @@ export function verifyPrivateOutcome(journal, attempt, result, { displayOnly = f
     same(observed, storedControl), 'The native private critique result does not match its controller-verified handoff.');
   if (displayOnly) {
     return readReportedHold(journal, attempt, { ...storedControl, handoffFingerprint: fingerprint }, fingerprint) ??
-      (legacyDetail && same(saved.reportedHold, legacyDetail) &&
-        verifyReportedHold(attempt, legacyDetail, result.diagnostic, fingerprint) ? legacyDetail : undefined);
+      (legacyDetail && same(saved.reportedHold, legacyDetail)
+        ? verifyReportedHold(attempt, legacyDetail, result.diagnostic, fingerprint) : undefined);
   }
   if (result.status === 'blocked' && result.receipt?.disposition === 'handoff-unusable' &&
     (saved.eventHistoryVersion !== fullEventHistoryVersion || !hasEventId(saved.preReviewEventId))) return;

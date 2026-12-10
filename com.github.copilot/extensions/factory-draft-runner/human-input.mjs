@@ -35,10 +35,20 @@ export function pendingInput(journal, runId) {
   });
 }
 
+const isV1InputMarker = (record) => record?.version === 1 && Object.keys(record).length === 1;
+
+export function legacyAcknowledgementSettled(journal, runId) {
+  const key = requestKey(runId, 'blocked');
+  if (!isV1InputMarker(journal.read(key)) || !isV1InputMarker(journal.read(`${key}:settled`))) return false;
+  const reconcile = requestKey(runId, 'reconcile');
+  const claim = journal.read(reconcile);
+  const settled = journal.read(`${reconcile}:settled`);
+  return claim === undefined && settled === undefined || isV1InputMarker(claim) && isV1InputMarker(settled);
+}
+
 export function settleLegacyBlockedInput(journal, runId, verifyHold) {
   const key = requestKey(runId, 'blocked');
-  const claim = journal.read(key);
-  if (claim?.version === 1 && Object.keys(claim).length === 1 &&
+  if (isV1InputMarker(journal.read(key)) &&
     journal.read(`${key}:settled`) === undefined && verifyHold()) {
     journal.claim(`${key}:settled`, { version: 1 });
   }

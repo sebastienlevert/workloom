@@ -240,9 +240,11 @@ logs and returns the summary, including the held phase, the available reason
 and what to do next. Status can show the same controller-checked detail after
 reconnect. Workers with a checked phase start or private Critique handoff
 give a current blocker as allowlisted codes with bounded fields where applicable:
-a coverage threshold, same-repository dependency issue number, service type for
-a refused connection, or shareable Storybook test basename. Factory omits
-free-form reasons, raw logs, hosts, and paths. When no detail can be shared safely,
+a coverage threshold, same-repository dependency issue number, or service type for
+a refused connection. When no specific code fits, workers can report an allowlisted
+resource and condition, such as exhausted disk space or an out-of-sync package
+lockfile. Factory omits free-form reasons, raw logs, hosts, paths, and test filenames.
+When no detail can be shared safely,
 it points to the bound phase attempt for read-only inspection in the native
 workflow history, if available. Factory attributes the reported detail
 to the worker and stores it separately from the gate receipts. It does not authorize
@@ -275,7 +277,9 @@ and normal live checks. An actual interruption can offer read-only
 reconciliation or leaving the run paused. Neither choice replays an uncertain
 write. On restart, explicit retry or proof checkpoint export, Factory can
 retire an old acknowledgement-only input claim after verifying the terminal
-hold. This does not answer or clear any reconciliation request.
+hold. A completed hold from an unavailable acknowledgement form can use the
+normal recovery path when the original outcome and both acknowledgement records
+match. This does not answer or clear any reconciliation request.
 
 A blocked shared checkpoint recovery reports the failed prerequisite, saved
 draft and reserved checkout. It also notes unverified acceptance when the
