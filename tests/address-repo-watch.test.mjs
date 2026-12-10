@@ -267,6 +267,99 @@ test('new feedback resets daily cadence without dispatching on dirty or queued P
   }
 });
 
+test('verified feedback resets daily cadence once when worktree ownership is unknown', () => {
+  const h = harness();
+  h.start();
+  h.step('discover', { numbers: [8] });
+  h.inspect(8);
+  h.step('finish');
+  h.activate();
+  for (let i = 0; i < 4; i++) { h.due(); h.quiet(); }
+  const last = h.state.lastComplete;
+  const lastPR = h.state.prs[8].lastComplete;
+  const source = { id: 'comment1', author: 'reviewer' };
+
+  h.due();
+  h.step('discover', { numbers: [8] });
+  assert.equal(h.inspect(8, { sources: [source] }, [finding([source.id])], {
+    preflight: snapshot(8), worktree: undefined,
+  }).hold, 'candidate-changed');
+  assert.equal(h.step('finish').actionable, false);
+  assert.equal(h.activate(), '24h');
+
+  for (const [sources, actionable] of [[[source], true], [[source, { ...source, id: 'duplicate' }], false]]) {
+    h.due();
+    h.step('discover', { numbers: [8] });
+    assert.equal(h.inspect(8, { sources }, [finding(sources.map(({ id }) => id))], {
+      worktree: undefined,
+    }).action, 'next-pr');
+    assert.equal(h.state.prs[8].hold, 'worktree-unverified');
+    const result = h.step('finish');
+    assert.equal(result.actionable, actionable);
+    assert.equal(result.complete, false);
+    assert.equal(h.state.lastComplete, last);
+    assert.equal(h.state.prs[8].lastComplete, lastPR);
+    assert.equal(h.activate(), '1h');
+  }
+  assert.equal(h.owners.length, 0);
+
+  h.due();
+  h.step('discover', { numbers: [8] });
+  assert.equal(h.inspect(8, { sources: [source] }, [finding([source.id])]).request.owner, 'address');
+  h.settle();
+  assert.equal(h.step('finish').actionable, false);
+  assert.equal(h.activate(), '2h');
+});
+
+test('feedback outside an owned checkpoint resets cadence without expanding recovery or bypassing a hold', () => {
+  for (const queued of [false, true]) {
+    const h = harness();
+    h.start();
+    h.step('discover', { numbers: [8] });
+    const { request } = h.inspect(8, { conflict: true });
+    const checkpoint = {
+      id: 'checkpoint-1', worktree: fingerprint('worktree'), state: fingerprint('merge state'),
+      run: h.state.run, revision: fingerprint(request.revision),
+    };
+    h.settle('pending', { checkpoint });
+    h.step('finish');
+    h.activate();
+    for (let i = 0; i < 4; i++) { h.due(); h.quiet(); }
+    assert.equal(h.state.job.stage, 4);
+
+    const sources = [{ id: 'new-feedback', author: 'reviewer' }];
+    for (const [actionable, interval] of [[true, '1h'], [false, '2h']]) {
+      h.due();
+      h.step('discover', { numbers: [8] });
+      const result = h.inspect(8, { conflict: true, queued, sources }, [finding(['new-feedback'])],
+        { worktree: { kind: 'owned-checkpoint', checkpoint } });
+      if (queued) {
+        assert.equal(result.action, 'next-pr');
+        assert.equal(h.state.prs[8].hold, 'queue-or-auto-merge');
+      } else {
+        assert.equal(result.request.owner, 'resolve');
+        assert.deepEqual(result.request.keys, request.keys);
+        assert.deepEqual(result.request.feedback, []);
+        assert.deepEqual(result.request.worktree, { checkpoint });
+        h.settle('no-effect', actionable ? {} : { retiredCheckpoint: checkpoint });
+      }
+      assert.equal(h.step('finish').actionable, actionable);
+      assert.equal(h.activate(), interval);
+    }
+    assert.equal(h.owners.length, queued ? 1 : 3);
+    if (!queued) {
+      h.due();
+      h.step('discover', { numbers: [8] });
+      const { request: feedback } = h.inspect(8, { sources }, [finding(['new-feedback'])]);
+      assert.equal(feedback.owner, 'address');
+      assert.deepEqual(feedback.feedback, [{ key: stable, ids: ['new-feedback'] }]);
+      h.settle();
+      assert.equal(h.step('finish').actionable, false);
+      assert.equal(h.activate(), '4h');
+    }
+  }
+});
+
 test('unchanged conflicts and blockers do not reset; an exact owned checkpoint can resume but a lookalike cannot', () => {
   const h = harness();
   h.start();

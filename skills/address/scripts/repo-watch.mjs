@@ -195,6 +195,21 @@ function incomplete(state, number, reason) {
   return settled(state.pass, state, older.hold === reason ? null : { number, hold: reason }, false);
 }
 
+function findingUpdate(old, { evidence, disposition, suppressed }) {
+  const unchanged = old?.evidence === evidence;
+  const wasHandled = unchanged && old.state === 'handled';
+  const actionable = disposition === 'actionable' && !wasHandled && !suppressed;
+  return {
+    receipt: {
+      evidence,
+      state: wasHandled || disposition === 'handled' ? 'handled' : actionable ? 'actionable' : 'pending',
+      attempts: unchanged ? old.attempts : 0,
+      ...(suppressed ? { suppressed: true } : {}),
+    },
+    unchanged, actionable, isNew: actionable && (!unchanged || old.state === 'pending'),
+  };
+}
+
 function observe(state, event) {
   const { pass } = state;
   const number = pass.numbers?.[pass.index];
@@ -223,17 +238,38 @@ function observe(state, event) {
   const owned = checkpoint && worktree?.kind === 'owned-checkpoint' && same(checkpoint, worktree.checkpoint) &&
     checkpoint.revision === fingerprint(revision) && checkpoint.run === state.run;
   const clean = ['new', 'owned-clean'].includes(worktree?.kind) && digest(worktree.fingerprint);
-  if (checkpoint && !owned) {
-    return incomplete(state, number, ['dirty', 'foreign'].includes(worktree?.kind) ? worktree.kind : 'worktree-unverified');
+  const worktreeHold = ['dirty', 'foreign'].includes(worktree?.kind) ? worktree.kind : 'worktree-unverified';
+  const unownedCheckpoint = checkpoint && !owned;
+  const hold = unownedCheckpoint ? worktreeHold : !due ? null : !writable ? 'head-access' :
+    queued ? 'queue-or-auto-merge' : !clean && !owned ? worktreeHold : null;
+  const incompleteWorktree = unownedCheckpoint || hold === 'worktree-unverified';
+  const recoveryKeys = checkpoint ? prior.checkpointAttempt?.keys ?? [] : null;
+
+  // Verified feedback can change cadence without granting dispatch or advancing coverage.
+  // Leave the checkpoint's original finding receipts pinned until exact recovery can proceed.
+  const observed = { ...prior, findings: { ...prior.findings } };
+  const entries = {};
+  let observedActionable = false;
+  for (const [key, finding] of Object.entries(classified)) {
+    const inRecovery = recoveryKeys?.includes(key);
+    if (!incompleteWorktree && (!checkpoint || inRecovery)) {
+      entries[key] = finding;
+    } else if (!inRecovery && key !== conflictKey) {
+      const { receipt, isNew } = findingUpdate(prior.findings[key], finding);
+      observed.findings[key] = receipt;
+      observedActionable ||= isNew;
+    }
   }
-  const hold = !due ? null : !writable ? 'head-access' : queued ? 'queue-or-auto-merge' :
-    !clean && !owned ? (['dirty', 'foreign'].includes(worktree?.kind) ? worktree.kind : 'worktree-unverified') : null;
-  if (hold === 'worktree-unverified') return incomplete(state, number, hold);
-  const current = { ...prior, revision, sourceKey, lastComplete: event.now, hold };
+  const holdWithFeedback = (reason, complete) => {
+    if (Object.keys(observed.findings).length > 1000) return incomplete(state, number, 'finding-ledger-limit');
+    pass.actionable ||= observedActionable;
+    state.prs[number] = { ...observed, hold: reason };
+    return settled(pass, state, prior.hold === reason ? null : { number, hold: reason }, complete);
+  };
+  if (incompleteWorktree) return holdWithFeedback(hold, false);
+
+  const current = { ...observed, findings: { ...observed.findings }, revision, sourceKey, lastComplete: event.now, hold };
   const calls = [];
-  // Keep old dispositions to avoid reclassifying a resolved, removed or repeated finding as new.
-  current.findings = { ...prior.findings };
-  const entries = { ...classified };
   if (conflict) {
     const ownRevision = prior.effects.head === revision.head.sha && same(prior.effects.base, revision.base);
     const previous = prior.findings[conflictKey];
@@ -243,38 +279,27 @@ function observe(state, event) {
     const evidence = changed ? conflictEvidence : previous?.evidence ?? conflictEvidence ?? conflictKey;
     const suppressed = !changed && (previous?.suppressed || (ownRevision && !previous));
     if (conflictEvidence !== undefined) current.conflictEvidence = conflictEvidence;
-    entries[conflictKey] = { evidence, disposition: 'actionable', suppressed };
+    if (!checkpoint || recoveryKeys.includes(conflictKey)) {
+      entries[conflictKey] = { evidence, disposition: 'actionable', suppressed };
+    }
   } else {
     delete current.findings[conflictKey];
     delete current.conflictEvidence;
   }
-  const recoveryKeys = prior.checkpointAttempt?.keys;
-  let newActionable = false;
+  let newActionable = observedActionable;
   for (const [key, finding] of Object.entries(entries)) {
-    if (checkpoint && !recoveryKeys?.includes(key)) continue;
-    const old = prior.findings[key];
-    const unchanged = old?.evidence === finding.evidence;
-    const wasHandled = unchanged && old.state === 'handled';
-    const actionable = finding.disposition === 'actionable' && !wasHandled && !finding.suppressed;
-    const next = {
-      evidence: finding.evidence,
-      state: wasHandled || finding.disposition === 'handled' ? 'handled' : actionable ? 'actionable' : 'pending',
-      attempts: unchanged ? old.attempts : 0,
-      ...(finding.suppressed ? { suppressed: true } : {}),
-    };
-    if (actionable && (!unchanged || old.state === 'pending')) newActionable = true;
-    if (actionable && !hold && next.attempts < 3 && (checkpoint ? unchanged : !next.attempts)) {
+    const { receipt, unchanged, actionable, isNew } = findingUpdate(prior.findings[key], finding);
+    newActionable ||= isNew;
+    if (actionable && !hold && receipt.attempts < 3 && (checkpoint ? unchanged : !receipt.attempts)) {
       calls.push(key);
     }
-    current.findings[key] = next;
+    current.findings[key] = receipt;
   }
   if (Object.keys(current.findings).length > 1000) {
     return incomplete(state, number, 'finding-ledger-limit');
   }
-  if (checkpoint && (!recoveryKeys?.length || recoveryKeys.length !== calls.length)) {
-    const reason = hold ?? 'owner-checkpoint';
-    state.prs[number] = { ...prior, hold: reason };
-    return settled(pass, state, prior.hold === reason ? null : { number, hold: reason }, true);
+  if (checkpoint && (!recoveryKeys.length || recoveryKeys.length !== calls.length)) {
+    return holdWithFeedback(hold ?? 'owner-checkpoint', true);
   }
   pass.actionable ||= newActionable;
   state.prs[number] = current;

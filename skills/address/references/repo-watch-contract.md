@@ -204,8 +204,12 @@ After kickoff, wait **1h**. Each complete quiet repeat selects **2h → 4h → 8
 conflict resets the next wait to **1h**, including genuinely new evidence that
 unblocks a concern. Duplicate/already handled findings, unchanged conflicts or
 blockers, status-only changes and the watch's own effects do not reset. No new
-actionable work and incomplete coverage hold the current interval. An empty
-eligible set is a complete quiet scan, not reason to stop watching.
+actionable work and incomplete coverage hold the current interval. Verified new
+actionable feedback still resets the interval when worktree ownership is unknown
+or the feedback falls outside an owned checkpoint's scope. Record the finding
+without advancing an incomplete scan's watermark or expanding what the owner
+can mutate. An empty eligible set is a complete quiet scan, not reason to stop
+watching.
 
 After `finish`, take a complete native list as `jobs` with actual
 `{id,interval,prompt}` values (normalize the reported interval to the exact
