@@ -134,6 +134,18 @@ function postMergeProse(value) {
 }
 
 const unavailableReason = 'No safe blocker detail is available.';
+export const controllerHolds = {
+  'routing-pin': {
+    title: 'Verify Factory routing',
+    reason: 'The original Factory routing pin does not match the reserved scope and selections.',
+    action: 'Verify the original routing source, reserved scope and model selections. Do not reroute or start another run on this reservation.',
+  },
+  'native-ownership': {
+    title: 'Reconcile native worker ownership',
+    reason: 'Cannot account for prior native workers under the original review scheduling pin.',
+    action: 'Reconcile the prior native workers and their outcomes read-only. Do not replay any write or start another run on this reservation.',
+  },
+};
 export const predecessorHolds = {
   'revalidate-base': 'The original settled base-drift evidence no longer matches the reserved successor.',
   implement: 'The settled original Implement preflight evidence changed or is unavailable.',
@@ -169,6 +181,7 @@ const displayableHoldReasons = new Set([
   'The target advance changed effective delivery, validation or panel requirements.',
 ]);
 function holdReason(id, reason) {
+  if (Object.hasOwn(controllerHolds, id) && controllerHolds[id].reason === reason) return reason;
   if (id === 'checkpoint') return checkpointHold(reason)?.reason;
   if (id === 'promotion') return promotionHold(reason) ? reason : undefined;
   if (typeof reason === 'string' && Object.hasOwn(predecessorHolds, id) && predecessorHolds[id] === reason) return reason;
@@ -221,6 +234,7 @@ function holdGuidance(entry, scope, observation) {
       (checkout.name ? ', worktree ' + escapeProse(checkout.name) : ', worktree identifier unavailable') + ': ' + state + '.',
     next: escapeProse([entry.phase.id === 'checkpoint' && checkpointHold(entry.reason)?.action,
       entry.phase.id === 'promotion' && promotionHold(entry.reason),
+      Object.hasOwn(controllerHolds, entry.phase.id) && controllerHolds[entry.phase.id].action,
       Object.hasOwn(predecessorHolds, entry.phase.id) && entry.reason === predecessorHolds[entry.phase.id] &&
         'Reconcile the original run and reserved successor read-only; do not replay or start another write.',
       reportedHoldAction(entry.reportedHold), entry.diagnostic && projectDiagnostic(entry.diagnostic)?.action]
@@ -671,7 +685,8 @@ export function formatFinish(items, labels, modelNames, startedAt, endedAt = Dat
     const plan = timeline.find(({ phase, status }) => phase.id === 'plan' && status === 'passed')?.receipt;
     const evidence = timeline.map((entry) => describeProgress(entry, scope, undefined, labels, checkout));
     const pr = evidence.findLast((item) => item.pr)?.pr;
-    const phase = Object.hasOwn(narrative, result.phase) || ['checkpoint', 'promotion'].includes(result.phase)
+    const phase = Object.hasOwn(narrative, result.phase) || Object.hasOwn(controllerHolds, result.phase) ||
+      ['checkpoint', 'promotion'].includes(result.phase)
       ? result.phase : null;
     const displayedHold = displayHoldReason(result.phase, result.reason);
     const holdInRow = timeline.findLastIndex((entry) => entry.phase.id === result.phase && entry.status === result.status &&

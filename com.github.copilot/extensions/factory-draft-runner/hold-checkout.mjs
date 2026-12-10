@@ -1,8 +1,10 @@
 import { execFile } from 'node:child_process';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, join, normalize, parse, relative, resolve, sep, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { githubHost, parseGitHubRemote } from '../../../skills/setup-repo/scripts/github-target.mjs';
+import { boundedReportRead } from './reporting-budget.mjs';
 
 const run = promisify(execFile);
 const windows = process.platform === 'win32';
@@ -18,76 +20,88 @@ export function reservedCheckout(scope, state = 'not-verified') {
   return { branch: scope.branch, ...(safeName(name) ? { name } : {}), state };
 }
 
-function plainDirectory(path) {
+async function plainDirectory(path, signal) {
   const { root } = parse(path);
   if (!root || path.startsWith('\\\\')) throw new Error('Unsupported checkout path');
   let current = root;
   const parts = path.slice(root.length).split(windows ? /[\\/]/ : sep);
   if (parts.some((part) => !part || part === '.' || part === '..')) throw new Error('Invalid checkout path');
   for (const part of parts) {
+    signal.throwIfAborted();
     current = join(current, part);
-    const stat = lstatSync(current, { throwIfNoEntry: false });
-    if (!stat) return;
-    if (!stat.isDirectory() || key(realpathSync.native(current)) !== key(current)) throw new Error('Unsafe checkout location');
+    let stat;
+    try { stat = await lstat(current); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    signal.throwIfAborted();
+    if (!stat.isDirectory() || key(await realpath(current)) !== key(current)) throw new Error('Unsafe checkout location');
   }
   return current;
 }
 
-function metadataLine(path) {
-  const stat = lstatSync(path, { bigint: true });
-  if (!stat.isFile() || stat.nlink !== 1n || stat.size > 4096n || key(realpathSync.native(path)) !== key(path)) return;
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+async function metadataLine(path, signal) {
+  signal.throwIfAborted();
+  const stat = await lstat(path, { bigint: true });
+  signal.throwIfAborted();
+  if (!stat.isFile() || stat.nlink !== 1n || stat.size > 4096n || key(await realpath(path)) !== key(path)) return;
+  signal.throwIfAborted();
+  const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    const opened = fstatSync(fd, { bigint: true });
+    signal.throwIfAborted();
+    const opened = await file.stat({ bigint: true });
     if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size) return;
+    signal.throwIfAborted();
     const bytes = Buffer.alloc(Number(stat.size));
-    if (readSync(fd, bytes) !== bytes.length) return;
+    if ((await file.read(bytes, 0, bytes.length, 0)).bytesRead !== bytes.length) return;
     return /^([^\0\r\n]+)\r?\n?$/.exec(bytes.toString('utf8'))?.[1];
-  } finally { closeSync(fd); }
+  } finally { await file.close(); }
 }
 
 export async function observeHoldCheckout(scope, anchor = process.cwd()) {
   const unverified = reservedCheckout(scope);
   try {
-    const checkout = plainDirectory(scope.worktree);
-    if (!checkout) return reservedCheckout(scope, 'missing');
-    const origin = plainDirectory(anchor);
-    if (!origin || within(checkout, origin)) return unverified;
-
-    // Resolve metadata only from the session's repository, never from the occupied path.
-    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
-    const git = (...args) => run('git', ['--no-pager', '--no-optional-locks', ...args],
-      { cwd: origin, env, timeout: 2000, maxBuffer: 32 * 1024, windowsHide: true }).then(({ stdout }) => stdout);
-    const common = plainDirectory((await git('rev-parse', '--path-format=absolute', '--git-common-dir')).trim());
-    if (!common || within(checkout, common)) return unverified;
-
-    const marker = join(checkout, '.git');
-    const pointer = /^gitdir: (.+)$/.exec(metadataLine(marker))?.[1];
-    if (!pointer) return unverified;
-    const admin = resolve(checkout, pointer);
-    if (key(dirname(admin)) !== key(join(common, 'worktrees')) || !plainDirectory(admin)) return unverified;
-    const back = metadataLine(join(admin, 'gitdir'));
-    const shared = metadataLine(join(admin, 'commondir'));
-    if (!back || key(resolve(admin, back)) !== key(marker) || !shared || key(resolve(admin, shared)) !== key(common) ||
-      metadataLine(join(admin, 'HEAD')) !== 'ref: refs/heads/' + scope.branch) return unverified;
-
-    const destinations = new Map();
-    for (const line of (await git('remote', '-v')).split(/\r?\n/)) {
-      const match = /^(\S+)\s+(\S+)\s+\((fetch|push)\)$/.exec(line);
-      if (!match) continue;
-      const [, name, url, direction] = match;
-      const entries = destinations.get(name) ?? { fetch: [], push: [] };
-      entries[direction].push(url);
-      destinations.set(name, entries);
-    }
-    const matchesScope = (url) => {
-      try {
-        const target = parseGitHubRemote(url);
-        return target.host === githubHost(scope.host) && target.repository === scope.repository;
-      } catch { return false; }
-    };
-    if (![...destinations.values()].some(({ fetch, push }) =>
-      fetch.length && push.length && [...fetch, ...push].every(matchesScope))) return unverified;
-    return reservedCheckout(scope, 'present');
+    return await boundedReportRead((signal) => inspectCheckout(scope, anchor, signal)) ?? unverified;
   } catch { return unverified; }
+}
+
+async function inspectCheckout(scope, anchor, signal) {
+  const checkout = await plainDirectory(scope.worktree, signal);
+  if (!checkout) return reservedCheckout(scope, 'missing');
+  const origin = await plainDirectory(anchor, signal);
+  if (!origin || within(checkout, origin)) return;
+
+  // Resolve metadata only from the session's repository, never from the occupied path.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+  const git = (...args) => run('git', ['--no-pager', '--no-optional-locks', ...args],
+    { cwd: origin, env, signal, maxBuffer: 32 * 1024, windowsHide: true }).then(({ stdout }) => stdout);
+  const common = await plainDirectory((await git('rev-parse', '--path-format=absolute', '--git-common-dir')).trim(), signal);
+  if (!common || within(checkout, common)) return;
+
+  const marker = join(checkout, '.git');
+  const pointer = /^gitdir: (.+)$/.exec(await metadataLine(marker, signal))?.[1];
+  if (!pointer) return;
+  const admin = resolve(checkout, pointer);
+  if (key(dirname(admin)) !== key(join(common, 'worktrees')) || !await plainDirectory(admin, signal)) return;
+  const back = await metadataLine(join(admin, 'gitdir'), signal);
+  const shared = await metadataLine(join(admin, 'commondir'), signal);
+  if (!back || key(resolve(admin, back)) !== key(marker) || !shared || key(resolve(admin, shared)) !== key(common) ||
+    await metadataLine(join(admin, 'HEAD'), signal) !== 'ref: refs/heads/' + scope.branch) return;
+
+  const destinations = new Map();
+  for (const line of (await git('remote', '-v')).split(/\r?\n/)) {
+    const match = /^(\S+)\s+(\S+)\s+\((fetch|push)\)$/.exec(line);
+    if (!match) continue;
+    const [, name, url, direction] = match;
+    const entries = destinations.get(name) ?? { fetch: [], push: [] };
+    entries[direction].push(url);
+    destinations.set(name, entries);
+  }
+  const matchesScope = (url) => {
+    try {
+      const target = parseGitHubRemote(url);
+      return target.host === githubHost(scope.host) && target.repository === scope.repository;
+    } catch { return false; }
+  };
+  if (![...destinations.values()].some(({ fetch, push }) =>
+    fetch.length && push.length && [...fetch, ...push].every(matchesScope))) return;
+  return reservedCheckout(scope, 'present');
 }

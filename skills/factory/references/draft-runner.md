@@ -240,10 +240,10 @@ logs and returns the summary, including the held phase, the available reason
 and what to do next. Status can show the same controller-checked detail after
 reconnect. Workers with a checked phase start or private Critique handoff
 give a current blocker as allowlisted codes and, for a coverage blocker,
-an optional numeric threshold. When no code fits, Factory can show a short,
-sanitized description of the current prerequisite. It omits unsafe prose,
-raw check names, and other identifiers. Factory attributes this detail to the
-worker and stores it separately from the gate receipts. It does not authorize
+an optional numeric threshold. Factory renders fixed messages and omits
+free-form reasons, raw check names and other identifiers from blocker reports.
+When no code fits, it shows the safe fallback. Factory attributes this detail
+to the worker and stores it separately from the gate receipts. It does not authorize
 retry or change the blocked outcome.
 A classified capability hold retains its own prescribed action.
 
@@ -251,6 +251,7 @@ The summary names the reserved branch and worktree identifier without
 exposing the local path. It distinguishes a verified worktree registration,
 a missing checkout and unverified local state. Factory checks registration
 against the session's repository without running Git in the held checkout.
+If the check exceeds its reporting deadline, local state stays unverified.
 It does not inspect local changes or infer that nothing was pushed from a
 missing PR receipt. A failed full gate after implementation
 is not a no-effect preflight hold: keep the work, inspect the reserved checkout
@@ -258,6 +259,8 @@ and obtain a passing full gate before seeking authorized continuation.
 Factory shows a retry command for verified Triage and Plan Critique holds
 or independently verified no-effect Implement start failures. The terminal
 report does not wait indefinitely for optional native history or usage.
+Invalid routing pins and unresolved controller-level worker ownership also
+settle with per-issue guidance and do not authorize a retry or write replay.
 If recovery guidance cannot be verified in time, inspect status after
 settlement. Plan Critique
 requires a separately corrected owned plan on the unchanged base; Implement

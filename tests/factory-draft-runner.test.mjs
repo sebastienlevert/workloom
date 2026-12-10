@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -128,7 +130,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   legacyReadFailure, rejectHandoff,
   typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
   projectEvents = (events) => events, readEventPage = (page) => page, observeDetail = (detail) => detail,
-  movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
+  movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders, projectProfile = (profile) => profile,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
   agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens, now } = {}) {
   const path = mkdtempSync(join(process.cwd(), '.workloom-draft-runner-'));
@@ -676,6 +678,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     workflow: {
       start: async (definition, options) => {
         assert.equal(definition, workflow);
+        assert.equal(options.notifyOnComplete, true);
         assert.equal(options.logPhaseNames, false);
         starts++;
         limits = options.limits;
@@ -937,7 +940,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       phaseStartProtocol: phaseStart ? 1 : 0,
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
       capabilityProtocol: capability ? 1 : 0,
-      ...(profileReaders ? { profileReaders } : { resolveProfile: async () => profile }) });
+      ...(profileReaders ? { profileReaders } : { resolveProfile: async () => projectProfile(profile) }) });
   };
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, decisions, testPrivateCritique,
@@ -3619,6 +3622,63 @@ async function settleWithoutInput(h) {
   } finally { clearTimeout(timeout); }
 }
 
+test('controller holds report the blocked phase for single issues and whole batches', async (t) => {
+  for (const phase of ['routing-pin', 'native-ownership']) {
+    for (const batch of [false, true]) await t.test(phase + '/' + (batch ? 'batch' : 'single'), async (t) => {
+      const h = await harness(t, {
+        answer: () => new Promise(() => {}),
+        ...(phase === 'routing-pin' ? { projectProfile: (profile) => ({ ...profile, profileSource: {
+          version: 1, host: 'github.com', repository: scope.repository, baseSha: 'f'.repeat(40),
+          source: 'repository', sha256: 'b'.repeat(64),
+        } }) } : {
+          panel: true, observePanelCapacity: true,
+          observeDetail: (detail) => ({ ...detail, liveAgentCount: 1 }),
+        }),
+      });
+      const other = { ...scope, issue: 8, branch: 'feat/8', worktree: 'E:\\project\\8' };
+      await h.invoke({ action: 'start', ...(batch ? { scopes: [scope, other] } : { scope }) });
+      let terminal = await settleWithoutInput(h);
+      if (phase === 'native-ownership') {
+        assert.equal(terminal.status, 'paused');
+        assert.equal(terminal.terminal.pauseInfo.key, 'panel-scheduling-v1:native-ownership');
+        h.connect();
+        const resumed = await h.invoke({ action: 'resume', ...select });
+        const report = h.finishReports[0];
+        assert.match(report, /Cannot account for prior native workers/);
+        terminal = { status: resumed.nativeStatus, result: { ...resumed.result, report } };
+      }
+      const { status, result } = terminal;
+      assert.equal(status, 'completed');
+      assert.equal(result.status, 'blocked');
+      assert.equal(result.phase, phase);
+      const reason = phase === 'routing-pin' ? /routing pin does not match the reserved scope and selections/
+        : /Cannot account for prior native workers/;
+      const next = phase === 'routing-pin' ? /Verify the original routing source/
+        : /Reconcile the prior native workers and their outcomes read-only/;
+      assert.match(result.report, reason);
+      assert.match(result.report, next);
+      assert.match(result.report, /Reserved branch feat\/7-example/);
+      assert.doesNotMatch(result.report, /--retry|--resume/);
+      if (batch) {
+        assert.deepEqual(result.items.map(({ issue, status, phase }) => [issue, status, phase]),
+          [7, 8].map((issue) => [issue, 'blocked', result.phase]));
+        assert.match(result.report, /Reserved branch feat\/8/);
+      }
+      assert.deepEqual(h.finishReports, [result.report]);
+      assert.equal(h.questions.length, 0);
+      assert.equal(h.calls.length, 0);
+      h.connect();
+      const after = await h.invoke({ action: 'status', ...select });
+      for (const { current } of after.items ?? [after]) {
+        assert.equal(current.phaseId, phase);
+        assert.match(current.reason, reason);
+        assert.match(current.next, next);
+      }
+      assert.match(after.report, reason);
+    });
+  }
+});
+
 test('batch status correlates a diagnostic with only its held item', async (t) => {
   const h = await harness(t, { loop: true, privateCritique: true, phaseStart: true, movement: true, capability: true,
     answer: () => new Promise(() => {}),
@@ -3764,8 +3824,8 @@ test('retry retires an orphaned legacy acknowledgement only for a matching compl
   assert.equal((await h.settle()).result.status, 'verified-draft');
 });
 
-test('hold descriptions do not alter the v1 control journal or its retry boundary', async (t) => {
-  const detail = 'Node 22 is required but Node 20 is installed';
+test('hold projections do not alter the v1 control journal or its retry boundary', async (t) => {
+  const detail = 'The issue is closed.';
   const h = await harness(t, { phaseStart: true, respond: ({ attempt, result }) =>
     attempt.attemptId === 'native-run:triage' ? privateBlock(attempt, detail) : result });
   await h.invoke({ action: 'start', scope });
@@ -3774,19 +3834,24 @@ test('hold descriptions do not alter the v1 control journal or its retry boundar
   const control = h.read(key);
   const { version, slots, reference } = h.journal().holdReports.read(digest(control));
   assert.equal(version, 1);
-  assert.equal(slots.text, detail);
+  assert.deepEqual(slots, { kind: 'current-prerequisite', code: 'issue-closed' });
   assert.equal(reference, result.reportedHoldRef);
   assert.deepEqual(Object.keys(control).sort(), ['attemptId', 'binding', 'phaseStartFingerprint', 'reason', 'status']);
   assert.deepEqual(h.keys('native-run:triage:').sort(),
     ['native-run:triage:intent', 'native-run:triage:phase-start:execute', key]);
 
-  // A rollback or lost display store must not invalidate settlement or retry evidence.
-  rmSync(h.journal().holdReports.pathFor(digest(control)));
+  // Old free-text sidecars are never displayed, even when bound to the original attempt.
+  const legacy = { kind: 'description', text: 'Cannot sign in because the shared login uses kiwileak' };
+  const token = control.phaseStartFingerprint;
+  const data = { version, slots: legacy, reference: digest([control.attemptId, control.binding, scope.baseSha, token, legacy]) };
+  const reportKey = digest(control);
+  writeFileSync(h.journal().holdReports.pathFor(reportKey),
+    JSON.stringify({ version: 1, key: reportKey, hash: digest(data), value: data }));
   h.connect();
   const status = await h.invoke({ action: 'status', ...select });
   assert.equal(status.result.status, 'blocked');
   assert.match(status.current.followUp, / --runner --retry/);
-  assert.doesNotMatch(status.report, /Node 22/);
+  assert.doesNotMatch(JSON.stringify(status), /kiwileak|The original issue is closed/);
   const replacement = await h.invoke({ action: 'retry', scope: { ...scope, authorityRef: 'retry-without-display' } });
   assert.equal(replacement.retryOf, 'native-run');
   assert.equal((await h.settle()).result.status, 'verified-draft');
@@ -3832,11 +3897,13 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
   const denied = { version: 1, kind: 'denied-permission', prerequisite: 'native-phase-access',
     evidence: 'permission-denied', missing: 'authorized-access' };
   const tests = {
+    'closed issue': ['triage', 'The issue is closed.', {}, /The original issue is closed/,
+      /have the owner reopen the original issue/],
     'missing acceptance': ['triage', 'Issue acceptance criteria are missing.', {}, /acceptance criteria are missing/,
       /Add verifiable acceptance criteria/],
     'legacy permission denial': ['triage', 'Permission denied while trying to read the issue.',
       { disposition: 'access-unavailable', holdDiagnostic: denied }, /denied read access/, /Restore the required access/],
-    'structured permission denial': ['triage', 'Could not update the original issue.', { disposition: 'access-unavailable',
+    'structured permission denial': ['triage', 'See currentBlocker.', { disposition: 'access-unavailable',
       holdDiagnostic: denied, currentBlocker: { kind: 'issue-access-denied', access: 'write' } },
     /denied write access/, /Restore the required access/],
     'legacy suite flake': ['implement', 'pnpm test failed due to a pre-existing Storybook flake in WorkIqConnectionCard.stories.tsx.',
@@ -3861,11 +3928,11 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
       disposition: 'gate-blocked', holdDiagnostic: validationHold,
       currentBlocker: { kind: 'current-prerequisite', code: 'integration-database-unavailable' } },
     /Integration tests failed because the database is unavailable/, /Restore the test database.*obtain passing validation/],
-    'unclassified compilation failure': ['implement', 'TypeScript compilation failed because a declaration is missing',
+    'compilation failure': ['implement', 'TypeScript compilation failed because a declaration is missing',
       { disposition: 'gate-blocked', holdDiagnostic: validationHold },
-      /TypeScript compilation failed because a declaration is missing/, /Verify and resolve the reported prerequisite/],
-    'unclassified runtime requirement': ['implement', 'Node 22 is required but Node 20 is installed',
-      { disposition: 'gate-blocked' }, /Node 22 is required but Node 20 is installed/, /Verify and resolve the reported prerequisite/],
+      /TypeScript compilation is blocked by a missing declaration/, /obtain passing validation/],
+    'runtime requirement': ['implement', 'Node 22 is required but Node 20 is installed',
+      { disposition: 'gate-blocked' }, /The installed Node.js version does not meet the requirement/, /Use the repository-required Node.js version/],
   };
   for (const [name, [phase, reason, diagnostic, detail, action]] of Object.entries(tests)) await t.test(name, async (t) => {
     const h = await harness(t, { loop: true, phaseStart: true, capability: true, respond({ attempt, result, prompt }) {
@@ -3884,7 +3951,7 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
     const status = await h.invoke({ action: 'status', ...select });
     assert.match(status.result.reason, detail);
     assert.doesNotMatch(JSON.stringify([h.logs, status, h.read(`native-run:${phase}:result`)]), /WorkIqConnectionCard/);
-    if (name.startsWith('unclassified')) {
+    if (phase === 'implement') {
       assert.doesNotMatch(result.report, /--retry|--resume/);
       assert.doesNotMatch(JSON.stringify(h.read(`native-run:${phase}:result`)), detail);
     }
@@ -3959,6 +4026,34 @@ test('hold checkout observation verifies the session worktree registration witho
   assert.equal((await observeHoldCheckout({ ...scope, worktree: alias }, anchor)).state, 'not-verified');
 });
 
+test('Implement settlement keeps the reserved checkout when filesystem inspection stalls', async (t) => {
+  const worktree = join(process.cwd(), '.workloom-unresponsive-checkout');
+  let reads = 0;
+  const lstat = fsPromises.lstat;
+  const mocked = t.mock.method(fsPromises, 'lstat', (...args) => {
+    if (args[0] !== worktree) return lstat(...args);
+    reads++;
+    return new Promise(() => {});
+  });
+  syncBuiltinESMExports();
+  try {
+    const h = await harness(t, { phaseStart: true, answer: () => new Promise(() => {}), respond({ attempt, result }) {
+      return attempt.phase === 'implement' ? { ...privateBlock(attempt, failedGate), disposition: 'gate-blocked' } : result;
+    } });
+    await h.invoke({ action: 'start', scope: { ...scope, worktree } });
+    const { result } = await settleWithoutInput(h);
+    assert.equal(reads, 1);
+    assert.equal(result.status, 'blocked');
+    assert.match(result.report, /local state not verified; inspect the reserved checkout/);
+    assert.doesNotMatch(result.report, /checkout path missing/);
+    assert.deepEqual(h.finishReports, [result.report]);
+    assert.equal(h.questions.length, 0);
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test('a validation hold leaves an unowned checkout untouched and ignores native report forgery', async (t) => {
   const h = await harness(t, { loop: true, phaseStart: true, capability: true,
     respond({ attempt, result }) {
@@ -4011,6 +4106,12 @@ test('untrusted, ambiguous and oversized worker reasons do not become display ev
     ['kiwileak coverage is below 82.5% threshold.'],
     ['The plan is missing a kiwileak test.'],
     ['Cannot connect because the bearer credential is kiwileak.'],
+    ['Cannot connect because the PIN is 492736.'],
+    ['Cannot sign in because the shared login uses kiwileak.'],
+    ['Integration tests failed because the database was unavailable but it has since been restored.'],
+    ['Integration tests failed because the database was unavailable but it has since been restored.',
+      { kind: 'current-prerequisite', code: 'integration-database-unavailable' }],
+    ['The issue is closed but the owner reopened it.'],
     ['Cannot connect because ghp_kiwileak expired.'],
     ['Cannot connect to private.kiwileak.'],
     ...['Missing token kiwileak', 'Missing check kiwileak.test', 'Missing C:\\kiwileak', 'Missing kiwileak\n',
@@ -4030,7 +4131,7 @@ test('untrusted, ambiguous and oversized worker reasons do not become display ev
     assert.equal(result.status, 'blocked');
     assert.equal(h.journal().holdReports.read(digest(h.read('native-run:triage:result'))), undefined);
     assert.doesNotMatch(JSON.stringify([result, h.logs, h.read('native-run:triage:result'), await h.invoke({ action: 'status', ...select })]),
-      /kiwileak|pnpm|missing policy approval|acceptance criteria are missing/);
+      /kiwileak|492736|pnpm|missing policy approval|acceptance criteria are missing|database is unavailable|issue is closed/);
   }
 });
 

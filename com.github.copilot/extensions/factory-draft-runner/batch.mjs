@@ -27,10 +27,11 @@ export function bindBatch({ scopes, mode = 'sequential', maxAgents }) {
 
 export const batchItemId = (runId, ordinal) => `${runId}:item-${ordinal + 1}`;
 
+export const batchItemResult = (scope, ordinal, result) => ({ ...result, issue: scope.issue,
+  ...(scope.host ? { host: scope.host, repository: scope.repository, ordinal } : {}) });
+
 export async function runBatch(batch, runItem, signal) {
-  const identity = (scope, ordinal) => ({ issue: scope.issue,
-    ...(scope.host ? { host: scope.host, repository: scope.repository, ordinal } : {}) });
-  const results = batch.issues.map((scope, ordinal) => ({ ...identity(scope, ordinal), status: 'pending' }));
+  const results = batch.issues.map((scope, ordinal) => batchItemResult(scope, ordinal, { status: 'pending' }));
   let cursor = 0;
   let paused = false;
   const workers = Array.from({ length: batch.concurrency }, async () => {
@@ -40,7 +41,7 @@ export async function runBatch(batch, runItem, signal) {
       const scope = batch.issues[ordinal];
       try {
         const result = await runItem(scope, ordinal);
-        results[ordinal] = { ...result, ...identity(scope, ordinal) };
+        results[ordinal] = batchItemResult(scope, ordinal, result);
         if (result.status !== 'verified-draft') paused = true;
       } catch (error) {
         paused = true;
