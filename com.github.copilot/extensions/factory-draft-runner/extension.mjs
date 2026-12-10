@@ -1,6 +1,7 @@
 import { defineWorkflow, joinSession } from '@github/copilot-sdk/extension';
 import { openJournal } from './journal.mjs';
 import { createController, defineDraftWorkflow } from './adapter.mjs';
+import { defineAutonomousWorkflow } from './v2/workflow.mjs';
 import manifest from './extension.json' with { type: 'json' };
 
 let journal, handle;
@@ -10,10 +11,12 @@ const journalAccess = {
   keysWithPrefix: (...args) => journal.keysWithPrefix(...args),
   claim: (...args) => journal.claim(...args),
   pathFor: (...args) => journal.pathFor(...args),
+  scanEntries: (...args) => journal.scanEntries(...args),
 };
 const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model));
+const workflowV2 = defineWorkflow(defineAutonomousWorkflow());
 const session = await joinSession({
-  workflows: [workflow],
+  workflows: [workflow, workflowV2],
   tools: [{
     ...manifest.tools[0],
     async handler(args, invocation) {
@@ -29,4 +32,4 @@ const session = await joinSession({
 });
 if (!session.workspacePath) throw new Error('Session-local durable Factory storage is unavailable');
 journal = openJournal(session.workspacePath);
-handle = createController({ session, journal, workflow });
+handle = createController({ session, journal, workflow, workflowV2 });

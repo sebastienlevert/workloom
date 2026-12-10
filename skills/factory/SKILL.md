@@ -44,6 +44,8 @@ the [executor contract](references/executor-contract.md), not another batch.
 /factory owner/repo#123 --runner --checkpoint
 /factory owner/repo#123 --runner --continue [--merge]
 /factory owner/repo#123 --runner --promote --merge
+/factory owner/repo#123 --runner --v2
+/factory owner/repo#123 --runner --v2 --merge
 /factory owner/repo#123 --ship
 /factory owner/repo#123 --merge
 /factory owner/repo#123 owner/repo#124 owner/repo#125 --ship
@@ -103,6 +105,11 @@ It does not reset the budget or authorize a new plan comment. Use explicit
 [batch runner](references/batch-runner.md) for multiple explicit issues in
 order, sequentially or with `--parallel --max-agents N`. For `--checkpoint`
 or `--continue`, follow the [shared checkpoint contract](references/shared-checkpoint.md).
+Select `--runner --v2` (`engine: "v2"` on `workloom_factory_runner`) to use the
+thin, self-healing [autonomous runner v2](references/autonomous-runner-v2.md):
+deterministic Git/GitHub/validation/policy checks in controller code, private
+Planner/Critic prose loops by default, parallel unconstrained reviews, automatic
+base-drift/test/review/CI self-healing, and immediate honest blocker settlement.
 To continue a verified draft from this same session, follow the
 [promotion contract](references/merge-runner.md#promote-a-verified-draft).
 Use `--mode draft` or `--mode ready` for an explicit non-merge endpoint.

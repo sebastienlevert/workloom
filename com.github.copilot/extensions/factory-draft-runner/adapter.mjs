@@ -21,6 +21,8 @@ import { describeProgress, displayHoldReason, displayPostMergeEvidence, formatFi
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { chooseCoordinationAction, escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
 import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema } from './capability-holds.mjs';
+import { findV2Record, handleV2Action } from './v2/controller.mjs';
+import { workflowV2Name } from './v2/workflow.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
   readPromotion, revalidatePromotion } from './promotion.mjs';
 import { dispatchPrivateCritique, handoffFailure, privateCritiqueVersion, verifyImplementStartFailure, verifyLegacyPrivateFailure,
@@ -1619,7 +1621,8 @@ function verifyOverviewOwner(journal, key, runId, receipt) {
 const stopStatuses = new Set(['paused', 'halted', 'error']);
 const nativeStatuses = new Set(['pending', 'running', 'completed', 'cancelled', ...stopStatuses]);
 const activeRun = (run) => ['pending', 'running'].includes(run.status) || stopStatuses.has(run.status) && run.canResume === true;
-const validOverviewRun = (run) => run?.workflowName === workflowName && typeof run.runId === 'string' && run.runId &&
+const isFactoryWorkflow = (name) => name === workflowName || name === workflowV2Name;
+const validOverviewRun = (run) => isFactoryWorkflow(run?.workflowName) && typeof run.runId === 'string' && run.runId &&
   Number.isSafeInteger(run.revision) && run.revision >= 0 && nativeStatuses.has(run.status) &&
   (!stopStatuses.has(run.status) || typeof run.canResume === 'boolean');
 const observationTime = (run) => Number.isSafeInteger(run.observedAt) && run.observedAt > 0 ? run.observedAt : 0;
@@ -1646,7 +1649,7 @@ async function overview(workflow, journal, signal, now) {
     }
     for (const run of page.runs) {
       if (++observed > observationLimit) break;
-      if (run?.workflowName !== workflowName) {
+      if (!isFactoryWorkflow(run?.workflowName)) {
         if (typeof run?.runId === 'string') foreignIds.add(run.runId);
         continue;
       }
@@ -1680,19 +1683,43 @@ async function overview(workflow, journal, signal, now) {
   const active = [...runs.values()].filter((run) => activeRun(run) && !ambiguous.has(run.runId));
   incomplete ||= active.length > activeLimit;
   const admissions = new Map();
+  const v2Records = new Map();
   if (active.length) {
     try {
-      const scan = journal.scanEntries((key) => /^(?:batch:)?kickoff:.*:native$/.test(key));
+      const scan = journal.scanEntries((key) => /^(?:batch:)?kickoff:.*:native$/.test(key) || /^v2:kickoff:/.test(key));
       incomplete ||= scan.incomplete;
       for (const { key, value } of scan.entries) {
         const id = value?.runId;
         if (typeof id !== 'string' || !id) incomplete = true;
+        else if (key.startsWith('v2:kickoff:')) v2Records.set(id, v2Records.has(id) ? null : value);
         else admissions.set(id, admissions.has(id) ? null : { key: key.slice(0, -':native'.length), receipt: value });
       }
     } catch { incomplete = true; }
   }
   for (const run of active.slice(0, activeLimit)) {
     signal?.throwIfAborted();
+    if (run.workflowName === workflowV2Name) {
+      const record = v2Records.get(run.runId);
+      if (!record?.scope) {
+        incomplete = true;
+        continue;
+      }
+      let detail;
+      try { detail = await workflow.getRunDetail(run.runId); }
+      catch { /* Keep listing snapshot if detail is unavailable. */ }
+      const native = detail && validOverviewRun(detail) && detail.runId === run.runId ? detail : run;
+      if (!activeRun(native)) continue;
+      const currentPhase = native.phases?.findLast?.((p) => p.status === 'running' || p.status === 'active')?.title ??
+        native.phases?.at?.(-1)?.title ?? 'Autonomous v2';
+      rows.push({
+        native,
+        scopes: [record.scope],
+        items: [{ current: { phase: `${currentPhase} v2`, status: native.status, pr: native.result?.pr ? { number: native.result.pr } : null } }],
+        observedAt: native.observedAt ?? now(),
+        workers: detail?.agents,
+      });
+      continue;
+    }
     const admission = admissions.get(run.runId);
     if (!admission) {
       incomplete = true;
@@ -1964,7 +1991,7 @@ async function bindImplementRetry(session, native, kickoff, journal, scope, evid
     planAttemptId: prior.plan.attempt.attemptId, plan, issueBodySha256, issueCreatedAt, issueLastEditedAt };
 }
 
-export function createController({ session, journal, workflow,
+export function createController({ session, journal, workflow, workflowV2,
   profileReaders, resolveProfile = (target) => pinProfile(session.rpc?.model, undefined, { ...profileReaders, target }),
   feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = privateCritiqueVersion, phaseStartProtocol = 1,
   baseMovement = baseMovementVersion, workerRecoveryProtocol = workerRecoveryVersion, capabilityProtocol = capabilityVersion,
@@ -1978,6 +2005,16 @@ export function createController({ session, journal, workflow,
     if (args?.action === 'overview') {
       assert(Object.keys(args).length === 1, 'Factory overview accepts no target or execution options');
       return overview(session.workflow, journal, invocation.signal, now);
+    }
+    if (args?.engine === 'v2') {
+      const handled = await handleV2Action({ session, journal, workflowV2, args, invocation });
+      return handled ?? { status: 'not-found', engine: 'v2' };
+    }
+    if (args?.engine === undefined && ['status', 'resume'].includes(args?.action) &&
+      args.repository && Number.isSafeInteger(args.issue) &&
+      !journal.read(issueKey({ repository: args.repository, issue: args.issue, host: storedGitHubHost(args.host) })) &&
+      findV2Record(journal, { repository: args.repository, issue: args.issue, host: storedGitHubHost(args.host) })) {
+      return handleV2Action({ session, journal, workflowV2, args, invocation });
     }
     assert(['start', 'status', 'resume', 'retry', 'checkpoint', 'continue', 'promote'].includes(args?.action), 'Unknown runner action');
     const start = args.action === 'start';
