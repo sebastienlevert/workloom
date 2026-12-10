@@ -19,6 +19,11 @@ const ownerHold = 'phase-owner-hold: The owning skill could not establish a requ
 export const phaseDiagnostics = [phaseStartFailure, phaseResultFailure, ownerHold, ...Object.values(phaseHolds)];
 export const phaseHoldKinds = Object.keys(phaseHolds);
 export class PhaseStartError extends Error {}
+export const nativeAssessmentVersion = 1;
+export const assessmentUnattributed = Symbol('Unattributed draft assessment');
+export const usesNativeAssessment = (attempt, mode) =>
+  attempt.nativeAssessment === nativeAssessmentVersion && attempt.phase === 'assess' &&
+  attempt.scope.endpoint === 'draft' && mode === 'execute';
 export const usesPhaseStart = (attempt) => attempt.phaseStartProtocol === 1 && !attempt.privateCritiqueProtocol &&
   !(attempt.panelProtocol && ['review', 're-review'].includes(attempt.phase));
 export const phaseStartKey = (id, mode) => `${id}:phase-start:${mode}`;
@@ -113,4 +118,24 @@ export function checkPhaseReply(attempt, packet, response) {
     return;
   }
   return result;
+}
+
+// Only the adapter's settled, direct SDK call return may enter here, never a history read.
+export function bindAssessmentReply(attempt, packet, response) {
+  assert(usesNativeAssessment(attempt, packet.mode));
+  if (!response || typeof response !== 'object' || Array.isArray(response)) return response;
+  const identity = { attemptId: attempt.attemptId, binding: attempt.binding, phaseStartFingerprint: packet.fingerprint };
+  if (Object.entries(identity).some(([key, value]) => Object.hasOwn(response, key) && response[key] !== value))
+    return assessmentUnattributed;
+  const { status, receipt, disposition, holdDiagnostic, currentBlocker, reason } = response;
+  if (Object.keys(response).some((key) => !Object.hasOwn(identity, key) &&
+    !['status', 'receipt', 'disposition', 'holdDiagnostic', 'currentBlocker', 'reason', 'advisory', 'explanation'].includes(key)) ||
+    ['reason', 'advisory', 'explanation'].some((key) => Object.hasOwn(response, key) && typeof response[key] !== 'string'))
+    return response;
+  return { ...identity, status,
+    ...(Object.hasOwn(response, 'receipt') && { receipt }),
+    ...(Object.hasOwn(response, 'disposition') && { disposition }),
+    ...(Object.hasOwn(response, 'holdDiagnostic') && { holdDiagnostic }),
+    ...(status === 'blocked' && Object.hasOwn(response, 'currentBlocker') && { currentBlocker }),
+    ...(status !== 'passed' && reason !== undefined && { reason }) };
 }
