@@ -287,7 +287,8 @@ function observe(state, event) {
       const cadence = findingUpdate(last, cadenceFinding);
       const conflictDigest = key === conflictKey ? conflictEvidence ?? last?.conflictDigest ??
         (last === null ? undefined : prior.conflictEvidence) : undefined;
-      reopened = key === conflictKey && (last === null || last?.reopened === true);
+      reopened = key === conflictKey && (last === null || last?.reopened === true ||
+        cadence.isNew && last?.evidence !== undefined && cadenceFinding.evidence !== last.evidence);
       observed.checkpointObservations[key] = { ...cadence.receipt,
         ...(conflictDigest && { conflictDigest }), ...(reopened && { reopened }) };
       newActionable ||= cadence.isNew;

@@ -463,6 +463,34 @@ test('retiring a held checkpoint preserves conflict clearance and admits a new c
   }
 });
 
+test('retiring a checkpoint does not reuse exhausted attempts after conflict evidence returns to its original digest', () => {
+  const h = harness();
+  const initial = fingerprint('initial conflict');
+  h.start();
+  h.step('discover', { numbers: [8] });
+  const { request } = h.inspect(8, { conflict: true, conflictEvidence: initial });
+  const checkpoint = { id: 'held', worktree: fingerprint('worktree'), state: fingerprint('conflict state'),
+    run: h.state.run, revision: fingerprint(request.revision) };
+  h.settle('pending', { checkpoint });
+  h.step('finish');
+  h.activate();
+  for (const evidence of [fingerprint('different conflict'), initial]) {
+    h.due();
+    h.step('discover', { numbers: [8] });
+    assert.equal(h.inspect(8, { conflict: true, conflictEvidence: evidence }, [],
+      { worktree: { kind: 'owned-checkpoint', checkpoint } }).action, 'next-pr');
+    assert.equal(h.step('finish').actionable, true);
+    assert.equal(h.activate(), '1h');
+  }
+  h.step('settle', { number: 8, attempt: request.id, outcome: 'no-effect', retiredCheckpoint: checkpoint });
+  h.due();
+  h.step('discover', { numbers: [8] });
+  assert.equal(h.inspect(8, { conflict: true, conflictEvidence: initial }).request.owner, 'resolve');
+  h.settle();
+  assert.equal(h.step('finish').actionable, false);
+  assert.equal(h.activate(), '2h');
+});
+
 test('unchanged conflicts and blockers do not reset; an exact owned checkpoint can resume but a lookalike cannot', () => {
   const h = harness();
   h.start();
