@@ -113,8 +113,10 @@ function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validati
     ...(requiredChecksOnly ? ['required-checks'] : []),
     ...(validationProtocol ? ['candidate-validation'] : []),
     ...(feedback ? ['address', 'runner-feedback'] : [])].map((owner) => {
-    const path = new URL(['draft-runner', 'merge-runner', 'ready-runner', 'runner-feedback', 'split-proof', 'required-checks', 'candidate-validation', 'review-panel'].includes(owner)
-      ? `../../../skills/factory/references/${owner}.md` : `../../../skills/${owner}/SKILL.md`, import.meta.url);
+    // Keep the exact-PR Address bytes pinned independently of its scope dispatcher.
+    const path = new URL(owner === 'address' ? '../../../skills/address/exact-pr-owner.md' :
+      ['draft-runner', 'merge-runner', 'ready-runner', 'runner-feedback', 'split-proof', 'required-checks', 'candidate-validation', 'review-panel'].includes(owner)
+        ? `../../../skills/factory/references/${owner}.md` : `../../../skills/${owner}/SKILL.md`, import.meta.url);
     const file = lstatSync(path);
     assert(file.isFile() && file.size <= (owner === 'ship' ? 49152 : 32768),
       `Bundled ${owner} instructions unavailable`);
