@@ -16,31 +16,48 @@ fit findings into 160-character presentation caps. Outbound sanitization
 (`v2/sanitize.mjs`) redacts recognizable credentials at GitHub/log boundaries
 without discarding valid findings.
 
-## Self-healing convergent loop
+## Granular configurable phases
 
-1. **Discover reality:** Reads live issue, base SHA, worktree, and existing PR.
+`workloom-factory-v2` declares and transitions through eight distinct phases so
+`overview`, `status`, and host-session logs show exact progress and each phase
+can be configured independently via `phases.<name>` (`model`, `reasoningEffort`,
+and optional `guidance`):
+
+1. **Discover:** Inspects live Git/GitHub state, worktree, base SHA, and existing PR.
    An already-merged PR completes immediately; an existing open PR with commits
-   resumes straight into validation/review without redoing planning or creating
-   a duplicate PR.
-2. **Private Plan & Critique:** Planner and a fresh independent Critic iterate
-   in memory (default up to `maxPlanRounds: 3`), preserving full Markdown
-   feedback and automatically retrying transient read-only failures. A plan
-   comment is published only when `publishPlan: true`.
-3. **Convergent Build → Sync → Validate → Review → CI → Deliver** (bounded by
-   `maxIterations`, default `5`):
-   - Automatically merges `origin/<base>` when the target advances; routes
-     merge conflicts straight to **Builder**.
-   - Runs local validation deterministically; feeds exact failure tails to
-     **Builder**.
-   - Runs independent parallel **Reviewers** via `ctx.parallel` on the exact
-     `base..head` diff, posts one idempotent `COMMENT` review, and routes full
-     prose findings to **Builder**.
-   - Posts an idempotent delivery proof comment. Stops cleanly at `draft`.
-   - For `ready` / `merge`: monitors CI on exact `HEAD`, feeds failed CI logs
-     (`gh run view --log-failed`) back to **Builder**, rechecks `origin/<base>`
-     freshness, enforces explicit merge consent + trusted `APPROVALS.yml` +
-     native branch rules, marks ready, and submits a guarded exact-`HEAD` squash
-     merge.
-4. **Immediate honest settlement:** Genuine blockers or exhausted budgets settle
-   immediately with the full sanitized reason, PR/worktree links, and next step.
-   No single-option `"Keep on hold"` modal or opaque placeholder replacement.
+   skips planning and enters validation/review directly.
+2. **Plan:** Drafts a private (or `publishPlan: true` published) implementation
+   plan.
+3. **Review (reusable):** Unified multi-lens independent review engine
+   (`reviewLenses`, or `planReviewLenses` for plan review) reused across **Plan**
+   review, **Build** review, and post-**Address** re-review.
+4. **Build:** Initial greenfield implementation of the accepted plan in the
+   isolated task worktree.
+5. **Test:** Deterministic local validation (`git diff --check`, `npm run validate`,
+   `npm test`, or repo-specific commands).
+6. **Address:** Dedicated repair phase handling merge conflicts / target-branch
+   movement, failing local tests, P0/P1 blocking review findings, live human PR
+   comments, and failing hosted CI logs.
+7. **Prove:** Publishes the idempotent revision-bound delivery proof comment.
+8. **Deliver:** Monitors CI (with bounded monotonic `ctx.pause`), rechecks target
+   freshness, evaluates trusted `APPROVALS.yml` and native branch rules, marks
+   ready, and submits exact-`HEAD` squash merge.
+
+## Anti-oscillation & host-session visibility
+
+- **Severity-gated convergence:** Reviewers separate concrete P0/P1
+  `blockingFindings` from non-blocking P2 `advisoryNotes`. Both are published in
+  the PR `COMMENT` review, but only `blockingFindings` trigger another `Address`
+  iteration.
+- **Cross-round review memory & oscillation detection:** Prior round verdicts and
+  fixes are passed to subsequent `Review` and `Address` turns. Explicit
+  `conflict` verdicts or alternating cross-lens reversals on overlapping files
+  settle immediately as `blocked` with both competing constraints summarized.
+- **Durable iteration budget across `resume`:** Consumed iterations persist in
+  the session journal so resumed runs only spend the remaining `maxIterations`
+  budget.
+- **Rich host-session progress logs (`v2/progress.mjs`):** Emits timestamped,
+  clickable, secret-redacted Markdown milestones at entry and every phase
+  transition, ending with a v1-style summary table (`Phase | Status | Summary |
+  Elapsed | AIC | Model | Thinking`). Logging errors are swallowed so
+  observability never blocks delivery.
