@@ -7,6 +7,7 @@ import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs
 import { checkPhaseReply, phaseStartKey, usesPhaseStart, workerStartFailure } from './phase-start.mjs';
 import { bindWorkerDiagnostic, capabilityHold, unavailableHold } from './capability-holds.mjs';
 import { bindReportedHold, readReportedHold, saveReportedHold, verifyReportedHold } from './reported-hold.mjs';
+import { critiqueRoundsVersion, holdRound, roundReceipt } from './critique-rounds.mjs';
 
 export const handoffFailure = 'The private Plan Critique start handoff was unusable before evaluation.';
 export const privateCritiqueVersion = 2;
@@ -200,10 +201,66 @@ async function classifyHandoffFailure(session, attempt, handoff, reviewOwner) {
   return coverageHold;
 }
 
+function critiqueAccessBlocked(events, toolCallId, response) {
+  const first = events[0], last = events.at(-1);
+  if (first?.type !== 'subagent.started' || last?.type !== 'subagent.completed' ||
+      first.data?.toolCallId !== toolCallId || last.data?.toolCallId !== toolCallId ||
+      last.data?.cancelled === true || !Number.isSafeInteger(last.data?.totalToolCalls) ||
+      !events.every(({ id, data }) => hasEventId(id) &&
+        (data?.parentToolCallId === undefined || data.parentToolCallId === toolCallId)) ||
+      new Set(events.map(({ id }) => id)).size !== events.length) return true;
+  const final = events.findLast(({ type }) => type === 'assistant.message');
+  if (!noTools(final?.data?.toolRequests) || !(noTools(final?.data?.serverTools) ||
+      final.data.serverTools?.provider === 'openai-responses' && Object.keys(final.data.serverTools).length === 1) ||
+      typeof final?.data?.content !== 'string' || final.data.content.length > 32_768) return true;
+  const content = final.data.content;
+  const fenced = /^\x60{3}json\r?\n([\s\S]+?)\r?\n\x60{3}\s*$/.exec(content);
+  if (!same(JSON.parse(fenced?.[1] ?? content), response)) return true;
+  const permissions = new Set(), pending = new Map(), active = new Map(), used = new Set();
+  const failedReads = new Set();
+  for (const { type, data } of events.slice(1, -1)) {
+    if (type === 'assistant.message' && !noTools(data?.toolRequests)) {
+      if (!Array.isArray(data?.toolRequests)) return true;
+      for (const request of data.toolRequests) {
+        const id = request?.toolCallId;
+        if (!hasEventId(id) || used.has(id) || request.type !== 'function' || !hasEventId(request.name)) return true;
+        used.add(id);
+        pending.set(id, request);
+      }
+    } else if (type === 'permission.requested') {
+      if (!hasEventId(data?.requestId) || permissions.has(data.requestId)) return true;
+      permissions.add(data.requestId);
+    } else if (type === 'permission.completed') {
+      if (!permissions.delete(data?.requestId) ||
+          !['approved', 'approved-for-session', 'approved-read-only-for-session'].includes(data?.result?.kind)) return true;
+    } else if (type.startsWith('permission.')) return true;
+    else if (type === 'tool.execution_start') {
+      const request = pending.get(data?.toolCallId);
+      if (!request || request.name !== data.toolName || !same(request.arguments, data.arguments) ||
+          request.mcpServerName !== data.mcpServerName) return true;
+      pending.delete(data.toolCallId);
+      active.set(data.toolCallId, data);
+    } else if (type === 'tool.execution_complete') {
+      const start = active.get(data?.toolCallId);
+      if (!active.delete(data?.toolCallId) || data.fileEdits?.length) return true;
+      const read = start.readOnly === true && !start.mcpServerName;
+      const input = read && start.arguments && digest([start.toolName, start.arguments]);
+      if (data.success === true && !data.error) {
+        if (input) failedReads.delete(input);
+      } else if (data.success === false && input && !data.error?.remediation &&
+          ['ENOENT', 'ENOTDIR', 'EISDIR', 'COMMAND_FAILED'].includes(data.error?.code)) {
+        failedReads.add(input);
+      } else return true;
+    }
+  }
+  return permissions.size > 0 || pending.size > 0 || active.size > 0 || failedReads.size > 0 ||
+    used.size !== last.data.totalToolCalls;
+}
+
 export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, dispatch, reviewOwner }) {
   const key = attempt.attemptId;
   const label = `${key}:execute`;
-  const hardened = attempt.privateCritiqueProtocol === privateCritiqueVersion;
+  const hardened = attempt.privateCritiqueProtocol >= privateCritiqueVersion;
   let handoff;
   try {
     const { binding, ...data } = attempt;
@@ -223,7 +280,7 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
         if (saved.agentId !== observed.agentId || saved.toolCallId !== observed.toolCallId ||
           saved.preReviewEventId !== observed.preReviewEventId || saved.eventHistoryVersion !== observed.eventHistoryVersion) return;
       }
-      return normalize(attempt, handoff, saved.response, false);
+      return normalize(attempt, handoff, saved.response, true);
     }
     assert(journal.claim(`${key}:handoff`, handoff));
     checkedEntry(journal, `${key}:intent`, binding);
@@ -247,11 +304,28 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
   } catch {
     return block(attempt, hardened ? bindingInvalid : 'The reserved start or current private draft changed during critique.');
   }
-  const checked = normalize(attempt, handoff, response);
+  let checked = normalize(attempt, handoff, response);
   if (hardened && response != null && !checked) return block(attempt,
     response.attemptId !== attempt.attemptId || response.binding !== attempt.binding ||
     response.handoffFingerprint !== handoff.fingerprint ? bindingInvalid : replyInvalid);
   if (!checked || checked.status === 'unknown') return checked;
+  if (attempt.privateCritiqueProtocol === critiqueRoundsVersion && checked.receipt?.review &&
+      ['revise', 'assess', 'accepted'].includes(checked.receipt.review.verdict)) {
+    let accessBlocked;
+    try {
+      const { detail, agent } = await settledCritic(ctx.session.workflow, ctx.runId, label);
+      assert(!detail.agents.some((other) => other !== agent &&
+        (other.agentId === agent.agentId || other.toolCallId === agent.toolCallId)));
+      const events = await exactAgentEvents(ctx.session, agent.agentId, { classifyForeign: true });
+      accessBlocked = critiqueAccessBlocked(events, agent.toolCallId, response);
+    } catch { accessBlocked = true; }
+    try {
+      checkedEntry(journal, `${key}:intent`, attempt.binding);
+      checkedDraft(journal, attempt, draftAttempt);
+      assert(same(journal.read(`${key}:handoff`), handoff));
+    } catch { return block(attempt, bindingInvalid); }
+    if (accessBlocked) checked = { ...checked, receipt: holdRound(attempt, handoff, checked.receipt) };
+  }
   let native;
   if (checked.receipt?.disposition === 'handoff-unusable') {
     if (hardened) {
@@ -270,12 +344,15 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
     ...(checked.receipt?.disposition === 'handoff-unusable' ? { disposition: 'handoff-unusable' } : {}),
     ...(checked.diagnostic ? { holdDiagnostic: Object.fromEntries(
       Object.entries(checked.diagnostic).filter(([key]) => !['disposition', 'reference'].includes(key))) } : {}),
-    ...(checked.status === 'passed' || checked.receipt?.disposition === 'base-moved' ? { receipt: response.receipt } : {}),
+    ...(checked.status === 'passed' || checked.receipt?.disposition === 'base-moved' ? {
+      receipt: attempt.privateCritiqueProtocol === critiqueRoundsVersion ? checked.receipt : response.receipt,
+    } : {}),
   }, ...native }), 'Private critique outcome already recorded');
   return control;
 }
 
-function normalize(attempt, handoff, response, live = true) {
+function normalize(attempt, handoff, response, saved = false) {
+  const rounds = attempt.privateCritiqueProtocol === critiqueRoundsVersion;
   const hasDiagnostic = response && Object.hasOwn(response, 'holdDiagnostic');
   if (response?.attemptId !== attempt.attemptId || response.binding !== attempt.binding ||
     response.handoffFingerprint !== handoff.fingerprint ||
@@ -286,7 +363,7 @@ function normalize(attempt, handoff, response, live = true) {
     if (response.disposition !== 'handoff-unusable' || response.status !== 'blocked' ||
       response.reason !== handoffFailure || response.receipt !== undefined) return;
     if (hasDiagnostic) {
-      if (attempt.privateCritiqueProtocol === privateCritiqueVersion) return;
+      if (attempt.privateCritiqueProtocol >= privateCritiqueVersion) return;
       return block(attempt, unavailableHold);
     }
     return { ...block(attempt, handoffFailure), receipt: { version: 1, disposition: response.disposition,
@@ -294,6 +371,11 @@ function normalize(attempt, handoff, response, live = true) {
   }
   if (response.status === 'passed') {
     if (hasDiagnostic || response.receipt?.planFingerprint !== handoff.planFingerprint || response.receipt.baseSha !== handoff.baseSha) return;
+    if (rounds) {
+      const receipt = roundReceipt(attempt, handoff, response, saved);
+      if (!receipt || saved && !same(receipt, response.receipt)) return;
+      return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt };
+    }
     return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt: response.receipt };
   }
   if (response.status === 'blocked') {
@@ -302,12 +384,16 @@ function normalize(attempt, handoff, response, live = true) {
       response.reason.length <= 1024 && !/[\x00-\x1f]/.test(response.reason)) {
       return { ...block(attempt, response.reason), receipt: movement };
     }
+    if (rounds && !saved && !hasDiagnostic && !Object.hasOwn(response, 'currentBlocker')) {
+      const receipt = roundReceipt(attempt, handoff, response);
+      if (receipt) return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt };
+    }
     const diagnostic = attempt.capabilityProtocol && !response.receipt ? ['gate-blocked', 'scope-changed', 'candidate-changed']
         .map((disposition) => bindWorkerDiagnostic(attempt, handoff.fingerprint, response.holdDiagnostic, disposition))
         .find(Boolean) : undefined;
     const reason = diagnostic ? capabilityHold : attempt.capabilityProtocol ? unavailableHold
       : 'Private Plan Critique reported a blocker, not a verified handoff failure.';
-    const detail = live && response.receipt === undefined && (!hasDiagnostic || diagnostic)
+    const detail = !saved && response.receipt === undefined && (!hasDiagnostic || diagnostic)
       ? bindReportedHold(attempt, handoff.fingerprint, response.reason, diagnostic, response.currentBlocker) : undefined;
     return { ...block(attempt, reason), ...(diagnostic ? { diagnostic } : {}), ...(detail ? { reportedHold: detail } : {}) };
   }
@@ -315,13 +401,13 @@ function normalize(attempt, handoff, response, live = true) {
 }
 
 export function verifyPrivateOutcome(journal, attempt, result, { displayOnly = false, legacyDetail } = {}) {
-  if (attempt.privateCritiqueProtocol === privateCritiqueVersion && result.receipt?.disposition === 'handoff-unusable') return;
+  if (attempt.privateCritiqueProtocol >= privateCritiqueVersion && result.receipt?.disposition === 'handoff-unusable') return;
   const key = attempt.attemptId;
   const handoff = journal.read(`${key}:handoff`);
   const saved = journal.read(`${key}:handoff-result`);
   const { fingerprint, ...payload } = handoff ?? {};
   const runId = key.slice(0, key.lastIndexOf(':')).replace(/:item-[1-9]\d*$/, '');
-  const observed = fingerprint && saved?.fingerprint === fingerprint ? normalize(attempt, handoff, saved.response, false) : undefined;
+  const observed = fingerprint && saved?.fingerprint === fingerprint ? normalize(attempt, handoff, saved.response, true) : undefined;
   const { reportedHold: _stored, ...storedControl } = result;
   assert(fingerprint && fingerprint === digest(payload) && handoff.version === 1 &&
     handoff.runId === runId && handoff.binding === attempt.binding &&

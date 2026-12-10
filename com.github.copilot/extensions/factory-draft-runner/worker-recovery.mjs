@@ -39,7 +39,8 @@ const phaseInputs = {
 export function projectWorkerTask(attempt, mode) {
   const { attemptId, phase, scope, binding, planMarker, privateRecovery, implementRecovery } = attempt;
   assert(phaseInputs[phase], 'Worker phase has no scoped input projection');
-  const keys = new Set([...phaseInputs[phase], ...(attempt.capabilityProtocol ? ['plan'] : [])]);
+  const keys = new Set([...phaseInputs[phase], ...(attempt.capabilityProtocol ? ['plan'] : []),
+    ...(phase === 'draft-plan' && attempt.critiqueRounds ? ['draft-plan'] : [])]);
   const inputs = Object.fromEntries([...keys].filter((key) => Object.hasOwn(attempt.inputs, key))
     .map((key) => [key, attempt.inputs[key]]));
   if (phase === 'plan' && mode === 'reconcile' && inputs['draft-plan']) {
