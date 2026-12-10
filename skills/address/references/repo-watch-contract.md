@@ -78,15 +78,22 @@ advance that scan's watermark.
    (a one-shot without native scheduling can pass an empty list). The helper
    generates time/run/attempt/next-generation defaults; use actual receipts for
    existing IDs. Repeated start returns existing status, not another kickoff.
-   Read the recorded pass ID and pass it as `pass` on scan events.
+   Exception: an explicit repeat of the same one-shot request can continue a
+   finished one-shot with an outstanding owner receipt. Rebind the recorded
+   actor and draft policy, and send `start` with `resumeAfter` set to the
+   recorded `lastPass`. Use a fresh generated ID for the new pass; the helper
+   keeps the original run ID and its receipts. Do not recover from a status
+   request, schedule tick, stopped run or request to start a watch instead.
+   Read the recorded pass ID and pass it as `pass` on scan and settle events.
 2. Verify the current binding; rediscover open PRs every pass. Only the exact
    actor's authored open PRs qualify. Scan ready PRs and, if opted in, drafts.
    Send `discover` with ordered `numbers` only after complete discovery. Hold
    a failed discovery and settle the pass via `finish` without fabricating an
    empty discovery. New PRs and draft-to-ready transitions need no new schedule.
 3. Inspect each candidate in order. The helper uses full pagination for open PRs,
-   completed reviews, conversation comments, threads and each unresolved thread's
-   reply connection. See [GitHub thread mechanics](github-threads.md).
+   submitted reviews (including dismissed reviews with a body), conversation
+   comments, threads and each unresolved thread's reply connection. See [GitHub
+   thread mechanics](github-threads.md).
    Assess feedback against the current candidate/source and the Address
    dispositions; a comment or a review state alone is not actionable.
    Don't treat case changes, generic timestamps, clean base movement, waiting
@@ -111,6 +118,16 @@ advance that scan's watermark.
      source once. Omit only the bound actor's replies already recorded as this
      watch's verified effects. If an already-fixed concern still needs an
      evidence reply, classify the supported completion work as actionable.
+   - Track a confirmed conflict as the same finding across head/base movement
+     until a verified clean observation or a substantive change in conflict
+     evidence. When read-only diagnostics can establish that evidence, add
+     `conflictEvidence` to both `snapshot` and `preflight`: hash the same
+     normalized merge-blocking facts from the exact pinned revisions, e.g.,
+     affected paths, conflict kinds and overlapping edits. Exclude SHAs,
+     line-number drift and unrelated edits. A changed digest is meaningful
+     only against a previous comparable digest. GitHub's confirmed conflict
+     flag alone establishes presence, not a change in the conflict. Do not
+     claim a new conflict on a failed read or after only this watch's own push.
 5. Before any owner call, rebind, freshly inspect the PR again as `preflight`,
    confirm exact repositories, refs, SHAs and unchanged relevant feedback,
    and confirm the writable push destination and branch permissions. A queue
@@ -156,10 +173,15 @@ advance that scan's watermark.
    omitted effect is not verified. A partial result can retain verified
    receipts while other effects remain uncertain. Reconcile an interrupted
    attempt in-place by reading the remote plus the exact worktree/owner receipts
-   before any retry; if uncertainty remains, leave it held and continue
-   unrelated PRs. Do not redispatch an unresolved intent. Unchanged unresolved
-   repairs are not retried blindly; an exact owned checkpoint can resume under
-   the existing three-attempt budget for that evidence.
+   before observing that PR again; if uncertainty remains, leave it held and
+   continue unrelated PRs. If readback proves a pending operation has ended,
+   after revalidating authority record its verified or no-effect outcome with
+   `settle`, the original attempt ID and the exact `retiredCheckpoint` receipt.
+   Do not retire a dirty or independently owned worktree by assumption. Do not
+   redispatch an unresolved intent. Unchanged unresolved repairs are not
+   retried blindly; an exact owned checkpoint can resume only its original
+   scope under the existing three-attempt budget for that evidence. Newly
+   observed feedback cannot expand an in-progress checkpoint.
 8. Send `finish` when the bounded pass settles. Report actual changes, changed
    blockers and material unknowns; no recurring quiet recap. A one-shot ends
    without scheduler effects.

@@ -361,6 +361,8 @@ review stays advisory. `/post` itself is one-shot and has no watch.
 repository. Use `--repo host/owner/repo` for an explicit Enterprise host and
 `--draft` to include drafts alongside ready PRs without changing readiness.
 Address handles existing actionable feedback and confirmed conflicts only.
+Repeat the same one-shot request in the same session to resume an exact owned
+checkpoint or continue scanning other PRs if that checkpoint is still blocked.
 Add `--watch` for one session-scoped schedule that rediscovers eligible PRs,
 including when there are none yet. Its quiet waits are **1h, 2h, 4h, 8h, then
 every 24h**; new actionable work resets the next wait to **1h**, and an

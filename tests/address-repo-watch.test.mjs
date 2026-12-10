@@ -76,7 +76,10 @@ function feedbackFixture({ fail = false, changed = false, unsafe = false } = {})
         : page([source('inline', 'Question')], 'replies') } };
     }
     let fields = {};
-    if (query.includes('reviews(first')) fields = { reviews: vars.after ? page([source('review', 'Also fix docs', { state: 'COMMENTED' })])
+    if (query.includes('reviews(first')) fields = { reviews: vars.after ? page([
+      source('review', 'Also fix docs', { state: 'COMMENTED' }),
+      source('dismissed', 'Preserve the existing contract', { state: 'DISMISSED' }),
+    ])
       : page([source('hidden', 'Unsubmitted', { state: 'PENDING' })], 'reviews') };
     if (query.includes('comments(first')) fields = { comments: vars.after ? page([source('comment2', 'More background')])
       : page([source('comment', 'A question')], 'conversation') };
@@ -89,8 +92,9 @@ function feedbackFixture({ fail = false, changed = false, unsafe = false } = {})
 test('inspection covers all peer connections and nested replies and fails closed on lost pages or revision movement', async () => {
   const found = await inspectPull(feedbackFixture(), binding, false, 8);
   assert.deepEqual(found.sources.map(({ id, thread }) => [id, thread]), [
-    ['review', null], ['comment', null], ['comment2', null], ['inline', 'THREAD'], ['reply', 'THREAD'],
+    ['review', null], ['dismissed', null], ['comment', null], ['comment2', null], ['inline', 'THREAD'], ['reply', 'THREAD'],
   ]);
+  assert.equal(found.sources.find(({ id }) => id === 'dismissed').body, 'Preserve the existing contract');
   assert.equal(found.conflict, false);
   await assert.rejects(inspectPull(feedbackFixture({ fail: true }), binding, false, 8), /nested cursor/);
   await assert.rejects(inspectPull(feedbackFixture({ changed: true }), binding, false, 8), /changed during feedback/);
@@ -124,7 +128,7 @@ function harness(watch = true) {
     if (result.action === 'owner') owners.push(result.request);
     return result;
   };
-  const start = () => step('start', { binding, watch, contract: path });
+  const start = (extra = {}) => step('start', { binding, watch, contract: path, ...extra });
   const inspect = (number, fields = {}, classification = [], extra = {}) => {
     const read = snapshot(number, fields);
     return step('observe', { number, snapshot: read, preflight: read, classification, worktree, ...extra });
@@ -244,6 +248,108 @@ test('unchanged conflicts and blockers do not reset; an exact owned checkpoint c
   assert.equal(h.step('finish').actionable, false);
   assert.equal(h.activate(), '2h');
   assert.deepEqual(h.owners[1].worktree, { checkpoint });
+});
+
+test('conflict attempts follow confirmed evidence, not head/base movement; dispatch still requires exact pins', () => {
+  const h = harness();
+  const original = { conflict: true, conflictEvidence: fingerprint('same overlapping changes') };
+  h.start();
+  h.step('discover', { numbers: [8] });
+  h.inspect(8, original);
+  h.settle();
+  h.step('finish');
+  assert.equal(h.activate(), '1h');
+
+  for (const [hex, interval] of [['c', '2h'], ['d', '4h'], ['e', '8h'], ['f', '24h']]) {
+    h.due();
+    h.step('discover', { numbers: [8] });
+    h.inspect(8, { ...original, conflictEvidence: hex === 'e' ? undefined : original.conflictEvidence,
+      head: hex.repeat(40), base: hex.repeat(39) + '1' });
+    assert.equal(h.step('finish').actionable, false);
+    assert.equal(h.activate(), interval);
+  }
+  assert.equal(h.owners.length, 1);
+
+  const changed = { ...original, head: 'f'.repeat(40), base: 'f'.repeat(39) + '1',
+    conflictEvidence: fingerprint('a different overlap') };
+  h.due();
+  h.step('discover', { numbers: [8] });
+  assert.equal(h.inspect(8, changed, [], { preflight: snapshot(8, { ...changed, base: '9'.repeat(40) }) }).hold,
+    'candidate-changed');
+  assert.equal(h.step('finish').actionable, false);
+  assert.equal(h.activate(), '24h');
+
+  h.due();
+  h.step('discover', { numbers: [8] });
+  const { request } = h.inspect(8, changed);
+  assert.deepEqual([request.revision.head.sha, request.revision.base.sha], [changed.head, changed.base]);
+  h.settle();
+  assert.equal(h.step('finish').actionable, true);
+  assert.equal(h.activate(), '1h');
+});
+
+test('a finished one-shot can recover its exact checkpoint and still scan unrelated PRs when held', () => {
+  const h = harness(false);
+  h.start();
+  h.step('discover', { numbers: [8] });
+  h.inspect(8, { conflict: true });
+  const checkpoint = {
+    id: 'one-shot-checkpoint', worktree: fingerprint('worktree'), state: fingerprint('merge state'),
+    run: h.state.run, revision: fingerprint(h.state.attempt.revision),
+  };
+  h.settle('pending', { checkpoint });
+  h.step('finish');
+  const resume = { resumeAfter: h.state.lastPass, run: 'new-pass' };
+  assert.equal(h.step('status').status.blockers[0].hold, 'owner-checkpoint');
+  assert.equal(h.start().action, 'status');
+  assert.equal(h.start({ ...resume, watch: true }).action, 'status');
+  assert.throws(() => h.start({ ...resume, binding: { ...binding, draft: true } }), /different authority/);
+  assert.equal(h.start(resume).action, 'scan');
+  assert.equal(h.state.run, checkpoint.run);
+  assert.equal(h.start(resume).action, 'status');
+  h.step('discover', { numbers: [8, 9] });
+  assert.equal(h.inspect(8, { conflict: true, base: 'c'.repeat(40) }, [],
+    { worktree: { kind: 'owned-checkpoint', checkpoint } }).hold, 'worktree-unverified');
+  assert.equal(h.inspect(9, { conflict: true }).request.owner, 'resolve');
+  h.settle();
+  h.step('finish');
+  assert.equal(h.start(resume).action, 'status');
+
+  assert.equal(h.start({ resumeAfter: h.state.lastPass, run: 'next-pass' }).action, 'scan');
+  h.step('discover', { numbers: [8] });
+  const sources = [{ id: 'new-feedback', author: 'reviewer' }];
+  const recovered = h.inspect(8, { conflict: true, sources }, [finding(['new-feedback'])],
+    { worktree: { kind: 'owned-checkpoint', checkpoint } });
+  assert.equal(recovered.request.owner, 'resolve');
+  assert.deepEqual(recovered.request.feedback, []);
+  assert.deepEqual(recovered.request.worktree, { checkpoint });
+  assert.equal(h.step('settle', { pass: 'new-pass', number: 8, attempt: recovered.request.id, outcome: 'no-effect' }).action,
+    'ignore');
+  h.settle('verified', { handled: recovered.request.keys });
+  assert.equal(h.step('finish').action, 'finished');
+  assert.equal(h.state.prs[8].checkpoint, undefined);
+  assert.deepEqual(h.mutations, []);
+});
+
+test('a one-shot checkpoint can only be retired with the matching attempt and read-back receipt', () => {
+  const h = harness(false);
+  h.start();
+  h.step('discover', { numbers: [8] });
+  const { request } = h.inspect(8, { conflict: true });
+  const checkpoint = {
+    id: 'checkpoint', worktree: fingerprint('worktree'), state: fingerprint('merge state'),
+    run: h.state.run, revision: fingerprint(request.revision),
+  };
+  h.settle('pending', { checkpoint });
+  h.step('finish');
+  const receipt = { number: 8, attempt: request.id, outcome: 'no-effect' };
+  assert.equal(h.step('settle', receipt).action, 'ignore');
+  assert.equal(h.step('settle', { ...receipt, retiredCheckpoint: { ...checkpoint, id: 'foreign' } }).action, 'ignore');
+  assert.equal(h.step('stop').action, 'inactive');
+  assert.equal(h.start({ resumeAfter: h.state.lastPass, run: 'new-pass' }).action, 'status');
+  assert.equal(h.step('settle', { ...receipt, retiredCheckpoint: checkpoint }).action, 'owner-reconciled');
+  assert.equal(h.step('status').status.blockers.length, 0);
+  assert.deepEqual(h.mutations, []);
 });
 
 test('scheduler reconciles uncertain stop/create, enforces stage/ID/generation and rejects early, stale or duplicate ticks', () => {

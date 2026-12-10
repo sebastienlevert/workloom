@@ -93,8 +93,10 @@ function status(state, jobs) {
     scheduleId: job?.id ?? null, scheduleVerified: Boolean(listed), lastComplete: state.lastComplete,
     stoppedReason: state.stoppedReason ?? null,
     retired: state.phase === 'stopped' ? state.retired : undefined,
-    blockers: Object.entries(state.prs).flatMap(([number, pr]) => pr.uncertain || pr.hold ?
-      [{ number: Number(number), hold: pr.uncertain ? 'owner-reconciliation' : pr.hold }] : []),
+    blockers: Object.entries(state.prs).flatMap(([number, pr]) => {
+      const hold = pr.uncertain ? 'owner-reconciliation' : pr.hold ?? (pr.checkpoint ? 'owner-checkpoint' : null);
+      return hold ? [{ number: Number(number), hold }] : [];
+    }),
   };
 }
 
@@ -180,6 +182,7 @@ function scopedFindings(snapshot, classification, prior, actor) {
 }
 
 const emptyPR = () => ({ findings: {}, effects: { replies: [], threads: [] }, lastComplete: null });
+const outstanding = (pr) => pr.uncertain || pr.checkpoint;
 const settled = (pass, state, entry, complete) => {
   pass.index++;
   pass.complete &&= complete;
@@ -202,49 +205,78 @@ function observe(state, event) {
   if (prior.uncertain) return incomplete(state, number, 'owner-reconciliation');
   if (!event.snapshot?.eligible) return incomplete(state, number, 'incomplete-read');
   const { snapshot, preflight, worktree } = event;
-  const { revision, sourceKey, conflict, writable, queued } = snapshot;
+  const { revision, sourceKey, conflict, conflictEvidence, writable, queued } = snapshot;
   assert(revision?.number === number && isSha(revision.head?.sha) && isSha(revision.base?.sha) &&
-    digest(sourceKey) && [conflict, writable, queued].every((v) => typeof v === 'boolean'),
+    digest(sourceKey) && [conflict, writable, queued].every((v) => typeof v === 'boolean') &&
+    (conflictEvidence === undefined || conflict && digest(conflictEvidence)),
   'Invalid candidate receipt');
   const classified = scopedFindings(snapshot, event.classification, prior, state.binding.actor.login);
-  const conflictKey = fingerprint(['conflict', revision.id, revision.head, revision.base]);
+  const conflictKey = fingerprint(['conflict', revision.id]);
   // Verify a fresh exact candidate and unchanged feedback set before handing off.
   const due = conflict || Object.values(classified).some(({ disposition }) => disposition === 'actionable');
   if (due && (!preflight?.eligible || !same(preflight.revision, revision) || preflight.sourceKey !== sourceKey ||
-      preflight.conflict !== conflict || preflight.writable !== writable || preflight.queued !== queued)) {
+      preflight.conflict !== conflict || preflight.conflictEvidence !== conflictEvidence ||
+      preflight.writable !== writable || preflight.queued !== queued)) {
     return incomplete(state, number, 'candidate-changed');
   }
   const checkpoint = prior.checkpoint;
   const owned = checkpoint && worktree?.kind === 'owned-checkpoint' && same(checkpoint, worktree.checkpoint) &&
     checkpoint.revision === fingerprint(revision) && checkpoint.run === state.run;
   const clean = ['new', 'owned-clean'].includes(worktree?.kind) && digest(worktree.fingerprint);
+  if (checkpoint && !owned) {
+    return incomplete(state, number, ['dirty', 'foreign'].includes(worktree?.kind) ? worktree.kind : 'worktree-unverified');
+  }
   const hold = !due ? null : !writable ? 'head-access' : queued ? 'queue-or-auto-merge' :
     !clean && !owned ? (['dirty', 'foreign'].includes(worktree?.kind) ? worktree.kind : 'worktree-unverified') : null;
   if (hold === 'worktree-unverified') return incomplete(state, number, hold);
-  const entries = { ...classified, ...(conflict ? { [conflictKey]: { evidence: conflictKey, disposition: 'actionable' } } : {}) };
   const current = { ...prior, revision, sourceKey, lastComplete: event.now, hold };
   const calls = [];
   // Keep old dispositions to avoid reclassifying a resolved, removed or repeated finding as new.
   current.findings = { ...prior.findings };
+  const entries = { ...classified };
+  if (conflict) {
+    const ownRevision = prior.effects.head === revision.head.sha && same(prior.effects.base, revision.base);
+    const previous = prior.findings[conflictKey];
+    const changed = !ownRevision && conflictEvidence !== undefined && prior.conflictEvidence !== undefined &&
+      conflictEvidence !== prior.conflictEvidence;
+    // A SHA change alone is not evidence that the underlying conflict changed.
+    const evidence = changed ? conflictEvidence : previous?.evidence ?? conflictEvidence ?? conflictKey;
+    const suppressed = !changed && (previous?.suppressed || (ownRevision && !previous));
+    if (conflictEvidence !== undefined) current.conflictEvidence = conflictEvidence;
+    entries[conflictKey] = { evidence, disposition: 'actionable', suppressed };
+  } else {
+    delete current.findings[conflictKey];
+    delete current.conflictEvidence;
+  }
+  const recoveryKeys = prior.checkpointAttempt?.keys;
+  let newActionable = false;
   for (const [key, finding] of Object.entries(entries)) {
+    if (checkpoint && !recoveryKeys?.includes(key)) continue;
     const old = prior.findings[key];
     const unchanged = old?.evidence === finding.evidence;
     const wasHandled = unchanged && old.state === 'handled';
-    const actionable = finding.disposition === 'actionable' && !hold && !wasHandled;
+    const actionable = finding.disposition === 'actionable' && !hold && !wasHandled && !finding.suppressed;
     const next = {
       evidence: finding.evidence,
       state: wasHandled || finding.disposition === 'handled' ? 'handled' : actionable ? 'actionable' : 'pending',
       attempts: unchanged ? old.attempts : 0,
+      ...(finding.suppressed ? { suppressed: true } : {}),
     };
-    const ownRevision = key === conflictKey && prior.effects.head === revision.head.sha &&
-      same(prior.effects.base, revision.base);
-    if (actionable && !ownRevision && (!unchanged || old.state === 'pending')) pass.actionable = true;
-    if (actionable && next.attempts < 3 && (!next.attempts || owned)) calls.push(key);
+    if (actionable && next.attempts < 3 && (checkpoint ? unchanged : !next.attempts)) {
+      if (!unchanged || old.state === 'pending') newActionable = true;
+      calls.push(key);
+    }
     current.findings[key] = next;
   }
   if (Object.keys(current.findings).length > 1000) {
     return incomplete(state, number, 'finding-ledger-limit');
   }
+  if (checkpoint && (!recoveryKeys?.length || recoveryKeys.length !== calls.length)) {
+    const reason = hold ?? 'owner-checkpoint';
+    state.prs[number] = { ...prior, hold: reason };
+    return settled(pass, state, prior.hold === reason ? null : { number, hold: reason }, true);
+  }
+  pass.actionable ||= newActionable;
   state.prs[number] = current;
   if (!calls.length) {
     const reported = prior.hold === hold ? null : { number, hold };
@@ -265,11 +297,11 @@ function observe(state, event) {
 }
 
 function settleOwner(state, event) {
-  const attempt = state.attempt ?? state.prs[event.number]?.uncertain;
+  const current = state.prs[event.number];
+  const attempt = state.attempt ?? current?.uncertain ?? current?.checkpointAttempt;
   assert(attempt && attempt.id === event.attempt && event.number === attempt.number,
     'Owner receipt is not for the pending attempt');
   assert(['verified', 'pending', 'no-effect', 'uncertain'].includes(event.outcome), 'Unknown owner outcome');
-  const current = state.prs[attempt.number];
   const actual = event.effects ?? {};
   const handled = event.handled ?? [];
   const replies = actual.replies ?? [], threads = actual.threads ?? [];
@@ -284,7 +316,11 @@ function settleOwner(state, event) {
     assert(event.outcome === 'pending' && token(cp.id) && digest(cp.worktree) && digest(cp.state) &&
       cp.run === state.run && cp.revision === fingerprint(attempt.revision), 'Checkpoint is not for the exact attempt');
     current.checkpoint = { id: cp.id, worktree: cp.worktree, state: cp.state, run: cp.run, revision: cp.revision };
-  } else if (event.outcome !== 'uncertain') delete current.checkpoint;
+    current.checkpointAttempt = attempt;
+  } else if (event.outcome !== 'uncertain') {
+    delete current.checkpoint;
+    delete current.checkpointAttempt;
+  }
   if (handled.length || actual.head || replies.length || threads.length) {
     for (const key of handled) current.findings[key].state = 'handled';
     const unique = (values) => [...new Set(values)].slice(-1000);
@@ -322,10 +358,20 @@ export function advance(prior, event) {
       token(binding.actor?.login) && typeof binding.draft === 'boolean' && typeof watch === 'boolean' &&
       token(run) && isAbsolute(contract), 'Missing canonical start binding');
     if (prior && (!['stopped', 'finished'].includes(prior.phase) || !prior.retired || Boolean(prior.attempt) ||
-      Object.values(prior.prs).some((pr) => pr.uncertain || pr.checkpoint))) {
+      Object.values(prior.prs).some(outstanding))) {
       assert(same(prior.binding, binding), 'Existing run has different authority or draft policy');
+      if (prior.phase === 'finished' && prior.retired && !prior.attempt && !prior.watch && !watch &&
+          token(event.resumeAfter) && event.resumeAfter === prior.lastPass &&
+          run !== prior.run && run !== prior.lastPass && contract === prior.contract) {
+        verifyList(event.jobs);
+        assert(!scopedJobs(event.jobs, scope).length, 'Existing native repository job requires reconciliation');
+        return stepResult('scan', {
+          ...structuredClone(prior), phase: 'scanning', pass: newPass(run, null), retired: false,
+        });
+      }
       return stepResult('status', prior, { status: status(prior, event.jobs) });
     }
+    if (event.resumeAfter !== undefined) return stepResult('status', prior, { status: status(prior, event.jobs) });
     verifyList(event.jobs);
     if (watch) assert(!scopedJobs(event.jobs, scope).length, 'Existing native repository job requires reconciliation');
     assert(!prior || run !== prior.run, 'Fresh repository run ID required');
@@ -341,7 +387,9 @@ export function advance(prior, event) {
   if (!prior || prior.run !== event.run) return stepResult('ignore', prior);
   const state = structuredClone(prior);
   if (event.type === 'stop' || event.type === 'authority-changed') {
-    if (['finished', 'stopped'].includes(state.phase)) return stepResult('status', prior);
+    if (state.phase === 'stopped' || state.phase === 'finished' && !Object.values(state.prs).some(outstanding)) {
+      return stepResult('status', prior);
+    }
     state.phase = 'stopped';
     state.stoppedReason = event.type;
     if (!state.attempt) state.pass = null;
@@ -367,7 +415,14 @@ export function advance(prior, event) {
     state.pass = newPass(job.generation, job.stage);
     return stepResult('scan', state);
   }
-  if (event.type === 'settle' && (state.attempt || state.prs[event.number]?.uncertain)) return settleOwner(state, event);
+  if (event.type === 'settle') {
+    if (state.phase === 'scanning' && state.pass.id !== event.pass) return stepResult('ignore', prior);
+    const pr = state.prs[event.number];
+    const retiredCheckpoint = pr?.checkpointAttempt && same(pr.checkpoint, event.retiredCheckpoint) &&
+      pr.checkpointAttempt.id === event.attempt && ['verified', 'no-effect'].includes(event.outcome) && !event.checkpoint;
+    if (state.attempt || pr?.uncertain || retiredCheckpoint) return settleOwner(state, event);
+    return stepResult('ignore', prior);
+  }
   if (state.phase !== 'scanning' || state.pass?.id !== event.pass) return stepResult('ignore', prior);
   const pass = state.pass;
   if (event.type === 'discover') {
@@ -399,6 +454,7 @@ export function advance(prior, event) {
     assert(!state.attempt && (pass.numbers === null || pass.index === pass.numbers.length), 'Pass has outstanding work');
     const complete = pass.numbers !== null && pass.complete;
     if (complete) state.lastComplete = event.now;
+    state.lastPass = pass.id;
     state.pass = null;
     if (!state.watch) {
       state.phase = 'finished';

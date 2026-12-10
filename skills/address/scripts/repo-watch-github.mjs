@@ -177,7 +177,7 @@ export async function inspectPull(gh, binding, drafts, number) {
     'Unknown review state');
   const conversation = await connection('comments', comments);
   const threads = await connection('reviewThreads', 'id isResolved');
-  const sources = [...reviews.filter((r) => !['PENDING', 'DISMISSED'].includes(r.state) && r.body.trim())
+  const sources = [...reviews.filter((r) => r.state !== 'PENDING' && r.body.trim())
     .map((r) => feedbackRecord(r, 'review', null, { ...binding, number })),
   ...conversation.map((r) => feedbackRecord(r, 'conversation', null, { ...binding, number }))];
   for (const thread of threads) {
