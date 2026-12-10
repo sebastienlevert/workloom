@@ -636,6 +636,12 @@ test('createReality parses git diff --raw symlink mode and enforces real APPROVA
           stderr: '',
         };
       }
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/commits?per_page=100')) {
+        return {
+          stdout: JSON.stringify([{ sha: HEAD_SHA_1, author: { login: 'alice', type: 'User' } }]),
+          stderr: '',
+        };
+      }
       if (file === 'gh' && args.some((a) => a.includes('protection') || a.includes('rules/branches'))) {
         const err = new Error('HTTP 404: Branch not protected');
         err.stderr = 'gh: Branch not protected (HTTP 404)';
@@ -802,46 +808,53 @@ test('defaultExec delivers stdin input cleanly and runs shell-wrapped npm withou
   assert.match(npmRes.stdout.trim(), /^\d+\.\d+\.\d+/);
 });
 
-test('v2 catches dirty working tree after Builder and pauses cleanly via ctx.pause on pending CI', async () => {
+test('v2 catches dirty working tree after Builder and bounds ctx.pause keys cleanly on pending CI', async () => {
   let builderCalls = 0;
-  let pausedKey = null;
+  const pausedKeys = [];
   const { state, realityFactory } = makeFakeReality({
     inspectCi(s) {
-      if (s.ciCalls <= 2) return { status: 'pending', checks: [{ name: 'ci', status: 'in_progress', conclusion: null }], failedChecks: [], logTail: '' };
+      // Remain pending through two pauses, then pass
+      if (s.ciCalls <= 4) return { status: 'pending', checks: [{ name: 'ci', status: 'in_progress', conclusion: null }], failedChecks: [], logTail: '' };
       return { status: 'passed', checks: [{ name: 'ci', status: 'completed', conclusion: 'success' }], failedChecks: [], logTail: '' };
     },
   });
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
-  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'ready' }), ciMaxPolls: 1 }, async (_prompt, { label }) => {
+  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'ready' }), ciMaxPolls: 1, maxCiPauses: 3 }, async (_prompt, { label }) => {
     if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
     if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Ok' };
     if (label.startsWith('v2:build:')) {
       builderCalls++;
       state.headSha = HEAD_SHA_1;
       state.commitsAhead = 1;
-      // Leave dirty files on first Builder pass; clean on second pass
       state.dirtyFiles = builderCalls === 1 ? [' M src/index.mjs'] : [];
       return { done: true, summary: 'Built', blocked: false, reason: '' };
     }
     if (label.startsWith('v2:review:')) return { clean: true, summary: 'Clean', findings: '' };
     throw new Error(`Unexpected: ${label}`);
   });
-  ctx.pause = async (key) => { pausedKey = key; };
+  ctx.pause = async (key) => { pausedKeys.push(key); };
 
   const out = await wf.run(ctx);
   assert.equal(out.status, 'verified-ready');
   assert.equal(builderCalls, 2);
-  assert.match(pausedKey, /^pending-ci:/);
+  assert.equal(pausedKeys.length, 2);
+  assert.notEqual(pausedKeys[0], pausedKeys[1]);
+  assert.match(pausedKeys[0], /:pause-1$/);
+  assert.match(pausedKeys[1], /:pause-2$/);
 });
 
-test('createReality enforces effective rulesets, renamed files, superseded reviews, and high-risk policy edits', async () => {
+test('createReality enforces effective rulesets, renamed files, superseded reviews, baseRef match, nested/empty policy, and commit authors', async () => {
   const approvalsYaml = readFileSync(new URL('../APPROVALS.yml', import.meta.url), 'utf8');
+  let treeOutput = 'APPROVALS.yml\n';
+  let policyContent = approvalsYaml;
+  let prBaseRef = 'main';
   let nativeReads = [];
   let reviews = [
     { user: { login: 'bob', type: 'User' }, state: 'CHANGES_REQUESTED', commit_id: HEAD_SHA_1, author_association: 'COLLABORATOR' },
     { user: { login: 'bob', type: 'User' }, state: 'APPROVED', commit_id: HEAD_SHA_1, author_association: 'COLLABORATOR' },
   ];
   let filesPayload = [{ filename: 'docs/new.md', previous_filename: 'docs/old.md', status: 'renamed', additions: 2, deletions: 2 }];
+  let commitsPayload = [{ sha: HEAD_SHA_1, author: { login: 'alice', type: 'User' } }];
   let rawDiffLine = `:100644 100644 ${BASE_SHA} ${HEAD_SHA_1} R100\tdocs/old.md\tdocs/new.md\n`;
 
   const reality = createReality({
@@ -850,8 +863,8 @@ test('createReality enforces effective rulesets, renamed files, superseded revie
     actor: 'alice',
     readNativeRules: () => ({ status: 'clear', login: 'alice', reads: nativeReads }),
     exec: async (file, args) => {
-      if (file === 'git' && args.includes('ls-tree')) return { stdout: 'APPROVALS.yml\n', stderr: '' };
-      if (file === 'git' && args.includes('show')) return { stdout: approvalsYaml, stderr: '' };
+      if (file === 'git' && args.includes('ls-tree')) return { stdout: treeOutput, stderr: '' };
+      if (file === 'git' && args.includes('show')) return { stdout: policyContent, stderr: '' };
       if (file === 'git' && args.includes('diff') && args.includes('--raw')) return { stdout: rawDiffLine, stderr: '' };
       if (file === 'gh' && args.includes('repos/octo/demo/git/ref/heads/main')) return { stdout: JSON.stringify({ object: { sha: BASE_SHA } }), stderr: '' };
       if (file === 'gh' && args.includes('repos/octo/demo/pulls/101')) {
@@ -867,13 +880,14 @@ test('createReality enforces effective rulesets, renamed files, superseded revie
             user: { login: 'alice', type: 'User' },
             author_association: 'OWNER',
             head: { sha: HEAD_SHA_1, ref: 'feat/42', repo: { full_name: 'octo/demo' } },
-            base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'octo/demo' } },
+            base: { sha: BASE_SHA, ref: prBaseRef, repo: { full_name: 'octo/demo' } },
           }),
           stderr: '',
         };
       }
       if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/reviews?per_page=100')) return { stdout: JSON.stringify(reviews), stderr: '' };
       if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/files?per_page=100')) return { stdout: JSON.stringify(filesPayload), stderr: '' };
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/commits?per_page=100')) return { stdout: JSON.stringify(commitsPayload), stderr: '' };
       if (file === 'gh' && args.some((a) => a.includes('/check-runs'))) return { stdout: JSON.stringify({ check_runs: [] }), stderr: '' };
       throw new Error(`Unexpected exec: ${file} ${args.join(' ')}`);
     },
@@ -885,7 +899,34 @@ test('createReality enforces effective rulesets, renamed files, superseded revie
   });
   assert.equal(renamedOk.eligible, true);
 
-  // 2. Effective ruleset required_status_checks blocks when check-runs are missing
+  // 2. Retargeted baseRef fails closed
+  prBaseRef = 'release';
+  const wrongBase = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
+  });
+  assert.equal(wrongBase.eligible, false);
+  assert.match(wrongBase.reason, /base \(release != main\)/);
+  prBaseRef = 'main';
+
+  // 3. Nested APPROVALS.yml without root policy fails closed
+  treeOutput = 'packages/core/APPROVALS.yml\ndocs/new.md\n';
+  const nestedOnly = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
+  });
+  assert.equal(nestedOnly.eligible, false);
+  assert.match(nestedOnly.reason, /Nested APPROVALS policy/);
+  treeOutput = 'APPROVALS.yml\n';
+
+  // 4. Empty root APPROVALS.yml fails closed instead of skipping evaluation
+  policyContent = '   \n';
+  const emptyPolicy = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
+  });
+  assert.equal(emptyPolicy.eligible, false);
+  assert.match(emptyPolicy.reason, /APPROVALS\.yml evaluation failed closed/);
+  policyContent = approvalsYaml;
+
+  // 5. Effective ruleset required_status_checks blocks when check-runs are missing
   nativeReads = [{ api: 'effective-rules', data: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci/test' }] } }] }];
   const missingCheck = await reality.evaluateMergeGate({
     worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
@@ -893,7 +934,7 @@ test('createReality enforces effective rulesets, renamed files, superseded revie
   assert.equal(missingCheck.eligible, false);
   assert.match(missingCheck.reason, /Required status checks not yet green.*ci\/test/);
 
-  // 3. Policy-file edit (APPROVALS.yml) is classified high risk and blocked by APPROVALS.yml
+  // 6. Policy-file edit (APPROVALS.yml) is classified high risk and blocked by APPROVALS.yml
   nativeReads = [];
   filesPayload = [{ filename: 'APPROVALS.yml', status: 'modified', additions: 1, deletions: 1 }];
   rawDiffLine = `:100644 100644 ${BASE_SHA} ${HEAD_SHA_1} M\tAPPROVALS.yml\n`;

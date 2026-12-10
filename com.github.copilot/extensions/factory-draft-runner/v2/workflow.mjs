@@ -518,11 +518,24 @@ export function defineAutonomousWorkflow({
 
         // 4. Deliver: CI check & self-healing, base freshness, ready/merge gates
         ctx.phase('Deliver');
+        const maxCiPauses = Number.isSafeInteger(args.maxCiPauses) && args.maxCiPauses > 0 ? args.maxCiPauses : 3;
         let ci = await reality.inspectCi({ headSha, signal: ctx.signal });
-        for (let poll = 0; ci.status === 'pending' && poll < ciMaxPolls; poll++) {
-          ctx.log(`[v2] Waiting for CI checks on ${headSha.slice(0, 12)} (${poll + 1}/${ciMaxPolls})`);
-          await sleep(ciPollMs, ctx.signal);
-          ci = await reality.inspectCi({ headSha, signal: ctx.signal });
+        let ciPauseCount = 0;
+        while (ci.status === 'pending') {
+          for (let poll = 0; ci.status === 'pending' && poll < ciMaxPolls; poll++) {
+            ctx.log(`[v2] Waiting for CI checks on ${headSha.slice(0, 12)} (${poll + 1}/${ciMaxPolls})`);
+            await sleep(ciPollMs, ctx.signal);
+            ci = await reality.inspectCi({ headSha, signal: ctx.signal });
+          }
+          if (ci.status !== 'pending') break;
+          if (typeof ctx.pause === 'function' && ciPauseCount < maxCiPauses) {
+            ciPauseCount++;
+            ctx.log(`[v2] Pausing (${ciPauseCount}/${maxCiPauses}) while CI checks remain pending on ${headSha.slice(0, 12)}.`);
+            await ctx.pause(`pending-ci:${headSha.slice(0, 12)}:iter-${iter}:pause-${ciPauseCount}`);
+            ci = await reality.inspectCi({ headSha, signal: ctx.signal });
+          } else {
+            break;
+          }
         }
         if (ci.status === 'failed') {
           nextTask = 'fix-ci';
@@ -531,12 +544,6 @@ export function defineAutonomousWorkflow({
           continue;
         }
         if (ci.status === 'pending') {
-          if (typeof ctx.pause === 'function') {
-            ctx.log(`[v2] Pausing while CI checks remain pending on ${headSha.slice(0, 12)}.`);
-            await ctx.pause(`pending-ci:${headSha.slice(0, 12)}:iter-${iter}`);
-            iter--; // Resume re-evaluates CI without burning a repair iteration.
-            continue;
-          }
           return finish({
             status: 'pending-ci',
             issueUrl: issue.url,

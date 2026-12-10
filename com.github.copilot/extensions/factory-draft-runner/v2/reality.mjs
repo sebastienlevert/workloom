@@ -322,7 +322,12 @@ export function createReality({
 
   async function ensureDraftPr({ branch, base, issue, title, body, signal }) {
     const existing = await findPrByBranch(branch, signal);
-    if (existing && existing.state === 'open') return { ...existing, created: false };
+    if (existing && existing.state === 'open') {
+      if (existing.baseRef && existing.baseRef !== base) {
+        throw new Error(`Open PR #${existing.number} targets base "${existing.baseRef}", expected "${base}"`);
+      }
+      return { ...existing, created: false };
+    }
     const created = await ghApi(`${repoRoot}/pulls`, {
       method: 'POST',
       body: { title, head: branch, base, body: sanitizeText(body), draft: true },
@@ -414,8 +419,8 @@ export function createReality({
       return { eligible: false, baseMoved: true, liveBase, reason: `Base branch ${base} moved to ${liveBase.slice(0, 12)}` };
     }
     const livePr = await readPr(pr, signal);
-    if (livePr.state !== 'open' || livePr.headSha !== headSha) {
-      return { eligible: false, reason: `PR #${pr} state (${livePr.state}) or head (${livePr.headSha}) changed.` };
+    if (livePr.state !== 'open' || livePr.headSha !== headSha || livePr.baseRef !== base) {
+      return { eligible: false, reason: `PR #${pr} state (${livePr.state}), head (${livePr.headSha}), or base (${livePr.baseRef} != ${base}) changed.` };
     }
     if (!new RegExp(`^Closes #${issue}\\b`, 'm').test(livePr.body)) {
       return { eligible: false, reason: `PR #${pr} body is missing standalone "Closes #${issue}".` };
@@ -525,12 +530,16 @@ export function createReality({
     } catch {
       treePaths = [];
     }
-    const rootPolicyPath = treePaths.includes('APPROVALS.yml')
-      ? 'APPROVALS.yml'
-      : treePaths.includes('APPROVALS.yaml')
-        ? 'APPROVALS.yaml'
-        : null;
+    const rootPolicyPath = treePaths.find((p) => /^APPROVALS\.yml$/i.test(p)) ??
+      treePaths.find((p) => /^APPROVALS\.yaml$/i.test(p)) ??
+      null;
     const nestedPolicies = treePaths.filter((p) => p !== rootPolicyPath && /(?:^|\/)APPROVALS\.ya?ml$/i.test(p));
+    if (nestedPolicies.length > 0 && !rootPolicyPath) {
+      return {
+        eligible: false,
+        reason: `Nested APPROVALS policy file(s) present without a root policy (${nestedPolicies.join(', ')}); autonomous merge blocked.`,
+      };
+    }
 
     let policyYaml = null;
     if (rootPolicyPath) {
@@ -549,7 +558,7 @@ export function createReality({
       }
     }
 
-    if (policyYaml) {
+    if (policyYaml !== null) {
       let parsePolicy, evaluatePolicy;
       try {
         ({ parsePolicy, evaluatePolicy } = await import('../../../../skills/approve/scripts/approval-policy.mjs'));
@@ -560,6 +569,7 @@ export function createReality({
         };
       }
       const filesRaw = await ghApi(`${repoRoot}/pulls/${pr}/files?per_page=100`, { paginate: true, signal });
+      const commitsRaw = await ghApi(`${repoRoot}/pulls/${pr}/commits?per_page=100`, { paginate: true, signal });
       const files = filesRaw.map((f) => {
         const modes = modesByPath.get(f.filename) ?? { kind: 'file', previousKind: 'file' };
         return {
@@ -578,7 +588,33 @@ export function createReality({
       const openerLogin = livePr.author ?? actor;
       const openerWrite = openerLogin.toLowerCase() === actor.toLowerCase() ||
         ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(livePr.authorAssociation);
-      const outsideContributor = isFork || !openerWrite;
+
+      const authorMap = new Map();
+      authorMap.set(openerLogin.toLowerCase(), {
+        login: openerLogin,
+        kind: livePr.authorType === 'Bot' ? 'bot' : 'human',
+        writeAccess: openerWrite,
+      });
+      let authorsComplete = Array.isArray(commitsRaw) && commitsRaw.length > 0;
+      let latestCommitAuthor = openerLogin;
+      for (const commit of Array.isArray(commitsRaw) ? commitsRaw : []) {
+        const login = commit?.author?.login;
+        if (!login) {
+          authorsComplete = false;
+          continue;
+        }
+        const key = login.toLowerCase();
+        if (!authorMap.has(key)) {
+          authorMap.set(key, {
+            login,
+            kind: commit.author?.type === 'Bot' ? 'bot' : 'human',
+            writeAccess: key === actor.toLowerCase(),
+          });
+        }
+        if (commit.sha === headSha) latestCommitAuthor = login;
+      }
+      const authors = [...authorMap.values()];
+      const outsideContributor = isFork || !openerWrite || authors.some((a) => !a.writeAccess);
 
       const highRiskPathPattern = /(?:^|\/)(?:APPROVALS\.(?:md|ya?ml)|AGENTS\.md|CODEOWNERS|\.git[^/]*)$|^\.github\//i;
       const totalDiffLines = files.reduce((sum, f) => sum + (f.additions ?? 0) + (f.deletions ?? 0), 0);
@@ -598,14 +634,14 @@ export function createReality({
           baseSha,
           base,
           filesComplete: true,
-          authorsComplete: true,
+          authorsComplete,
           approvalsComplete: true,
           isFork,
           outsideContributor,
           files,
-          authors: [{ login: openerLogin, kind: livePr.authorType === 'Bot' ? 'bot' : 'human', writeAccess: openerWrite }],
+          authors,
           openedBy: openerLogin,
-          latestCommit: { authorLogin: openerLogin, pusherLogin: actor },
+          latestCommit: { authorLogin: latestCommitAuthor, pusherLogin: actor },
           approvals: [...latestByReviewer.values()].map((r) => {
             const login = r.user?.login ?? '';
             const writeAccess = login.toLowerCase() === actor.toLowerCase() ||
