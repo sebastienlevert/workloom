@@ -130,7 +130,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   projectEvents = (events) => events, readEventPage = (page) => page,
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
-  agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens } = {}) {
+  agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens,
+  nativeAssessmentSupport } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -775,8 +776,15 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             const phaseStartLabel = 'Controller-verified phase start (data): ';
             const packetLine = prompt.split('\n').find((line) => line.startsWith(phaseStartLabel));
             const startLabel = 'Read-only start receipt (data): ';
+            const nativeAssessment = opts.schema.required.length === 1 && opts.schema.required[0] === 'status';
             let handoff, start, packet;
-            if (token) {
+            if (nativeAssessment) {
+              assert.equal(attempt.phase, 'assess');
+              assert.equal(mode, 'execute');
+              assert(!token && !packetLine && !prompt.includes(startLabel) && !prompt.includes(path));
+              assert.match(prompt, /Omit attemptId, binding and phaseStartFingerprint/);
+              packet = journal.read(`${attempt.attemptId}:phase-start:execute`);
+            } else if (token) {
               assert(!packetLine && !prompt.includes(startLabel) && !prompt.includes(path));
               assert(!Object.hasOwn(attempt, 'configFingerprint') && !Object.hasOwn(attempt, 'selection'));
               assert.equal(token, journal.read(opts.label.includes(':worker-recovery:')
@@ -826,10 +834,11 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             if (attempt.selection?.profileSource) assert.equal(attempt.selection.phase, profileKey);
             else assert.equal(opts.model, profile.selections[profileKey].model);
             if (!token) {
-              assert.equal(opts.model, attempt.selection.model);
-              assert.equal(opts.reasoningEffort, attempt.selection.reasoningEffort);
+              const selection = attempt.selection ?? profile.selections[profileKey];
+              assert.equal(opts.model, selection.model);
+              assert.equal(opts.reasoningEffort, selection.reasoningEffort);
             }
-            calls.push({ attempt, mode, prompt, handoff, packet });
+            calls.push({ attempt, mode, prompt, handoff, packet, ...(nativeAssessment && { nativeAssessment: true }) });
             const result = passed(attempt, risky);
             const observation = { label: opts.label, runId: ctx.runId, agentId: `agent-${calls.length}`,
               toolCallId: `native-tool-${calls.length}`, status: 'running',
@@ -839,6 +848,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
             enter(observation);
             try {
               const response = respond ? await respond({ attempt, mode, prompt, result, publications, handoff, packet }) : result;
+              if (nativeAssessment) return response;
               if (token) {
                 const reply = response && { phaseStartFingerprint: token, ...response };
                 const final = { agentId: observation.agentId, type: 'assistant.message',
@@ -920,7 +930,8 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     },
   };
   let controller;
-  const connect = (privateProtocol = privateCritique === 'default' ? undefined : privateCritique ? 1 : 0) => {
+  const connect = (privateProtocol = privateCritique === 'default' ? undefined : privateCritique ? 1 : 0,
+    assessmentSupport = nativeAssessmentSupport) => {
     const storage = openJournal(path);
     journal = afterClaim ? { ...storage, claim(key, value) {
       const claimed = storage.claim(key, value);
@@ -929,6 +940,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
     } } : storage;
     workflow = defineDraftWorkflow(journal, undefined, {
       observeDecisionRoute, candidateEvidence: candidateEvidence ?? (async () => 'a'.repeat(64)), observeLens,
+      nativeAssessmentSupport: assessmentSupport,
     });
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       schedulePanels: observePanelCapacity, coordinationEnabled: agentic,
@@ -936,6 +948,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
       phaseStartProtocol: phaseStart ? 1 : 0,
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
       capabilityProtocol: capability ? 1 : 0,
+      nativeAssessmentSupport: assessmentSupport,
       ...(profileReaders ? { profileReaders } : { resolveProfile: async () => profile }) });
   };
   connect();
@@ -2344,6 +2357,142 @@ test('separate validation cannot run without bound policy or advance on invalid 
     assert.equal(h.calls.filter(({ attempt, mode }) => attempt.phase === 'validate' && mode === 'execute').length,
       invalid === 'undeclared' ? 0 : 1);
     if (invalid === 'undeclared') assert(!h.calls.some(({ attempt }) => attempt.phase === 'implement'));
+  }
+});
+
+test('native draft assessment journals only the attributable substantive outcome', async (t) => {
+  let canonical;
+  for (const variant of ['echo-free', 'explanation', 'matching echoes', 'hold', 'legacy', 'scheduled']) {
+    await t.test(variant, async (t) => {
+      const supported = variant !== 'legacy';
+      const h = await harness(t, { phaseStart: true, loop: true, workerRecovery: true,
+        nativeAssessmentSupport: supported ? 1 : undefined,
+        ...(variant === 'scheduled' && { panel: true, observePanelCapacity: true }),
+        respond({ attempt, result, packet }) {
+          if (attempt.phase !== 'assess') return result;
+          if (variant === 'hold') return { status: 'blocked', disposition: 'candidate-changed', reason: 'Unbounded wording '.repeat(200) };
+          const reply = { status: result.status, receipt: result.receipt };
+          if (variant === 'matching echoes') return { ...reply, attemptId: attempt.attemptId, binding: attempt.binding,
+            phaseStartFingerprint: packet.fingerprint };
+          if (variant === 'explanation') return { ...reply, explanation: 'Private explanation '.repeat(100), reason: 'Optional detail' };
+          return variant === 'legacy' ? result : reply;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      const { result } = await h.settle();
+      const call = h.calls.find(({ attempt }) => attempt.phase === 'assess');
+      const saved = h.read('native-run:assess:result');
+      assert.equal(Boolean(call.nativeAssessment), supported);
+      assert.equal(h.read(issueKey(scope)).binding.nativeAssessment, supported ? 1 : undefined);
+      assert.equal(saved.phaseStartFingerprint, h.read('native-run:assess:phase-start:execute').fingerprint);
+      assert.equal(saved.binding, h.read('native-run:assess:intent'));
+      assert(h.calls.filter(({ attempt }) => attempt.phase !== 'assess').every(({ nativeAssessment, prompt }) =>
+        !nativeAssessment && prompt.includes('Controller-checked reply token:')));
+      if (variant === 'hold') {
+        assert.equal(result.status, 'blocked');
+        assert.equal(saved.status, 'blocked');
+        assert.match(saved.reason, /^phase-candidate-changed:/);
+        assert(!JSON.stringify(saved).includes('Unbounded wording'));
+      } else {
+        assert.equal(result.status, 'verified-draft');
+        assert.equal(result.head, target.head);
+        assert.equal(result.base, target.baseSha);
+        canonical ??= saved;
+        if (['explanation', 'matching echoes'].includes(variant)) assert.deepEqual(saved, canonical);
+      }
+    });
+  }
+});
+
+test('native draft assessment cannot promote foreign, ambiguous or incomplete evidence', async (t) => {
+  const invalid = {
+    attemptId: 'foreign:assess',
+    binding: 'e'.repeat(64),
+    phaseStartFingerprint: 'e'.repeat(64),
+    'foreign native call': null,
+    'duplicate native settlement': null,
+    'missing validation': null,
+    'missing closing link': null,
+    'missing proof': null,
+    'stale head': null,
+    'stale base': null,
+    'prose-only': null,
+  };
+  for (const [variant, foreign] of Object.entries(invalid)) {
+    await t.test(variant, async (t) => {
+      const h = await harness(t, { phaseStart: true, loop: true, workerRecovery: true, nativeAssessmentSupport: 1,
+        projectUsage(agents) {
+          const observed = agents.find(({ label, status }) => label.endsWith(':assess:execute') && status === 'completed');
+          if (!observed) return agents;
+          if (variant === 'duplicate native settlement') return [...agents, { ...observed, agentId: 'another' }];
+          if (variant === 'foreign native call') return agents.map((agent) => agent === observed ? { ...agent, runId: 'another' } : agent);
+          return agents;
+        },
+        respond({ attempt, mode, result }) {
+          if (variant === 'missing validation' && attempt.phase === 'implement') {
+            delete result.receipt.validation;
+            return result;
+          }
+          if (attempt.phase !== 'assess') return result;
+          if (mode !== 'execute') return null;
+          const { receipt, status } = result;
+          if (foreign) return { status, receipt, [variant]: foreign };
+          if (variant === 'missing closing link') delete receipt.closingIssue;
+          if (variant === 'missing proof') delete receipt.proofCommentId;
+          if (variant === 'stale head') receipt.head = '1'.repeat(40);
+          if (variant === 'stale base') receipt.baseSha = '1'.repeat(40);
+          if (variant === 'prose-only') return { status, explanation: 'All checks passed for this draft.' };
+          return { status, receipt };
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      const first = await h.settle();
+      assert.notEqual(first.result?.status, 'verified-draft');
+      const second = first.status === 'paused' ? await h.invoke({ action: 'resume', ...select }) : first;
+      assert.notEqual(second.result?.status, 'verified-draft');
+      assert.notEqual(h.read('native-run:assess:result')?.status, 'passed');
+      const writes = h.calls.filter(({ attempt, mode }) => mode === 'execute' &&
+        ['plan', 'implement', 'proof', 'ready', 'ship'].includes(attempt.phase)).map(({ attempt }) => attempt.phase);
+      assert.deepEqual(writes, variant === 'missing validation' ? ['plan', 'implement'] : ['plan', 'implement', 'proof']);
+    });
+  }
+});
+
+test('native draft assessment resumes before or after durable claim without repeating effects', async (t) => {
+  for (const variant of ['lost return', 'saved result', 'lost support']) {
+    await t.test(variant, async (t) => {
+      let interrupted = false;
+      const h = await harness(t, { phaseStart: true, loop: true, workerRecovery: true, nativeAssessmentSupport: 1,
+        afterClaim(key) {
+          if (key === 'native-run:assess:result' && variant !== 'lost return' && !interrupted) {
+            interrupted = true;
+            throw new Error('Parent interrupted after durable claim');
+          }
+        },
+        respond({ attempt, mode, result, prompt }) {
+          if (attempt.phase !== 'assess') return result;
+          if (mode === 'reconcile') {
+            assert.match(prompt, /Read-only recovery/);
+            assert.match(prompt, /Echo the token in phaseStartFingerprint/);
+            return result;
+          }
+          if (variant === 'lost return') throw new Error('Native result lost');
+          return { status: result.status, receipt: result.receipt };
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      assert.notEqual((await h.settle()).result?.status, 'verified-draft');
+      h.connect(undefined, variant === 'lost support' ? 0 : 1);
+      const resumed = await h.invoke({ action: 'resume', ...select });
+      assert.equal(resumed.result.status, variant === 'lost support' ? 'blocked' : 'verified-draft');
+      if (variant !== 'lost support') {
+        assert.equal(resumed.result.head, target.head);
+        assert.equal(resumed.result.base, target.baseSha);
+      }
+      assert.deepEqual(h.calls.map(({ attempt, mode }) => `${attempt.phase}:${mode}`),
+        ['triage:execute', 'draft-plan:execute', 'plan:execute', 'implement:execute', 'review:execute', 'proof:execute',
+          'assess:execute', ...(variant === 'lost return' ? ['assess:reconcile'] : [])]);
+    });
   }
 });
 

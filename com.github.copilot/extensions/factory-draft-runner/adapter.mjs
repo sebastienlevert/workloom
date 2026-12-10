@@ -25,7 +25,8 @@ import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promot
 import { dispatchPrivateCritique, handoffFailure, privateCritiqueVersion, verifyImplementStartFailure, verifyLegacyPrivateFailure,
   verifySettledBaseMovement } from './private-critique.mjs';
 import { baseMovementVersion, baseRevalidation, scopeAtBase } from './private-base.mjs';
-import { phaseHoldKinds, PhaseStartError, workerStartFailure } from './phase-start.mjs';
+import { assessmentUnattributed, bindAssessmentReply, nativeAssessmentVersion, phaseHoldKinds, PhaseStartError,
+  usesNativeAssessment, workerStartFailure } from './phase-start.mjs';
 import { observedLensReply, observeCoordinatorResult, projectWorkerTask, recoveryInstruction, settledWorkerEvidence, verifiedRecoveryKeys,
   workerRecoveryVersion } from './worker-recovery.mjs';
 
@@ -86,6 +87,7 @@ const replySchema = {
 const phaseStartReplySchema = { ...replySchema, required: [...replySchema.required, 'phaseStartFingerprint'],
   properties: { ...replySchema.properties, phaseStartFingerprint: { type: 'string' },
     disposition: { enum: phaseHoldKinds } } };
+const assessmentReplySchema = { ...phaseStartReplySchema, required: ['status'] };
 const capabilitySchema = (schema, attempt) => attempt.capabilityProtocol ? {
   ...schema, properties: { ...schema.properties, holdDiagnostic: holdDiagnosticSchema },
 } : schema;
@@ -94,6 +96,7 @@ const hostGuidanceMarker = /\r?\n<!-- workloom:github-target:v1 -->/;
 const runnerDiscovery = 'Use the tool named in the [Factory skill](../SKILL.md) and call `start`:';
 const legacyRunnerDiscovery = 'Discover the packaged `workloom_factory_draft_runner` tool and call `start`:';
 const movementOverlay = /\r?\n<!-- workloom:base-movement:v1 -->/;
+const assessmentOverlay = /\r?\n<!-- workloom:native-assessment:v1 -->\r?\n/;
 const routingGuide = /\r?\n<!-- workloom:repository-routing:v1 -->/;
 const schedulingGuide = /\r?\n<!-- workloom:review-scheduling:v1 -->/;
 const ownerVersion = (text, movement) => {
@@ -488,7 +491,7 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection,
 }
 
 function ownerInstructions(endpoint, feedback, splitProof, checks, validation, feedbackProtocol, panelProtocol, privateCritiqueProtocol,
-  phaseStartProtocol, baseMovement, capabilityProtocol) {
+  phaseStartProtocol, baseMovement, capabilityProtocol, nativeAssessment) {
   const instructions = loadOwners(endpoint, feedback, splitProof, checks, validation, panelProtocol, baseMovement);
   if (feedbackProtocol) instructions['feedback-loop'] = ownerVersion(readFileSync(
     new URL('../../../skills/factory/references/feedback-loop.md', import.meta.url), 'utf8'), baseMovement);
@@ -503,7 +506,12 @@ function ownerInstructions(endpoint, feedback, splitProof, checks, validation, f
     const path = new URL('../../../skills/factory/references/phase-start-v1.md', import.meta.url);
     const file = lstatSync(path);
     assert(file.isFile() && file.size <= 32768, 'Bundled phase start instructions unavailable');
-    instructions['phase-start'] = readFileSync(path, 'utf8');
+    const [strict, assessment] = readFileSync(path, 'utf8').split(assessmentOverlay);
+    instructions['phase-start'] = strict;
+    if (nativeAssessment) {
+      assert(assessment, 'Bundled native draft assessment instructions unavailable');
+      instructions['native-assessment'] = assessment;
+    }
   }
   if (capabilityProtocol) {
     const path = new URL('../../../skills/factory/references/capability-holds-v1.md', import.meta.url);
@@ -517,10 +525,11 @@ function ownerInstructions(endpoint, feedback, splitProof, checks, validation, f
 function workflowBinding({ binding, fingerprint }, runId, scope = binding.scope) {
   const { profile, feedback, splitProof, validationProtocol, panelProtocol, feedbackProtocol, critiqueRecovery,
     privateCritiqueProtocol, privateRecovery, phaseStartProtocol, implementRecovery, baseMovement, movementRecovery,
-    workerRecoveryProtocol, capabilityProtocol, coordination } = binding;
+    workerRecoveryProtocol, capabilityProtocol, coordination, nativeAssessment } = binding;
   return { runId, scope, configFingerprint: profile?.configFingerprint, feedback, splitProof, validationProtocol,
     panelProtocol, feedbackProtocol, critiqueRecovery, privateCritiqueProtocol, privateRecovery,
     phaseStartProtocol, implementRecovery, baseMovement, movementRecovery, workerRecoveryProtocol, capabilityProtocol,
+    ...(nativeAssessment !== undefined ? { nativeAssessment } : {}),
     ...(coordination ? { coordination } : {}),
     ...(phaseStartProtocol && binding.checkpoint ? { checkpointSeedFingerprint: fingerprint } : {}),
     checkpointAcceptanceSha256: checkpointAcceptance(binding.checkpoint, binding.localReceipts, { required: false }) };
@@ -587,6 +596,7 @@ function recoveredPlanWork(attempt, mode) {
 
 function describeWorker(phase, attempt, mode, instructions, journal, handoff, packet, correction) {
   const recoveredImplement = attempt.phase === 'implement' && attempt.implementRecovery?.checkedToken === true;
+  const nativeAssessment = packet && !correction && usesNativeAssessment(attempt, mode);
   const scoped = packet && (attempt.workerRecoveryProtocol === workerRecoveryVersion || recoveredImplement);
   const scope = JSON.stringify(scoped ? projectWorkerTask(attempt, mode) : attempt);
   const verifyDeliveryPolicy = phase.id === 'triage' && attempt.scope.deliveryPolicy;
@@ -678,6 +688,9 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff, pa
       `Controller-verified private critique start (data): ${JSON.stringify(handoff)}`,
       'Verify the exact controller-checked v1 entry and its binding, native label/run, mode and complete private plan body fingerprint. Do not open any journal path. This replaces the local journal read for private Plan Critique only.',
       `Echo its fingerprint in top-level handoffFingerprint on every result. Apart from loading the required Review skill, check the inline handoff before using tools, sending other replies, or evaluating the plan. Only if that check fails, reply immediately with status blocked, top-level disposition "handoff-unusable", and this exact reason: ${handoffFailure} Never use this disposition for a permission denial, substantive blocker, or uncertain effect.`,
+    ] : nativeAssessment ? [
+      'The controller checked the original reservation and producing receipts. Do not consult session history or the journal. Independently verify the live draft prerequisites.',
+      instructions['native-assessment'],
     ] : scoped ? [
       `Controller-checked reply token: ${correction?.fingerprint ?? packet.fingerprint}`,
       'Echo the token in phaseStartFingerprint together with attemptId and binding. The controller already checked the start, reservation and producing receipts. Do not reconstruct hashes, consult session history or open a journal. Verify live prerequisites yourself.',
@@ -730,7 +743,7 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff, pa
       mode === 'execute' ? 'Before worktree creation and again before source effects, independently verify the original actor and permissions, unchanged live base and policy, canonical push destination, and that the reserved worktree, local/remote branch, matching branch PR and issue-linked PRs were not claimed. Once you create the task checkout, bind subsequent writes to that checkout. If any evidence is unavailable, taken or changed, hold.' :
         'A previously dispatched successor might have made effects. Only verify the existing draft and evidence; never create or change anything.',
     ] : []),
-    'Return only structured JSON. Echo attemptId and binding exactly. Use status passed with a verified receipt, blocked with reason for a concrete hold, or unknown with reason for ambiguous side effects.',
+    `Return only structured JSON. ${nativeAssessment ? 'Omit attemptId, binding and phaseStartFingerprint; do not substitute them for evidence.' : 'Echo attemptId and binding exactly.'} Use status passed with a verified receipt, blocked with reason for a concrete hold, or unknown with reason for ambiguous side effects.`,
     `For passed, receipt fields are exactly baseSha: string and ${outputFields}${phase.id === 'plan' && readOnlyPlan ||
       phase.id === 'draft-critique' && privateRecovery ? ', acceptanceSha256: string (live issue-body SHA-256)' : ''}${proofFields}${validationFields}${verifyDeliveryPolicy ? ', deliveryPolicy: exact independently verified scope.deliveryPolicy' : ''}${verifyPanelPolicy ? ', panelPolicy: normalized trusted-base panel observation' : ''}${repairRoute ? ', finding: string only when clean is false' : ''}${loopFields}${capabilityFields}. Do not return raw logs, prompts or credentials.`,
     ...(attempt.capabilityProtocol ? [instructions['capability-holds']] : []),
@@ -786,7 +799,8 @@ async function liveCandidateEvidence(scope, inputs, signal) {
 }
 
 export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.rpc?.model,
-  { observeDecisionRoute, candidateEvidence = liveCandidateEvidence, observeLens = observedLensReply } = {}) {
+  { observeDecisionRoute, candidateEvidence = liveCandidateEvidence, observeLens = observedLensReply,
+    nativeAssessmentSupport } = {}) {
   return {
     meta: {
       name: workflowName,
@@ -838,12 +852,17 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
       const feedback = kickoff.binding.feedback === true;
       const splitProof = kickoff.binding.splitProof === true;
       const { validationProtocol, panelProtocol, feedbackProtocol, privateCritiqueProtocol, privateRecovery,
-        phaseStartProtocol, baseMovement, movementRecovery, workerRecoveryProtocol, capabilityProtocol } = kickoff.binding;
+        phaseStartProtocol, baseMovement, movementRecovery, workerRecoveryProtocol, capabilityProtocol, nativeAssessment } = kickoff.binding;
       assert(panelProtocol === undefined || panelProtocol === 1, 'Incompatible review panel protocol');
       assert(phaseStartProtocol === undefined || phaseStartProtocol === 1, 'Incompatible phase start protocol');
       assert(workerRecoveryProtocol === undefined || workerRecoveryProtocol === workerRecoveryVersion &&
         phaseStartProtocol === 1 && feedbackProtocol === 1 && scope && !batch && !kickoff.binding.retryOf,
       'Incompatible worker recovery protocol');
+      assert(nativeAssessment === undefined || nativeAssessment === nativeAssessmentVersion &&
+        scope?.endpoint === 'draft' && workerRecoveryProtocol === workerRecoveryVersion &&
+        !kickoff.binding.checkpoint && !kickoff.binding.promotion, 'Incompatible draft assessment protocol');
+            if (nativeAssessment !== undefined && (nativeAssessmentSupport !== nativeAssessment || typeof ctx.agent !== 'function'))
+        return { status: 'blocked', phase: 'assess', reason: 'The pinned native assessment call/result contract is unavailable.' };
       assert(capabilityProtocol === undefined || capabilityProtocol === capabilityVersion &&
         phaseStartProtocol === 1 && (feedbackProtocol === 1 || kickoff.binding.promotion?.plan?.capabilityAssessment ||
           kickoff.binding.checkpoint && kickoff.binding.localReceipts?.plan?.capabilityAssessment),
@@ -862,7 +881,8 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         'Base movement recovery does not match its reserved successor');
       const instructions = pinnedOwnerInstructions(
         ownerInstructions(scope?.endpoint ?? 'draft', feedback, splitProof, kickoff.binding.requiredChecksOnly,
-          validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, baseMovement, capabilityProtocol),
+          validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, baseMovement, capabilityProtocol,
+          nativeAssessment),
         kickoff.binding.owners, !(scope ?? batch?.issues[0])?.host);
       const reviewOwner = privateCritiqueProtocol === privateCritiqueVersion ? {
         path: fileURLToPath(new URL('../../../skills/review/SKILL.md', import.meta.url)),
@@ -1239,6 +1259,12 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             const nativePhase = async () => {
               const prompt = describeWorker(phase, attempt, mode, instructions, journal, undefined, packet, correction);
               const label = correction?.label ?? `${attempt.attemptId}:${mode}`;
+              const attributed = packet && !correction && usesNativeAssessment(attempt, mode);
+              if (attributed) {
+                const before = await inspect();
+                if (before?.liveAgentCount !== 0 || before.agents.some((agent) => agent.label === label))
+                  return assessmentUnattributed;
+              }
               if (packet) {
                 if (correction) {
                   const detail = await ctx.session.workflow.getRunDetail(ctx.runId);
@@ -1259,8 +1285,17 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
                     packet.label === `${attempt.attemptId}:${mode}`);
                 } catch { throw new PhaseStartError(); }
               }
-              const response = await nativeAgent(prompt, { label, schema: capabilitySchema(packet ? phaseStartReplySchema : replySchema, attempt),
+              const response = await nativeAgent(prompt, { label, schema: capabilitySchema(attributed ? assessmentReplySchema :
+                packet ? phaseStartReplySchema : replySchema, attempt),
                 model: attempt.selection.model, reasoningEffort: attempt.selection.reasoningEffort });
+              if (attributed) {
+                // ctx.agent returns the RPC response to this exact run/activation and invocation.
+                // History only vetoes questionable settlement; it cannot supply a replacement reply.
+                const detail = await inspect();
+                if (detail?.liveAgentCount !== 0 || terminalWorker(detail, ctx.runId, label)?.status !== 'completed')
+                  return assessmentUnattributed;
+                return bindAssessmentReply(attempt, packet, response);
+              }
               if (correction && response != null) {
                 const detail = await ctx.session.workflow.getRunDetail(ctx.runId);
                 const matches = detail.agents.filter((agent) => agent.label === label);
@@ -1748,7 +1783,7 @@ async function bindLegacyPrivateRetry(session, native, kickoff, journal, scope, 
   const { feedback, splitProof, requiredChecksOnly, validationProtocol, feedbackProtocol, panelProtocol, owners } = original.binding;
   pinnedOwnerInstructions(ownerInstructions(scope.endpoint, feedback, splitProof, requiredChecksOnly,
     validationProtocol, feedbackProtocol, panelProtocol, undefined, original.binding.phaseStartProtocol, undefined,
-    original.binding.capabilityProtocol), owners, !scope.host);
+    original.binding.capabilityProtocol, original.binding.nativeAssessment), owners, !scope.host);
   let observed;
   try { observed = await verifyLegacyPrivateFailure(session, journal, native, hold); }
   catch { throw new assert.AssertionError({ message: 'Native evidence does not prove an exact legacy pre-review journal read failure distinct from permission denial.' }); }
@@ -1830,7 +1865,7 @@ async function bindMovementRetry(session, native, kickoff, journal, requested, e
   'The settled native hold, original scope or explicit retry authority does not match.');
   pinnedOwnerInstructions(ownerInstructions(scope.endpoint, binding.feedback, binding.splitProof, binding.requiredChecksOnly,
     binding.validationProtocol, binding.feedbackProtocol, binding.panelProtocol, binding.privateCritiqueProtocol,
-    binding.phaseStartProtocol, binding.baseMovement, binding.capabilityProtocol), binding.owners, !scope.host);
+    binding.phaseStartProtocol, binding.baseMovement, binding.capabilityProtocol, binding.nativeAssessment), binding.owners, !scope.host);
   const observed = await verifySettledBaseMovement(session, journal, native, trigger, typed && revalidation);
   assert(observed.observedSha === requested.baseSha, 'The requested revision is not the independently corroborated target advance.');
   let legacy;
@@ -1888,7 +1923,8 @@ async function bindImplementRetry(session, native, kickoff, journal, scope, evid
   const { feedback, splitProof, requiredChecksOnly, validationProtocol, feedbackProtocol, panelProtocol,
     privateCritiqueProtocol, phaseStartProtocol, baseMovement, capabilityProtocol, owners } = kickoff.binding;
   pinnedOwnerInstructions(ownerInstructions(scope.endpoint, feedback, splitProof, requiredChecksOnly, validationProtocol,
-    feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, baseMovement, capabilityProtocol), owners, !scope.host);
+    feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, baseMovement, capabilityProtocol,
+    kickoff.binding.nativeAssessment), owners, !scope.host);
   const observed = await verifyImplementStartFailure(session, journal, native, prior.hold);
   const { issueBodySha256, issueCreatedAt, issueLastEditedAt, implement } = evidence ?? {};
   const timestamp = (value) => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value)
@@ -1917,7 +1953,7 @@ export function createController({ session, journal, workflow,
   profileReaders, resolveProfile = (target) => pinProfile(session.rpc?.model, undefined, { ...profileReaders, target }),
   feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = privateCritiqueVersion, phaseStartProtocol = 1,
   baseMovement = baseMovementVersion, workerRecoveryProtocol = workerRecoveryVersion, capabilityProtocol = capabilityVersion,
-  schedulePanels = true, coordinationEnabled = true, now = Date.now }) {
+  schedulePanels = true, coordinationEnabled = true, nativeAssessmentSupport, now = Date.now }) {
   assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
   assert([0, 1, privateCritiqueVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
   assert(workerRecoveryProtocol === 0 || workerRecoveryProtocol === workerRecoveryVersion, 'Unknown worker recovery protocol');
@@ -2317,6 +2353,9 @@ export function createController({ session, journal, workflow,
       loopProtocol && !privateRecovery && !critiqueRecovery && !implementRecovery ? (start ? baseMovement : retryBaseMovement) : undefined;
     const capabilities = startProtocol && (loopProtocol && (start ? capabilityProtocol : retryOf && existing.binding.capabilityProtocol) ||
       continuation && localReceipts?.plan.capabilityAssessment && capabilityVersion);
+    const nativeAssessment = start && scope?.endpoint === 'draft' && startProtocol && loopProtocol &&
+      workerRecoveryProtocol === workerRecoveryVersion && nativeAssessmentSupport === nativeAssessmentVersion
+      ? nativeAssessmentVersion : undefined;
     const coordination = start ? coordinationEnabled && feedbackProtocol && panelProtocol && panelScheduling &&
       args.coordination !== 'deterministic' && coordinationPin : retryOf && existing.binding.coordination;
     verifyCoordinationPin(coordination || undefined);
@@ -2330,6 +2369,7 @@ export function createController({ session, journal, workflow,
       ...(movementProtocol ? { baseMovement: movementProtocol } : {}),
       ...(startProtocol ? { phaseStartProtocol: startProtocol } : {}),
       ...(start && scope && startProtocol && loopProtocol && workerRecoveryProtocol ? { workerRecoveryProtocol } : {}),
+      ...(nativeAssessment !== undefined ? { nativeAssessment } : {}),
       ...(capabilities ? { capabilityProtocol: capabilities } : {}),
       ...(coordination ? { coordination } : {}),
       requiredChecksOnly: true,
@@ -2338,7 +2378,7 @@ export function createController({ session, journal, workflow,
         ...(localReceipts ? { localReceipts } : {}), ...(recoveryRetry ? { recoveryRetry } : {}),
         ...(readinessRetry ? { readinessRetry } : {}), ...(shipRetryOf ? { shipRetryOf } : {}) } : {}),
       owners: digest(ownerInstructions(scope?.endpoint ?? 'draft', true, splitProof, true, validationProtocol, loopProtocol,
-        reviewProtocol, privateProtocol, startProtocol, movementProtocol, capabilities)),
+        reviewProtocol, privateProtocol, startProtocol, movementProtocol, capabilities, nativeAssessment)),
       ...(retryOf ? { retryOf } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}),
       ...(privateRecovery ? { privateRecovery } : {}),
       ...(implementRecovery ? { implementRecovery } : {}), ...(recoveryMovement ? { movementRecovery: recoveryMovement } : {}) };
