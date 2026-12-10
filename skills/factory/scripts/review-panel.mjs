@@ -6,11 +6,63 @@ import { githubHost, githubRoot } from '../../setup-repo/scripts/github-target.m
 import { modelPanelGrant, modelPanelGrants } from './panel-scheduling.mjs';
 
 export const panelVersion = 1;
+export const panelBodyLimit = 12000;
+const findingLimits = { invariant: 160, trigger: 160, impact: 160, correction: 160, evidence: 256 };
+const summaryLimit = 450;
+const dispositionLimit = 160;
+const evidenceTarget = 160;
+const formatFields = new Set(['summary', 'finding', ...Object.keys(findingLimits), 'disposition evidence']);
+const formatProblems = new Set(['missing', 'unsafe', 'over hard limit']);
+export const panelBodyHold = 'The review panel exceeds its publication budget. Use the authorized review path to supply concise findings without removing their evidence.';
+export const panelHistoryHold = 'Required reviewer ownership or native history could not be verified. Check the original read-only review evidence; no retry was authorized.';
+export const panelRecoveryHold = 'Required reviewer evidence did not qualify for bounded recovery. Check the original review evidence; no retry was authorized.';
+export const panelDispatchHold = 'A lens dispatch has unresolved native ownership or capacity. Verify the original settlement; no retry was authorized.';
+export const panelFindingGuidance = `Use one line per field; limits are UTF-16 code units. Summary: ${summaryLimit}; invariant, trigger, impact, correction and prior disposition evidence: ${dispositionLimit} each. Finding evidence: aim for ${evidenceTarget}, hard limit ${findingLimits.evidence}. Preserve the precise observation and source (repository-relative path/line or a same-repository HTTPS permalink without query); never include private paths, credentials, logs or unsafe markup.`;
+
+class LensFormatError extends Error {
+  constructor(lens, field, problem) {
+    super(`Review lens ${lens}: ${field} is ${problem}. Supply concise, safe evidence through the authorized review path.`);
+  }
+}
+
+export const lensFormatHold = (error) => error instanceof LensFormatError ? error.message : undefined;
+
+export function isPanelHoldReason(reason) {
+  if ([panelBodyHold, panelHistoryHold, panelRecoveryHold, panelDispatchHold].includes(reason)) return true;
+  if (typeof reason !== 'string' || reason.length > 176) return false;
+  const match = /^Review lens ([a-z][a-z0-9-]{0,31}): ([a-z ]+) is ([a-z ]+)\. Supply concise, safe evidence through the authorized review path\.$/.exec(reason);
+  return !!match && formatFields.has(match[2]) && formatProblems.has(match[3]);
+}
+
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const binding = (value) => hash(JSON.stringify(value, (_key, current) => current && typeof current === 'object' && !Array.isArray(current)
   ? Object.fromEntries(Object.keys(current).sort().map((key) => [key, current[key]])) : current));
 const text = (value, maximum) => typeof value === 'string' && value.trim().length > 0 &&
   value.length <= maximum && !/[\x00-\x1f<>]/.test(value);
+const pathComponent = /^[a-z0-9_.-]+$/i;
+function safePanelProse(value, candidate) {
+  if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}<>\\]/u.test(value) ||
+    /\]\s*[\[(]|^\s*\[[^\]]+\]:|&(?:#\d+|#x[\da-f]+|[a-z]+);|(?:^|\s)~\/|\b[\w.+-]+@[\w.-]+\b|\bwww\./i.test(value) ||
+    /\b(?:bearer|basic)\s+\S+|\b(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?\s*[:=]|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA|ASIA|eyJ)[\w-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----/i.test(value) ||
+    /^\s*(?:\{\s*"|\[\s*["{\[]|(?:trace|debug|info|warn|error|fatal)\s*[:\[]|\$\s|\d{4}-\d{2}-\d{2}[T ])/i.test(value)) return false;
+  const root = `${githubRoot(candidate)}/`;
+  const rest = value.replace(/https:\/\/[^\s`"',;)]+/gi, (url) =>
+    url.startsWith(root) && /^(?:blob|tree|issues|pull|commit|actions\/runs)\/[a-z0-9_.#/-]+$/i.test(url.slice(root.length)) &&
+    !url.slice(root.length).split('/').some((part) => part === '.' || part === '..') ? '' : url);
+  if (/\b[a-z][a-z0-9+.-]*:\/|\b(?:file|data|javascript|mailto):|(?:^|[\s`"'(=])\/|(?:^|\/)\.\.(?:\/|$)/i.test(rest)) return false;
+  return !rest.split(/[\s`"'(),;:]+/).some((part) => part.includes('/') &&
+    part.replace(/#L\d+(?:-L\d+)?\.?$/, '').split('/')
+      .some((component) => !pathComponent.test(component) || component === '.' || component === '..'));
+}
+
+function verifyProse(attempt, field, value, limit) {
+  const reject = (problem) => { throw new LensFormatError(attempt.lens.id, field, problem); };
+  if (value === undefined || value === null) reject('missing');
+  if (typeof value !== 'string') reject('unsafe');
+  if (value.length > limit) reject('over hard limit');
+  if (!safePanelProse(value, attempt.candidate)) reject('unsafe');
+  if (!value.trim()) reject('missing');
+}
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const defaults = [
   { id: 'architecture', required: true, scope: 'Argue the simplest viable alternative. Challenge owners and competing sources of truth with concrete failure, retry, concurrency, version skew and rollback sequences where relevant. A blocking finding must name the invariant, trigger, impact and smallest correction. If clean, explain the strongest objections tested and why they did not hold.' },
@@ -73,23 +125,27 @@ export function reviewPanelAttempts({ panel, candidate, attempt, priorFindings }
 
 export function verifyLens(attempt, receipt) {
   assert(receipt?.version === panelVersion && receipt.binding === attempt.binding && receipt.lens === attempt.lens.id &&
-    binding(receipt.candidate) === binding(attempt.candidate) &&
+    receipt.candidate && typeof receipt.candidate === 'object' && !Array.isArray(receipt.candidate) &&
+    Object.keys(receipt.candidate).length === Object.keys(attempt.candidate).length &&
+    Object.keys(attempt.candidate).every((key) => Object.hasOwn(receipt.candidate, key) && receipt.candidate[key] === attempt.candidate[key]) &&
     Object.keys(receipt).every((key) => ['version', 'binding', 'lens', 'candidate', 'summary', 'finding'].includes(key) ||
-      ['dispositions', 'replacesFindingId'].includes(key) && attempt.priorFindings) &&
-    text(receipt.summary, 450), 'Stale, foreign or invalid lens receipt');
+      ['dispositions', 'replacesFindingId'].includes(key) && attempt.priorFindings), 'Stale, foreign or invalid lens receipt');
+  verifyProse(attempt, 'summary', receipt.summary, summaryLimit);
   if (receipt.finding !== undefined) {
     const f = receipt.finding;
-    assert(f && typeof f === 'object' && Object.keys(f).length === 5 &&
-      ['invariant', 'trigger', 'impact', 'correction', 'evidence'].every((key) => text(f[key], 160)),
-    'A finding requires a concrete invariant, trigger, impact, correction and evidence');
+    if (!f || typeof f !== 'object' || Array.isArray(f) || Object.keys(f).some((key) => !Object.hasOwn(findingLimits, key))) {
+      throw new LensFormatError(attempt.lens.id, 'finding', 'unsafe');
+    }
+    for (const [field, limit] of Object.entries(findingLimits)) verifyProse(attempt, field, f[field], limit);
   }
   if (receipt.dispositions !== undefined) {
     const dispositions = receipt.dispositions;
     assert(Array.isArray(dispositions) && dispositions.length <= attempt.priorFindings.length &&
       dispositions.every((item) => item && Object.keys(item).length === 3 &&
         attempt.priorFindings.some(({ id }) => id === item.id) &&
-        ['resolved', 'open'].includes(item.state) && text(item.evidence, 160)) &&
+        ['resolved', 'open'].includes(item.state) && Object.hasOwn(item, 'evidence')) &&
       new Set(dispositions.map(({ id }) => id)).size === dispositions.length, 'Invalid prior finding dispositions');
+    for (const { evidence } of dispositions) verifyProse(attempt, 'disposition evidence', evidence, dispositionLimit);
   }
   if (receipt.replacesFindingId !== undefined) assert(receipt.finding &&
     receipt.dispositions?.some(({ id, state }) => id === receipt.replacesFindingId && state === 'open'),
@@ -136,6 +192,7 @@ export function consolidatePanel(attempts, receipts, ledger) {
   const body = [`Workloom review panel v${panelVersion} on head ${candidate.head}, base ${candidate.baseSha}.`,
     ...summaries, '', ...(!findings.some(({ actionable }) => actionable) ? ['No actionable findings.'] : []), ...sections,
     ...(dispositions.length ? ['', 'Prior finding dispositions:', ...dispositions] : [])].join('\n');
+  assert(Buffer.byteLength(body) <= panelBodyLimit, panelBodyHold);
   return { candidate, body, bodySha256: hash(body), findings };
 }
 

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { isAbsolute, win32 } from 'node:path';
 import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-gates.mjs';
 import { githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
-import { reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
+import { panelBodyLimit, reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
 import { coordinationSnapshot, coordinationStale, decisionBalance, decisionRecord, developerPending, isCoordinatorRejection,
   usesWorkflowCoordinator, verifyCoordinationPin } from './coordination.mjs';
@@ -210,7 +210,7 @@ function validateReceipt(attempt, result) {
     ...(scope.host ? { host: scope.host } : {}) };
   const reviewState = () => panelProtocol
     ? r.panel?.version === panelProtocol && fingerprint(r.panel.bodySha256) && typeof r.panel.body === 'string' &&
-      Buffer.byteLength(r.panel.body) <= 12000 && digest(r.panel.candidate) === digest(panelCandidate)
+      Buffer.byteLength(r.panel.body) <= panelBodyLimit && digest(r.panel.candidate) === digest(panelCandidate)
     : r.panel === undefined;
   const publication = (evaluation) => exact(['pr', 'head', 'publication']) && current() &&
     Boolean(verifyPanelPublication(evaluation.panel, r.publication, scope.actor));

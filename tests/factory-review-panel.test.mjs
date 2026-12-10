@@ -6,9 +6,60 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { modelPanelGrants } from '../skills/factory/scripts/panel-scheduling.mjs';
-import { modelPanelDispatch, reviewPanelAttempts, reviewPanelPolicy } from '../skills/factory/scripts/review-panel.mjs';
+import { consolidatePanel, lensFormatHold, modelPanelDispatch, panelBodyHold, reviewPanelAttempts, reviewPanelPolicy,
+  verifyLens } from '../skills/factory/scripts/review-panel.mjs';
 
 const script = fileURLToPath(new URL('../skills/factory/scripts/review-panel.mjs', import.meta.url));
+
+test('exact finding evidence survives the concise target and remains bounded and attributable', () => {
+  const candidate = { host: 'github.com', repository: 'example/project', pr: 7, head: 'b'.repeat(40), baseSha: 'a'.repeat(40) };
+  const attempts = reviewPanelAttempts({ candidate, panel: reviewPanelPolicy(candidate.baseSha, null), attempt: 'run:review' });
+  const receipts = attempts.map(({ binding, lens }) => ({ version: 1, binding, lens: lens.id, candidate, summary: 'Checked.' }));
+  const finding = { invariant: 'Scope is fixed', trigger: 'A stale result arrives', impact: 'Wrong result', correction: 'Check scope' };
+  const source = ' https://github.com/example/project/blob/main/src/review.mjs#L25';
+  const withFinding = (evidence) => ({ ...receipts[1], finding: { ...finding, evidence } });
+  const consolidate = (evidence) => consolidatePanel(attempts, [receipts[0], withFinding(evidence), receipts[2]]);
+
+  assert.equal(consolidate('src/review.mjs:25').body, [
+    `Workloom review panel v1 on head ${candidate.head}, base ${candidate.baseSha}.`,
+    '- **architecture** (required): Checked.', '- **engineering** (required): Checked.', '- **security** (required): Checked.', '',
+    '- **Actionable** (engineering): Scope is fixed',
+    '  - engineering: A stale result arrives; Wrong result. Correction: Check scope. Evidence: src/review.mjs:25.',
+  ].join('\n'));
+  for (const length of [160, 161, 185, 256]) {
+    const evidence = 'Observed one stale result. '.padEnd(length - source.length) + source;
+    const panel = consolidate(evidence);
+    assert.equal(panel.findings[0].reports[0].finding.evidence, evidence);
+    assert(panel.body.includes(`Evidence: ${evidence}.`));
+  }
+  for (const [evidence, problem] of [[undefined, 'missing'], [' ', 'missing'], ['界'.repeat(257), 'over hard limit'],
+    ['Observed at C:\\Users\\example\\private.txt', 'unsafe'], ['Observed at /home/example/private.txt', 'unsafe'],
+    ['[source](https://example.com/private)', 'unsafe'], ['https://example@github.com/example/project/issues/7', 'unsafe'],
+    ['https://github.com/example/project/issues/7?token=not-a-real-secret', 'unsafe'],
+    ['Observed separated\u2028lines', 'unsafe'], ['credential: fixture-sentinel', 'unsafe']]) {
+    assert.throws(() => consolidate(evidence), (error) =>
+      lensFormatHold(error)?.startsWith(`Review lens engineering: evidence is ${problem}.`));
+  }
+  assert.throws(() => verifyLens(attempts[1], { ...withFinding('src/review.mjs:25'), finding: { ...finding, unknown: 'extra' } }),
+    (error) => lensFormatHold(error)?.startsWith('Review lens engineering: finding is unsafe.'));
+  for (const override of [{ binding: receipts[0].binding }, { lens: 'foreign' }, ...Object.entries({ host: 'example.net',
+    head: 'c'.repeat(40), baseSha: 'd'.repeat(40) }).map(([key, value]) => ({ candidate: { ...candidate, [key]: value } }))]) {
+    assert.throws(() => verifyLens(attempts[1], { ...withFinding(undefined), ...override }), (error) =>
+      !lensFormatHold(error) && /Stale, foreign/.test(error.message));
+  }
+});
+
+test('consolidation holds when individually safe findings exceed the aggregate UTF-8 budget', () => {
+  const candidate = { repository: 'example/project', pr: 7, head: 'b'.repeat(40), baseSha: 'a'.repeat(40) };
+  const overrides = ['operations', 'support', 'compatibility'].map((id) => ({ id, scope: 'Check behavior.' }));
+  const source = Buffer.from(`\x60\x60\x60workloom-review-panel\n${JSON.stringify(overrides)}\n\x60\x60\x60\n`);
+  const attempts = reviewPanelAttempts({ candidate, panel: reviewPanelPolicy(candidate.baseSha, source), attempt: 'run:review' });
+  const receipts = (char) => attempts.map(({ binding, lens }) => ({ version: 1, binding, lens: lens.id, candidate,
+    summary: char.repeat(450), finding: { invariant: lens.id, trigger: char.repeat(160), impact: char.repeat(160),
+      correction: char.repeat(160), evidence: 'src/review.mjs:25' } }));
+  assert.equal(consolidatePanel(attempts, receipts('a')).findings.length, 6);
+  assert.throws(() => consolidatePanel(attempts, receipts('界')), { message: panelBodyHold });
+});
 
 test('model coordinator reuses only a settled feature slot without changing its capacity pin', () => {
   const candidate = { repository: 'example/project', pr: 7, head: 'b'.repeat(40), baseSha: 'a'.repeat(40) };
