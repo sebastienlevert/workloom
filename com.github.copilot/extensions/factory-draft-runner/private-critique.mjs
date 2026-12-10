@@ -199,10 +199,25 @@ async function classifyHandoffFailure(session, attempt, handoff, reviewOwner) {
   return coverageHold;
 }
 
-function critiqueAccessBlocked(events) {
+function critiqueAccessBlocked(events, toolCallId, response) {
+  const first = events[0], last = events.at(-1);
+  if (first?.type !== 'subagent.started' || last?.type !== 'subagent.completed' ||
+      first.data?.toolCallId !== toolCallId || last.data?.toolCallId !== toolCallId ||
+      last.data?.cancelled === true || !Number.isSafeInteger(last.data?.totalToolCalls) ||
+      !events.every(({ id, data }) => hasEventId(id) &&
+        (data?.parentToolCallId === undefined || data.parentToolCallId === toolCallId)) ||
+      new Set(events.map(({ id }) => id)).size !== events.length) return true;
+  const final = events.findLast(({ type }) => type === 'assistant.message');
+  if (!noTools(final?.data?.toolRequests) || !(noTools(final?.data?.serverTools) ||
+      final.data.serverTools?.provider === 'openai-responses' && Object.keys(final.data.serverTools).length === 1) ||
+      typeof final?.data?.content !== 'string' || final.data.content.length > 32_768) return true;
+  const content = final.data.content;
+  const fenced = /^\x60{3}json\r?\n([\s\S]+?)\r?\n\x60{3}\s*$/.exec(content);
+  if (!same(JSON.parse(fenced?.[1] ?? content), response)) return true;
   const pending = new Set();
-  const reads = new Map();
-  for (const { type, data } of events) {
+  const active = new Map(), started = new Set();
+  let needsFallback = false;
+  for (const { type, data } of events.slice(1, -1)) {
     if (type === 'permission.requested') {
       if (!hasEventId(data?.requestId) || pending.has(data.requestId)) return true;
       pending.add(data.requestId);
@@ -210,17 +225,23 @@ function critiqueAccessBlocked(events) {
       if (!pending.delete(data?.requestId) ||
           !['approved', 'approved-for-session', 'approved-read-only-for-session'].includes(data?.result?.kind)) return true;
     } else if (type.startsWith('permission.')) return true;
-    else if (type === 'tool.execution_start' && hasEventId(data?.toolCallId)) {
-      if (reads.has(data.toolCallId)) return true;
-      reads.set(data.toolCallId, data);
+    else if (type === 'tool.execution_start') {
+      if (!hasEventId(data?.toolCallId) || started.has(data.toolCallId)) return true;
+      started.add(data.toolCallId);
+      active.set(data.toolCallId, data);
     } else if (type === 'tool.execution_complete') {
-      const start = reads.get(data?.toolCallId);
-      reads.delete(data?.toolCallId);
-      if (data?.success === false && !(start?.toolName === 'view' && start.readOnly === true && !start.mcpServerName &&
-          data.error?.code === 'ENOENT' && !data.error.remediation && !data.fileEdits?.length)) return true;
+      const start = active.get(data?.toolCallId);
+      if (!active.delete(data?.toolCallId) || data.fileEdits?.length) return true;
+      const read = start.readOnly === true && !start.mcpServerName;
+      if (data.success === true && !data.error) {
+        if (read) needsFallback = false;
+      } else if (data.success === false && read && !data.error?.remediation &&
+          ['ENOENT', 'ENOTDIR', 'EISDIR', 'COMMAND_FAILED'].includes(data.error?.code)) {
+        needsFallback = true;
+      } else return true;
     }
   }
-  return pending.size > 0;
+  return pending.size > 0 || active.size > 0 || needsFallback || started.size !== last.data.totalToolCalls;
 }
 
 export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, dispatch, reviewOwner }) {
@@ -279,9 +300,11 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
       ['revise', 'assess', 'accepted'].includes(checked.receipt.review.verdict)) {
     let accessBlocked;
     try {
-      const { agent } = await settledCritic(ctx.session.workflow, ctx.runId, label);
+      const { detail, agent } = await settledCritic(ctx.session.workflow, ctx.runId, label);
+      assert(!detail.agents.some((other) => other !== agent &&
+        (other.agentId === agent.agentId || other.toolCallId === agent.toolCallId)));
       const events = await exactAgentEvents(ctx.session, agent.agentId, { classifyForeign: true });
-      accessBlocked = critiqueAccessBlocked(events);
+      accessBlocked = critiqueAccessBlocked(events, agent.toolCallId, response);
     } catch { accessBlocked = true; }
     try {
       checkedEntry(journal, `${key}:intent`, attempt.binding);

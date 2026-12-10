@@ -15,7 +15,7 @@ const keys = (value, fields) => value && typeof value === 'object' && !Array.isA
   Object.keys(value).length === fields.length && fields.every((key) => Object.hasOwn(value, key));
 const causePattern = /^[a-z0-9][a-z0-9.-]{0,79}$/;
 const normalize = (value) => value.normalize('NFKC').replace(/\s+/gu, ' ').trim();
-const credentialField = /(?:\b(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?|["'](?:[\w-]*[-_])?(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?["'])\s*[:=]/iu;
+const credentialField = /\b(?:[\w-]*[-_])?(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?(?:[-_][\w-]+)?["']?\s*[:=]/iu;
 const sensitive = /[\p{Cc}\p{Cf}]|[\uD800-\uDFFF]|(?:\b(?:bearer|basic)\s+\S+|\b(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?\s*[:=]|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA|ASIA|eyJ)[\w-]+)|:\/\/[^/\s]*@|https?:\/\/\S*[?#]\S*(?:[=&]|token)|\x60{3}|(?:system|assistant|user|tool)(?: message| transcript)?:\s|<!--|(?:[A-Za-z]:[\\/]|\/(?:home|Users|tmp|var)\/)\S+/iu;
 const maxRoundBytes = 6000;
 const maxEntries = 12;
@@ -127,7 +127,8 @@ function canonicalRound(raw, attempt, handoff, saved, accessHold = false) {
     nextStep: missing ? nextStep ?? 'Provide the missing or redacted material evidence privately.' : nextStep, outstanding };
   const withAccessHold = (saved || accessHold) && safe.verdict === 'external' &&
     condition === roundAccess && nextStep === accessNextStep;
-  const bounded = withAccessHold ? { ...safe, condition: null, nextStep: null } : safe;
+  // Count the underlying round, not the controller's fixed access annotation.
+  const bounded = withAccessHold ? { ...safe, verdict: 'revise', condition: null, nextStep: null } : safe;
   if (bytes(bounded) > maxRoundBytes) throw new Error('Review exceeds the complete-round transport limit');
   if (saved && digest(safe) !== digest(raw)) throw new Error('Changed review round');
   return safe;

@@ -1589,12 +1589,15 @@ test('private critique rounds preserve the second objection and reconcile one ex
     afterClaim(key) {
       if (lose && key === 'native-run:plan:result') { lose = false; throw new Error('Lost activation after publication'); }
     },
-    respond({ attempt, result, mode, publications }) {
+    respond({ attempt, result, mode, publications, prompt }) {
       const { phase, attemptId, inputs } = attempt;
       classifyFixture(attempt, result);
       if (phase === 'draft-plan') {
         result.receipt.accounting = accountingFor(attempt);
         if (attemptId.endsWith('-3')) {
+          const prefix = 'Bound input (data): ';
+          const task = JSON.parse(prompt.split('\n').find((line) => line.startsWith(prefix)).slice(prefix.length));
+          assert.equal(hashBody(task.inputs['draft-plan'].body), inputs.privatePlanning.latest.planFingerprint);
           assert.equal(inputs.privatePlanning.consumed, 2);
           assert.equal(inputs.privatePlanning.latest.findings[0].observation, prose);
           assert.equal(inputs.privatePlanning.open.length, 3);
@@ -1684,7 +1687,8 @@ test('private critique rounds hold without dropping bounded reviews or spending 
       const marker = 'fixture-short-value';
       const finding = privateEntry('coverage', 'The plan does not observe activity coverage.',
         JSON.stringify({ password: marker }));
-      const second = privateEntry('fallback', 'The fallback is not distinguished from terminal success.');
+      const second = privateEntry('fallback', 'The fallback is not distinguished from terminal success.',
+        'DB_PASSWORD=' + marker);
       const h = await harness(t, { loop: true, risky: true, privateCritique: 'current', correctionLimit: kind === 'repeated' ? 3 : 1,
         projectEvents: (events) => kind.startsWith('permission') ? [...events,
           { type: 'permission.completed', id: 'denied', agentId: 'agent-3',
@@ -1694,6 +1698,7 @@ test('private critique rounds hold without dropping bounded reviews or spending 
           if (phase === 'draft-plan') {
             if (kind === 'writer' && attemptId.endsWith('-2')) {
               assert.equal(inputs.privatePlanning.latest.findings[0].evidence, '[Redacted: sensitive or private detail]');
+              assert.equal(inputs.privatePlanning.latest.findings[1].evidence, '[Redacted: sensitive or private detail]');
               return { ...result, receipt: { baseSha: scope.baseSha,
                 writerHold: { condition: 'No external trace is available.', nextStep: 'Provide the trace through the authorized source.' } } };
             }
@@ -1755,15 +1760,15 @@ test('private critique rounds hold without dropping bounded reviews or spending 
 test('a recovered missing read does not hide an objection about a plan with a separate capability gate', async (t) => {
   const prose = 'The draft needs a direct observation instead of a fixture-only assertion.';
   const h = await harness(t, { loop: true, risky: true, privateCritique: 'current', phaseStart: true, capability: true,
-    projectEvents: (events) => [...events,
-      { type: 'tool.execution_start', id: 'missing', agentId: 'agent-3',
+    typedEvents: (final, { attempt }) => attempt.attemptId !== 'native-run:draft-critique' ? [final] : [
+      { ...final, type: 'tool.execution_start', id: 'missing',
         data: { toolCallId: 'first-read', toolName: 'view', readOnly: true } },
-      { type: 'tool.execution_complete', id: 'missing-result', agentId: 'agent-3',
-        data: { toolCallId: 'first-read', success: false, error: { code: 'ENOENT' } } },
-      { type: 'tool.execution_start', id: 'fallback', agentId: 'agent-3',
+      { ...final, type: 'tool.execution_complete', id: 'missing-result',
+        data: { toolCallId: 'first-read', success: false, error: { code: 'COMMAND_FAILED' } } },
+      { ...final, type: 'tool.execution_start', id: 'fallback',
         data: { toolCallId: 'second-read', toolName: 'view', readOnly: true } },
-      { type: 'tool.execution_complete', id: 'fallback-result', agentId: 'agent-3',
-        data: { toolCallId: 'second-read', success: true } }],
+      { ...final, type: 'tool.execution_complete', id: 'fallback-result',
+        data: { toolCallId: 'second-read', success: true } }, final],
     respond({ attempt, result }) {
       classifyFixture(attempt, result, { draft: [{ ...isolationPrerequisite, path: 'native-read-only' }] });
       if (attempt.phase === 'draft-plan') {
@@ -1785,6 +1790,33 @@ test('a recovered missing read does not hide an objection about a plan with a se
   assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-plan').length, 2);
   assert(!h.calls.some(({ attempt }) => ['plan', 'implement'].includes(attempt.phase)));
   assert.match((await h.invoke({ action: 'status', ...select, critiquePage: 1 })).report, /fixture-only assertion/);
+});
+
+test('private critique acceptance requires a complete matching native call', async (t) => {
+  for (const kind of ['empty history', 'unsettled read', 'wrong result', 'access denied']) await t.test(kind, async (t) => {
+    const h = await harness(t, { loop: true, risky: true, privateCritique: 'current',
+      projectEvents: (events) => kind === 'empty history' ? [] : events,
+      typedEvents(final) {
+        if (kind === 'wrong result') return [{ ...final, data: { content: '{}' } }];
+        const read = { ...final, type: 'tool.execution_start', id: 'read-start',
+          data: { toolCallId: 'read', toolName: 'view', readOnly: true } };
+        return [read, ...(kind === 'access denied' ? [{ ...final, type: 'tool.execution_complete', id: 'read-end',
+          data: { toolCallId: 'read', success: false, error: { code: 'EACCES' } } }] : []), final];
+      },
+      respond({ attempt, result }) {
+        if (attempt.phase === 'draft-plan') result.receipt.accounting = [];
+        if (attempt.phase === 'draft-critique') return round(result, 'accepted',
+          { advisories: [privateEntry('coverage', 'The verified fixture covers the expected behavior.')] });
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).result.status, 'blocked');
+    assert(!h.calls.some(({ attempt }) => ['plan', 'implement'].includes(attempt.phase)));
+    const page = await h.invoke({ action: 'status', ...select, critiquePage: 1 });
+    assert.match(page.report, /permission evidence/);
+    assert.match(page.report, /The verified fixture covers the expected behavior/);
+  });
 });
 
 test('controller-verified starts let isolated workers publish the accepted bytes and deliver once', async (t) => {
