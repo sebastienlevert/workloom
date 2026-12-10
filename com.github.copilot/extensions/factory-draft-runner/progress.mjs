@@ -232,10 +232,8 @@ function holdGuidance(entry, scope, observation) {
   const state = {
     reserved: 'reserved; not inspected',
     missing: 'checkout path missing; branch publication not inferred',
-    present: 'checkout registration verified; ' + ({
-      present: 'local changes observed',
-      none: 'no top-level local changes observed',
-    }[checkout.changes] ?? 'local changes not verified'),
+    present: 'checkout registration verified; ' + (checkout.untracked
+      ? 'untracked entries observed; tracked changes not inspected' : 'local changes not verified'),
     'not-verified': 'local state not verified; inspect the reserved checkout',
   }[checkout.state];
   return {

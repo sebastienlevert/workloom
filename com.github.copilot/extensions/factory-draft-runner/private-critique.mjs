@@ -384,7 +384,7 @@ function normalize(attempt, handoff, response, saved = false) {
       response.reason.length <= 1024 && !/[\x00-\x1f]/.test(response.reason)) {
       return { ...block(attempt, response.reason), receipt: movement };
     }
-    if (rounds && !saved && !hasDiagnostic && !Object.hasOwn(response, 'currentBlocker')) {
+    if (rounds && !saved && !hasDiagnostic) {
       const receipt = roundReceipt(attempt, handoff, response);
       if (receipt) return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt };
     }

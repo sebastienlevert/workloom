@@ -833,7 +833,7 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff, pa
         'A previously dispatched successor might have made effects. Only verify the existing draft and evidence; never create or change anything.',
     ] : []),
     `Return only structured JSON. ${nativeAssessment ? 'Omit attemptId, binding and phaseStartFingerprint; do not substitute them for evidence.' : 'Echo attemptId and binding exactly.'} Use status passed with a verified receipt, blocked with reason for a concrete hold, or unknown with reason for ambiguous side effects.`,
-    ...(packet || handoff ? [currentBlockerInstructions] : []),
+    ...(packet || handoff && attempt.privateCritiqueProtocol !== critiqueRoundsVersion ? [currentBlockerInstructions] : []),
     `For passed, receipt fields are exactly baseSha: string and ${outputFields}${phase.id === 'plan' && readOnlyPlan ||
       phase.id === 'draft-critique' && privateRecovery ? ', acceptanceSha256: string (live issue-body SHA-256)' : ''}${proofFields}${validationFields}${verifyDeliveryPolicy ? ', deliveryPolicy: exact independently verified scope.deliveryPolicy' : ''}${verifyPanelPolicy ? ', panelPolicy: normalized trusted-base panel observation' : ''}${repairRoute ? ', finding: string only when clean is false' : ''}${loopFields}${capabilityFields}. Do not return raw logs, prompts or credentials.`,
     ...(attempt.capabilityProtocol ? [instructions['capability-holds']] : []),

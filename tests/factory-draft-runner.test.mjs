@@ -1803,6 +1803,28 @@ test('a recovered missing read does not hide an objection about a plan with a se
   assert.match((await h.invoke({ action: 'status', ...select, critiquePage: 1 })).report, /fixture-only assertion/);
 });
 
+test('private critique rounds do not depend on optional terminal blocker detail', async (t) => {
+  for (const currentBlocker of [undefined, { kind: 'current-prerequisite', code: 'reconnect-test-missing' },
+    { kind: 'current-prerequisite' }]) {
+    const h = await harness(t, { loop: true, risky: true, privateCritique: 'current',
+      respond({ attempt, result }) {
+        if (attempt.phase === 'draft-plan') result.receipt.accounting = accountingFor(attempt);
+        if (attempt.attemptId === 'native-run:draft-critique') return {
+          ...privateBlock(attempt, 'The plan is missing a reconnect test.'),
+          ...(currentBlocker && { currentBlocker }),
+        };
+        if (attempt.phase === 'draft-critique') return round(result, 'accepted', { dispositions: accountingFor(attempt) });
+        return result;
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    assert.equal((await h.settle()).result.status, 'verified-draft');
+    const page = await h.invoke({ action: 'status', ...select, critiquePage: 1 });
+    assert.match(page.report, /The plan is missing a reconnect test/);
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-plan').length, 2);
+  }
+});
+
 test('private critique acceptance requires a complete matching native call', async (t) => {
   for (const kind of ['empty history', 'unsettled read', 'wrong result', 'access denied', 'unrelated read',
     'unstarted request']) await t.test(kind, async (t) => {
@@ -4028,11 +4050,11 @@ test('hold checkout observation reports local changes only for a registered work
 
   assert.equal((await observed()).state, 'missing');
   git('worktree', 'add', '-b', scope.branch, worktree);
-  assert.equal((await observed()).changes, 'none');
+  assert.equal((await observed()).untracked, undefined);
   writeFileSync(join(worktree, 'private-filename'), 'test data');
   const dirty = await observed();
   assert.equal(dirty.state, 'present');
-  assert.equal(dirty.changes, 'present');
+  assert.equal(dirty.untracked, true);
   assert.doesNotMatch(JSON.stringify(dirty), /private-filename/);
   assert.equal(readFileSync(join(worktree, 'private-filename'), 'utf8'), 'test data');
 

@@ -105,8 +105,8 @@ async function inspectCheckout(scope, anchor, signal) {
     fetch.length && push.length && [...fetch, ...push].every(matchesScope))) return;
   const registered = reservedCheckout(scope, 'present');
   try {
-    const status = await git('--git-dir', admin, '--work-tree', checkout,
-      '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '--untracked-files=normal', '--ignore-submodules=all');
-    return { ...registered, changes: status.length ? 'present' : 'none' };
+    const untracked = await git('--git-dir', admin, '--work-tree', checkout,
+      '-c', 'core.fsmonitor=false', 'ls-files', '--others', '--exclude-standard', '--directory');
+    return untracked.length ? { ...registered, untracked: true } : registered;
   } catch { return registered; }
 }

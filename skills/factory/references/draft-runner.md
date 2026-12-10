@@ -255,9 +255,10 @@ The summary names the reserved branch and worktree identifier without
 exposing the local path. It distinguishes a verified worktree registration,
 a missing checkout and unverified local state. Factory checks registration
 against the session's repository. After registration is verified, a bounded
-read-only status check reports only whether top-level changes are present.
-It omits filenames and submodule state; use the branch in the repository's
-worktree list to locate the checkout. Unavailable state stays unverified.
+enumeration can report that untracked entries were observed, without reading
+tracked contents or invoking clean filters. It omits filenames and does not
+claim that a checkout is clean. Use the branch in the repository's worktree
+list to locate the checkout.
 The report does not infer that nothing was pushed from a missing PR receipt.
 A failed full gate after implementation
 is not a no-effect preflight hold: keep the work, inspect the reserved checkout
