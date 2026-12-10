@@ -1615,6 +1615,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         },
       });
       let sawWidened = false;
+      const broaderFinding = 'The affected public caller receives a duplicate tick.';
       const result = await fx.run(await fx.start(), async (prompt, { label }) => {
         if (label.startsWith('v2:build:')) return buildHead(fx.state);
         if (label.startsWith('v2:address:')) {
@@ -1627,10 +1628,12 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
           return cleanReview({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
         }
         if (why === 'lens' && prompt.includes('## Repair delta')) {
-          return cleanReview({ broaderImpact: 'A public caller contract is affected.' });
+          return label.includes(':architecture:') ? cleanReview({ verdict: 'changes_requested', findings: [broaderFinding],
+            broaderImpact: 'A public caller contract is affected.', dispositions: resolvePrior(prompt) }) : cleanReview();
         }
         if (!label.includes('panel-1:')) {
           assert.ok(prompt.includes(fullPatch) && !prompt.includes(repairPatch));
+          if (why === 'lens') assert.ok(prompt.includes(cadenceSymptoms) && prompt.includes(broaderFinding));
           sawWidened = true;
         }
         return cleanReview(label.includes(':architecture:') ? { dispositions: resolvePrior(prompt) } : {});
@@ -1681,6 +1684,100 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.equal(next.status, 'blocked');
     assert.match(next.blocker, /Repair budget exhausted/);
     assert.deepEqual(next.repairs, { maximum: 1, consumed: 1, remaining: 0 });
+    assert.equal(fx.state.comments.length, 0);
+  });
+
+  test('#183 base drift keeps complete and partial panel findings open for widened review', async (t) => {
+    for (const completeness of ['complete', 'partial']) await t.test(completeness, async () => {
+      const fx = beginRepairScenario();
+      const widenedPrompts = [];
+      const result = await fx.run(await fx.start(), async (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.startsWith('v2:address:')) {
+          assert.ok(prompt.includes(cadenceSymptoms));
+          assert.equal(fx.state.comments.length, 0);
+          return buildHead(fx.state, HEAD_SHA_2);
+        }
+        if (label.includes('panel-1:')) {
+          if (label.includes(':architecture:')) {
+            fx.state.baseSha = BASE_SHA_2;
+            return cleanReview({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
+          }
+          if (completeness === 'partial' && label.includes(':security:')) return null;
+        }
+        if (label.includes('panel-2:')) widenedPrompts.push(prompt);
+        // A fresh clean verdict alone does not resolve the stale panel's finding.
+        if (label.includes('panel-3:') && label.includes(':architecture:')) {
+          return cleanReview({ dispositions: resolvePrior(prompt) });
+        }
+        return cleanReview();
+      });
+      assert.equal(result.status, 'verified-draft', result.blocker);
+      assert.equal(result.baseSha, BASE_SHA_2);
+      assert.equal(widenedPrompts.length, 3);
+      for (const prompt of widenedPrompts) {
+        assert.match(prompt, /## Authored diff/);
+        assert.match(prompt, /target base changed/);
+        assert.ok(prompt.includes(cadenceSymptoms));
+      }
+      assert.equal(result.repairs.consumed, 1);
+      assert.equal(fx.state.reviews.length, 2);
+      assert.ok(fx.state.reviews[0].body.includes(cadenceSymptoms));
+      assert.match(fx.state.reviews[1].body, /Independently verified fixes/);
+    });
+  });
+
+  test('#183 an unverified complete panel adds blockers but cannot resolve them on follow-up', async () => {
+    const fx = beginRepairScenario();
+    const regression = 'An affected caller no longer records the scheduler checkpoint.';
+    const first = await fx.run(await fx.start(), async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+      if (!label.includes(':architecture:')) return cleanReview();
+      if (label.includes('panel-1:')) {
+        return cleanReview({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
+      }
+      fx.state.policy = '';
+      return cleanReview({ verdict: 'changes_requested', findings: [regression], dispositions: resolvePrior(prompt) });
+    });
+    assert.equal(first.status, 'blocked');
+    assert.match(first.blocker, /Applicable review policy could not be read/);
+    assert.equal(fx.state.reviews.length, 1);
+    assert.equal(fx.state.comments.length, 0);
+
+    fx.state.policy = 'verified-policy';
+    const next = await fx.run(await fx.start(), async (prompt, { label }) => {
+      assert.match(label, /^v2:review:panel-3:/);
+      assert.match(prompt, /## Authored diff/);
+      assert.ok(prompt.includes(cadenceSymptoms));
+      assert.ok(prompt.includes(regression));
+      return cleanReview(label.includes(':architecture:') ? { dispositions: resolvePrior(prompt) } : {});
+    });
+    assert.equal(next.status, 'verified-draft', next.blocker);
+    assert.deepEqual(next.repairs, { maximum: 1, consumed: 1, remaining: 0 });
+    assert.equal(fx.state.reviews.length, 2);
+    assert.equal(fx.state.comments.length, 1);
+    const reused = await fx.run(await fx.start(), async (_prompt, { label }) => assert.fail(`Unexpected dispatch: ${label}`));
+    assert.equal(reused.status, 'verified-draft', reused.blocker);
+    assert.equal(fx.state.reviews.length, 2);
+    assert.equal(fx.state.comments.length, 1);
+  });
+
+  test('#183 a panel that cannot retain its blockers stays held on follow-up', async () => {
+    const fx = beginRepairScenario();
+    const first = await fx.run(await fx.start(), async (_prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      return cleanReview(label.includes(':architecture:') ? {
+        verdict: 'changes_requested', findings: [cadenceSymptoms.repeat(50)],
+      } : {});
+    });
+    assert.equal(first.status, 'blocked');
+    assert.match(first.blocker, /Could not retain open review findings.*evidence bound/);
+    const next = await fx.run(await fx.start(), async (_prompt, { label }) => assert.fail(`Unexpected dispatch: ${label}`));
+    assert.equal(next.status, 'blocked');
+    assert.equal(next.blocker, first.blocker);
+    assert.equal(next.repairs.consumed, 0);
+    assert.equal(fx.state.reviews.length, 0);
     assert.equal(fx.state.comments.length, 0);
   });
 

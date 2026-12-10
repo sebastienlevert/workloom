@@ -319,7 +319,11 @@ export function defineAutonomousWorkflow({
       const phaseCfg = (name) => resolvePhaseConfig(phaseOverrides, models, name);
       const reporter = createV2Reporter({ ctx, scope, now });
       let itemEvidence;
-      const refreshEvidence = () => { itemEvidence = readItemEvidence(journal, item.key); };
+      const refreshEvidence = () => {
+        itemEvidence = readItemEvidence(journal, item.key);
+        const blocker = itemEvidence.assessments.at(-1)?.blocker;
+        if (blocker) throw new CandidateHold(blocker);
+      };
       const claim = (key, value) => {
         if (!journal.claim(`${item.key}:${key}`, value)) {
           throw new CandidateHold(`Durable item receipt ${key} already exists; reconcile before proceeding.`);
@@ -1239,8 +1243,8 @@ export function defineAutonomousWorkflow({
           reviewRef = baseline.publication;
           latestPanelScope = { mode: baseline.mode, reason: baseline.reason, reused: true };
         } else if (item) {
-          if (!baseline) wideningReason = itemEvidence.panels.length
-            ? 'prior panel evidence missing or incomplete' : 'initial authored candidate';
+          if (savedPanel && savedPanel.baseSha !== baseSha) wideningReason = 'target base changed';
+          else if (!baseline) wideningReason = savedPanel ? 'prior panel evidence missing or incomplete' : 'initial authored candidate';
           else if (baseline.baseSha !== baseSha) wideningReason = 'target base changed';
           else if (baseline.inputs !== inputs) wideningReason = 'review inputs or applicable policy changed';
           else if (heldBaseline) wideningReason = 'prior panel was blocked or conflicted';
@@ -1261,12 +1265,18 @@ export function defineAutonomousWorkflow({
             }
           }
         }
-        let widenedFindings = itemEvidence?.assessments.at(-1)?.outstanding ?? baseline?.outstanding ?? [];
-        const retainOpenFindings = async (results) => {
+        const outstandingFindings = () => itemEvidence?.assessments.at(-1)?.outstanding ?? baseline?.outstanding ?? [];
+        const retainOpenFindings = (results, prior) => {
           const sequence = itemEvidence.panels.at(-1).sequence;
-          widenedFindings = await observed('Could not retain open review findings', async () =>
-            assessFindings(results.map((result) => ({ ...result, dispositions: [] })), widenedFindings).outstanding);
-          claim(`assessment:${sequence}`, { sequence, outstanding: widenedFindings });
+          let observation;
+          try {
+            const { outstanding } = assessFindings(results.map((result) => ({ ...result, dispositions: [] })), prior);
+            observation = { sequence, outstanding };
+          } catch (error) {
+            observation = { sequence, blocker: `Could not retain open review findings: ${boundedText(error.message, 450)}` };
+          }
+          claim(`observed-findings:${sequence}`, observation);
+          refreshEvidence();
         };
         while (!panel) {
           const mode = wideningReason ? 'full' : 'delta';
@@ -1277,7 +1287,7 @@ export function defineAutonomousWorkflow({
             }));
           }
           if (!completeDiff(diff)) candidateHold(`Complete ${mode} patch required for independent review (${wideningReason ?? 'repair delta'}).`);
-          panelScope = { mode, wideningReason, previousHead: baseline?.headSha, outstanding: widenedFindings };
+          panelScope = { mode, wideningReason, previousHead: baseline?.headSha, outstanding: outstandingFindings() };
           const readyForPanel = await liveInputs(inputs, 'Could not verify live inputs immediately before candidate panel');
           if (readyForPanel.baseMoved) {
             lastBlocker = 'Target base changed before candidate panel dispatch.';
@@ -1298,7 +1308,10 @@ export function defineAutonomousWorkflow({
             plan: acceptedPlan, prObj: pr, headSha, baseSha, diff, lenses: reviewLenses, history: reviewHistory,
             reviewScope: panelScope,
           });
-          if (item && !panel.ok) await retainOpenFindings(panel.results);
+          // Retain newly reported blockers even if the panel cannot validate candidate inputs or dispositions.
+          if (item && panel.results.some(({ verdict }) => verdict === 'changes_requested')) {
+            retainOpenFindings(panel.results, panelScope.outstanding);
+          }
           const afterPanel = await liveInputs(inputs, 'Could not verify live inputs after candidate panel');
           if (afterPanel.baseMoved) {
             lastBlocker = 'Target base changed during candidate panel; verdict discarded.';
@@ -1307,7 +1320,6 @@ export function defineAutonomousWorkflow({
           }
           if (mode === 'delta' && panel.ok && panel.results.some((r) => r.broaderImpact) &&
               !panel.results.some(isReviewHold)) {
-            await retainOpenFindings(panel.results);
             wideningReason = boundedText(`reviewer identified broader impact: ${panel.results.filter((r) => r.broaderImpact)
               .map((r) => `${r.lens}: ${r.broaderImpact}`).join('; ')}`, 600);
             panel = null;
@@ -1328,7 +1340,7 @@ export function defineAutonomousWorkflow({
           });
         }
 
-        const prior = widenedFindings;
+        const prior = reused ? outstandingFindings() : panelScope.outstanding;
         const findings = item
           ? reused ? { outstanding: prior, resolved: [] }
             : await observed('Incomplete independent review evidence', async () => assessFindings(panel.results, prior))

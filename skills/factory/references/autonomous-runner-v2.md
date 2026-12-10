@@ -57,8 +57,9 @@ and optional `guidance`):
   patch and original issue acceptance. A verified successor of a complete panel
   can use the exact repair delta, checking fixes, affected callers and
   invariants, and new regressions. Findings remain open until the responsible
-  independent lens verifies their resolution in a complete panel. An incomplete
-  panel retains findings from successful lenses but cannot authorize delivery.
+  independent lens verifies their resolution in a complete panel with current
+  inputs. Incomplete or stale panels retain reported blockers for reassessment,
+  but their verdicts and dispositions cannot authorize delivery.
   Blocked or conflicted panels are reassessed on follow-up, even on the same
   head. Changed base/review inputs, broader contracts, missing evidence, or
   unverifiable ancestry or delta widen review; an incomplete full patch holds

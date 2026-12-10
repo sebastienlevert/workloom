@@ -17,11 +17,12 @@ export function readItemEvidence(journal, itemKey) {
     .sort((a, b) => a.ordinal - b.ordinal);
   const panels = entries.filter(([key]) => /^panel:\d+$/.test(key)).map(([, value]) => value)
     .sort((a, b) => a.sequence - b.sequence);
+  const byKey = new Map(entries);
   return {
     writes,
     panels,
-    assessments: entries.filter(([key]) => /^assessment:\d+$/.test(key)).map(([, value]) => value)
-      .sort((a, b) => a.sequence - b.sequence),
+    assessments: panels.map(({ sequence }) =>
+      byKey.get(`assessment:${sequence}`) ?? byKey.get(`observed-findings:${sequence}`)).filter(Boolean),
     outcomes: new Map(entries.filter(([key]) => key.startsWith('outcome:')).map(([, value]) => [value.ordinal, value])),
     reviews: entries.filter(([key]) => /^review:\d+$/.test(key)).map(([, value]) => value)
       .sort((a, b) => a.sequence - b.sequence),
