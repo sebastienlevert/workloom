@@ -131,8 +131,10 @@ advance that scan's watermark.
 5. Before any owner call, rebind, freshly inspect the PR again as `preflight`,
    confirm exact repositories, refs, SHAs and unchanged relevant feedback,
    and confirm the writable push destination and branch permissions. A queue
-   entry or auto-merge request is a hold; never withdraw either to make work
-   possible. Ensure no independent owner is using this PR/candidate. Check
+   entry, direct auto-merge request or stack auto-merge request covering this PR
+   is a hold; never withdraw any of them to make work possible. If the host
+   cannot verify stack coverage, treat the read as incomplete. Ensure no
+   independent owner is using this PR/candidate. Check
    actual registered worktree paths, remotes, dirty/index/untracked state and
    active Git operations. Supply `worktree:{kind,fingerprint?,checkpoint?}`:
    - `new` means a new dedicated worktree can safely be reserved; `owned-clean`

@@ -64,8 +64,10 @@ test('Enterprise binding and complete discovery include later PRs, ready transit
     target, verified), /actor changed/);
 });
 
-function feedbackFixture({ fail = false, changed = false, unsafe = false } = {}) {
-  const current = pr(8, unsafe ? { mergeable: 'UNKNOWN' } : {});
+function feedbackFixture({ fail = false, changed = false, unsafe = false, autoMergeRequest = null,
+  stackAutoMergeRequest = null, latestStackAutoMergeRequest = stackAutoMergeRequest } = {}) {
+  const current = pr(8, { autoMergeRequest, ...(unsafe ? { mergeable: 'UNKNOWN' } : {}) });
+  let stackReads = 0;
   const source = (id, body, extra) => ({ id, body, url: `${root}/pull/8#${id}`, author: { login: 'reviewer' }, ...extra });
   return ghFixture((query, vars) => {
     if (vars.id === 'THREAD') {
@@ -85,6 +87,9 @@ function feedbackFixture({ fail = false, changed = false, unsafe = false } = {})
       : page([source('comment', 'A question')], 'conversation') };
     if (query.includes('reviewThreads(first')) fields = { reviewThreads: vars.after ? page([{ id: 'THREAD', isResolved: false }])
       : page([{ id: 'DONE', isResolved: true }], 'threads') };
+    if (query.includes('stackAutoMergeRequest: autoMergeRequest(includeStack: true)')) {
+      fields.stackAutoMergeRequest = stackReads++ === 0 ? stackAutoMergeRequest : latestStackAutoMergeRequest;
+    }
     return { repository: { ...repo, pullRequest: { ...current, ...fields } } };
   });
 }
@@ -96,9 +101,24 @@ test('inspection covers all peer connections and nested replies and fails closed
   ]);
   assert.equal(found.sources.find(({ id }) => id === 'dismissed').body, 'Preserve the existing contract');
   assert.equal(found.conflict, false);
+  assert.equal(found.queued, false);
   await assert.rejects(inspectPull(feedbackFixture({ fail: true }), binding, false, 8), /nested cursor/);
   await assert.rejects(inspectPull(feedbackFixture({ changed: true }), binding, false, 8), /changed during feedback/);
   await assert.rejects(inspectPull(feedbackFixture({ unsafe: true }), binding, false, 8), /unknown/);
+});
+
+test('inspection holds for direct or stack auto-merge and rejects unverifiable or changed stack coverage', async () => {
+  const request = { enabledAt: '2026-12-10T17:00:00Z' };
+  for (const field of ['autoMergeRequest', 'stackAutoMergeRequest']) {
+    assert.equal((await inspectPull(feedbackFixture({ [field]: request }), binding, false, 8)).queued, true);
+  }
+  const gh = feedbackFixture();
+  await assert.rejects(inspectPull(async (args, body) => {
+    const result = await gh(args, body);
+    return body.query.includes('includeStack') ? { ...result, errors: [{ message: 'Unsupported argument' }] } : result;
+  }, binding, false, 8), /Incomplete GitHub GraphQL response/);
+  await assert.rejects(inspectPull(feedbackFixture({ latestStackAutoMergeRequest: request }), binding, false, 8),
+    /Mutation guards changed/);
 });
 
 const stable = fingerprint('existing correction');

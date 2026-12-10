@@ -147,21 +147,23 @@ export async function inspectPull(gh, binding, drafts, number) {
     assert(data.repository.pullRequest?.number === number, 'PR target changed or unavailable');
     return data.repository.pullRequest;
   };
-  const guards = 'mergeable mergeQueueEntry { id } autoMergeRequest { enabledAt }';
+  const guards = `mergeable mergeQueueEntry { id } autoMergeRequest { enabledAt }
+    stackAutoMergeRequest: autoMergeRequest(includeStack: true) { enabledAt }`;
   const pr = await candidate(prVars, guards);
   if (!eligible(binding, pr, drafts)) return { eligible: false };
   const pinned = revision(binding, pr);
   const verifyPinned = (current) => assert(eligible(binding, current, drafts) &&
     same(pinned, revision(binding, current)), 'PR changed during feedback read');
   const guard = (current) => {
+    const requests = [current.autoMergeRequest, current.stackAutoMergeRequest];
     assert(['MERGEABLE', 'CONFLICTING'].includes(current.mergeable) &&
       (current.mergeQueueEntry === null || typeof current.mergeQueueEntry?.id === 'string') &&
-      (current.autoMergeRequest === null || typeof current.autoMergeRequest?.enabledAt === 'string') &&
+      requests.every((request) => request === null || typeof request?.enabledAt === 'string') &&
       ['ADMIN', 'MAINTAIN', 'WRITE', 'TRIAGE', 'READ'].includes(current.headRepository.viewerPermission),
     'Mergeability, queue or head access is unknown');
     return {
       conflict: current.mergeable === 'CONFLICTING',
-      queued: current.mergeQueueEntry !== null || current.autoMergeRequest !== null,
+      queued: current.mergeQueueEntry !== null || requests.some((request) => request !== null),
       writable: ['ADMIN', 'MAINTAIN', 'WRITE'].includes(current.headRepository.viewerPermission),
     };
   };
