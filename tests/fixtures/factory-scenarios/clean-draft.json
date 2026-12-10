@@ -1,0 +1,45 @@
+{
+  "scope": {
+    "repository": "test-owner/project",
+    "issue": 7,
+    "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "protocol": {
+    "riskyPlan": false,
+    "reviewPanel": false,
+    "validation": "inline"
+  },
+  "limits": {
+    "corrections": 2,
+    "dispatches": 16,
+    "resumes": 0
+  },
+  "outcomes": [
+    ["triage", "pass"],
+    ["draft-plan", "pass"],
+    ["plan", "write"],
+    ["implement", "write"],
+    ["review", "pass"],
+    ["proof", "write"],
+    ["assess", "pass"]
+  ],
+  "events": [],
+  "expected": {
+    "trace": [
+      "dispatch native-run:triage:execute",
+      "dispatch native-run:draft-plan:execute",
+      "dispatch native-run:plan:execute plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "write native-run:plan plan-comment comment=9 plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:implement:execute plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "write native-run:implement draft-pr pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb branch=feat/7-scenario plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:review:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:proof:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "write native-run:proof proof-comment comment=19 pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "dispatch native-run:assess:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42"
+    ],
+    "terminal": {
+      "status": "verified-draft",
+      "candidate": "pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  }
+}

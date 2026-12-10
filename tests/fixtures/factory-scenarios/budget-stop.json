@@ -1,0 +1,56 @@
+{
+  "scope": {
+    "repository": "test-owner/project",
+    "issue": 7,
+    "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "protocol": {
+    "riskyPlan": false,
+    "reviewPanel": false,
+    "validation": "inline"
+  },
+  "limits": {
+    "corrections": 3,
+    "dispatches": 16,
+    "resumes": 0
+  },
+  "outcomes": [
+    ["triage", "pass"],
+    ["draft-plan", "pass"],
+    ["plan", "write"],
+    ["implement", "write"],
+    ["review", "finding", "current-owner"],
+    ["correct", "write"],
+    ["re-review-2", "finding", "current-validation"],
+    ["correct-2", "write"],
+    ["re-review-3", "finding", "current-proof"],
+    ["correct-3", "write"],
+    ["re-review-4", "finding", "current-head"]
+  ],
+  "events": [],
+  "expected": {
+    "trace": [
+      "dispatch native-run:triage:execute",
+      "dispatch native-run:draft-plan:execute",
+      "dispatch native-run:plan:execute plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "write native-run:plan plan-comment comment=9 plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:implement:execute plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "write native-run:implement draft-pr pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb branch=feat/7-scenario plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:review:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:correct:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42 charge=1/3",
+      "write native-run:correct head-update pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee branch=feat/7-scenario previous=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "dispatch native-run:re-review-2:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:correct-2:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42 charge=2/3",
+      "write native-run:correct-2 head-update pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081 branch=feat/7-scenario previous=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "dispatch native-run:re-review-3:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081 plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:correct-3:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081 plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42 charge=3/3",
+      "write native-run:correct-3 head-update pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=5cb037f63a53345aa2ce096187ad51c001fa7cc7 branch=feat/7-scenario previous=e1c05f8e49a880b484de1dcf3808ae93e7875081",
+      "dispatch native-run:re-review-4:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=5cb037f63a53345aa2ce096187ad51c001fa7cc7 plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42"
+    ],
+    "terminal": {
+      "status": "blocked",
+      "phase": "re-review",
+      "reason": "Candidate feedback did not converge or the shared correction budget is exhausted."
+    }
+  }
+}
