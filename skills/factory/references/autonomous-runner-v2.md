@@ -57,10 +57,13 @@ and optional `guidance`):
   patch and original issue acceptance. A verified successor of a complete panel
   can use the exact repair delta, checking fixes, affected callers and
   invariants, and new regressions. Findings remain open until the responsible
-  independent lens verifies their resolution. Changed base/review inputs,
-  broader contracts, missing evidence, or unverifiable ancestry or delta widen
-  review; an incomplete full patch holds delivery. Review and proof are bound
-  to live acceptance, the candidate, review policy and verified publication.
+  independent lens verifies their resolution in a complete panel. An incomplete
+  panel retains findings from successful lenses but cannot authorize delivery.
+  Blocked or conflicted panels are reassessed on follow-up, even on the same
+  head. Changed base/review inputs, broader contracts, missing evidence, or
+  unverifiable ancestry or delta widen review; an incomplete full patch holds
+  delivery. Review and proof are bound to live acceptance, the candidate,
+  review policy and verified publication.
   All endpoints hold when branch protection or effective rules cannot be verified.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`
   limit (or the explicit `maxIterations` override). Each dispatched corrective

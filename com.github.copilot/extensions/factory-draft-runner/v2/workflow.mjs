@@ -31,6 +31,7 @@ function checkoutFingerprint(wt) {
 }
 const isCleanCheckout = (wt) => !wt.dirtyFiles.length && !wt.conflictFiles.length && !wt.mergeHead;
 const sameLenses = (a, b) => a.length === b.length && a.every((lens, i) => lens === b[i]);
+const isReviewHold = ({ verdict }) => verdict === 'blocked' || verdict === 'conflict';
 const fullPatchLimit = 160_000;
 
 function boundCandidateResult(raw, normalized) {
@@ -613,18 +614,14 @@ export function defineAutonomousWorkflow({
         );
 
         const missingLens = lenses.find((_, i) => !rawResults[i] || rawResults[i].__failed);
-        if (missingLens) {
-          return {
-            ok: false,
-            missingLens,
-            elapsedMs: now() - started,
-            results: rawResults,
-          };
-        }
         return {
-          ok: true,
+          ok: !missingLens,
+          missingLens,
           elapsedMs: now() - started,
-          results: lenses.map((lens, i) => ({ lens, ...rawResults[i] })),
+          results: lenses.flatMap((lens, i) => {
+            const result = rawResults[i];
+            return result && !result.__failed ? [{ lens, ...result }] : [];
+          }),
         };
       }
 
@@ -1233,7 +1230,8 @@ export function defineAutonomousWorkflow({
           baseline.pr === pr.number && baseline.round?.lenses &&
           sameLenses(baseline.round.lenses.map(({ lens }) => lens), reviewLenses) &&
           Array.isArray(baseline.outstanding);
-        const verifiedBaseline = sameReviewInputs && await validateRetainedReview(baseline);
+        const heldBaseline = sameReviewInputs && baseline.round.lenses.some(isReviewHold);
+        const verifiedBaseline = sameReviewInputs && !heldBaseline && await validateRetainedReview(baseline);
         if (verifiedBaseline && baseline.headSha === headSha) {
           reused = true;
           panel = { ok: true, results: baseline.round.lenses };
@@ -1245,6 +1243,7 @@ export function defineAutonomousWorkflow({
             ? 'prior panel evidence missing or incomplete' : 'initial authored candidate';
           else if (baseline.baseSha !== baseSha) wideningReason = 'target base changed';
           else if (baseline.inputs !== inputs) wideningReason = 'review inputs or applicable policy changed';
+          else if (heldBaseline) wideningReason = 'prior panel was blocked or conflicted';
           else if (!verifiedBaseline) wideningReason = 'saved panel evidence or publication is incomplete';
           else {
             let ancestor = false;
@@ -1263,6 +1262,12 @@ export function defineAutonomousWorkflow({
           }
         }
         let widenedFindings = itemEvidence?.assessments.at(-1)?.outstanding ?? baseline?.outstanding ?? [];
+        const retainOpenFindings = async (results) => {
+          const sequence = itemEvidence.panels.at(-1).sequence;
+          widenedFindings = await observed('Could not retain open review findings', async () =>
+            assessFindings(results.map((result) => ({ ...result, dispositions: [] })), widenedFindings).outstanding);
+          claim(`assessment:${sequence}`, { sequence, outstanding: widenedFindings });
+        };
         while (!panel) {
           const mode = wideningReason ? 'full' : 'delta';
           latestPanelScope = { mode, reason: wideningReason };
@@ -1293,6 +1298,7 @@ export function defineAutonomousWorkflow({
             plan: acceptedPlan, prObj: pr, headSha, baseSha, diff, lenses: reviewLenses, history: reviewHistory,
             reviewScope: panelScope,
           });
+          if (item && !panel.ok) await retainOpenFindings(panel.results);
           const afterPanel = await liveInputs(inputs, 'Could not verify live inputs after candidate panel');
           if (afterPanel.baseMoved) {
             lastBlocker = 'Target base changed during candidate panel; verdict discarded.';
@@ -1300,11 +1306,8 @@ export function defineAutonomousWorkflow({
             continue converge;
           }
           if (mode === 'delta' && panel.ok && panel.results.some((r) => r.broaderImpact) &&
-              panel.results.every((r) => !['blocked', 'conflict'].includes(r.verdict))) {
-            widenedFindings = await observed('Could not retain widened review findings', async () =>
-              assessFindings(panel.results.map((result) => ({ ...result, dispositions: [] })), widenedFindings).outstanding);
-            const sequence = itemEvidence.panels.at(-1).sequence;
-            claim(`assessment:${sequence}`, { sequence, outstanding: widenedFindings });
+              !panel.results.some(isReviewHold)) {
+            await retainOpenFindings(panel.results);
             wideningReason = boundedText(`reviewer identified broader impact: ${panel.results.filter((r) => r.broaderImpact)
               .map((r) => `${r.lens}: ${r.broaderImpact}`).join('; ')}`, 600);
             panel = null;

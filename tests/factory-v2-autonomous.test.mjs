@@ -1650,22 +1650,71 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     });
   });
 
-  test('#183 incomplete independent panel is not reusable on a same-head follow-up', async () => {
+  test('#183 a partial panel keeps blockers open for a complete same-head follow-up', async () => {
     const fx = beginRepairScenario();
     const first = await fx.run(await fx.start(), async (_prompt, { label }) => {
       if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.includes(':architecture:')) return cleanReview({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
       return label.includes(':security:') ? null : cleanReview();
     });
     assert.equal(first.status, 'blocked');
     assert.match(first.blocker, /security.*usable verdict/);
     assert.equal(fx.state.reviews.length, 0);
+    assert.equal(fx.state.comments.length, 0);
+    assert.equal(first.repairs.consumed, 0);
+    const followUpPrompts = [];
+    let addressPrompt;
     const next = await fx.run(await fx.start({ maxIterations: 9 }), async (prompt, { label }) => {
-      assert.match(label, /^v2:review:/);
-      assert.match(prompt, /prior panel evidence missing or incomplete/);
+      if (label.startsWith('v2:address:')) {
+        addressPrompt = prompt;
+        return buildHead(fx.state, HEAD_SHA_2);
+      }
+      if (label.includes('panel-2:')) followUpPrompts.push(prompt);
       return cleanReview();
     });
-    assert.equal(next.status, 'verified-draft', next.blocker);
-    assert.deepEqual(next.repairs, { maximum: 1, consumed: 0, remaining: 1 });
+    assert.equal(followUpPrompts.length, 3);
+    for (const prompt of followUpPrompts) {
+      assert.match(prompt, /prior panel evidence missing or incomplete/);
+      assert.ok(prompt.includes(cadenceSymptoms));
+    }
+    assert.ok(addressPrompt?.includes(cadenceSymptoms));
+    assert.equal(next.status, 'blocked');
+    assert.match(next.blocker, /Repair budget exhausted/);
+    assert.deepEqual(next.repairs, { maximum: 1, consumed: 1, remaining: 0 });
+    assert.equal(fx.state.comments.length, 0);
+  });
+
+  test('#183 blocked and conflicted verdicts are reassessed on the same head', async (t) => {
+    for (const verdict of ['blocked', 'conflict']) await t.test(verdict, async () => {
+      const fx = beginRepairScenario();
+      const first = await fx.run(await fx.start(), async (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        return cleanReview(label.includes(':engineering:') ? {
+          verdict, summary: 'Local checks conflict with an external prerequisite.', conflictDetail: 'The lenses require incompatible prerequisites.',
+        } : {});
+      });
+      assert.equal(first.status, 'blocked');
+      assert.equal(first.headSha, HEAD_SHA_1);
+      assert.equal(fx.state.reviews.length, 1);
+      assert.equal(fx.state.comments.length, 0);
+
+      const reviewed = [];
+      const next = await fx.run(await fx.start(), async (prompt, { label }) => {
+        reviewed.push({ label, prompt });
+        return cleanReview();
+      });
+      assert.equal(next.status, 'verified-draft', next.blocker);
+      assert.equal(next.headSha, first.headSha);
+      assert.equal(reviewed.length, 3);
+      for (const { label, prompt } of reviewed) {
+        assert.match(label, /^v2:review:/);
+        assert.match(prompt, /prior panel was blocked or conflicted/);
+        assert.match(prompt, /## Authored diff/);
+      }
+      assert.deepEqual(next.repairs, { maximum: 1, consumed: 0, remaining: 1 });
+      assert.equal(fx.state.reviews.length, 2);
+      assert.equal(fx.state.comments.length, 1);
+    });
   });
 
   test('#183 acceptance drift cannot reuse a stale panel, proof or delivery transition', async (t) => {
