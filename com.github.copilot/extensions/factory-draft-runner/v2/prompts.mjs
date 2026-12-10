@@ -54,6 +54,24 @@ export const reviewerSchema = {
   },
 };
 
+export const candidateReviewerSchema = {
+  ...reviewerSchema,
+  required: [...reviewerSchema.required, 'findings', 'dispositions', 'broaderImpact'],
+  properties: {
+    ...reviewerSchema.properties,
+    findings: { type: 'array', items: { type: 'string' } },
+    dispositions: { type: 'array', items: {
+      type: 'object', required: ['id', 'status', 'evidence'],
+      properties: {
+        id: { type: 'string' },
+        status: { type: 'string', enum: ['verified-resolved', 'open'] },
+        evidence: { type: 'string' },
+      },
+    } },
+    broaderImpact: { type: 'string' },
+  },
+};
+
 function guidanceBlock(guidance) {
   const clean = typeof guidance === 'string' ? guidance.trim() : '';
   return clean ? ['', '## Phase guidance', clean] : [];
@@ -128,6 +146,7 @@ const addressInstructions = {
   'resolve-conflicts': 'Resolve all Git merge conflicts cleanly while preserving BOTH the incoming target branch changes and this feature’s requirements. Run targeted tests and finish the merge commit (do not force-push or reset).',
   'fix-tests': 'Diagnose and fix the failing local validation/test checks shown below. Keep changes scoped to the issue, verify the failing check passes locally, and commit your fix.',
   'fix-review': 'Address EVERY concrete P0/P1 blocking review finding shown below while preserving settled constraints from other lenses. Verify your fix locally with focused tests and commit your changes on the same branch.',
+  'implement': 'Complete the original implementation on the same branch after the previous source-writing attempt. Verify the task checkout and commit the missing changes.',
   'fix-comments': 'Address the actionable PR review comments shown below cleanly on the same branch, verify with targeted tests, and commit your changes.',
   'fix-ci': 'Diagnose and fix the failing hosted CI check from the failure logs below. Verify locally and commit your fix on the same branch.',
   'clean-dirty': 'Review, stage, and commit (or clean) the uncommitted working-tree changes so the worktree is clean before validation.',
@@ -138,6 +157,7 @@ export function addressPrompt({ issue, repository, plan, worktree, branch, base,
   return [
     `You are the Address engineer (Address phase: ${taskKind}) for ${repository}#${issue.number} in worktree ${worktree} (branch ${branch}, base ${base}).`,
     addressInstructions[taskKind] ?? addressInstructions['fix-review'],
+    ...(taskKind === 'fix-review' ? ['Group symptoms with a common cause into one coherent repair; do not edit unrelated code.'] : []),
     'Work ONLY inside the assigned worktree. Never push directly to the base branch, never force-push, never merge the PR, and never weaken tests or gates to appear green.',
     'If two review lenses demand mutually contradictory designs that cannot both be satisfied, set conflict=true (and blocked=true) and summarize both competing constraints clearly in reason instead of oscillating.',
     'Set blocked=true ONLY for an unresolvable external prerequisite, permission issue, or genuine cross-lens contradiction.',
@@ -170,6 +190,10 @@ export function reviewPrompt({
   worktree,
   diffStat,
   diff,
+  mode,
+  previousHead,
+  wideningReason,
+  outstanding,
   reviewHistory,
   guidance,
 }) {
@@ -196,13 +220,23 @@ export function reviewPrompt({
     ...(plan ? ['', isPlan ? '## Proposed plan to review' : '## Accepted plan', plan] : []),
     ...(!isPlan ? [
       '',
+      `Exact revisions: head ${headSha}, base ${baseSha}${previousHead ? `, last reviewed head ${previousHead}` : ''}.`,
+      ...(mode === 'delta' ? [
+        'Review scope: affected repair delta. Verify each targeted fix, trace newly affected callers and invariants, and report regressions introduced or exposed by the delta. Do not re-audit unchanged, unrelated areas.',
+        'If the delta affects broader contracts that cannot be covered by affected callers and invariants, explain why in broaderImpact (otherwise use an empty string).',
+      ] : [`Review scope: full authored candidate.${wideningReason ? ` Reason: ${wideningReason}.` : ''}`]),
+      'List actionable blockers separately in findings, keeping common-cause symptoms together.',
+      ...(outstanding?.length ? [
+        'For each prior finding from your lens, return its exact id and status in dispositions. Use verified-resolved only with concrete independent evidence on this revision. Omission leaves it open.',
+        ...outstanding.map((f) => `- [${f.id}] ${f.lens}: ${f.text}`),
+      ] : []),
       '## Diff summary',
       diffStat || '(empty)',
       '',
-      '## Authored diff',
+      mode === 'delta' ? '## Repair delta' : '## Authored diff',
       diff || '(empty)',
     ] : []),
-    ...(historyBlock ? ['', historyBlock] : []),
+    ...(historyBlock && mode !== 'delta' ? ['', historyBlock] : []),
   ].join('\n');
 }
 

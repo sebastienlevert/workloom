@@ -53,9 +53,23 @@ and optional `guidance`):
   fixes are passed to subsequent `Review` and `Address` turns. Explicit
   `conflict` verdicts or alternating cross-lens reversals on overlapping files
   settle immediately as `blocked` with both competing constraints summarized.
-- **Durable iteration budget across `resume`:** Consumed iterations persist in
-  the session journal so resumed runs only spend the remaining `maxIterations`
-  budget.
+- **Independent candidate review:** The first panel sees the complete authored
+  patch and original issue acceptance. A verified successor of a complete panel
+  can use the exact repair delta, checking fixes, affected callers and
+  invariants, and new regressions. Findings remain open until the responsible
+  independent lens verifies their resolution. Changed base/review inputs,
+  broader contracts, missing evidence, or unverifiable ancestry or delta widen
+  review; an incomplete full patch holds delivery. Review and proof are bound
+  to live acceptance, the candidate, review policy and verified publication.
+- **Durable repair budget:** New admissions pin Factory's `correctionCycles`
+  limit (or the explicit `maxIterations` override). Each dispatched corrective
+  source batch, including conflicts or failed attempts, consumes one repair.
+  Initial Build, clean syncs, independent panels, and CI waits do not spend it.
+  The last repair can still be reviewed, proved, and delivered. Same-item
+  resumes and follow-ups keep the original allowance and bounded evidence.
+  Uncertain worker effects must be reconciled rather than replayed or refunded.
+  Legacy runs retain their iteration accounting. Status reports repair usage,
+  full and delta panels, and reasons for widening separately.
 - **Rich host-session progress logs (`v2/progress.mjs`):** Emits timestamped,
   clickable, secret-redacted Markdown milestones at entry and every phase
   transition, ending with a v1-style summary table (`Phase | Status | Summary |

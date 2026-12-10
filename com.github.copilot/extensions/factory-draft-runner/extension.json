@@ -78,7 +78,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 10,
-            "description": "Factory v2 only: maximum self-healing build/sync/validate/review/CI iterations (default 5)."
+            "description": "Factory v2 only: maximum corrective source batches for a new issue item (default: Factory correctionCycles). Same-item follow-ups keep the original limit; Build, review, clean sync, and CI waits do not spend it."
           },
           "maxPlanRounds": {
             "type": "integer",

@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
-import { openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
+import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
+import { handleV2Action } from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
 import { defineAutonomousWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
 import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
@@ -105,7 +106,10 @@ function makeFakeReality(overrides = {}) {
     async readIssue() { return state.issue; },
     async readRemoteRef() { return state.baseSha; },
     async findPrByBranch() { return state.pr; },
-    async readPr() { return state.pr; },
+    async readPr() {
+      return state.pr && { baseRef: 'main', headRef: 'feat/42-autonomous', headRepoFullName: 'octo/demo',
+        baseRepoFullName: 'octo/demo', ...state.pr, baseSha: state.baseSha };
+    },
     async ensureWorktree() { return { worktree: 'E:\\octo\\42-autonomous', branch: 'feat/42-autonomous', created: false }; },
     async syncBase() {
       state.syncCalls++;
@@ -114,13 +118,16 @@ function makeFakeReality(overrides = {}) {
     },
     async worktreeState() {
       return {
+        branch: state.branch ?? 'feat/42-autonomous',
         headSha: state.headSha,
         commitsAhead: state.commitsAhead,
         dirtyFiles: state.dirtyFiles,
         conflictFiles: state.conflictFiles,
       };
     },
-    async readDiff() { return state.diff; },
+    async readDiff(params) { return overrides.readDiff ? overrides.readDiff(state, params) : state.diff; },
+    async isAncestor(params) { return overrides.isAncestor ? overrides.isAncestor(state, params) : true; },
+    async readReviewPolicy() { return state.policy ?? 'verified-policy'; },
     async readPrFeedback() {
       if (overrides.readPrFeedback) return overrides.readPrFeedback(state);
       return state.prFeedback;
@@ -130,7 +137,10 @@ function makeFakeReality(overrides = {}) {
       if (overrides.runValidation) return overrides.runValidation(state);
       return { ok: true, passed: ['git diff --check', 'npm test'] };
     },
-    async pushBranch() { return state.headSha; },
+    async pushBranch() {
+      if (state.pr) state.pr = { ...state.pr, headSha: state.headSha };
+      return state.headSha;
+    },
     async ensureDraftPr({ branch, base, title, body }) {
       if (state.pr) return state.pr;
       state.pr = {
@@ -176,7 +186,14 @@ function makeFakeReality(overrides = {}) {
         reused: false,
       };
       state.reviews.push(review);
+      overrides.afterReview?.(state);
       return review;
+    },
+    async verifyPublication({ kind, number, headSha, ref }) {
+      const rows = kind === 'review' ? state.reviews : state.comments;
+      return rows.some((row) => row.id === ref.id && row.url === ref.url &&
+        digest(`${row.marker}\n${row.body}`) === ref.hash &&
+        (kind === 'review' ? row.pr === number && row.headSha === headSha : row.number === number));
     },
     async inspectCi() {
       state.ciCalls++;
@@ -1200,12 +1217,395 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     },
   });
 
-  const feedback = await reality.readPrFeedback({ pr: 101, headSha: HEAD_SHA_1 });
-  assert.equal(feedback.length, 1);
-  assert.equal(feedback[0].author, 'bob');
-  assert.equal(feedback[0].path, 'src/index.mjs');
-  assert.match(feedback[0].body, /Guard against empty input/);
-});
+    const feedback = await reality.readPrFeedback({ pr: 101, headSha: HEAD_SHA_1 });
+    assert.equal(feedback.length, 1);
+    assert.equal(feedback[0].author, 'bob');
+    assert.equal(feedback[0].path, 'src/index.mjs');
+    assert.match(feedback[0].body, /Guard against empty input/);
+  });
+
+  function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), ...realityOverrides } = {}) {
+    const receipts = new Map();
+    const journal = {
+      read: (key) => receipts.get(key),
+      keysWithPrefix: (prefix) => [...receipts.keys()].filter((key) => key.startsWith(prefix)),
+      claim(key, value) {
+        if (receipts.has(key)) return false;
+        receipts.set(key, structuredClone(value));
+        return true;
+      },
+    };
+    const { state, realityFactory } = makeFakeReality({
+      ...realityOverrides,
+      initial: { ...realityOverrides.initial, issue: { number: scope.issue, title: 'Bound Address watch cadence',
+        body: 'Original acceptance: keep dispatch and coverage guards and observe bounded cadence.', state: 'open',
+        url: `https://github.com/octo/demo/issues/${scope.issue}` } },
+    });
+    const workflow = defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {} });
+    const runs = new Map();
+    const session = {
+      rpc: { mode: { async get() { return 'autopilot'; } } },
+      workflow: {
+        async start(_wf, { args }) {
+          const run = { runId: `candidate-${runs.size + 1}`, status: 'running', liveAgentCount: 0, agents: [], args };
+          runs.set(run.runId, run);
+          return run;
+        },
+        async getRun(runId) { return runs.get(runId); },
+        async getRunDetail(runId) { return runs.get(runId); },
+        async resume(runId) { const run = runs.get(runId); run.status = 'running'; return run; },
+      },
+    };
+    const action = (args) => handleV2Action({ session, journal, args });
+    const start = (options = {}) => action({ action: 'start', scope, maxIterations: maximum, ...options });
+    const run = async (admission, handler, { pause, ...args } = {}) => {
+      const native = runs.get(admission.runId);
+      const { ctx } = makeFakeContext({ ...native.args, ...args }, async (prompt, opts) => {
+        if (opts.label.startsWith('v2:plan:')) return { plan: 'Implement the original acceptance.', blocked: false, reason: '' };
+        if (opts.label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
+        return handler(prompt, opts);
+      });
+      Object.assign(ctx, { runId: native.runId, session, pause });
+      const result = await workflow.run(ctx);
+      native.status = 'completed';
+      native.result = result;
+      return result;
+    };
+    return { state, runs, journal, start, run, action };
+  }
+
+  const cleanReview = (extra = {}) => ({
+    verdict: 'clean', summary: 'Checks passed', blockingFindings: '', advisoryNotes: '',
+    conflictDetail: '', findings: [], dispositions: [], broaderImpact: '', ...extra,
+  });
+  const cadenceSymptoms = 'Resume skips a cadence tick and duplicate telemetry repeats the same tick (shared scheduler cursor).';
+  const doneWriting = { done: true, blocked: false, conflict: false, summary: 'Commit complete', reason: '' };
+  const fullPatch = '@@ watch @@\n+authored cadence and unchanged dispatch/coverage guards\n';
+  const repairPatch = '@@ watch @@\n-resume tick\n+advance cursor once\n';
+  const buildHead = (state, head = HEAD_SHA_1) => {
+    state.headSha = head;
+    state.commitsAhead++;
+    return doneWriting;
+  };
+  const resolvePrior = (prompt) => [...prompt.matchAll(/^- \[([a-f0-9]{16})\] architecture:/gm)].map(([, id]) => ({
+    id, status: 'verified-resolved', evidence: 'Traced the affected caller and verified the resume sequence on this revision.',
+  }));
+
+  test('#183 one repair buys one common-cause Address and exact delta verification, not a second audit', async () => {
+    const diffs = [];
+    const fx = beginRepairScenario({
+      readDiff(_state, { baseSha, headSha }) {
+        diffs.push([baseSha, headSha]);
+        return { stat: 'watch changes', files: ['watch.mjs'], patch: baseSha === BASE_SHA ? fullPatch : repairPatch, truncated: false };
+      },
+    });
+    const writes = [];
+    const result = await fx.run(await fx.start(), async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) {
+        writes.push(label);
+        assert.match(prompt, /skips a cadence tick and duplicate telemetry/);
+        assert.match(prompt, /common cause/);
+        return buildHead(fx.state, HEAD_SHA_2);
+      }
+      if (label.includes('panel-1:')) {
+        assert.ok(prompt.includes(fullPatch));
+        if (label.includes(':architecture:')) return cleanReview({
+          verdict: 'changes_requested', findings: [cadenceSymptoms], blockingFindings: cadenceSymptoms,
+        });
+      } else {
+        assert.ok(prompt.includes(repairPatch));
+        assert.ok(!prompt.includes(fullPatch));
+        assert.match(prompt, /Original acceptance: keep dispatch and coverage guards/);
+        assert.ok(prompt.includes(HEAD_SHA_1) && prompt.includes(HEAD_SHA_2) && prompt.includes(BASE_SHA));
+        assert.match(prompt, /Do not re-audit unchanged, unrelated areas/);
+        assert.ok(prompt.includes(cadenceSymptoms));
+        if (label.includes(':architecture:')) {
+          assert.equal(resolvePrior(prompt).length, 1);
+          return cleanReview({ dispositions: resolvePrior(prompt) });
+        }
+      }
+      return cleanReview();
+    });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.deepEqual(diffs, [[BASE_SHA, HEAD_SHA_1], [HEAD_SHA_1, HEAD_SHA_2]]);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(result.repairs, { maximum: 1, consumed: 1, remaining: 0 });
+    assert.deepEqual(result.reviewPanels, { full: 1, delta: 1, latest: 'delta', reason: null });
+    assert.match(fx.state.reviews[1].body, /Independently verified fixes/);
+    const status = await fx.action({ action: 'status', repository: 'octo/demo', issue: 164 });
+    assert.match(status.report, /1 consumed, 0 remaining/);
+    assert.match(status.report, /1 full, 1 delta/);
+  });
+
+  test('#183 omitted findings remain open and affected regressions still block delivery', async () => {
+    const fx = beginRepairScenario({ readDiff: () => ({ files: ['watch.mjs'], patch: repairPatch }) });
+    const result = await fx.run(await fx.start(), async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+      if (!label.includes(':architecture:')) return cleanReview();
+      return label.includes('panel-1:') ? cleanReview({
+        verdict: 'changes_requested', findings: [cadenceSymptoms, 'Cadence loses its saved checkpoint.'],
+      }) : cleanReview({
+        verdict: 'changes_requested', findings: ['Affected caller dispatches twice on startup.'],
+        dispositions: resolvePrior(prompt).filter(({ id }) => prompt.includes(`[${id}] architecture: ${cadenceSymptoms}`)),
+      });
+    });
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /Repair budget exhausted/);
+    assert.equal(result.reviewPanels.delta, 1);
+    const latest = fx.state.reviews.at(-1).body;
+    assert.doesNotMatch(latest, /shared scheduler cursor/);
+    assert.match(latest, /loses its saved checkpoint/);
+    assert.match(latest, /dispatches twice on startup/);
+    assert.equal(fx.state.comments.length, 0);
+  });
+
+  test('#183 widens only to a complete full patch when delta eligibility is lost', async (t) => {
+    for (const [why, reason] of [
+      ['base', 'target base changed'], ['policy', 'policy changed'], ['ancestry', 'not a verified ancestor'],
+      ['missing', 'publication is incomplete'], ['failed', 'delta unavailable'], ['truncated', 'delta unavailable'],
+      ['contract', 'broader contracts'], ['lens', 'reviewer identified broader impact'], ['full-truncated', 'Complete full patch'],
+    ]) await t.test(why, async () => {
+      const fx = beginRepairScenario({
+        isAncestor: () => why !== 'ancestry',
+        readDiff(_state, { baseSha, headSha }) {
+          if (baseSha === HEAD_SHA_1) {
+            if (why === 'failed' || why === 'full-truncated') throw new Error('git diff failed');
+            return { files: [why === 'contract' ? 'APPROVALS.yml' : 'watch.mjs'], patch: repairPatch, truncated: why === 'truncated' };
+          }
+          return { files: ['watch.mjs'], patch: fullPatch, truncated: headSha === HEAD_SHA_2 && why === 'full-truncated' };
+        },
+      });
+      let sawWidened = false;
+      const result = await fx.run(await fx.start(), async (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.startsWith('v2:address:')) {
+          if (why === 'base') fx.state.baseSha = BASE_SHA_2;
+          if (why === 'policy') fx.state.policy = 'different-policy';
+          if (why === 'missing') fx.state.reviews[0].body = 'Changed external publication';
+          return buildHead(fx.state, HEAD_SHA_2);
+        }
+        if (label.includes('panel-1:') && label.includes(':architecture:')) {
+          return cleanReview({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
+        }
+        if (why === 'lens' && prompt.includes('## Repair delta')) {
+          return cleanReview({ broaderImpact: 'A public caller contract is affected.' });
+        }
+        if (!label.includes('panel-1:')) {
+          assert.ok(prompt.includes(fullPatch) && !prompt.includes(repairPatch));
+          sawWidened = true;
+        }
+        return cleanReview(label.includes(':architecture:') ? { dispositions: resolvePrior(prompt) } : {});
+      });
+      if (why === 'full-truncated') {
+        assert.equal(result.status, 'blocked');
+        assert.match(result.blocker, new RegExp(reason));
+        assert.equal(fx.state.comments.length, 0);
+      } else {
+        assert.equal(result.status, 'verified-draft', result.blocker);
+        assert.equal(sawWidened, true);
+        assert.match(result.reviewPanels.reason, new RegExp(reason));
+        assert.equal(result.reviewPanels.full, 2);
+        assert.equal(result.reviewPanels.delta, why === 'lens' ? 1 : 0);
+      }
+      assert.equal(result.repairs.consumed, 1);
+    });
+  });
+
+  test('#183 incomplete independent panel is not reusable on a same-head follow-up', async () => {
+    const fx = beginRepairScenario();
+    const first = await fx.run(await fx.start(), async (_prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      return label.includes(':security:') ? null : cleanReview();
+    });
+    assert.equal(first.status, 'blocked');
+    assert.match(first.blocker, /security.*usable verdict/);
+    assert.equal(fx.state.reviews.length, 0);
+    const next = await fx.run(await fx.start({ maxIterations: 9 }), async (prompt, { label }) => {
+      assert.match(label, /^v2:review:/);
+      assert.match(prompt, /prior panel evidence missing or incomplete/);
+      return cleanReview();
+    });
+    assert.equal(next.status, 'verified-draft', next.blocker);
+    assert.deepEqual(next.repairs, { maximum: 1, consumed: 0, remaining: 1 });
+  });
+
+  test('#183 acceptance drift cannot reuse a stale panel, proof or delivery transition', async (t) => {
+    for (const point of ['build', 'panel', 'proof', 'ready', 'merge', 'reconnect']) await t.test(point, async () => {
+      const endpoint = point === 'merge' ? 'merge' : ['ready', 'reconnect'].includes(point) ? 'ready' : 'draft';
+      const scope = makeScope({ endpoint, ...(endpoint === 'merge' ? { mergeConsent: '--runner --merge' } : {}) });
+      const changeAcceptance = (state) => { state.issue.body += '\nNew requirement on the same head.'; };
+      let ciReady = false;
+      const fx = beginRepairScenario({
+        scope,
+        afterReview: (s) => { if (point === 'proof') changeAcceptance(s); },
+        inspectCi: () => ({ status: ['ready', 'reconnect'].includes(point) && !ciReady ? 'pending' : 'passed', checks: [], failedChecks: [] }),
+        evaluateMergeGate: (s) => { changeAcceptance(s); return { eligible: true }; },
+      });
+      const work = async (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) {
+          if (point === 'build') changeAcceptance(fx.state);
+          return buildHead(fx.state);
+        }
+        if (point === 'panel' && label.includes(':security:')) changeAcceptance(fx.state);
+        return cleanReview();
+      };
+      const admission = await fx.start();
+      let result;
+      if (point === 'reconnect') {
+        await assert.rejects(fx.run(admission, work, { ciMaxPolls: 1, pause: async () => {
+          fx.runs.get(admission.runId).status = 'paused';
+          throw Object.assign(new Error('Reconnect'), { name: 'AbortError' });
+        } }), { name: 'AbortError' });
+        changeAcceptance(fx.state);
+        ciReady = true;
+        await fx.action({ action: 'resume', repository: scope.repository, issue: scope.issue });
+        result = await fx.run(admission, work);
+      } else {
+        result = await fx.run(admission, work, { ciMaxPolls: 1, pause: async () => { changeAcceptance(fx.state); ciReady = true; } });
+      }
+      assert.equal(result.status, 'blocked');
+      assert.match(result.blocker, /acceptance changed/);
+      assert.equal(fx.state.readyCalls, 0);
+      assert.equal(fx.state.mergeCalls, 0);
+      assert.equal(fx.state.comments.length, ['ready', 'merge', 'reconnect'].includes(point) ? 1 : 0);
+      assert.equal(result.repairs.consumed, 0);
+    });
+  });
+
+  test('#183 unsuccessful repair spends once before a PR; uncertain effects cannot be replayed', async (t) => {
+    for (const behavior of ['empty', 'disconnected', 'reconciled']) await t.test(behavior, async () => {
+      let calls = 0;
+      const fx = beginRepairScenario();
+      const work = async (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return doneWriting;
+        if (label.startsWith('v2:address:')) {
+          calls++;
+          if (behavior === 'empty') return null;
+          if (behavior === 'reconciled') {
+            buildHead(fx.state);
+            const native = fx.runs.get('candidate-1');
+            const settledAt = Date.now();
+            native.agents.push({ runId: native.runId, label, status: 'completed', agentId: 'a1', toolCallId: 't1',
+              startedAt: settledAt, completedAt: settledAt });
+          }
+          throw Object.assign(new Error('Worker disconnected after dispatch'), { name: 'AbortError' });
+        }
+        return cleanReview();
+      };
+      const first = await fx.start();
+      if (behavior === 'empty') {
+        const result = await fx.run(first, work);
+        assert.equal(result.repairs.consumed, 1);
+        assert.equal(fx.state.pr, null);
+      } else {
+        await assert.rejects(fx.run(first, work), { name: 'AbortError' });
+        fx.runs.get(first.runId).status = 'cancelled';
+      }
+      const following = await fx.start({ maxIterations: 8 });
+      const result = await fx.run(following, work);
+      assert.equal(calls, 1);
+      assert.deepEqual(result.repairs, { maximum: 1, consumed: 1, remaining: 0 });
+      if (behavior === 'reconciled') assert.equal(result.status, 'verified-draft', result.blocker);
+      else assert.match(result.blocker, behavior === 'empty' ? /Repair budget exhausted/ : /Uncertain corrective effects/);
+    });
+  });
+
+  test('#183 a conflict resolution spends one batch, while clean sync and CI reconnect are free', async () => {
+    let conflict = true;
+    let hadSync = false;
+    let ciReady = false;
+    const fx = beginRepairScenario({
+      scope: makeScope({ endpoint: 'ready' }),
+      syncBase(s) {
+        if (conflict) return { status: 'conflicts', baseSha: BASE_SHA, headSha: s.headSha, conflictFiles: ['watch.mjs'] };
+        if (!hadSync && s.commitsAhead) {
+          hadSync = true;
+          s.baseSha = BASE_SHA_2;
+          s.headSha = HEAD_SHA_2;
+          return { status: 'merged', baseSha: BASE_SHA_2, headSha: HEAD_SHA_2, conflictFiles: [] };
+        }
+        return { status: 'up-to-date', baseSha: s.baseSha, headSha: s.headSha, conflictFiles: [] };
+      },
+      inspectCi: () => ({ status: ciReady ? 'passed' : 'pending', checks: [], failedChecks: [] }),
+    });
+    const source = [];
+    let panels = 0;
+    const work = async (_prompt, { label }) => {
+      if (label.startsWith('v2:address:')) {
+        source.push(label);
+        conflict = false;
+        return buildHead(fx.state);
+      }
+      if (label.includes(':engineering:')) panels++;
+      return cleanReview();
+    };
+    const admission = await fx.start();
+    await assert.rejects(fx.run(admission, work, { ciMaxPolls: 1, pause: async () => {
+      fx.runs.get(admission.runId).status = 'paused';
+      throw Object.assign(new Error('Reconnect'), { name: 'AbortError' });
+    } }), { name: 'AbortError' });
+    ciReady = true;
+    await fx.action({ action: 'resume', repository: 'octo/demo', issue: 164 });
+    const result = await fx.run(admission, work);
+    assert.equal(result.status, 'verified-ready', result.blocker);
+    assert.equal(hadSync, true);
+    assert.equal(panels, 1);
+    assert.deepEqual(source, ['v2:address:batch-1:resolve-conflicts']);
+    assert.equal(result.repairs.consumed, 1);
+    assert.equal(fx.state.readyCalls, 1);
+    assert.equal(fx.state.comments.length, 1);
+    const following = await fx.start({ maxIterations: 9 });
+    const reused = await fx.run(following, async (_prompt, { label }) => {
+      assert.fail(`Unexpected repeat work after PR delivery: ${label}`);
+    });
+    assert.equal(reused.status, 'verified-ready', reused.blocker);
+    assert.deepEqual(reused.repairs, { maximum: 1, consumed: 1, remaining: 0 });
+  });
+
+  test('#183 review patch reads use exact revisions, and marker-only publications are not reused', async () => {
+    const marker = '<!-- workloom:v2-review:exact-candidate -->';
+    const body = 'Reviewed the exact candidate.';
+    const stored = { id: 17, html_url: 'https://github.com/octo/demo/pull/101#pullrequestreview-17',
+      user: { login: 'alice' }, commit_id: HEAD_SHA_2, state: 'COMMENTED', body: `${marker}\n${body}` };
+    let posts = 0;
+    const reality = createReality({
+      host: 'github.com', repository: 'octo/demo', actor: 'alice',
+      exec: async (file, args, options) => {
+        if (file === 'git') {
+          assert.deepEqual(args.slice(-3), [HEAD_SHA_1, HEAD_SHA_2, '--']);
+          assert.ok(args.includes('--no-ext-diff') && args.includes('--no-textconv'));
+          if (args.includes('--name-only')) return { stdout: 'watch.mjs\0path\nwith-newline.mjs\0' };
+          return { stdout: args.includes('--stat') ? '2 files changed\n' : repairPatch };
+        }
+        const reply = (value) => ({ stdout: JSON.stringify(value) });
+        if (args.includes('repos/octo/demo/pulls/101/reviews?per_page=100')) {
+          return reply([[{ ...stored, id: 16, body: `${marker}\nDifferent verdict` },
+            { ...stored, id: 18, user: { login: 'other' } }]]);
+        }
+        if (args.includes('repos/octo/demo/pulls/101/reviews')) {
+          posts++;
+          assert.deepEqual(JSON.parse(options.input), { commit_id: HEAD_SHA_2, event: 'COMMENT', body: stored.body });
+          return reply(stored);
+        }
+        if (args.includes('repos/octo/demo/pulls/101/reviews/17')) return reply(stored);
+        throw new Error(`Unexpected exec ${file} ${args.join(' ')}`);
+      },
+    });
+    const request = { worktree: 'E:\\octo\\42', baseSha: HEAD_SHA_1, headSha: HEAD_SHA_2 };
+    const diff = await reality.readDiff(request);
+    assert.equal(diff.patch, repairPatch);
+    assert.deepEqual(diff.files, ['watch.mjs', 'path\nwith-newline.mjs']);
+    assert.equal((await reality.readDiff({ ...request, maxBytes: 10 })).truncated, true);
+    const posted = await reality.postReviewIdempotent({ pr: 101, headSha: HEAD_SHA_2, marker, body, verify: true });
+    assert.equal(posts, 1);
+    assert.equal(posted.id, stored.id);
+    const ref = { id: posted.id, url: posted.url, hash: digest(stored.body) };
+    assert.equal(await reality.verifyPublication({ kind: 'review', number: 101, headSha: HEAD_SHA_2, ref }), true);
+    stored.body += '\nEdited.';
+    assert.equal(await reality.verifyPublication({ kind: 'review', number: 101, headSha: HEAD_SHA_2, ref }), false);
+  });
 
 test('#174 per-phase overrides, reusable plan review, live PR comments via Address, and #173 log resilience', async () => {
   const { state, realityFactory } = makeFakeReality({

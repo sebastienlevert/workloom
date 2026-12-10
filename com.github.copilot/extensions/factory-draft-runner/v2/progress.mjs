@@ -128,7 +128,15 @@ export function createV2Reporter({ ctx, scope, now = Date.now }) {
       `${logStamp(now())} Factory v2 summary: ${outcome.status}`,
       '',
       issueLink,
-      `Outcome: ${outcome.status} (endpoint: ${outcome.endpoint}, iterations: ${outcome.iterations ?? 0})`,
+      `Outcome: ${outcome.status} (endpoint: ${outcome.endpoint}${outcome.repairs ? '' : `, iterations: ${outcome.iterations ?? 0}`})`,
+      ...(outcome.repairs ? [
+        `Repairs: ${outcome.repairs.consumed} consumed, ${outcome.repairs.remaining} remaining (maximum ${outcome.repairs.maximum}).`,
+        `Candidate panels: ${outcome.reviewPanels.full} full, ${outcome.reviewPanels.delta} delta${outcome.reviewPanels.latest
+          ? ` (latest ${outcome.reviewPanels.latest}${outcome.reviewPanels.reason ? `: ${outcome.reviewPanels.reason}` : ''})` : ''}.`,
+        ...(outcome.reviewScope?.reused ? [`Reused verified ${outcome.reviewScope.mode} panel for unchanged candidate inputs.`] : []),
+        ...(outcome.reviewScope?.reason && outcome.reviewScope.reason !== outcome.reviewPanels.reason
+          ? [`Review scope: ${outcome.reviewScope.mode} — ${outcome.reviewScope.reason}.`] : []),
+      ] : []),
       ...(outcome.prUrl ? [mdLink(`PR #${outcome.pr}`, outcome.prUrl) + (outcome.headSha ? ` (\`${outcome.headSha.slice(0, 7)}\`)` : '')] : []),
       ...(outcome.mergeCommit ? [`Merge commit: \`${outcome.mergeCommit.slice(0, 12)}\``] : []),
       ...(outcome.planUrl ? [`Plan comment: ${mdLink('Plan', outcome.planUrl)}`] : []),
