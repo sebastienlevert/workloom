@@ -1,26 +1,83 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { promisify } from 'node:util';
 import { githubHost, githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 
-const execFileAsync = promisify(execFile);
+const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
-export async function defaultExec(file, args, options = {}) {
+export function defaultExec(file, args, options = {}) {
   const { cwd, input, timeout = 60_000, signal, env } = options;
-  const { stdout, stderr } = await execFileAsync(file, args, {
-    cwd,
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 * 1024,
-    timeout,
-    windowsHide: true,
-    signal,
-    env: env ?? process.env,
-    ...(input !== undefined ? { input } : {}),
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      return reject(signal.reason ?? new Error('Aborted'));
+    }
+    const child = spawn(file, args, {
+      cwd,
+      env: env ?? process.env,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    let timer;
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { child.kill(); } catch { /* Best-effort kill. */ }
+      err.stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      err.stderr = Buffer.concat(stderrChunks).toString('utf8');
+      reject(err);
+    };
+    const onAbort = () => fail(signal.reason ?? new Error('Aborted'));
+
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    if (timeout > 0) {
+      timer = setTimeout(() => {
+        const err = new Error(`Command timed out after ${timeout}ms: ${file}`);
+        err.killed = true;
+        fail(err);
+      }, timeout);
+    }
+
+    child.stdout.on('data', (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_BUFFER_BYTES) return fail(new Error(`Output exceeded maxBuffer (${MAX_BUFFER_BYTES} bytes)`));
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_BUFFER_BYTES) return fail(new Error(`Output exceeded maxBuffer (${MAX_BUFFER_BYTES} bytes)`));
+      stderrChunks.push(chunk);
+    });
+    child.stdin.on('error', () => { /* Ignore EPIPE if child exits before reading all stdin. */ });
+    child.on('error', fail);
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (code === 0) return resolve({ stdout, stderr });
+      const err = new Error(`Command failed with exit code ${code}: ${file} ${args.join(' ')}`);
+      err.code = code;
+      err.stdout = stdout;
+      err.stderr = stderr;
+      reject(err);
+    });
+
+    if (input !== undefined) child.stdin.end(input, 'utf8');
+    else child.stdin.end();
   });
-  return { stdout: stdout ?? '', stderr: stderr ?? '' };
 }
 
 function parseJson(raw, label) {
@@ -129,13 +186,28 @@ export function createReality({
       headSha: pr.head?.sha,
       baseSha: pr.base?.sha,
       baseRef: pr.base?.ref,
+      headRepoFullName: pr.head?.repo?.full_name ?? null,
+      baseRepoFullName: pr.base?.repo?.full_name ?? null,
       author: pr.user?.login ?? null,
+      authorType: pr.user?.type ?? 'User',
+      authorAssociation: pr.author_association ?? null,
       mergeCommitSha: pr.merge_commit_sha ?? null,
     };
   }
 
+  async function resolveBaseRepo(worktree, signal) {
+    const candidates = [repoDir, dirname(worktree), process.cwd()].filter(Boolean);
+    for (const candidate of candidates) {
+      if (!existsSync(candidate)) continue;
+      try {
+        await git(candidate, ['rev-parse', '--git-dir'], { signal });
+        return candidate;
+      } catch { /* Not a Git repo; try next candidate. */ }
+    }
+    return repoDir ?? dirname(worktree);
+  }
+
   async function ensureWorktree({ worktree, branch, base, signal }) {
-    const baseRepo = repoDir ?? dirname(worktree);
     if (existsSync(join(worktree, '.git'))) {
       const current = await git(worktree, ['branch', '--show-current'], { signal });
       if (current !== branch) {
@@ -143,23 +215,24 @@ export function createReality({
       }
       return { worktree, reused: true };
     }
-    await git(baseRepo, ['fetch', 'origin', '--prune', base], { signal });
+    const baseRepo = await resolveBaseRepo(worktree, signal);
+    await git(baseRepo, ['fetch', 'origin', '--prune', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
     let branchExists = false;
     try {
-      const ref = await git(baseRepo, ['for-each-ref', '--format=%(refname)', `refs/heads/${branch}`], { signal });
+      const ref = await git(baseRepo, ['for-each-ref', '--format=%(refname)', '--', `refs/heads/${branch}`], { signal });
       branchExists = ref.trim() === `refs/heads/${branch}`;
     } catch { /* Treat missing ref as new branch. */ }
     if (branchExists) {
-      await git(baseRepo, ['worktree', 'add', worktree, branch], { signal });
+      await git(baseRepo, ['worktree', 'add', '--', worktree, branch], { signal });
     } else {
-      await git(baseRepo, ['worktree', 'add', '-b', branch, worktree, `origin/${base}`], { signal });
+      await git(baseRepo, ['worktree', 'add', '-b', branch, '--', worktree, `refs/remotes/origin/${base}`], { signal });
     }
     return { worktree, reused: false };
   }
 
   async function syncBase({ worktree, base, signal }) {
-    await git(worktree, ['fetch', 'origin', base], { signal });
-    const baseSha = await git(worktree, ['rev-parse', 'FETCH_HEAD'], { signal });
+    await git(worktree, ['fetch', 'origin', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
+    const baseSha = await git(worktree, ['rev-parse', `refs/remotes/origin/${base}`], { signal });
     let headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
     try {
       await git(worktree, ['merge-base', '--is-ancestor', baseSha, 'HEAD'], { signal });
@@ -207,9 +280,11 @@ export function createReality({
     if (existsSync(pkgPath)) {
       try {
         const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
-        const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-        if (pkg.scripts?.validate) commands.push({ label: 'npm run validate', file: npmBin, args: ['run', 'validate'] });
-        if (pkg.scripts?.test) commands.push({ label: 'npm test', file: npmBin, args: ['test'] });
+        const npmCmd = (npmArgs) => process.platform === 'win32'
+          ? { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'npm', ...npmArgs] }
+          : { file: 'npm', args: npmArgs };
+        if (pkg.scripts?.validate) commands.push({ label: 'npm run validate', ...npmCmd(['run', 'validate']) });
+        if (pkg.scripts?.test) commands.push({ label: 'npm test', ...npmCmd(['test']) });
       } catch { /* Fall back to whitespace check if package.json cannot be parsed. */ }
     }
     return commands;
@@ -347,11 +422,20 @@ export function createReality({
     }
 
     const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal });
-    if (reviews.some((r) => r.state === 'CHANGES_REQUESTED')) {
+    // Evaluate latest decisive review state per reviewer so a newer approval supersedes an older request.
+    const latestByReviewer = new Map();
+    for (const review of reviews) {
+      const reviewer = review.user?.login?.toLowerCase();
+      if (!reviewer) continue;
+      if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) {
+        latestByReviewer.set(reviewer, review);
+      }
+    }
+    if ([...latestByReviewer.values()].some((r) => r.state === 'CHANGES_REQUESTED')) {
       return { eligible: false, reason: 'PR has an active CHANGES_REQUESTED review.' };
     }
 
-    // Native branch rules check
+    // Native branch rules check (both legacy branch protection and repository rulesets)
     let nativeRules;
     try {
       nativeRules = readNativeRules({ host, repository, branch: base });
@@ -361,14 +445,60 @@ export function createReality({
     if (nativeRules.status === 'blocked') {
       return { eligible: false, reason: 'Native branch protection or write access could not be verified.' };
     }
-    const protection = nativeRules.reads.find((r) => r.api === 'branch-protection')?.data;
-    const requiredApprovals = protection?.required_pull_request_reviews?.required_approving_review_count ?? 0;
+    if (nativeRules.login && nativeRules.login.toLowerCase() !== actor.toLowerCase()) {
+      return { eligible: false, reason: `Authenticated GitHub login "${nativeRules.login}" does not match bound actor "${actor}".` };
+    }
+
+    const reads = Array.isArray(nativeRules.reads) ? nativeRules.reads : [];
+    const protection = reads.find((r) => r.api === 'branch-protection')?.data;
+    const effectiveRules = reads.find((r) => r.api === 'effective-rules')?.data;
+    const rulesList = Array.isArray(effectiveRules) ? effectiveRules : [];
+
+    if (rulesList.some((rule) => rule.type === 'merge_queue')) {
+      return { eligible: false, reason: 'Branch rules require native merge queue submission instead of direct squash merge.' };
+    }
+
+    let requiredApprovals = protection?.required_pull_request_reviews?.required_approving_review_count ?? 0;
+    for (const rule of rulesList) {
+      if (rule.type === 'pull_request') {
+        const count = rule.parameters?.required_approving_review_count ?? 0;
+        if (count > requiredApprovals) requiredApprovals = count;
+      }
+    }
     const currentApprovals = new Set(
-      reviews.filter((r) => r.state === 'APPROVED' && r.commit_id === headSha && r.user?.login !== actor)
-        .map((r) => r.user.login)
+      [...latestByReviewer.values()]
+        .filter((r) => r.state === 'APPROVED' && r.commit_id === headSha &&
+          r.user?.login?.toLowerCase() !== actor.toLowerCase() && r.user?.type !== 'Bot')
+        .map((r) => r.user.login.toLowerCase())
     ).size;
     if (requiredApprovals > currentApprovals) {
-      return { eligible: false, reason: `Branch protection requires ${requiredApprovals} independent approval(s); ${currentApprovals} present.` };
+      return { eligible: false, reason: `Branch rules require ${requiredApprovals} independent approval(s); ${currentApprovals} present.` };
+    }
+
+    // Required status checks from both legacy branch protection and effective rulesets
+    const requiredContexts = new Set();
+    for (const ctxName of protection?.required_status_checks?.contexts ?? []) {
+      if (typeof ctxName === 'string' && ctxName) requiredContexts.add(ctxName);
+    }
+    for (const check of protection?.required_status_checks?.checks ?? []) {
+      if (typeof check?.context === 'string' && check.context) requiredContexts.add(check.context);
+    }
+    for (const rule of rulesList) {
+      if (rule.type === 'required_status_checks') {
+        for (const check of rule.parameters?.required_status_checks ?? []) {
+          if (typeof check?.context === 'string' && check.context) requiredContexts.add(check.context);
+        }
+      }
+    }
+    if (requiredContexts.size > 0) {
+      const ci = await inspectCi({ headSha, signal });
+      const passedNames = new Set(
+        ci.checks.filter((c) => c.status === 'completed' && c.conclusion === 'success').map((c) => c.name)
+      );
+      const missing = [...requiredContexts].filter((name) => !passedNames.has(name));
+      if (missing.length) {
+        return { eligible: false, reason: `Required status checks not yet green on ${headSha.slice(0, 12)}: ${missing.join(', ')}.` };
+      }
     }
 
     // Inspect exact file modes (block symlinks/submodules from autonomous merge)
@@ -387,11 +517,37 @@ export function createReality({
       }
     }
 
-    // Trusted base APPROVALS.yml evaluation when present
-    let policyYaml = null;
+    // Discover trusted base policy files (root APPROVALS.yml/.yaml + nested policies) cleanly via git ls-tree
+    let treePaths = [];
     try {
-      policyYaml = await git(worktree, ['show', `${baseSha}:APPROVALS.yml`], { signal });
-    } catch { /* Verified absent on base; Simple approvals apply. */ }
+      const treeRaw = await git(worktree, ['ls-tree', '-r', '--name-only', baseSha], { signal });
+      treePaths = treeRaw ? treeRaw.split(/\r?\n/).filter(Boolean) : [];
+    } catch {
+      treePaths = [];
+    }
+    const rootPolicyPath = treePaths.includes('APPROVALS.yml')
+      ? 'APPROVALS.yml'
+      : treePaths.includes('APPROVALS.yaml')
+        ? 'APPROVALS.yaml'
+        : null;
+    const nestedPolicies = treePaths.filter((p) => p !== rootPolicyPath && /(?:^|\/)APPROVALS\.ya?ml$/i.test(p));
+
+    let policyYaml = null;
+    if (rootPolicyPath) {
+      try {
+        policyYaml = await git(worktree, ['show', `${baseSha}:${rootPolicyPath}`], { signal });
+      } catch (error) {
+        return { eligible: false, reason: `Could not read trusted base ${rootPolicyPath}: ${sanitizeText(error.message ?? String(error))}` };
+      }
+    } else if (treePaths.length === 0) {
+      // Fallback when ls-tree is unavailable in mocks or shallow environments
+      for (const candidate of ['APPROVALS.yml', 'APPROVALS.yaml']) {
+        try {
+          policyYaml = await git(worktree, ['show', `${baseSha}:${candidate}`], { signal });
+          break;
+        } catch { /* Verified absent. */ }
+      }
+    }
 
     if (policyYaml) {
       let parsePolicy, evaluatePolicy;
@@ -408,6 +564,7 @@ export function createReality({
         const modes = modesByPath.get(f.filename) ?? { kind: 'file', previousKind: 'file' };
         return {
           path: f.filename,
+          ...(f.previous_filename ? { previousPath: f.previous_filename } : {}),
           status: f.status,
           additions: f.additions,
           deletions: f.deletions,
@@ -415,35 +572,66 @@ export function createReality({
           previousKind: modes.previousKind,
         };
       });
-      const policy = parsePolicy(policyYaml);
-      const evaluation = evaluatePolicy(policy, {
-        headSha,
-        baseSha,
-        base,
-        filesComplete: true,
-        authorsComplete: true,
-        approvalsComplete: true,
-        isFork: false,
-        outsideContributor: false,
-        files,
-        authors: [{ login: actor, kind: 'human', writeAccess: true }],
-        openedBy: actor,
-        latestCommit: { authorLogin: actor, pusherLogin: actor },
-        approvals: reviews.map((r) => ({
-          login: r.user?.login ?? actor,
-          kind: 'human',
-          writeAccess: true,
-          state: r.state,
-          commitId: r.commit_id,
-        })),
-        evaluatedAt: new Date().toISOString(),
-        nestedPolicies: [],
-        classifiers: {
-          'copilot/code_review': { headSha, baseSha, status: 'complete', value: 'pass', source: reviewUrl ?? `Exact-head review on ${headSha}` },
-          'repo/change_risk': { headSha, baseSha, status: 'complete', value: 'moderate', values: ['low', 'moderate', 'high', 'unknown'], source: `Factory v2 verified candidate (${files.length} files)` },
-          'repo/maintainer_signoff': { headSha, baseSha, status: 'complete', value: 'pass', values: ['pass', 'absent'], source: 'Explicit --runner --merge conditional consent from verified maintainer.' },
-        },
-      });
+
+      const isFork = Boolean(livePr.headRepoFullName && livePr.baseRepoFullName &&
+        livePr.headRepoFullName.toLowerCase() !== livePr.baseRepoFullName.toLowerCase());
+      const openerLogin = livePr.author ?? actor;
+      const openerWrite = openerLogin.toLowerCase() === actor.toLowerCase() ||
+        ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(livePr.authorAssociation);
+      const outsideContributor = isFork || !openerWrite;
+
+      const highRiskPathPattern = /(?:^|\/)(?:APPROVALS\.(?:md|ya?ml)|AGENTS\.md|CODEOWNERS|\.git[^/]*)$|^\.github\//i;
+      const totalDiffLines = files.reduce((sum, f) => sum + (f.additions ?? 0) + (f.deletions ?? 0), 0);
+      const isTextOnly = files.length > 0 && files.every((f) => /\.(?:md|txt)$/i.test(f.path));
+      const touchesPolicyOrCi = files.some((f) => highRiskPathPattern.test(f.path) || (f.previousPath && highRiskPathPattern.test(f.previousPath)));
+      const changeRisk = touchesPolicyOrCi || outsideContributor
+        ? 'high'
+        : isTextOnly && files.length <= 10 && totalDiffLines <= 300
+          ? 'low'
+          : 'moderate';
+
+      let evaluation;
+      try {
+        const policy = parsePolicy(policyYaml);
+        evaluation = evaluatePolicy(policy, {
+          headSha,
+          baseSha,
+          base,
+          filesComplete: true,
+          authorsComplete: true,
+          approvalsComplete: true,
+          isFork,
+          outsideContributor,
+          files,
+          authors: [{ login: openerLogin, kind: livePr.authorType === 'Bot' ? 'bot' : 'human', writeAccess: openerWrite }],
+          openedBy: openerLogin,
+          latestCommit: { authorLogin: openerLogin, pusherLogin: actor },
+          approvals: [...latestByReviewer.values()].map((r) => {
+            const login = r.user?.login ?? '';
+            const writeAccess = login.toLowerCase() === actor.toLowerCase() ||
+              ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(r.author_association);
+            return {
+              login,
+              kind: r.user?.type === 'Bot' ? 'bot' : 'human',
+              writeAccess,
+              state: r.state,
+              commitId: r.commit_id,
+            };
+          }),
+          evaluatedAt: new Date().toISOString(),
+          nestedPolicies,
+          classifiers: {
+            'copilot/code_review': { headSha, baseSha, status: 'complete', value: 'pass', source: reviewUrl ?? `Exact-head review on ${headSha}` },
+            'repo/change_risk': { headSha, baseSha, status: 'complete', value: changeRisk, values: ['low', 'moderate', 'high', 'unknown'], source: `Factory v2 deterministic risk classifier (${files.length} files, ${totalDiffLines} lines)` },
+            'repo/maintainer_signoff': { headSha, baseSha, status: 'complete', value: 'pass', values: ['pass', 'absent'], source: 'Explicit --runner --merge conditional consent from verified maintainer.' },
+          },
+        });
+      } catch (error) {
+        return {
+          eligible: false,
+          reason: `APPROVALS.yml evaluation failed closed: ${sanitizeText(error.message ?? String(error))}`,
+        };
+      }
       if (!evaluation.policySatisfied) {
         return { eligible: false, reason: `APPROVALS.yml blocked merge: ${evaluation.reasons.join('; ')}` };
       }

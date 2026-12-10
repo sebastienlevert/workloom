@@ -1686,7 +1686,8 @@ async function overview(workflow, journal, signal, now) {
   const v2Records = new Map();
   if (active.length) {
     try {
-      const scan = journal.scanEntries((key) => /^(?:batch:)?kickoff:.*:native$/.test(key) || /^v2:kickoff:/.test(key));
+      const scan = journal.scanEntries((key) => /^(?:batch:)?kickoff:.*:native$/.test(key) ||
+        /^v2:kickoff:.*:native$/.test(key) || /^v2:kickoff:(?!.*:(?:reserve|native)$)/.test(key));
       incomplete ||= scan.incomplete;
       for (const { key, value } of scan.entries) {
         const id = value?.runId;
@@ -1709,12 +1710,13 @@ async function overview(workflow, journal, signal, now) {
       catch { /* Keep listing snapshot if detail is unavailable. */ }
       const native = detail && validOverviewRun(detail) && detail.runId === run.runId ? detail : run;
       if (!activeRun(native)) continue;
-      const currentPhase = native.phases?.findLast?.((p) => p.status === 'running' || p.status === 'active')?.title ??
-        native.phases?.at?.(-1)?.title ?? 'Autonomous v2';
+      const currentPhase = native.currentPhase?.title ??
+        native.phases?.findLast?.((p) => p.status === 'active' || p.status === 'running' || p.status === 'completed')?.title;
+      const phaseLabel = currentPhase ? `${currentPhase} v2` : 'Autonomous v2';
       rows.push({
         native,
         scopes: [record.scope],
-        items: [{ current: { phase: `${currentPhase} v2`, status: native.status, pr: native.result?.pr ? { number: native.result.pr } : null } }],
+        items: [{ current: { phase: phaseLabel, status: native.status, pr: native.result?.pr ? { number: native.result.pr } : null } }],
         observedAt: native.observedAt ?? now(),
         workers: detail?.agents,
       });

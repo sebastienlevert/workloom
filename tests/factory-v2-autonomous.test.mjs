@@ -6,7 +6,7 @@ import test from 'node:test';
 
 import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
-import { createReality } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
+import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
 import { defineAutonomousWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
 import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
 import manifest from '../com.github.copilot/extensions/factory-draft-runner/extension.json' with { type: 'json' };
@@ -598,6 +598,9 @@ test('createReality parses git diff --raw symlink mode and enforces real APPROVA
     actor: 'alice',
     readNativeRules: () => ({ status: 'clear', reads: [] }),
     exec: async (file, args) => {
+      if (file === 'git' && args.includes('ls-tree')) {
+        return { stdout: 'APPROVALS.yml\ndocs/guide.md\n', stderr: '' };
+      }
       if (file === 'git' && args.includes('show') && args.includes(`${BASE_SHA}:APPROVALS.yml`)) {
         return { stdout: approvalsYaml, stderr: '' };
       }
@@ -751,7 +754,152 @@ test('controller routes engine=v2 start/status/resume/overview while preserving 
     assert.equal(resumed.engine, 'v2');
     assert.equal(resumed.nativeStatus, 'running');
     assert.equal(resumed.runId, 'v2-run-1');
+
+    // Pending/unstarted v2 run never shows final declared phase "Deliver v2"
+    runStore.get('v2-run-1').status = 'running';
+    runStore.get('v2-run-1').phases = [
+      { title: 'Discover', status: 'pending' },
+      { title: 'Deliver', status: 'pending' },
+    ];
+    const pendingOv = await handle({ action: 'overview' }, inv);
+    assert.match(pendingOv.report, /Autonomous v2/);
+    assert.doesNotMatch(pendingOv.report, /Deliver v2/);
+
+    // Terminal non-merged v2 run allows starting a successor attempt instead of wedging
+    runStore.get('v2-run-1').status = 'completed';
+    runStore.get('v2-run-1').result = { status: 'verified-draft' };
+    const successor = await handle({
+      action: 'start',
+      engine: 'v2',
+      scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }),
+    }, inv);
+    assert.equal(successor.runId, 'v2-run-2');
+    assert.equal(seq, 2);
+
+    // Reject option-like leading '-' branch names (Git option injection guard)
+    await assert.rejects(
+      () => handle({ action: 'start', engine: 'v2', scope: makeScope({ issue: 99, branch: '--upload-pack=evil' }) }, inv),
+      /Valid base, baseSha, and distinct branch are required/,
+    );
   } finally {
     rmSync(workspace, { recursive: true, force: true });
   }
+});
+
+test('defaultExec delivers stdin input cleanly and runs shell-wrapped npm without EINVAL', async () => {
+  const payload = JSON.stringify({ hello: 'world' });
+  const { stdout } = await defaultExec(
+    process.execPath,
+    ['-e', "let d=''; process.stdin.setEncoding('utf8'); process.stdin.on('data', c => d += c); process.stdin.on('end', () => process.stdout.write(d));"],
+    { input: payload, timeout: 5000 },
+  );
+  assert.equal(stdout, payload);
+
+  const npmCmd = process.platform === 'win32'
+    ? { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'npm', '--version'] }
+    : { file: 'npm', args: ['--version'] };
+  const npmRes = await defaultExec(npmCmd.file, npmCmd.args, { timeout: 10_000 });
+  assert.match(npmRes.stdout.trim(), /^\d+\.\d+\.\d+/);
+});
+
+test('v2 catches dirty working tree after Builder and pauses cleanly via ctx.pause on pending CI', async () => {
+  let builderCalls = 0;
+  let pausedKey = null;
+  const { state, realityFactory } = makeFakeReality({
+    inspectCi(s) {
+      if (s.ciCalls <= 2) return { status: 'pending', checks: [{ name: 'ci', status: 'in_progress', conclusion: null }], failedChecks: [], logTail: '' };
+      return { status: 'passed', checks: [{ name: 'ci', status: 'completed', conclusion: 'success' }], failedChecks: [], logTail: '' };
+    },
+  });
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'ready' }), ciMaxPolls: 1 }, async (_prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
+    if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Ok' };
+    if (label.startsWith('v2:build:')) {
+      builderCalls++;
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      // Leave dirty files on first Builder pass; clean on second pass
+      state.dirtyFiles = builderCalls === 1 ? [' M src/index.mjs'] : [];
+      return { done: true, summary: 'Built', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:review:')) return { clean: true, summary: 'Clean', findings: '' };
+    throw new Error(`Unexpected: ${label}`);
+  });
+  ctx.pause = async (key) => { pausedKey = key; };
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'verified-ready');
+  assert.equal(builderCalls, 2);
+  assert.match(pausedKey, /^pending-ci:/);
+});
+
+test('createReality enforces effective rulesets, renamed files, superseded reviews, and high-risk policy edits', async () => {
+  const approvalsYaml = readFileSync(new URL('../APPROVALS.yml', import.meta.url), 'utf8');
+  let nativeReads = [];
+  let reviews = [
+    { user: { login: 'bob', type: 'User' }, state: 'CHANGES_REQUESTED', commit_id: HEAD_SHA_1, author_association: 'COLLABORATOR' },
+    { user: { login: 'bob', type: 'User' }, state: 'APPROVED', commit_id: HEAD_SHA_1, author_association: 'COLLABORATOR' },
+  ];
+  let filesPayload = [{ filename: 'docs/new.md', previous_filename: 'docs/old.md', status: 'renamed', additions: 2, deletions: 2 }];
+  let rawDiffLine = `:100644 100644 ${BASE_SHA} ${HEAD_SHA_1} R100\tdocs/old.md\tdocs/new.md\n`;
+
+  const reality = createReality({
+    host: 'github.com',
+    repository: 'octo/demo',
+    actor: 'alice',
+    readNativeRules: () => ({ status: 'clear', login: 'alice', reads: nativeReads }),
+    exec: async (file, args) => {
+      if (file === 'git' && args.includes('ls-tree')) return { stdout: 'APPROVALS.yml\n', stderr: '' };
+      if (file === 'git' && args.includes('show')) return { stdout: approvalsYaml, stderr: '' };
+      if (file === 'git' && args.includes('diff') && args.includes('--raw')) return { stdout: rawDiffLine, stderr: '' };
+      if (file === 'gh' && args.includes('repos/octo/demo/git/ref/heads/main')) return { stdout: JSON.stringify({ object: { sha: BASE_SHA } }), stderr: '' };
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101')) {
+        return {
+          stdout: JSON.stringify({
+            number: 101,
+            node_id: 'PR_101',
+            html_url: 'https://github.com/octo/demo/pull/101',
+            state: 'open',
+            draft: true,
+            title: 'docs: rename guide',
+            body: 'Closes #42\n',
+            user: { login: 'alice', type: 'User' },
+            author_association: 'OWNER',
+            head: { sha: HEAD_SHA_1, ref: 'feat/42', repo: { full_name: 'octo/demo' } },
+            base: { sha: BASE_SHA, ref: 'main', repo: { full_name: 'octo/demo' } },
+          }),
+          stderr: '',
+        };
+      }
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/reviews?per_page=100')) return { stdout: JSON.stringify(reviews), stderr: '' };
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/files?per_page=100')) return { stdout: JSON.stringify(filesPayload), stderr: '' };
+      if (file === 'gh' && args.some((a) => a.includes('/check-runs'))) return { stdout: JSON.stringify({ check_runs: [] }), stderr: '' };
+      throw new Error(`Unexpected exec: ${file} ${args.join(' ')}`);
+    },
+  });
+
+  // 1. Renamed file + superseded CHANGES_REQUESTED passes cleanly
+  const renamedOk = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
+  });
+  assert.equal(renamedOk.eligible, true);
+
+  // 2. Effective ruleset required_status_checks blocks when check-runs are missing
+  nativeReads = [{ api: 'effective-rules', data: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci/test' }] } }] }];
+  const missingCheck = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
+  });
+  assert.equal(missingCheck.eligible, false);
+  assert.match(missingCheck.reason, /Required status checks not yet green.*ci\/test/);
+
+  // 3. Policy-file edit (APPROVALS.yml) is classified high risk and blocked by APPROVALS.yml
+  nativeReads = [];
+  filesPayload = [{ filename: 'APPROVALS.yml', status: 'modified', additions: 1, deletions: 1 }];
+  rawDiffLine = `:100644 100644 ${BASE_SHA} ${HEAD_SHA_1} M\tAPPROVALS.yml\n`;
+  const policyEdit = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
+  });
+  assert.equal(policyEdit.eligible, false);
+  assert.match(policyEdit.reason, /APPROVALS\.yml blocked merge/);
 });

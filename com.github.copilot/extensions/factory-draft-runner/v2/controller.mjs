@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { dirname, isAbsolute, win32 } from 'node:path';
+import { isAbsolute, win32 } from 'node:path';
 import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readFactoryConfig } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { digest } from '../journal.mjs';
@@ -8,7 +8,11 @@ import { workflowV2Name } from './workflow.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
-const isRef = (v) => typeof v === 'string' && v.length > 0 && v.length <= 200 && !/[\s~^:?*[\]\\]|\.\./.test(v);
+// Strict Git ref check (leading alphanumeric, no control chars, no option-like leading '-', no '..' or '.lock').
+const isRef = (v) => typeof v === 'string' && v.length > 0 && v.length <= 200 &&
+  /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(v) &&
+  !v.includes('..') && !v.includes('//') && !v.endsWith('/') && !v.endsWith('.') &&
+  !v.split('/').some((seg) => !seg || seg.startsWith('.') || seg.endsWith('.lock'));
 
 function bindV2Scope(input) {
   assert(input && typeof input === 'object' && !Array.isArray(input), 'Factory v2 scope is required');
@@ -46,6 +50,34 @@ function bindV2Scope(input) {
 export function v2IssueKey({ host, repository, issue }) {
   const stored = storedGitHubHost(host);
   return `v2:kickoff:${stored ? `host-${digest([stored, repository])}` : repository}#${issue}`;
+}
+
+function attemptReservationKey(baseKey, attempt) {
+  return `${baseKey}:attempt-${attempt}:reserve`;
+}
+
+function attemptNativeKey(baseKey, attempt) {
+  return `${baseKey}:attempt-${attempt}:native`;
+}
+
+function readLatestV2Attempt(journal, baseKey) {
+  const keys = journal.keysWithPrefix(`${baseKey}:attempt-`);
+  let maxAttempt = 0;
+  for (const key of keys) {
+    const match = /:attempt-(\d+):(?:reserve|native)$/.exec(key);
+    if (match) {
+      const n = Number(match[1]);
+      if (n > maxAttempt) maxAttempt = n;
+    }
+  }
+  if (maxAttempt > 0) {
+    const reservation = journal.read(attemptReservationKey(baseKey, maxAttempt));
+    const native = journal.read(attemptNativeKey(baseKey, maxAttempt));
+    return { attempt: maxAttempt, reservation, record: native ?? null };
+  }
+  const legacy = journal.read(baseKey);
+  if (legacy) return { attempt: 1, reservation: legacy, record: legacy };
+  return { attempt: 0, reservation: null, record: null };
 }
 
 function defaultModels() {
@@ -90,28 +122,61 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
 
   if (action === 'start') {
     const scope = bindV2Scope(args.scope);
-    const key = v2IssueKey(scope);
-    const existing = journal.read(key);
-    if (existing) {
-      const native = await session.workflow.getRun(existing.runId);
-      return {
-        engine: 'v2',
-        runId: existing.runId,
-        nativeStatus: native.status,
-        issue: `${githubRoot(scope)}/issues/${scope.issue}`,
-        endpoint: scope.endpoint,
-        result: native.result ?? null,
-        report: formatV2Status(native, existing),
-      };
+    const baseKey = v2IssueKey(scope);
+    const latest = readLatestV2Attempt(journal, baseKey);
+
+    if (latest.attempt > 0) {
+      if (!latest.record) {
+        return {
+          engine: 'v2',
+          status: 'admission-uncertain',
+          issue: `${githubRoot(scope)}/issues/${scope.issue}`,
+          endpoint: scope.endpoint,
+          report: `Factory v2 start attempt ${latest.attempt} was reserved without a verified native runId; inspect session runs before retrying.`,
+        };
+      }
+      const native = await session.workflow.getRun(latest.record.runId);
+      const isTerminal = ['completed', 'cancelled'].includes(native.status);
+      const alreadyMerged = native.status === 'completed' && native.result?.status === 'merged';
+      if (!isTerminal || alreadyMerged) {
+        return {
+          engine: 'v2',
+          runId: latest.record.runId,
+          nativeStatus: native.status,
+          issue: `${githubRoot(scope)}/issues/${scope.issue}`,
+          endpoint: latest.record.scope.endpoint,
+          result: native.result ?? null,
+          report: formatV2Status(native, latest.record),
+        };
+      }
     }
 
     const hold = await executionModeHold(session);
     if (hold) return hold;
     invocation?.signal?.throwIfAborted();
 
+    const nextAttempt = latest.attempt + 1;
+    const reserveKey = attemptReservationKey(baseKey, nextAttempt);
+    const reserved = journal.claim(reserveKey, {
+      version: 2,
+      engine: 'v2',
+      attempt: nextAttempt,
+      scope,
+      reservedAt: Date.now(),
+    });
+    if (!reserved) {
+      return {
+        engine: 'v2',
+        status: 'admission-conflict',
+        issue: `${githubRoot(scope)}/issues/${scope.issue}`,
+        endpoint: scope.endpoint,
+        report: `A concurrent Factory v2 start already reserved attempt ${nextAttempt}; inspect status instead of starting another run.`,
+      };
+    }
+
     const workflowArgs = {
       scope,
-      repoDir: dirname(scope.worktree),
+      ...(args.repoDir ? { repoDir: args.repoDir } : {}),
       publishPlan: args.publishPlan === true,
       ...(args.maxIterations !== undefined ? { maxIterations: args.maxIterations } : {}),
       ...(args.maxPlanRounds !== undefined ? { maxPlanRounds: args.maxPlanRounds } : {}),
@@ -123,8 +188,9 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       notifyOnComplete: true,
       logPhaseNames: true,
     });
-    const record = { version: 2, engine: 'v2', runId: admitted.runId, scope, createdAt: Date.now() };
-    journal.claim(key, record);
+    assert(typeof admitted?.runId === 'string' && admitted.runId, 'Workflow start did not return a verified runId');
+    const record = { version: 2, engine: 'v2', attempt: nextAttempt, runId: admitted.runId, scope, createdAt: Date.now() };
+    assert(journal.claim(attemptNativeKey(baseKey, nextAttempt), record), 'Native run receipt already claimed');
     return {
       engine: 'v2',
       runId: admitted.runId,
@@ -139,24 +205,24 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   const target = { repository: args.repository, issue: args.issue, host: storedGitHubHost(args.host) };
   assert(isCanonicalGitHubRepository(target.repository) && Number.isSafeInteger(target.issue) && target.issue > 0,
     'Exact repository and issue are required');
-  const record = journal.read(v2IssueKey(target));
-  if (!record) return null;
+  const latest = readLatestV2Attempt(journal, v2IssueKey(target));
+  if (!latest.record) return null;
 
-  const native = await session.workflow.getRun(record.runId);
+  const native = await session.workflow.getRun(latest.record.runId);
   if (action === 'resume') {
-    assert(['paused', 'halted', 'error'].includes(native.status), `Factory v2 run ${record.runId} is ${native.status}, not resumable`);
+    assert(['paused', 'halted', 'error'].includes(native.status), `Factory v2 run ${latest.record.runId} is ${native.status}, not resumable`);
     const hold = await executionModeHold(session);
     if (hold) return hold;
     invocation?.signal?.throwIfAborted();
-    const resumed = await session.workflow.resume(record.runId, { notifyOnComplete: true, logPhaseNames: true });
+    const resumed = await session.workflow.resume(latest.record.runId, { notifyOnComplete: true, logPhaseNames: true });
     return {
       engine: 'v2',
       runId: resumed.runId,
       nativeStatus: resumed.status,
-      issue: `${githubRoot(record.scope)}/issues/${record.scope.issue}`,
-      endpoint: record.scope.endpoint,
+      issue: `${githubRoot(latest.record.scope)}/issues/${latest.record.scope.issue}`,
+      endpoint: latest.record.scope.endpoint,
       result: resumed.result ?? null,
-      report: formatV2Status(resumed, record),
+      report: formatV2Status(resumed, latest.record),
     };
   }
 
@@ -164,18 +230,19 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     engine: 'v2',
     runId: native.runId,
     nativeStatus: native.status,
-    issue: `${githubRoot(record.scope)}/issues/${record.scope.issue}`,
-    endpoint: record.scope.endpoint,
+    issue: `${githubRoot(latest.record.scope)}/issues/${latest.record.scope.issue}`,
+    endpoint: latest.record.scope.endpoint,
     result: native.result ?? null,
-    report: formatV2Status(native, record),
+    report: formatV2Status(native, latest.record),
   };
 }
 
 export function findV2Record(journal, target) {
   if (!target?.repository || !Number.isSafeInteger(target.issue)) return null;
-  return journal.read(v2IssueKey({
+  const baseKey = v2IssueKey({
     repository: target.repository,
     issue: target.issue,
     host: target.host ? githubHost(target.host) : undefined,
-  })) ?? null;
+  });
+  return readLatestV2Attempt(journal, baseKey).record;
 }

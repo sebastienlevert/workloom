@@ -273,13 +273,15 @@ export function defineAutonomousWorkflow({
         ctx.signal?.throwIfAborted();
         ctx.log(`[v2] Iteration ${iter}/${maxIterations} (${nextTask ?? 'evaluate'})`);
 
-        // 3a. Sync with latest target branch
-        const sync = await reality.syncBase({ worktree: scope.worktree, base: scope.base, signal: ctx.signal });
-        baseSha = sync.baseSha;
-        headSha = sync.headSha;
-        if (sync.status === 'conflicts') {
-          nextTask = 'resolve-conflicts';
-          taskDetails = `Conflicted files after merging ${scope.base} (${baseSha.slice(0, 12)}):\n${sync.conflictFiles.join('\n')}`;
+        // 3a. Sync with latest target branch (skip if MERGE_HEAD conflicts are already pending resolution)
+        if (nextTask !== 'resolve-conflicts') {
+          const sync = await reality.syncBase({ worktree: scope.worktree, base: scope.base, signal: ctx.signal });
+          baseSha = sync.baseSha;
+          headSha = sync.headSha;
+          if (sync.status === 'conflicts') {
+            nextTask = 'resolve-conflicts';
+            taskDetails = `Conflicted files after merging ${scope.base} (${baseSha.slice(0, 12)}):\n${sync.conflictFiles.join('\n')}`;
+          }
         }
 
         // 3b. Run Builder when work or repair is due
@@ -327,6 +329,12 @@ export function defineAutonomousWorkflow({
             nextTask = 'resolve-conflicts';
             taskDetails = `Unresolved merge conflicts remain:\n${wt.conflictFiles.join('\n')}`;
             lastBlocker = taskDetails;
+            continue;
+          }
+          if (wt.dirtyFiles.length) {
+            nextTask = 'implement';
+            taskDetails = `Uncommitted working-tree changes remain; stage and commit (or clean) all changes before validation:\n${wt.dirtyFiles.join('\n')}`;
+            lastBlocker = `Uncommitted working-tree changes remain (${wt.dirtyFiles.length} file(s)).`;
             continue;
           }
           if (wt.commitsAhead === 0) {
@@ -523,6 +531,12 @@ export function defineAutonomousWorkflow({
           continue;
         }
         if (ci.status === 'pending') {
+          if (typeof ctx.pause === 'function') {
+            ctx.log(`[v2] Pausing while CI checks remain pending on ${headSha.slice(0, 12)}.`);
+            await ctx.pause(`pending-ci:${headSha.slice(0, 12)}:iter-${iter}`);
+            iter--; // Resume re-evaluates CI without burning a repair iteration.
+            continue;
+          }
           return finish({
             status: 'pending-ci',
             issueUrl: issue.url,
@@ -534,7 +548,7 @@ export function defineAutonomousWorkflow({
             reviewUrl,
             proofUrl,
             iterations: iter,
-            blocker: `CI checks are still pending on ${headSha.slice(0, 12)} after ${ciMaxPolls} checks. Resume once CI settles.`,
+            blocker: `CI checks are still pending on ${headSha.slice(0, 12)} after ${ciMaxPolls} checks. Start a follow-up run once CI settles.`,
           });
         }
 
