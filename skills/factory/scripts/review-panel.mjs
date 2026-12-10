@@ -6,6 +6,7 @@ import { githubHost, githubRoot } from '../../setup-repo/scripts/github-target.m
 import { modelPanelGrant, modelPanelGrants } from './panel-scheduling.mjs';
 
 export const panelVersion = 1;
+export const panelIntakeVersion = 2;
 export const panelBodyLimit = 12000;
 const findingLimits = { invariant: 160, trigger: 160, impact: 160, correction: 160, evidence: 256 };
 const summaryLimit = 450;
@@ -39,20 +40,32 @@ const binding = (value) => hash(JSON.stringify(value, (_key, current) => current
   ? Object.fromEntries(Object.keys(current).sort().map((key) => [key, current[key]])) : current));
 const text = (value, maximum) => typeof value === 'string' && value.trim().length > 0 &&
   value.length <= maximum && !/[\x00-\x1f<>]/.test(value);
-const pathComponent = /^[a-z0-9_.-]+$/i;
+const pathComponent = /^(?:[a-z0-9_.-]+|\[(?:\.\.\.)?[a-z0-9_-]+\]|\[\[\.\.\.[a-z0-9_-]+\]\])$/i;
+const credential = /\b(?:bearer|basic)\s+\S+|\b(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?["']?\s*[:=]|\b(?:gh[pousr]_|github_pat_|npm_|sk-|xox[baprs]-|AKIA|ASIA|eyJ)[\w-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
+
+function sourcePath(value) {
+  return value.split('/').every((part) => part !== '.' && part !== '..' && pathComponent.test(part));
+}
+
 function safePanelProse(value, candidate) {
   if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}<>\\]/u.test(value) ||
-    /\]\s*[\[(]|^\s*\[[^\]]+\]:|&(?:#\d+|#x[\da-f]+|[a-z]+);|(?:^|\s)~\/|\b[\w.+-]+@[\w.-]+\b|\bwww\./i.test(value) ||
-    /\b(?:bearer|basic)\s+\S+|\b(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?\s*[:=]|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA|ASIA|eyJ)[\w-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----/i.test(value) ||
+    /^\s*\[[^\]]+\]:|&(?:#\d+|#x[\da-f]+|[a-z]+);|(?:^|\s)~\/|\b[\w.+-]+@[\w.-]+\b|\bwww\./i.test(value) ||
+    credential.test(value) ||
     /^\s*(?:\{\s*"|\[\s*["{\[]|(?:trace|debug|info|warn|error|fatal)\s*[:\[]|\$\s|\d{4}-\d{2}-\d{2}[T ])/i.test(value)) return false;
   const root = `${githubRoot(candidate)}/`;
-  const rest = value.replace(/https:\/\/[^\s`"',;)]+/gi, (url) =>
-    url.startsWith(root) && /^(?:blob|tree|issues|pull|commit|actions\/runs)\/[a-z0-9_.#/-]+$/i.test(url.slice(root.length)) &&
-    !url.slice(root.length).split('/').some((part) => part === '.' || part === '..') ? '' : url);
-  if (/\b[a-z][a-z0-9+.-]*:\/|\b(?:file|data|javascript|mailto):|(?:^|[\s`"'(=])\/|(?:^|\/)\.\.(?:\/|$)/i.test(rest)) return false;
+  const citation = (url) => {
+    if (!url.startsWith(root)) return false;
+    const [pathname, fragment, extra] = url.slice(root.length).split('#');
+    const decoded = pathname.replace(/%5b/gi, '[').replace(/%5d/gi, ']');
+    return extra === undefined && (fragment === undefined || /^[a-z0-9_-]+$/i.test(fragment)) &&
+      /^(?:blob|tree|issues|pull|commit|actions\/runs)\//.test(decoded) && sourcePath(decoded);
+  };
+  const rest = value.replace(/(?<!!)\[([a-z0-9 _.-]+)\]\((https:\/\/[^\s()]+)\)/gi,
+    (link, label, url) => citation(url) ? label : link)
+    .replace(/https:\/\/[^\s`"',;)]+/gi, (url) => citation(url.replace(/\.$/, '')) ? '' : url);
+  if (/\]\s*[\[(]|(?:^|[\s`"'(=])\/|\b[a-z][a-z0-9+.-]*:\/|\b(?:file|data|javascript|mailto):/i.test(rest)) return false;
   return !rest.split(/[\s`"'(),;:]+/).some((part) => part.includes('/') &&
-    part.replace(/#L\d+(?:-L\d+)?\.?$/, '').split('/')
-      .some((component) => !pathComponent.test(component) || component === '.' || component === '..'));
+    !sourcePath(part.replace(/(?:#L\d+(?:-L\d+)?)?\.?$/, '')));
 }
 
 function verifyProse(attempt, field, value, limit) {
@@ -105,7 +118,8 @@ export function reviewPanelPolicy(baseSha, source) {
   return { version: panelVersion, baseSha, policySha256: source === null ? null : hash(source), lenses: normalizeLenses(overrides) };
 }
 
-export function reviewPanelAttempts({ panel, candidate, attempt, priorFindings }) {
+export function reviewPanelAttempts({ panel, candidate, attempt, priorFindings, intakeVersion }) {
+  assert(intakeVersion === undefined || intakeVersion === panelIntakeVersion, 'Unknown panel intake version');
   assert(panel?.version === panelVersion && sha(candidate?.head) && sha(candidate?.baseSha) &&
     candidate.baseSha === panel.baseSha && Number.isSafeInteger(candidate.pr) && candidate.pr > 0 &&
     text(candidate.repository, 160) && (candidate.host === undefined || githubHost(candidate.host) === candidate.host) &&
@@ -118,34 +132,45 @@ export function reviewPanelAttempts({ panel, candidate, attempt, priorFindings }
   'Invalid prior review findings');
   return panel.lenses.map((lens) => {
     const scope = { version: panelVersion, candidate, attempt, lens, policySha256: panel.policySha256,
+      ...(intakeVersion === panelIntakeVersion ? { intakeVersion } : {}),
       ...(priorFindings && { priorFindings }) };
     return { ...scope, binding: binding(scope) };
   });
 }
 
 export function verifyLens(attempt, receipt) {
+  const modern = attempt.intakeVersion === panelIntakeVersion;
+  assert(modern || attempt.intakeVersion === undefined, 'Unknown panel intake version');
   assert(receipt?.version === panelVersion && receipt.binding === attempt.binding && receipt.lens === attempt.lens.id &&
-    receipt.candidate && typeof receipt.candidate === 'object' && !Array.isArray(receipt.candidate) &&
+    (modern ? receipt.candidate && typeof receipt.candidate === 'object' && !Array.isArray(receipt.candidate) &&
     Object.keys(receipt.candidate).length === Object.keys(attempt.candidate).length &&
-    Object.keys(attempt.candidate).every((key) => Object.hasOwn(receipt.candidate, key) && receipt.candidate[key] === attempt.candidate[key]) &&
+    Object.keys(attempt.candidate).every((key) => Object.hasOwn(receipt.candidate, key) && receipt.candidate[key] === attempt.candidate[key])
+      : binding(receipt.candidate) === binding(attempt.candidate)) &&
     Object.keys(receipt).every((key) => ['version', 'binding', 'lens', 'candidate', 'summary', 'finding'].includes(key) ||
       ['dispositions', 'replacesFindingId'].includes(key) && attempt.priorFindings), 'Stale, foreign or invalid lens receipt');
-  verifyProse(attempt, 'summary', receipt.summary, summaryLimit);
+  if (modern) verifyProse(attempt, 'summary', receipt.summary, summaryLimit);
+  else assert(text(receipt.summary, summaryLimit), 'Stale, foreign or invalid lens receipt');
   if (receipt.finding !== undefined) {
     const f = receipt.finding;
-    if (!f || typeof f !== 'object' || Array.isArray(f) || Object.keys(f).some((key) => !Object.hasOwn(findingLimits, key))) {
-      throw new LensFormatError(attempt.lens.id, 'finding', 'unsafe');
+    if (modern) {
+      if (!f || typeof f !== 'object' || Array.isArray(f) || Object.keys(f).some((key) => !Object.hasOwn(findingLimits, key))) {
+        throw new LensFormatError(attempt.lens.id, 'finding', 'unsafe');
+      }
+      for (const [field, limit] of Object.entries(findingLimits)) verifyProse(attempt, field, f[field], limit);
+    } else {
+      assert(f && typeof f === 'object' && Object.keys(f).length === 5 &&
+        Object.keys(findingLimits).every((key) => text(f[key], 160)),
+      'A finding requires a concrete invariant, trigger, impact, correction and evidence');
     }
-    for (const [field, limit] of Object.entries(findingLimits)) verifyProse(attempt, field, f[field], limit);
   }
   if (receipt.dispositions !== undefined) {
     const dispositions = receipt.dispositions;
     assert(Array.isArray(dispositions) && dispositions.length <= attempt.priorFindings.length &&
       dispositions.every((item) => item && Object.keys(item).length === 3 &&
         attempt.priorFindings.some(({ id }) => id === item.id) &&
-        ['resolved', 'open'].includes(item.state) && Object.hasOwn(item, 'evidence')) &&
+        ['resolved', 'open'].includes(item.state) && (modern ? Object.hasOwn(item, 'evidence') : text(item.evidence, 160))) &&
       new Set(dispositions.map(({ id }) => id)).size === dispositions.length, 'Invalid prior finding dispositions');
-    for (const { evidence } of dispositions) verifyProse(attempt, 'disposition evidence', evidence, dispositionLimit);
+    if (modern) for (const { evidence } of dispositions) verifyProse(attempt, 'disposition evidence', evidence, dispositionLimit);
   }
   if (receipt.replacesFindingId !== undefined) assert(receipt.finding &&
     receipt.dispositions?.some(({ id, state }) => id === receipt.replacesFindingId && state === 'open'),

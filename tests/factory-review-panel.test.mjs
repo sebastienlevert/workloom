@@ -6,14 +6,15 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { modelPanelGrants } from '../skills/factory/scripts/panel-scheduling.mjs';
-import { consolidatePanel, lensFormatHold, modelPanelDispatch, panelBodyHold, reviewPanelAttempts, reviewPanelPolicy,
+import { consolidatePanel, lensFormatHold, modelPanelDispatch, panelBodyHold, panelIntakeVersion, reviewPanelAttempts, reviewPanelPolicy,
   verifyLens } from '../skills/factory/scripts/review-panel.mjs';
 
 const script = fileURLToPath(new URL('../skills/factory/scripts/review-panel.mjs', import.meta.url));
 
 test('exact finding evidence survives the concise target and remains bounded and attributable', () => {
   const candidate = { host: 'github.com', repository: 'example/project', pr: 7, head: 'b'.repeat(40), baseSha: 'a'.repeat(40) };
-  const attempts = reviewPanelAttempts({ candidate, panel: reviewPanelPolicy(candidate.baseSha, null), attempt: 'run:review' });
+  const input = { candidate, panel: reviewPanelPolicy(candidate.baseSha, null), attempt: 'run:review' };
+  const attempts = reviewPanelAttempts({ ...input, intakeVersion: panelIntakeVersion });
   const receipts = attempts.map(({ binding, lens }) => ({ version: 1, binding, lens: lens.id, candidate, summary: 'Checked.' }));
   const finding = { invariant: 'Scope is fixed', trigger: 'A stale result arrives', impact: 'Wrong result', correction: 'Check scope' };
   const source = ' https://github.com/example/project/blob/main/src/review.mjs#L25';
@@ -32,11 +33,27 @@ test('exact finding evidence survives the concise target and remains bounded and
     assert.equal(panel.findings[0].reports[0].finding.evidence, evidence);
     assert(panel.body.includes(`Evidence: ${evidence}.`));
   }
+  for (const evidence of ['app/[id]/page.tsx:3', 'app/[...parts]/page.tsx:3', 'app/[[...parts]]/page.tsx:3',
+    '[source](https://github.com/example/project/blob/main/app/%5Bid%5D/page.tsx#L3)']) {
+    assert.equal(consolidate(evidence).findings[0].reports[0].finding.evidence, evidence);
+  }
+  const legacy = reviewPanelAttempts(input);
+  const legacyReceipt = { ...receipts[1], binding: legacy[1].binding,
+    summary: '[source](https://github.com/example/project/blob/main/src/review.mjs#L25)',
+    finding: { ...finding, evidence: 'app/[id]/page.tsx:3' } };
+  assert.equal(verifyLens(legacy[1], legacyReceipt), legacyReceipt);
+  assert.throws(() => verifyLens(legacy[1], { ...legacyReceipt,
+    finding: { ...finding, evidence: 'a'.repeat(161) } }), /A finding requires/);
+  assert.throws(() => verifyLens(attempts[1], legacyReceipt), /Stale, foreign/);
   for (const [evidence, problem] of [[undefined, 'missing'], [' ', 'missing'], ['界'.repeat(257), 'over hard limit'],
     ['Observed at C:\\Users\\example\\private.txt', 'unsafe'], ['Observed at /home/example/private.txt', 'unsafe'],
     ['[source](https://example.com/private)', 'unsafe'], ['https://example@github.com/example/project/issues/7', 'unsafe'],
+    ['![source](https://github.com/example/project/blob/main/src/review.mjs#L25)', 'unsafe'],
+    ['https://github.com/example/project/blob/main/app/%2e%2e/page.tsx', 'unsafe'],
     ['https://github.com/example/project/issues/7?token=not-a-real-secret', 'unsafe'],
-    ['Observed separated\u2028lines', 'unsafe'], ['credential: fixture-sentinel', 'unsafe']]) {
+    ['Observed separated\u2028lines', 'unsafe'], ['credential: fixture-sentinel', 'unsafe'],
+    ['A fixture includes npm_' + 'syntheticOnly'.repeat(3), 'unsafe'],
+    ['A fixture includes "password": "not-a-secret"', 'unsafe']]) {
     assert.throws(() => consolidate(evidence), (error) =>
       lensFormatHold(error)?.startsWith(`Review lens engineering: evidence is ${problem}.`));
   }
