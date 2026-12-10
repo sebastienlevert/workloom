@@ -22,7 +22,9 @@ explicit worker ceiling on parallel batches. It intersects that bound with
 work and accounts for ordinary phases in the same allocator. A total allowance
 (`maxTotalSubagents`) is not evidence of simultaneous capacity. If only serial
 capacity can be established, use one worker. If native ownership cannot be
-established, hold.
+established, pause without dispatch. Explicit `--runner --resume` in the
+original session rechecks ownership read-only. An unavailable or unsettled
+observation pauses the same reservation again; it never establishes capacity.
 
 On the model-coordinated route, verify the host's actual nested worker
 capabilities and available total capacity before reserving slots. The parent

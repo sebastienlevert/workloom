@@ -98,11 +98,11 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   panel = false, lensResponse, observePanelCapacity = false, panelApproval, loop = false, correctionLimit, privateCritique = false,
   legacyReadFailure, rejectHandoff,
   typedEvents = (final) => [final], legacyEvents = (events) => events, eventPageSize = 100, journalReads,
-  projectEvents = (events) => events, readEventPage = (page) => page,
-  movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
+  projectEvents = (events) => events, readEventPage = (page) => page, observeDetail = (detail) => detail,
+  movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders, projectProfile = (profile) => profile,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
   agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens,
-  nativeAssessmentSupport } = {}) {
+  nativeAssessmentSupport, now } = {}) {
   const path = mkdtempSync(join(process.cwd(), '.workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -142,7 +142,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     agents.push(agent);
     peak = Math.max(peak, live(agent.runId).length);
   };
-  const getRunDetail = async (runId) => ({ runId, status: nativeRuns.get(runId)?.status,
+  const getRunDetail = async (runId) => observeDetail({ runId, status: nativeRuns.get(runId)?.status,
     terminal: nativeRuns.get(runId)?.terminal,
     startedAt: Date.UTC(2026, 11, 6, 18),
     ...(observePanelCapacity && { approved: panelApproval ?? { maxConcurrentSubagents: limits?.maxConcurrentSubagents ?? 1 } }),
@@ -176,6 +176,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     workflow: {
       start: async (definition, options) => {
         assert.equal(definition, workflow);
+        assert.equal(options.notifyOnComplete, true);
         assert.equal(options.logPhaseNames, false);
         starts++;
         limits = options.limits;
@@ -447,7 +448,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
       return claimed;
     } } : storage;
     workflow = defineDraftWorkflow(journal, undefined, {
-      observeDecisionRoute, candidateEvidence: candidateEvidence ?? (async () => 'a'.repeat(64)), observeLens,
+      observeDecisionRoute, candidateEvidence: candidateEvidence ?? (async () => 'a'.repeat(64)), observeLens, now,
       nativeAssessmentSupport: assessmentSupport,
     });
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
@@ -457,7 +458,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
       capabilityProtocol: capability ? 1 : 0,
       nativeAssessmentSupport: assessmentSupport,
-      ...(profileReaders ? { profileReaders } : { resolveProfile: async () => profile }) });
+      ...(profileReaders ? { profileReaders } : { resolveProfile: async () => projectProfile(profile) }) });
   };
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, decisions,
@@ -479,10 +480,10 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     claim: (key, value) => journal.claim(key, value),
     keys: (prefix) => journal.keysWithPrefix(prefix),
     reviseNative(id, update) { nativeRuns.set(id, update(nativeRuns.get(id))); },
-    recordLegacyCritique(item, { phaseRecords = [], nativeStatus = 'completed', nativeResult = {}, plan = {} } = {}) {
+    recordLegacyCritique(item, { phaseRecords = [], nativeStatus = 'completed', nativeResult = {}, plan = {}, humanInput } = {}) {
       const runId = 'legacy-critique';
       const key = `kickoff:${item.repository}#${item.issue}`;
-      const binding = { scope: item, profile, feedback: true };
+      const binding = { scope: item, profile, feedback: true, ...(humanInput && { humanInput }) };
       const fingerprint = digest(binding);
       journal.claim(key, { version: 1, fingerprint, binding });
       journal.claim(`${key}:native`, { fingerprint, runId });

@@ -231,3 +231,62 @@ Status, reconciliation and resume keep the original pin and attempt format.
 If the original selections are no longer available on the host, hold instead
 of selecting alternatives. Profile edits do not reset the correction budget
 or change delivery authority.
+
+<!-- workloom:terminal-hold-reporting -->
+## Terminal holds and interrupted decisions
+
+A settled blocker ends the run without asking for acknowledgement. Factory
+logs and returns the summary, including the held phase, the available reason
+and what to do next. Status can show the same controller-checked detail after
+reconnect. Workers with a checked phase start or private Critique handoff
+give a current blocker as allowlisted codes with bounded fields where applicable:
+a coverage threshold, same-repository dependency issue number, or service type for
+a refused connection. When no specific code fits, workers can report an allowlisted
+resource and condition, such as exhausted disk space or an out-of-sync package
+lockfile. Factory omits free-form reasons, raw logs, hosts, paths, and test filenames.
+When no detail can be shared safely,
+it points to the bound phase attempt for read-only inspection in the native
+workflow history, if available. Factory attributes the reported detail
+to the worker and stores it separately from the gate receipts. It does not authorize
+retry or change the blocked outcome.
+A classified capability hold retains its own prescribed action.
+
+The summary names the reserved branch and worktree identifier without
+exposing the local path. It distinguishes a verified worktree registration,
+a missing checkout and unverified local state. Factory checks registration
+against the session's repository. After registration is verified, a bounded
+enumeration can report that untracked entries were observed, without reading
+tracked contents or invoking clean filters. It omits filenames and does not
+claim that a checkout is clean. Use the branch in the repository's worktree
+list to locate the checkout.
+The report does not infer that nothing was pushed from a missing PR receipt.
+A failed full gate after implementation
+is not a no-effect preflight hold: keep the work, inspect the reserved checkout
+and obtain a passing full gate before seeking authorized continuation.
+Factory shows a retry command for verified Triage and Plan Critique holds
+or independently verified no-effect Implement start failures. The terminal
+report does not wait indefinitely for optional native history or usage.
+Invalid routing pins settle with per-issue guidance and do not authorize a retry
+or write replay. Unverified native worker ownership pauses without a question.
+Use `--runner --resume` in the original session to recheck ownership read-only;
+another unavailable or unsettled observation leaves the same reservation
+resumable without dispatching workers.
+If recovery guidance cannot be verified in time, inspect status after
+settlement. Plan Critique
+requires a separately corrected owned plan on the unchanged base; Implement
+requires unchanged acceptance and plan plus independent confirmation that the
+reserved destination remains unclaimed. Retry still requires fresh authority
+and normal live checks. An actual interruption can offer read-only
+reconciliation or leaving the run paused. Neither choice replays an uncertain
+write. On restart, explicit retry or proof checkpoint export, Factory can
+retire an old acknowledgement-only input claim after verifying the terminal
+hold. A completed hold from an unavailable acknowledgement form can use the
+normal recovery path when the original outcome and both acknowledgement records
+match. This does not answer or clear any reconciliation request.
+
+A blocked shared checkpoint recovery reports the failed prerequisite, saved
+draft and reserved checkout. It also notes unverified acceptance when the
+worker could not establish it; no phase advances without the required hash.
+Where the checkpoint contract permits another
+attempt, the summary points to a fresh `--continue` invocation. If prior
+effects cannot be ruled out, reconcile them read-only; do not replay.

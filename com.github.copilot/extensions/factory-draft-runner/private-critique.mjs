@@ -6,6 +6,7 @@ import { baseObservation } from './private-base.mjs';
 import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { checkPhaseReply, phaseStartKey, usesPhaseStart, workerStartFailure } from './phase-start.mjs';
 import { bindWorkerDiagnostic, capabilityHold, unavailableHold } from './capability-holds.mjs';
+import { bindReportedHold, readReportedHold, saveReportedHold, verifyReportedHold } from './reported-hold.mjs';
 import { critiqueRoundsVersion, holdRound, roundReceipt } from './critique-rounds.mjs';
 
 export const handoffFailure = 'The private Plan Critique start handoff was unusable before evaluation.';
@@ -50,9 +51,10 @@ function checkedDraft(journal, attempt, draftAttempt) {
   return plan;
 }
 
-async function settledCritic(workflow, runId, label, { completedRun = false } = {}) {
+async function settledCritic(workflow, runId, label, { completedRun = false, finishing = false } = {}) {
   const detail = await workflow.getRunDetail(runId);
-  assert(detail.runId === runId && (!completedRun || detail.status === 'completed' && detail.liveAgentCount === 0));
+  assert(detail.runId === runId && (!completedRun || detail.liveAgentCount === 0 &&
+    (detail.status === 'completed' || finishing && detail.status === 'running')));
   const matches = detail.agents.filter((agent) => agent.label === label);
   assert(matches.length === 1);
   const [agent] = matches;
@@ -334,6 +336,8 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
     try { native = await settledHandoffFailure(ctx.session, attempt, handoff); }
     catch { return block(attempt, 'Native evidence does not verify a matching handoff failure before review activity.'); }
   }
+  const { reportedHold, ...control } = checked;
+  saveReportedHold(journal, { ...control, handoffFingerprint: handoff.fingerprint }, reportedHold);
   assert(journal.claim(`${key}:handoff-result`, { fingerprint: handoff.fingerprint, response: {
     attemptId: response.attemptId, binding: response.binding, handoffFingerprint: response.handoffFingerprint,
     status: checked.status, ...(checked.reason ? { reason: checked.reason } : {}),
@@ -344,7 +348,7 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
       receipt: attempt.privateCritiqueProtocol === critiqueRoundsVersion ? checked.receipt : response.receipt,
     } : {}),
   }, ...native }), 'Private critique outcome already recorded');
-  return checked;
+  return control;
 }
 
 function normalize(attempt, handoff, response, saved = false) {
@@ -354,7 +358,7 @@ function normalize(attempt, handoff, response, saved = false) {
     response.handoffFingerprint !== handoff.fingerprint ||
     hasDiagnostic && !attempt.capabilityProtocol ||
     !Object.keys(response).every((key) => ['attemptId', 'binding', 'handoffFingerprint', 'status', 'receipt', 'reason',
-      'disposition', 'holdDiagnostic'].includes(key))) return;
+      'disposition', 'holdDiagnostic', 'currentBlocker'].includes(key))) return;
   if (response.disposition !== undefined) {
     if (response.disposition !== 'handoff-unusable' || response.status !== 'blocked' ||
       response.reason !== handoffFailure || response.receipt !== undefined) return;
@@ -384,24 +388,27 @@ function normalize(attempt, handoff, response, saved = false) {
       const receipt = roundReceipt(attempt, handoff, response);
       if (receipt) return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt };
     }
-    if (attempt.capabilityProtocol) {
-      const diagnostic = !response.receipt && ['gate-blocked', 'scope-changed', 'candidate-changed']
+    const diagnostic = attempt.capabilityProtocol && !response.receipt ? ['gate-blocked', 'scope-changed', 'candidate-changed']
         .map((disposition) => bindWorkerDiagnostic(attempt, handoff.fingerprint, response.holdDiagnostic, disposition))
-        .find(Boolean);
-      return diagnostic ? { ...block(attempt, capabilityHold), diagnostic } : block(attempt, unavailableHold);
-    }
-    return block(attempt, 'Private Plan Critique reported a blocker, not a verified handoff failure.');
+        .find(Boolean) : undefined;
+    const reason = diagnostic ? capabilityHold : attempt.capabilityProtocol ? unavailableHold
+      : 'Private Plan Critique reported a blocker, not a verified handoff failure.';
+    const detail = !saved && response.receipt === undefined && (!hasDiagnostic || diagnostic)
+      ? bindReportedHold(attempt, handoff.fingerprint, response.reason, diagnostic, response.currentBlocker) : undefined;
+    return { ...block(attempt, reason), ...(diagnostic ? { diagnostic } : {}), ...(detail ? { reportedHold: detail } : {}) };
   }
   if (response.status === 'unknown') return { ...block(attempt, 'The original private critique outcome could not be verified.'), status: 'unknown' };
 }
 
-export function verifyPrivateOutcome(journal, attempt, result) {
+export function verifyPrivateOutcome(journal, attempt, result, { displayOnly = false, legacyDetail } = {}) {
   if (attempt.privateCritiqueProtocol >= privateCritiqueVersion && result.receipt?.disposition === 'handoff-unusable') return;
   const key = attempt.attemptId;
   const handoff = journal.read(`${key}:handoff`);
   const saved = journal.read(`${key}:handoff-result`);
   const { fingerprint, ...payload } = handoff ?? {};
   const runId = key.slice(0, key.lastIndexOf(':')).replace(/:item-[1-9]\d*$/, '');
+  const observed = fingerprint && saved?.fingerprint === fingerprint ? normalize(attempt, handoff, saved.response, true) : undefined;
+  const { reportedHold: _stored, ...storedControl } = result;
   assert(fingerprint && fingerprint === digest(payload) && handoff.version === 1 &&
     handoff.runId === runId && handoff.binding === attempt.binding &&
     handoff.attemptId === key && handoff.label === `${key}:execute` && handoff.mode === 'execute' &&
@@ -409,8 +416,14 @@ export function verifyPrivateOutcome(journal, attempt, result) {
     handoff.planFingerprint === attempt.inputs['draft-plan'].fingerprint && handoff.baseSha === attempt.scope.baseSha &&
     saved?.fingerprint === fingerprint &&
     (result.status === 'passed' || baseObservation(attempt, result.receipt) ||
-      result.diagnostic || saved.agentId && saved.toolCallId) &&
-    same(normalize(attempt, handoff, saved.response, true), result), 'The native private critique result does not match its controller-verified handoff.');
+      result.diagnostic || saved.agentId && saved.toolCallId ||
+      displayOnly && result.status === 'blocked' && result.receipt === undefined) &&
+    same(observed, storedControl), 'The native private critique result does not match its controller-verified handoff.');
+  if (displayOnly) {
+    return readReportedHold(journal, attempt, { ...storedControl, handoffFingerprint: fingerprint }, fingerprint) ??
+      (legacyDetail && same(saved.reportedHold, legacyDetail)
+        ? verifyReportedHold(attempt, legacyDetail, result.diagnostic, fingerprint) : undefined);
+  }
   if (result.status === 'blocked' && result.receipt?.disposition === 'handoff-unusable' &&
     (saved.eventHistoryVersion !== fullEventHistoryVersion || !hasEventId(saved.preReviewEventId))) return;
   return { attemptId: key, binding: attempt.binding, handoffFingerprint: fingerprint,
@@ -483,6 +496,10 @@ export async function verifyImplementStartFailure(session, journal, native, hold
   return verifySettledStartFailure(session, journal, native, hold, 'implement');
 }
 
+export async function inspectFinishingImplementStartFailure(session, journal, native, hold) {
+  return verifySettledStartFailure(session, journal, native, hold, 'implement', true);
+}
+
 function withoutProviderMetadata(event) {
   const tools = event.data?.serverTools;
   if (event.type !== 'assistant.message' || tools?.provider !== 'openai-responses' ||
@@ -491,10 +508,11 @@ function withoutProviderMetadata(event) {
   return { ...event, data };
 }
 
-async function verifySettledStartFailure(session, journal, native, hold, skill) {
+async function verifySettledStartFailure(session, journal, native, hold, skill, finishing = false) {
   const { attempt } = hold;
+  if (usesPhaseStart(attempt)) assert(skill === 'implement' && hold.reason === workerStartFailure);
   const label = `${attempt.attemptId}:execute`;
-  const { detail, agent } = await settledCritic(session.workflow, native.runId, label, { completedRun: true });
+  const { detail, agent } = await settledCritic(session.workflow, native.runId, label, { completedRun: true, finishing });
   assert(detail.agents.every((other) => other === agent || other.runId === native.runId &&
     Number.isSafeInteger(other.completedAt) && other.completedAt <= agent.startedAt));
   const activity = reviewerActivity(await exactAgentEvents(session, agent.agentId), agent.agentId);
@@ -513,7 +531,7 @@ async function verifySettledStartFailure(session, journal, native, hold, skill) 
     const beforeProbes = checks.slice(0, -6);
     const probes = skill === 'implement' && packet && onlyOwnerSkillLoad(beforeProbes, skill)
       ? verifiedImplementHashProbes(checks.slice(-6), attempt, packet) : undefined;
-    assert(skill === 'implement' && (onlyOwnerSkillLoad(events, skill) || probes) && hold.reason === workerStartFailure &&
+    assert((onlyOwnerSkillLoad(events, skill) || probes) &&
       reply.disposition === 'start-unusable' && reply.phaseStartFingerprint === packet.fingerprint &&
       reply.phaseStartFingerprint === hold.stored.phaseStartFingerprint && Object.keys(reply).length === 6);
     return { agentId: agent.agentId, toolCallId: agent.toolCallId, startEventId: final.id, startedAt: detail.startedAt,

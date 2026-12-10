@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { digest } from './journal.mjs';
 import { baseObservation } from './private-base.mjs';
 import { bindWorkerDiagnostic, capabilityHold, unavailableHold } from './capability-holds.mjs';
+import { bindReportedHold } from './reported-hold.mjs';
 
 export const phaseStartFailure = 'phase-start-controller: The reserved phase or its producing evidence could not be verified.';
 export const phaseResultFailure = 'phase-start-result: The exact native phase outcome could not be verified.';
@@ -86,7 +87,7 @@ export function rememberProducer(producing, attempt, stored, receipt, mode, name
 export function checkPhaseReply(attempt, packet, response) {
   if (response?.phaseStartFingerprint !== packet.fingerprint ||
     response.attemptId !== attempt.attemptId || response.binding !== attempt.binding) return;
-  const { phaseStartFingerprint, disposition, holdDiagnostic, ...result } = response;
+  const { phaseStartFingerprint, disposition, holdDiagnostic, currentBlocker, ...result } = response;
   if (!attempt.capabilityProtocol && Object.hasOwn(response, 'holdDiagnostic')) return;
   if (!Object.keys(result).every((key) => ['attemptId', 'binding', 'status', 'reason', 'receipt'].includes(key))) return;
   if (disposition !== undefined && (result.status !== 'blocked' || result.receipt !== undefined ||
@@ -97,6 +98,7 @@ export function checkPhaseReply(attempt, packet, response) {
       result.status === 'unknown';
     const movement = packet.mode === 'execute' && result.status === 'blocked' && baseObservation(attempt, result.receipt);
     if (!shipSubmission && !movement && result.receipt !== undefined || typeof result.reason !== 'string') return;
+    const reportedReason = result.reason;
     result.reason = movement ? 'The target moved before any write; independently verify the new base.'
       : phaseHolds[disposition] ?? (result.status === 'unknown' ? phaseResultFailure : ownerHold);
     if (attempt.capabilityProtocol && result.status === 'blocked' && !movement) {
@@ -105,6 +107,12 @@ export function checkPhaseReply(attempt, packet, response) {
       if (diagnostic) Object.assign(result, { diagnostic, reason: capabilityHold });
       else if (disposition === 'gate-blocked' || disposition === 'access-unavailable' || Object.hasOwn(response, 'holdDiagnostic'))
         result.reason = unavailableHold;
+    }
+    if (result.status === 'blocked' && !movement && ['execute', 'reconcile', 'reread'].includes(packet.mode) &&
+      [undefined, 'gate-blocked', 'access-unavailable'].includes(disposition) &&
+      (!Object.hasOwn(response, 'holdDiagnostic') || result.diagnostic)) {
+      const detail = bindReportedHold(attempt, packet.fingerprint, reportedReason, result.diagnostic, currentBlocker);
+      if (detail) result.reportedHold = detail;
     }
   } else if (Object.hasOwn(response, 'holdDiagnostic')) {
     return;
@@ -119,14 +127,15 @@ export function bindAssessmentReply(attempt, packet, response) {
   const identity = { attemptId: attempt.attemptId, binding: attempt.binding, phaseStartFingerprint: packet.fingerprint };
   if (Object.entries(identity).some(([key, value]) => Object.hasOwn(response, key) && response[key] !== value))
     return assessmentUnattributed;
-  const { status, receipt, disposition, holdDiagnostic, reason } = response;
+  const { status, receipt, disposition, holdDiagnostic, currentBlocker, reason } = response;
   if (Object.keys(response).some((key) => !Object.hasOwn(identity, key) &&
-    !['status', 'receipt', 'disposition', 'holdDiagnostic', 'reason', 'advisory', 'explanation'].includes(key)) ||
+    !['status', 'receipt', 'disposition', 'holdDiagnostic', 'currentBlocker', 'reason', 'advisory', 'explanation'].includes(key)) ||
     ['reason', 'advisory', 'explanation'].some((key) => Object.hasOwn(response, key) && typeof response[key] !== 'string'))
     return response;
   return { ...identity, status,
     ...(Object.hasOwn(response, 'receipt') && { receipt }),
     ...(Object.hasOwn(response, 'disposition') && { disposition }),
     ...(Object.hasOwn(response, 'holdDiagnostic') && { holdDiagnostic }),
+    ...(status === 'blocked' && Object.hasOwn(response, 'currentBlocker') && { currentBlocker }),
     ...(status !== 'passed' && reason !== undefined && { reason }) };
 }

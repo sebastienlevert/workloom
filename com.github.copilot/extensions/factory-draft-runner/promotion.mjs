@@ -9,6 +9,31 @@ import { issueKey, phases, readImplementRecovery, readPrivateRecovery, readTimel
 
 export const promotionKey = (scope) => `${issueKey(scope)}:promote-v1`;
 export const promotionPhase = 'Revalidate verified draft';
+export const promotionPredecessorHold = 'The saved draft and proof no longer match the reserved promotion.';
+const unsettled = 'Prior draft revalidation did not settle; no delivery was started.';
+const acceptanceHold = 'The original issue acceptance fingerprint no longer matches or could not be verified.';
+const invalid = 'Draft revalidation did not return the exact required evidence.';
+const blockers = {
+  ownership: ['The original actor or current ownership could not be verified.', 'Verify the original actor and repository access.'],
+  candidate: ['The original issue, plan, exact live draft or target changed or could not be verified.', 'Verify the original issue, accepted plan, draft head and target.'],
+  validation: ['The original validation or review could not be verified for this candidate.', 'Verify validation and review on the exact draft head.'],
+  proof: ['The unchanged published proof or complete acceptance could not be verified.', 'Recheck the published proof against the original acceptance.'],
+  'prior-effects': ['Competing ownership or potential prior delivery effects could not be ruled out.', 'Reconcile the existing PR and delivery state read-only; do not submit another operation.'],
+  unavailable: ['A required read-only capability or original evidence was unavailable.', 'Restore the missing capability or evidence and verify the existing draft and proof read-only.'],
+};
+
+const promotionActions = new Map([
+  ...Object.values(blockers),
+  ...Object.entries({
+    [promotionPredecessorHold]: 'Reconcile the saved draft and proof with the promotion reservation read-only.',
+    [unsettled]: 'Reconcile the existing promotion reservation read-only; do not start another delivery.',
+    [acceptanceHold]: 'Verify the original issue against the saved acceptance fingerprint.',
+    [invalid]: 'Independently verify the exact draft and proof before seeking delivery.',
+    [phaseStartFailure]: 'Recheck the reserved draft and proof evidence without writing.',
+    [phaseResultFailure]: 'Reconcile the existing draft verification read-only.',
+  }),
+]);
+export const promotionHold = (reason) => promotionActions.get(reason);
 
 export function promotionHistory(journal, key, runId, kickoff) {
   const { scope, profile, feedback, splitProof, validationProtocol, checkpoint, critiqueRecovery, feedbackProtocol,
@@ -112,7 +137,6 @@ export async function revalidatePromotion(ctx, journal, kickoff, instructions, c
       'Saved promotion verification differs from its reservation');
     return saved;
   }
-  const unsettled = 'Prior draft revalidation did not settle; no delivery was started.';
   const selection = selectPinnedPhase(profile, 'planning');
   for (;;) {
     if (promotionIntent(journal, ctx.runId) !== undefined) return block(unsettled);
@@ -167,20 +191,11 @@ export async function revalidatePromotion(ctx, journal, kickoff, instructions, c
         recoveryPacket(journal, ctx.runId, kickoff).fingerprint === packet.fingerprint);
     } catch { return block(phaseResultFailure); }
   }
-  const blockers = {
-    ownership: 'The original actor or current ownership could not be verified.',
-    candidate: 'The original issue, plan, exact live draft or target changed or could not be verified.',
-    validation: 'The original validation or review could not be verified for this candidate.',
-    proof: 'The unchanged published proof or complete acceptance could not be verified.',
-    'prior-effects': 'Competing ownership or potential prior delivery effects could not be ruled out.',
-    unavailable: 'A required read-only capability or original evidence was unavailable.',
-  };
   if (promotion.plan.acceptanceSha256 && !response?.blocker && response?.acceptanceSha256 !== promotion.plan.acceptanceSha256) {
-    return block('The original issue acceptance fingerprint no longer matches or could not be verified.');
+    return block(acceptanceHold);
   }
   if (!matchesRecovery(response, scope, promotion, binding)) {
-    return block(Object.hasOwn(blockers, response?.blocker) ? blockers[response.blocker] :
-      'Draft revalidation did not return the exact required evidence.');
+    return block(Object.hasOwn(blockers, response?.blocker) ? blockers[response.blocker][0] : invalid);
   }
   const { actor, issue, baseSha, branch, pr, head, planCommentId, planFingerprint, acceptanceSha256, proofCommentId,
     proofFingerprint, verified } = response;
