@@ -51,7 +51,8 @@ function sourcePath(value) {
 
 function hasCredentialAssignment(value) {
   for (const [, key] of value.matchAll(/\b(api keys?|[a-z\d_-]+)["']?\s*[:=]/gi)) {
-    const normalized = key.replace(/([A-Z])([A-Z][a-z])/g, '$1_$2').replace(/([a-z\d])([A-Z])/g, '$1_$2');
+    const normalized = key.replace(/([A-Z])([A-Z][a-z])/g, '$1_$2').replace(/([a-z\d])([A-Z])/g, '$1_$2')
+      .replace(/[-_]+/g, '_');
     if (credentialKey.test(key) || credentialKey.test(normalized)) return true;
   }
   return false;
