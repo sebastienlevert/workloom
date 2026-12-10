@@ -151,25 +151,40 @@ function normalizeReviewResult(raw) {
 }
 
 /**
- * Detects alternating cross-lens oscillation across consecutive rounds on overlapping files:
- * e.g., lens A flips clean -> blocking while lens B flips blocking -> clean.
+ * Detects a genuine cross-lens oscillation cycle (A -> B -> A) across review history:
+ * a lens blocking in the current round previously blocked, became clean in an intervening
+ * round while another lens blocked, and now re-blocked as that intervening lens became clean,
+ * with overlapping delta files between rounds.
  */
-export function detectOscillation(prevRound, currRound) {
-  if (!prevRound || !currRound) return null;
-  const prevBlocking = new Set(prevRound.lenses.filter((l) => l.verdict === 'changes_requested').map((l) => l.lens));
+export function detectOscillation(history) {
+  if (!Array.isArray(history) || history.length < 3) return null;
+  const currRound = history.at(-1);
+  const prevRound = history.at(-2);
   const currBlocking = new Set(currRound.lenses.filter((l) => l.verdict === 'changes_requested').map((l) => l.lens));
-  if (!prevBlocking.size || !currBlocking.size) return null;
+  const prevBlocking = new Set(prevRound.lenses.filter((l) => l.verdict === 'changes_requested').map((l) => l.lens));
+  if (!currBlocking.size || !prevBlocking.size) return null;
 
   const newlyBlocking = [...currBlocking].filter((lens) => !prevBlocking.has(lens));
   const newlyClean = [...prevBlocking].filter((lens) => !currBlocking.has(lens));
   if (!newlyBlocking.length || !newlyClean.length) return null;
 
-  const prevFiles = new Set(prevRound.files ?? []);
-  const currFiles = currRound.files ?? [];
-  const overlap = prevFiles.size && currFiles.length
-    ? currFiles.filter((f) => prevFiles.has(f))
+  // Require an earlier round where at least one newlyBlocking lens had previously blocked
+  // while at least one newlyClean lens was clean (proving a true A -> B -> A reversal cycle).
+  const priorCycles = history.slice(0, -2);
+  const cycledLens = newlyBlocking.find((lens) =>
+    priorCycles.some((earlier) => {
+      const earlierBlocking = new Set(earlier.lenses.filter((l) => l.verdict === 'changes_requested').map((l) => l.lens));
+      return earlierBlocking.has(lens) && newlyClean.some((other) => !earlierBlocking.has(other));
+    })
+  );
+  if (!cycledLens) return null;
+
+  const prevDelta = new Set(prevRound.deltaFiles ?? prevRound.files ?? []);
+  const currDelta = currRound.deltaFiles ?? currRound.files ?? [];
+  const overlap = prevDelta.size && currDelta.length
+    ? currDelta.filter((f) => prevDelta.has(f))
     : [];
-  if (prevFiles.size && currFiles.length && !overlap.length) return null;
+  if (prevDelta.size && currDelta.length && !overlap.length) return null;
 
   const prevDetails = prevRound.lenses
     .filter((l) => newlyClean.includes(l.lens))
@@ -181,23 +196,24 @@ export function detectOscillation(prevRound, currRound) {
     .join('; ');
 
   return {
+    cycledLens,
     newlyBlocking,
     newlyClean,
     overlap,
     reason:
       `Cross-lens review oscillation detected on ${overlap.length ? overlap.join(', ') : 'the same PR'}: ` +
-      `fixing [${prevDetails}] triggered opposing findings from [${currDetails}]. ` +
+      `fixing [${prevDetails}] re-triggered opposing findings from [${currDetails}]. ` +
       `Decide which constraint takes precedence before continuing.`,
   };
 }
 
-function readPriorIterationCount(journal, runId) {
+function readConsumedIterationCount(journal, runId) {
   if (!journal || !runId || typeof journal.keysWithPrefix !== 'function') return 0;
   try {
-    const keys = journal.keysWithPrefix(`v2:run:${runId}:iter:`);
+    const keys = journal.keysWithPrefix(`v2:run:${runId}:iter-consumed:`);
     let max = 0;
     for (const key of keys) {
-      const m = /:iter:(\d+)$/.exec(key);
+      const m = /:iter-consumed:(\d+)$/.exec(key);
       if (m) {
         const n = Number(m[1]);
         if (n > max) max = n;
@@ -209,10 +225,10 @@ function readPriorIterationCount(journal, runId) {
   }
 }
 
-function recordIterationStart(journal, runId, iter, headSha) {
+function recordIterationConsumed(journal, runId, iter, headSha, reason) {
   if (!journal || !runId || typeof journal.claim !== 'function') return;
   try {
-    journal.claim(`v2:run:${runId}:iter:${iter}`, { iter, headSha, startedAt: Date.now() });
+    journal.claim(`v2:run:${runId}:iter-consumed:${iter}`, { iter, headSha, reason, consumedAt: Date.now() });
   } catch { /* Best-effort durable iteration accounting. */ }
 }
 
@@ -286,7 +302,7 @@ export function defineAutonomousWorkflow({
         return outcome;
       };
 
-      const priorIters = readPriorIterationCount(journal, ctx.runId);
+      const priorIters = readConsumedIterationCount(journal, ctx.runId);
       reporter.logEntry(
         priorIters > 0 ? 'resumed' : 'started',
         priorIters > 0
@@ -534,14 +550,14 @@ export function defineAutonomousWorkflow({
       let taskDetails = initialSync.status === 'conflicts'
         ? `Conflicted files after merging ${scope.base} (${initialSync.baseSha.slice(0, 12)}):\n${initialSync.conflictFiles.join('\n')}`
         : '';
-      let pr = existingPr;
+      let pr = existingPr?.state === 'open' ? existingPr : null;
       let headSha = initialWt.headSha;
       let baseSha = initialSync.baseSha;
       let reviewUrl = null;
       let proofUrl = null;
       let lastBlocker = '';
       const reviewHistory = [];
-      const handledCommentHeads = new Set();
+      const handledFeedbackIds = new Set();
 
       if (priorIters >= maxIterations) {
         return finish({
@@ -559,7 +575,7 @@ export function defineAutonomousWorkflow({
 
       for (let iter = priorIters + 1; iter <= maxIterations; iter++) {
         ctx.signal?.throwIfAborted();
-        recordIterationStart(journal, ctx.runId, iter, headSha);
+        const consumeIteration = (reason) => recordIterationConsumed(journal, ctx.runId, iter, headSha, reason);
         reporter.logPhase(
           'Iteration',
           'started',
@@ -567,7 +583,21 @@ export function defineAutonomousWorkflow({
           { pr, headSha, record: false }
         );
 
-        // 3a. Sync with latest target branch (skip if MERGE_HEAD conflicts are already pending resolution)
+        // 3a. Inspect live PR comments against remote PR head BEFORE local syncBase advances HEAD
+        if (!nextTask && pr && typeof reality.readPrFeedback === 'function') {
+          const remotePrHead = pr.headSha ?? headSha;
+          const feedback = await reality.readPrFeedback({ pr: pr.number, headSha: remotePrHead, signal: ctx.signal });
+          const freshFeedback = feedback.filter((item) => !handledFeedbackIds.has(item.id));
+          if (freshFeedback.length) {
+            for (const item of freshFeedback) handledFeedbackIds.add(item.id);
+            nextTask = 'fix-comments';
+            taskDetails = freshFeedback
+              .map((c) => `- **${c.author}**${c.path ? ` (${c.path}${c.line ? `:${c.line}` : ''})` : ''}: ${c.body}`)
+              .join('\n');
+          }
+        }
+
+        // 3b. Sync with latest target branch (skip if MERGE_HEAD conflicts are already pending resolution)
         if (nextTask !== 'resolve-conflicts') {
           const sync = await reality.syncBase({ worktree: scope.worktree, base: scope.base, signal: ctx.signal });
           baseSha = sync.baseSha;
@@ -581,7 +611,7 @@ export function defineAutonomousWorkflow({
           }
         }
 
-        // 3b. Determine whether Build (initial implementation) or Address (repairs/comments/conflicts) is due
+        // 3c. Determine whether Build (initial implementation) or Address (repairs/comments/conflicts) is due
         let wt = await reality.worktreeState({ worktree: scope.worktree, baseSha, signal: ctx.signal });
         if (!nextTask) {
           if (wt.conflictFiles.length) {
@@ -592,15 +622,6 @@ export function defineAutonomousWorkflow({
             taskDetails = `Uncommitted working-tree changes:\n${wt.dirtyFiles.join('\n')}`;
           } else if (wt.commitsAhead === 0) {
             nextTask = 'implement';
-          } else if (pr && !handledCommentHeads.has(headSha) && typeof reality.readPrFeedback === 'function') {
-            const feedback = await reality.readPrFeedback({ pr: pr.number, headSha, signal: ctx.signal });
-            handledCommentHeads.add(headSha);
-            if (feedback.length) {
-              nextTask = 'fix-comments';
-              taskDetails = feedback
-                .map((c) => `- **${c.author}**${c.path ? ` (${c.path}${c.line ? `:${c.line}` : ''})` : ''}: ${c.body}`)
-                .join('\n');
-            }
           }
         }
 
@@ -651,6 +672,7 @@ export function defineAutonomousWorkflow({
           if (!workerResult) {
             lastBlocker = `${phaseName} returned no usable result during ${nextTask} (iteration ${iter}).`;
             reporter.logPhase(phaseName, 'blocked', lastBlocker, { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, elapsedMs: workElapsed });
+            consumeIteration('empty-worker-result');
             continue;
           }
           if (workerResult.conflict) {
@@ -702,18 +724,21 @@ export function defineAutonomousWorkflow({
             nextTask = 'resolve-conflicts';
             taskDetails = `Unresolved merge conflicts remain:\n${wt.conflictFiles.join('\n')}`;
             lastBlocker = taskDetails;
+            consumeIteration('unresolved-conflicts');
             continue;
           }
           if (wt.dirtyFiles.length) {
             nextTask = 'clean-dirty';
             taskDetails = `Uncommitted working-tree changes remain; stage and commit (or clean) all changes before validation:\n${wt.dirtyFiles.join('\n')}`;
             lastBlocker = `Uncommitted working-tree changes remain (${wt.dirtyFiles.length} file(s)).`;
+            consumeIteration('dirty-worktree');
             continue;
           }
           if (wt.commitsAhead === 0) {
             nextTask = 'implement';
             taskDetails = 'No commits exist ahead of base. Implement the plan and commit your changes in the worktree.';
             lastBlocker = taskDetails;
+            consumeIteration('no-commits-ahead');
             continue;
           }
           nextTask = null;
@@ -738,6 +763,7 @@ export function defineAutonomousWorkflow({
           nextTask = 'fix-tests';
           taskDetails = `Failed validation command: ${validation.failedCommand}\n\n${validation.outputTail}`;
           lastBlocker = `Validation failed (${validation.failedCommand}): ${validation.outputTail.slice(0, 400)}`;
+          consumeIteration('test-failed');
           continue;
         }
         reporter.logPhase('Test', 'passed', `Passed: ${validation.passed.join(', ')}.`, {
@@ -755,6 +781,7 @@ export function defineAutonomousWorkflow({
           taskDetails = `Target ${scope.base} moved and conflicted in:\n${prePushSync.conflictFiles.join('\n')}`;
           lastBlocker = taskDetails;
           reporter.logPhase('Address (sync)', 'blocked', `Target moved with conflicts in: ${prePushSync.conflictFiles.join(', ')}.`, { pr, headSha });
+          consumeIteration('pre-push-conflicts');
           continue;
         }
         if (prePushSync.status === 'merged') {
@@ -770,6 +797,7 @@ export function defineAutonomousWorkflow({
             taskDetails = `After merging latest ${scope.base} (${baseSha.slice(0, 12)}), failed command: ${postMergeVal.failedCommand}\n\n${postMergeVal.outputTail}`;
             lastBlocker = `Post-sync validation failed (${postMergeVal.failedCommand}).`;
             reporter.logPhase('Test', 'failed', `Post-sync validation failed (${postMergeVal.failedCommand}).`, { pr, headSha });
+            consumeIteration('post-sync-test-failed');
             continue;
           }
         }
@@ -797,6 +825,7 @@ export function defineAutonomousWorkflow({
           body: prBody,
           signal: ctx.signal,
         });
+        pr = { ...pr, headSha };
         reporter.logPhase(
           'Build',
           'passed',
@@ -881,8 +910,11 @@ export function defineAutonomousWorkflow({
           { pr, headSha, links: [{ label: 'Review', url: reviewUrl }] }
         );
 
-        const currentRound = { iter, headSha, files: diff.files ?? [], lenses: panel.results };
         const prevRound = reviewHistory.at(-1) ?? null;
+        const deltaFiles = prevRound?.headSha && typeof reality.readChangedFiles === 'function'
+          ? await reality.readChangedFiles({ worktree: scope.worktree, fromSha: prevRound.headSha, toSha: headSha, signal: ctx.signal }).catch(() => diff.files ?? [])
+          : (diff.files ?? []);
+        const currentRound = { iter, headSha, files: diff.files ?? [], deltaFiles, lenses: panel.results };
         reviewHistory.push(currentRound);
 
         if (conflictSections.length) {
@@ -914,7 +946,7 @@ export function defineAutonomousWorkflow({
           });
         }
         if (blockingSections.length) {
-          const oscillation = detectOscillation(prevRound, currentRound);
+          const oscillation = detectOscillation(reviewHistory);
           if (oscillation) {
             reporter.logPhase('Review', 'blocked', oscillation.reason, { pr, headSha, links: [{ label: 'Review', url: reviewUrl }] });
             return finish({
@@ -935,6 +967,7 @@ export function defineAutonomousWorkflow({
             .map((r) => `### ${r.lens} blocking findings\n${r.blockingFindings || r.summary}`)
             .join('\n\n');
           lastBlocker = `Independent review found unresolved P0/P1 issues (${blockingSections.map((r) => r.lens).join(', ')}).`;
+          consumeIteration('review-blocking-findings');
           continue;
         }
 
@@ -1002,7 +1035,7 @@ export function defineAutonomousWorkflow({
               pr,
               headSha,
             });
-            await ctx.pause(`pending-ci:${headSha.slice(0, 12)}:iter-${iter}:pause-${ciPauseCount}`);
+            await ctx.pause(`pending-ci:${headSha.slice(0, 12)}:pause-${ciPauseCount}`);
             ci = await reality.inspectCi({ headSha, signal: ctx.signal });
           } else {
             break;
@@ -1014,6 +1047,7 @@ export function defineAutonomousWorkflow({
           nextTask = 'fix-ci';
           taskDetails = `Failed CI checks: ${failedNames}\n\n${ci.logTail}`;
           lastBlocker = `CI failed (${ci.failedChecks.map((c) => c.name).join(', ')}).`;
+          consumeIteration('ci-failed');
           continue;
         }
         if (ci.status === 'pending') {
@@ -1037,6 +1071,7 @@ export function defineAutonomousWorkflow({
         if (liveBase !== baseSha) {
           reporter.logPhase('Deliver', 'pending', `Base ${scope.base} advanced to ${liveBase.slice(0, 7)} during CI; syncing and re-verifying.`, { pr, headSha });
           lastBlocker = `Base branch ${scope.base} kept advancing during delivery.`;
+          consumeIteration('base-moved-ci');
           continue;
         }
 
@@ -1077,6 +1112,7 @@ export function defineAutonomousWorkflow({
         if (gate.baseMoved) {
           reporter.logPhase('Deliver', 'pending', `Base moved to ${gate.liveBase?.slice(0, 7)} at merge gate; syncing and re-verifying.`, { pr, headSha });
           lastBlocker = gate.reason;
+          consumeIteration('base-moved-merge-gate');
           continue;
         }
         if (!gate.eligible) {
@@ -1109,6 +1145,7 @@ export function defineAutonomousWorkflow({
         if (mergeOutcome.baseMoved) {
           reporter.logPhase('Deliver', 'pending', `Base moved to ${mergeOutcome.liveBase?.slice(0, 7)} right before merge; syncing and re-verifying.`, { pr, headSha });
           lastBlocker = `Base ${scope.base} moved before merge submission.`;
+          consumeIteration('base-moved-pre-merge');
           continue;
         }
         reporter.logPhase('Deliver', 'passed', `Merged PR #${pr.number} as ${mergeOutcome.mergeCommitSha?.slice(0, 7)}.`, {

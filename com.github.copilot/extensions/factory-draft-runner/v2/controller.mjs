@@ -158,6 +158,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
 
   if (action === 'start') {
     const scope = bindV2Scope(args.scope);
+    const normalizedPhases = normalizePhaseOverrides(args.phases);
     const baseKey = v2IssueKey(scope);
     const latest = readLatestV2Attempt(journal, baseKey);
 
@@ -210,7 +211,6 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       };
     }
 
-    const normalizedPhases = normalizePhaseOverrides(args.phases);
     const workflowArgs = {
       scope,
       ...(args.repoDir ? { repoDir: args.repoDir } : {}),

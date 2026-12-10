@@ -273,42 +273,90 @@ export function createReality({
     return { stat, files, patch, truncated };
   }
 
+  async function readChangedFiles({ worktree, fromSha, toSha, signal }) {
+    if (!fromSha || !toSha || fromSha === toSha) return [];
+    const raw = await git(worktree, ['diff', '--name-only', `${fromSha}..${toSha}`], { signal });
+    return raw ? raw.split(/\r?\n/).filter(Boolean) : [];
+  }
+
+  const trustedAssociations = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
   async function readPrFeedback({ pr, headSha, signal }) {
-    const [reviewComments, reviews] = await Promise.all([
-      ghApi(`${repoRoot}/pulls/${pr}/comments?per_page=100`, { paginate: true, signal }).catch(() => []),
-      ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal }).catch(() => []),
-    ]);
     const items = [];
-    for (const c of Array.isArray(reviewComments) ? reviewComments : []) {
-      if (typeof c.body !== 'string' || !c.body.trim() || c.body.includes('<!-- workloom:v2-')) continue;
-      if (c.user?.type === 'Bot') continue;
-      if (headSha && c.commit_id && c.commit_id !== headSha && c.original_commit_id !== headSha) continue;
-      items.push({
-        id: c.id,
-        author: c.user?.login ?? 'reviewer',
-        path: c.path ?? null,
-        line: c.line ?? c.original_line ?? null,
-        body: sanitizeText(c.body).slice(0, 1200),
-      });
-    }
+    // 1. Query unresolved, non-outdated review threads via GraphQL; require trusted collaborator & exclude actor/bots.
+    try {
+      const [repoOwner, repoName] = repository.split('/');
+      const data = await ghGraphql(
+        `query($owner:String!,$name:String!,$number:Int!){
+          repository(owner:$owner,name:$name){
+            pullRequest(number:$number){
+              reviewThreads(first:50){
+                nodes{
+                  isResolved
+                  isOutdated
+                  path
+                  line
+                  comments(last:10){
+                    nodes{
+                      databaseId
+                      body
+                      author{ login __typename }
+                      authorAssociation
+                      commit{ oid }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }`,
+        { owner: repoOwner, name: repoName, number: pr },
+        signal
+      );
+      const threads = data?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
+      for (const thread of threads) {
+        if (thread.isResolved || thread.isOutdated) continue;
+        const comments = thread.comments?.nodes ?? [];
+        const latest = comments.at(-1);
+        if (!latest || typeof latest.body !== 'string' || !latest.body.trim()) continue;
+        if (latest.body.includes('<!-- workloom:v2-')) continue;
+        const login = latest.author?.login ?? '';
+        if (!login || latest.author?.__typename === 'Bot') continue;
+        if (login.toLowerCase() === actor.toLowerCase()) continue;
+        if (!trustedAssociations.has(latest.authorAssociation)) continue;
+        if (headSha && latest.commit?.oid && latest.commit.oid !== headSha) continue;
+        items.push({
+          id: `thread:${latest.databaseId ?? `${thread.path}:${thread.line}`}`,
+          author: login,
+          path: thread.path ?? null,
+          line: thread.line ?? null,
+          body: sanitizeText(latest.body).slice(0, 1200),
+        });
+      }
+    } catch { /* Fall through to review-level check if GraphQL threads are unavailable. */ }
+
+    // 2. Include active CHANGES_REQUESTED reviews bound to headSha from trusted collaborators (excluding actor/bots).
+    const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal }).catch(() => []);
     const latestByUser = new Map();
     for (const r of Array.isArray(reviews) ? reviews : []) {
       const login = r.user?.login?.toLowerCase();
-      if (!login || r.user?.type === 'Bot') continue;
+      if (!login || r.user?.type === 'Bot' || login === actor.toLowerCase()) continue;
+      if (!trustedAssociations.has(r.author_association)) continue;
       if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) {
         latestByUser.set(login, r);
       }
     }
     for (const r of latestByUser.values()) {
-      if (r.state === 'CHANGES_REQUESTED' && typeof r.body === 'string' && r.body.trim() && !r.body.includes('<!-- workloom:v2-')) {
-        items.push({
-          id: r.id,
-          author: r.user?.login ?? 'reviewer',
-          path: null,
-          line: null,
-          body: sanitizeText(r.body).slice(0, 1200),
-        });
-      }
+      if (r.state !== 'CHANGES_REQUESTED') continue;
+      if (headSha && r.commit_id && r.commit_id !== headSha) continue;
+      if (typeof r.body !== 'string' || !r.body.trim() || r.body.includes('<!-- workloom:v2-')) continue;
+      items.push({
+        id: `review:${r.id}`,
+        author: r.user?.login ?? 'reviewer',
+        path: null,
+        line: null,
+        body: sanitizeText(r.body).slice(0, 1200),
+      });
     }
     return items;
   }
@@ -772,6 +820,7 @@ export function createReality({
     syncBase,
     worktreeState,
     readDiff,
+    readChangedFiles,
     readPrFeedback,
     runValidation,
     pushBranch,
