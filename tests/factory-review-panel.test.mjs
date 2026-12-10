@@ -34,6 +34,7 @@ test('exact finding evidence survives the concise target and remains bounded and
     assert(panel.body.includes(`Evidence: ${evidence}.`));
   }
   for (const evidence of ['app/[id]/page.tsx:3', 'app/[...parts]/page.tsx:3', 'app/[[...parts]]/page.tsx:3',
+    'src/npmConfig.ts:25', 'The npmVersion is stale.',
     'src/review.mjs:25:7', 'src/review.mjs:25: observed state', 'See (app/(shop)/[id]/page.tsx:3:7).',
     'See app/(shop)/[id]/page.tsx:3.', 'See (app/(shop)/[id]/page.tsx#L3).',
     'https://github.com/example/project/blob/main/app/%28shop%29/%5Bid%5D/page.tsx#L3',
@@ -56,7 +57,7 @@ test('exact finding evidence survives the concise target and remains bounded and
     ['https://github.com/example/project/issues/7?token=not-a-real-secret', 'unsafe'],
     ['Observed separated\u2028lines', 'unsafe'], ['credential: fixture-sentinel', 'unsafe'],
     ['A fixture includes npm_' + 'syntheticOnly'.repeat(3), 'unsafe'],
-    ['A fixture includes "password": "not-a-secret"', 'unsafe'],
+    ['A fixture includes "password": "not-a-secret"', 'unsafe'], ['An empty API key assignment: API key=', 'unsafe'],
     ...['GH_TOKEN', 'GITHUB_TOKEN', 'AZURE_CLIENT_SECRET', 'API_KEY_VALUE', 'accessToken', 'refreshToken',
       'clientSecret', 'apiKey', 'clientPassword'].map((key) => [`An empty assignment: ${key}=`, 'unsafe'])]) {
     assert.throws(() => consolidate(evidence), (error) =>

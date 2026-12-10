@@ -41,18 +41,26 @@ const binding = (value) => hash(JSON.stringify(value, (_key, current) => current
 const text = (value, maximum) => typeof value === 'string' && value.trim().length > 0 &&
   value.length <= maximum && !/[\x00-\x1f<>]/.test(value);
 const pathComponent = /^(?:[a-z0-9_.-]+|\([a-z0-9_-]+\)|\[(?:\.\.\.)?[a-z0-9_-]+\]|\[\[\.\.\.[a-z0-9_-]+\]\])$/i;
-const credential = /\b(?:bearer|basic)\s+\S+|\b(?:[a-z\d]+_)*(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?(?:_[a-z\d]+)*["']?\s*[:=]|\b(?:gh[pousr]_|github_pat_|npm_|sk-|xox[baprs]-|AKIA|ASIA|eyJ)[\w-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
+const credential = /\b(?:bearer|basic)\s+\S+|\b(?:gh[pousr]_|github_pat_|npm_|sk-|xox[baprs]-|AKIA|ASIA|eyJ)[\w-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
+const credentialKey = /^(?:[a-z\d]+_)*(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?(?:_[a-z\d]+)*$/i;
 const citationCharacters = { '%28': '(', '%29': ')', '%5b': '[', '%5d': ']' };
 
 function sourcePath(value) {
   return value.split('/').every((part) => part !== '.' && part !== '..' && pathComponent.test(part));
 }
 
+function hasCredentialAssignment(value) {
+  for (const [, key] of value.matchAll(/\b(api keys?|[a-z\d_-]+)["']?\s*[:=]/gi)) {
+    const normalized = key.replace(/([A-Z])([A-Z][a-z])/g, '$1_$2').replace(/([a-z\d])([A-Z])/g, '$1_$2');
+    if (credentialKey.test(key) || credentialKey.test(normalized)) return true;
+  }
+  return false;
+}
+
 function safePanelProse(value, candidate) {
   if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}<>\\]/u.test(value) ||
     /^\s*\[[^\]]+\]:|&(?:#\d+|#x[\da-f]+|[a-z]+);|(?:^|\s)~\/|\b[\w.+-]+@[\w.-]+\b|\bwww\./i.test(value) ||
-    credential.test(value) ||
-    credential.test(value.replace(/([A-Z])([A-Z][a-z])/g, '$1_$2').replace(/([a-z\d])([A-Z])/g, '$1_$2')) ||
+    credential.test(value) || hasCredentialAssignment(value) ||
     /^\s*(?:\{\s*"|\[\s*["{\[]|(?:trace|debug|info|warn|error|fatal)\s*[:\[]|\$\s|\d{4}-\d{2}-\d{2}[T ])/i.test(value)) return false;
   const root = `${githubRoot(candidate)}/`;
   const citation = (url) => {
