@@ -416,6 +416,50 @@ test('a held checkpoint records changed feedback and new conflicts without chang
       assert.equal(h.activate(), '1h');
     }
     assert.equal(h.owners.length, 1);
+    h.step('settle', { number: 8, attempt: request.id, outcome: 'no-effect', retiredCheckpoint: checkpoint });
+    h.due();
+    h.step('discover', { numbers: [8] });
+    assert.equal(h.inspect(8, { sources, conflict: true }, [finding(['comment1'], 'actionable', changed)]).request.owner,
+      'address');
+    h.settle();
+    assert.equal(h.step('finish').actionable, false);
+    assert.equal(h.activate(), '2h');
+  }
+});
+
+test('retiring a held checkpoint preserves conflict clearance and admits a new conflict', () => {
+  for (const returnsWhileHeld of [false, true]) {
+    const h = harness();
+    h.start();
+    h.step('discover', { numbers: [8] });
+    const { request } = h.inspect(8, { conflict: true });
+    const checkpoint = {
+      id: 'checkpoint-1', worktree: fingerprint('worktree'), state: fingerprint('merge state'),
+      run: h.state.run, revision: fingerprint(request.revision),
+    };
+    h.settle('pending', { checkpoint });
+    h.step('finish');
+    h.activate();
+    h.due();
+    h.step('discover', { numbers: [8] });
+    h.inspect(8, { conflict: false }, [], { worktree: undefined });
+    assert.equal(h.step('finish').actionable, false);
+    h.activate();
+    if (returnsWhileHeld) {
+      h.due();
+      h.step('discover', { numbers: [8] });
+      assert.equal(h.inspect(8, { conflict: true }, [], { worktree: { kind: 'owned-checkpoint', checkpoint } }).action,
+        'next-pr');
+      assert.equal(h.step('finish').actionable, true);
+      h.activate();
+    }
+    h.step('settle', { number: 8, attempt: request.id, outcome: 'no-effect', retiredCheckpoint: checkpoint });
+    h.due();
+    h.step('discover', { numbers: [8] });
+    assert.equal(h.inspect(8, { conflict: true, base: 'c'.repeat(40) }).request.owner, 'resolve');
+    h.settle();
+    assert.equal(h.step('finish').actionable, !returnsWhileHeld);
+    assert.equal(h.activate(), returnsWhileHeld ? '2h' : '1h');
   }
 });
 

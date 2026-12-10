@@ -276,6 +276,7 @@ function observe(state, event) {
   for (const [key, finding] of Object.entries(entries)) {
     const { receipt, unchanged, actionable, isNew } = findingUpdate(prior.findings[key], finding);
     const pinned = recoveryKeys?.includes(key);
+    let reopened = false;
     if (pinned) {
       // Remember new activity without replacing the evidence that guards checkpoint recovery.
       const last = Object.hasOwn(prior.checkpointObservations ?? {}, key)
@@ -286,14 +287,16 @@ function observe(state, event) {
       const cadence = findingUpdate(last, cadenceFinding);
       const conflictDigest = key === conflictKey ? conflictEvidence ?? last?.conflictDigest ??
         (last === null ? undefined : prior.conflictEvidence) : undefined;
-      observed.checkpointObservations[key] = { ...cadence.receipt, ...(conflictDigest && { conflictDigest }) };
+      reopened = key === conflictKey && (last === null || last?.reopened === true);
+      observed.checkpointObservations[key] = { ...cadence.receipt,
+        ...(conflictDigest && { conflictDigest }), ...(reopened && { reopened }) };
       newActionable ||= cadence.isNew;
-      recoveryChanged ||= actionable && !unchanged;
+      recoveryChanged ||= reopened || actionable && !unchanged;
     } else {
       observed.findings[key] = receipt;
       newActionable ||= isNew;
     }
-    if (actionable && !hold && receipt.attempts < 3 && (checkpoint ? pinned && unchanged : !receipt.attempts)) {
+    if (actionable && !hold && !reopened && receipt.attempts < 3 && (checkpoint ? pinned && unchanged : !receipt.attempts)) {
       calls.push(key);
     }
   }
@@ -343,17 +346,6 @@ function settleOwner(state, event, retiresCheckpoint) {
     (attempt.owner === 'address' || (!replies.length && !threads.length)), 'Invalid owner effect receipt');
   assert(event.outcome !== 'no-effect' || (!handled.length && !replies.length && !threads.length && !actual.head),
     'No-effect receipt cannot contain effects');
-  if (event.checkpoint) {
-    const cp = event.checkpoint;
-    assert(event.outcome === 'pending' && token(cp.id) && digest(cp.worktree) && digest(cp.state) &&
-      cp.run === state.run && cp.revision === fingerprint(attempt.revision), 'Checkpoint is not for the exact attempt');
-    current.checkpoint = { id: cp.id, worktree: cp.worktree, state: cp.state, run: cp.run, revision: cp.revision };
-    current.checkpointAttempt = attempt;
-  } else if (retiresCheckpoint) {
-    delete current.checkpoint;
-    delete current.checkpointAttempt;
-    delete current.checkpointObservations;
-  }
   if (handled.length || actual.head || replies.length || threads.length) {
     for (const key of handled) current.findings[key].state = 'handled';
     const unique = (values) => [...new Set(values)].slice(-1000);
@@ -364,6 +356,31 @@ function settleOwner(state, event, retiresCheckpoint) {
       base: actual.head ? attempt.revision.base : current.effects.base ?? null,
       attempt: attempt.id,
     };
+  }
+  if (event.checkpoint) {
+    const cp = event.checkpoint;
+    assert(event.outcome === 'pending' && token(cp.id) && digest(cp.worktree) && digest(cp.state) &&
+      cp.run === state.run && cp.revision === fingerprint(attempt.revision), 'Checkpoint is not for the exact attempt');
+    current.checkpoint = { id: cp.id, worktree: cp.worktree, state: cp.state, run: cp.run, revision: cp.revision };
+    current.checkpointAttempt = attempt;
+  } else if (retiresCheckpoint) {
+    const conflictKey = fingerprint(['conflict', attempt.revision.id]);
+    for (const [key, observation] of Object.entries(current.checkpointObservations ?? {})) {
+      if (key === conflictKey && observation === null) {
+        delete current.findings[key];
+        delete current.conflictEvidence;
+      } else if (observation) {
+        const { conflictDigest, reopened, ...receipt } = observation;
+        if (reopened || current.findings[key]?.evidence !== receipt.evidence) current.findings[key] = receipt;
+        if (key === conflictKey) {
+          if (conflictDigest === undefined) delete current.conflictEvidence;
+          else current.conflictEvidence = conflictDigest;
+        }
+      }
+    }
+    delete current.checkpoint;
+    delete current.checkpointAttempt;
+    delete current.checkpointObservations;
   }
   if (event.outcome === 'uncertain') current.uncertain = attempt;
   else delete current.uncertain;
