@@ -517,7 +517,7 @@ export function defineAutonomousWorkflow({
         const uncertain = itemEvidence.writes.find((write) => {
           const outcome = itemEvidence.outcomes.get(write.ordinal);
           return !outcome || outcome.status === 'reconciled' ||
-            ['failed', 'empty', 'incomplete'].includes(outcome.status) &&
+            ['failed', 'empty', 'incomplete', 'blocked', 'conflict'].includes(outcome.status) &&
             (!write.checkout || outcome.checkout !== write.checkout);
         });
         if (uncertain) {
@@ -570,6 +570,7 @@ export function defineAutonomousWorkflow({
         ctx.phase('Review');
         const cfg = phaseCfg('review');
         const started = now();
+        const sequence = item && subject === 'candidate' ? itemEvidence.panels.at(-1).sequence : null;
         reporter.logPhase(
           subject === 'plan' ? 'Review (plan)' : 'Review',
           'started',
@@ -605,6 +606,17 @@ export function defineAutonomousWorkflow({
             let normalized = normalizeReviewResult(item && subject === 'candidate' && raw?.findings?.length &&
               raw.verdict === 'changes_requested' ? { ...raw, blockingFindings: raw.findings.join('\n') } : raw);
             if (item && subject === 'candidate') normalized = boundCandidateResult(raw, normalized);
+            if (sequence !== null && normalized?.verdict === 'changes_requested') {
+              let receipt;
+              try {
+                const { outstanding } = assessFindings([{ ...normalized, lens, dispositions: [] }], []);
+                receipt = { outstanding };
+              } catch (error) {
+                receipt = { blocker: `Could not retain open review findings: ${boundedText(error.message, 450)}` };
+              }
+              claim(`lens-findings:${sequence}:${lens}`, receipt);
+              if (receipt.blocker) throw new CandidateHold(receipt.blocker);
+            }
             if (normalized && !normalized.__failed) {
               reporter.logPhase(
                 subject === 'plan' ? `Review (plan: ${lens})` : `Review (${lens})`,
@@ -1014,7 +1026,7 @@ export function defineAutonomousWorkflow({
             }
             const status = dispatchError ? 'failed' : !workerResult ? 'empty' : workerResult.conflict ? 'conflict'
               : workerResult.blocked ? 'blocked' : workerResult.done === true ? 'done' : 'incomplete';
-            if (['empty', 'incomplete'].includes(status) && workerCheckout !== sourceClaim.checkout) {
+            if (['empty', 'incomplete', 'blocked', 'conflict'].includes(status) && workerCheckout !== sourceClaim.checkout) {
               candidateHold('Checkout changed without an attributable source outcome; reconcile the claimed source batch.');
             }
             claim(`outcome:${ordinal}`, { ordinal, status, headSha: wt.headSha, checkout: workerCheckout });
@@ -1308,6 +1320,7 @@ export function defineAutonomousWorkflow({
             plan: acceptedPlan, prObj: pr, headSha, baseSha, diff, lenses: reviewLenses, history: reviewHistory,
             reviewScope: panelScope,
           });
+          if (item) refreshEvidence();
           // Retain newly reported blockers even if the panel cannot validate candidate inputs or dispositions.
           if (item && panel.results.some(({ verdict }) => verdict === 'changes_requested')) {
             retainOpenFindings(panel.results, panelScope.outstanding);

@@ -18,11 +18,29 @@ export function readItemEvidence(journal, itemKey) {
   const panels = entries.filter(([key]) => /^panel:\d+$/.test(key)).map(([, value]) => value)
     .sort((a, b) => a.sequence - b.sequence);
   const byKey = new Map(entries);
+  const assessments = [];
+  for (const { sequence, lenses } of panels) {
+    const settled = byKey.get(`assessment:${sequence}`) ?? byKey.get(`observed-findings:${sequence}`);
+    if (settled) {
+      assessments.push(settled);
+      continue;
+    }
+    const partial = (lenses ?? []).map((lens) => byKey.get(`lens-findings:${sequence}:${lens}`)).filter(Boolean);
+    if (!partial.length) continue;
+    const previous = assessments.at(-1);
+    const open = new Map((previous?.outstanding ?? []).map((finding) => [finding.id, finding]));
+    for (const receipt of partial) {
+      for (const finding of receipt.outstanding ?? []) open.set(finding.id, finding);
+    }
+    const outstanding = [...open.values()];
+    const blocker = previous?.blocker ?? partial.find((receipt) => receipt.blocker)?.blocker ??
+      (Buffer.byteLength(JSON.stringify(outstanding)) > 24_000 ? 'Interrupted review exceeds the bounded finding ledger.' : undefined);
+    assessments.push({ sequence, outstanding, ...(blocker && { blocker }) });
+  }
   return {
     writes,
     panels,
-    assessments: panels.map(({ sequence }) =>
-      byKey.get(`assessment:${sequence}`) ?? byKey.get(`observed-findings:${sequence}`)).filter(Boolean),
+    assessments,
     outcomes: new Map(entries.filter(([key]) => key.startsWith('outcome:')).map(([, value]) => [value.ordinal, value])),
     reviews: entries.filter(([key]) => /^review:\d+$/.test(key)).map(([, value]) => value)
       .sort((a, b) => a.sequence - b.sequence),

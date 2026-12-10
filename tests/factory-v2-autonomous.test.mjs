@@ -1344,7 +1344,21 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         },
       });
 
-      test('createReality binds dirty checkout evidence to raw files and the staged index', async () => {
+      if (denied) {
+        for (const action of [reality.syncBase, reality.pushBranch]) {
+          await assert.rejects(action(scope), new RegExp(`origin ${denied} destination`));
+        }
+        assert.deepEqual(effects, []);
+      } else {
+        await reality.syncBase(scope);
+        await assert.rejects(reality.pushBranch({ ...scope, expectedHead: HEAD_SHA_2 }), /head changed before push/);
+        assert.equal(await reality.pushBranch(scope), HEAD_SHA_1);
+        assert.deepEqual(effects, ['fetch', 'push']);
+      }
+    });
+  });
+
+  test('createReality binds dirty checkout evidence to raw files and the staged index', async () => {
         const worktree = mkdtempSync(join(process.cwd(), '.factory-dirty-test-'));
         const git = (...args) => defaultExec('git', args, { cwd: worktree });
         const file = join(worktree, 'tracked');
@@ -1383,9 +1397,9 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         } finally {
           rmSync(worktree, { recursive: true, force: true });
         }
-      });
+  });
 
-      test('createReality requires verified branch protection as well as effective rules for every endpoint', async () => {
+  test('createReality requires verified branch protection as well as effective rules for every endpoint', async () => {
         const native = { login: 'alice', identityVerified: true, writeAccessVerified: true,
           status: 'inspection-required', reads: [] };
         const reality = createReality({ ...makeScope(), readNativeRules: () => native });
@@ -1404,19 +1418,6 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
           setProtection('available', { required_linear_history: { enabled: true } });
           assert.notEqual(await reality.readReviewPolicy(request), withoutProtection);
         }
-      });
-      if (denied) {
-        for (const action of [reality.syncBase, reality.pushBranch]) {
-          await assert.rejects(action(scope), new RegExp(`origin ${denied} destination`));
-        }
-        assert.deepEqual(effects, []);
-      } else {
-        await reality.syncBase(scope);
-        await assert.rejects(reality.pushBranch({ ...scope, expectedHead: HEAD_SHA_2 }), /head changed before push/);
-        assert.equal(await reality.pushBranch(scope), HEAD_SHA_1);
-        assert.deepEqual(effects, ['fetch', 'push']);
-      }
-    });
   });
 
   test('#183 legacy continuation preserves a recorded maximum or holds before admission', async (t) => {
@@ -1471,7 +1472,6 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       });
       const first = await fx.run(await fx.start(), async (_prompt, { label }) => {
         assert.match(label, /^v2:build:/);
-        buildHead(fx.state);
         return { ...doneWriting, done: false, blocked: true, reason: 'Waiting for a prerequisite.' };
       });
       assert.equal(first.status, 'blocked');
@@ -1495,7 +1495,17 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       },
     });
 
-    test('#183 edits to the same dirty path after Build never reach clean-dirty', async () => {
+    const result = await fx.run(await fx.start(), async (_prompt, { label }) => {
+      assert.match(label, /^v2:build:/);
+      return buildHead(fx.state);
+    });
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /Checkout changed before sync or repair/);
+    assert.equal(result.repairs.consumed, 0);
+    assert.equal(fx.state.pr, null);
+  });
+
+  test('#183 edits to the same dirty path after Build never reach clean-dirty', async () => {
       let afterBuild = false;
       const fx = beginRepairScenario({
         verifyWorktree(state) {
@@ -1517,15 +1527,6 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       assert.match(result.blocker, /Checkout changed before source dispatch/);
       assert.equal(result.repairs.consumed, 0);
       assert.equal(fx.state.pr, null);
-    });
-    const result = await fx.run(await fx.start(), async (_prompt, { label }) => {
-      assert.match(label, /^v2:build:/);
-      return buildHead(fx.state);
-    });
-    assert.equal(result.status, 'blocked');
-    assert.match(result.blocker, /Checkout changed before sync or repair/);
-    assert.equal(result.repairs.consumed, 0);
-    assert.equal(fx.state.pr, null);
   });
 
   test('#183 one repair buys one common-cause Address and exact delta verification, not a second audit', async () => {
@@ -1686,6 +1687,55 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.deepEqual(next.repairs, { maximum: 1, consumed: 1, remaining: 0 });
     assert.equal(fx.state.comments.length, 0);
   });
+
+    test('#183 interrupted review carries a completed lens blocker into the next admission', async () => {
+      const fx = beginRepairScenario();
+      const admission = await fx.start();
+      let notify;
+      const retained = new Promise((resolve) => { notify = resolve; });
+      const claim = fx.journal.claim;
+      fx.journal.claim = (key, value) => {
+        const saved = claim(key, value);
+        if (saved && key.includes('lens-findings:1:architecture')) notify();
+        return saved;
+      };
+      await assert.rejects(fx.run(admission, async (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.includes(':architecture:')) return cleanReview({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
+        if (label.includes(':security:')) {
+          await Promise.race([retained, new Promise((_, reject) => {
+            const deadline = setTimeout(() => reject(new Error('Lens finding not retained')), 1000);
+            retained.then(() => clearTimeout(deadline));
+          })]);
+          throw Object.assign(new Error('Interrupted review'), { name: 'AbortError' });
+        }
+        return cleanReview();
+      }), { name: 'AbortError' });
+      fx.runs.get(admission.runId).status = 'cancelled';
+      const next = await fx.run(await fx.start(), async (prompt, { label }) => {
+        assert.ok(prompt.includes(cadenceSymptoms));
+        if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+        return cleanReview();
+      });
+      assert.equal(next.status, 'blocked');
+      assert.match(next.blocker, /Repair budget exhausted/);
+      assert.equal(fx.state.comments.length, 0);
+    });
+
+    test('#183 changed checkout after a blocked worker requires attribution before any follow-up write', async () => {
+      const fx = beginRepairScenario();
+      const first = await fx.run(await fx.start(), async (_prompt, { label }) => {
+        assert.match(label, /^v2:build:/);
+        buildHead(fx.state);
+        return { ...doneWriting, done: false, blocked: true, reason: 'Missing prerequisite' };
+      });
+      assert.equal(first.status, 'blocked');
+      assert.match(first.blocker, /Checkout changed without an attributable source outcome/);
+      const next = await fx.run(await fx.start(), (_prompt, { label }) => assert.fail(`Unexpected dispatch: ${label}`));
+      assert.equal(next.status, 'blocked');
+      assert.match(next.blocker, /Uncertain corrective effects/);
+      assert.equal(fx.state.pr, null);
+    });
 
   test('#183 base drift keeps complete and partial panel findings open for widened review', async (t) => {
     for (const completeness of ['complete', 'partial']) await t.test(completeness, async () => {
