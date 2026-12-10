@@ -61,24 +61,24 @@ function attemptNativeKey(baseKey, attempt) {
   return `${baseKey}:attempt-${attempt}:native`;
 }
 
-function readLatestV2Attempt(journal, baseKey) {
+function readV2Attempts(journal, baseKey) {
   const keys = journal.keysWithPrefix(`${baseKey}:attempt-`);
-  let maxAttempt = 0;
-  for (const key of keys) {
-    const match = /:attempt-(\d+):(?:reserve|native)$/.exec(key);
-    if (match) {
-      const n = Number(match[1]);
-      if (n > maxAttempt) maxAttempt = n;
-    }
-  }
-  if (maxAttempt > 0) {
-    const reservation = journal.read(attemptReservationKey(baseKey, maxAttempt));
-    const native = journal.read(attemptNativeKey(baseKey, maxAttempt));
-    return { attempt: maxAttempt, reservation, record: native ?? null };
-  }
+  const numbers = new Set(keys.flatMap((key) => {
+    const match = /:attempt-([1-9]\d*):(?:reserve|native)$/.exec(key);
+    return match ? [Number(match[1])] : [];
+  }));
+  const attempts = [...numbers].sort((a, b) => a - b).map((attempt) => ({
+    attempt,
+    reservation: journal.read(attemptReservationKey(baseKey, attempt)),
+    record: journal.read(attemptNativeKey(baseKey, attempt)) ?? null,
+  }));
   const legacy = journal.read(baseKey);
-  if (legacy) return { attempt: 1, reservation: legacy, record: legacy };
-  return { attempt: 0, reservation: null, record: null };
+  if (legacy) attempts.unshift({ attempt: 1, reservation: legacy, record: legacy });
+  return attempts;
+}
+
+function latestV2Attempt(attempts) {
+  return attempts.at(-1) ?? { attempt: 0, reservation: null, record: null };
 }
 
 function defaultModels() {
@@ -174,17 +174,19 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       args.maxIterations > 0 && args.maxIterations <= 10, 'Factory v2 maxIterations must be between 1 and 10');
     const normalizedPhases = normalizePhaseOverrides(args.phases);
     const baseKey = v2IssueKey(scope);
-    const latest = readLatestV2Attempt(journal, baseKey);
+    const attempts = readV2Attempts(journal, baseKey);
+    const latest = latestV2Attempt(attempts);
     let previousNative;
 
     if (latest.attempt > 0) {
-      if (!latest.record) {
+      const uncertain = attempts.findLast(({ record }) => !record);
+      if (uncertain) {
         return {
           engine: 'v2',
           status: 'admission-uncertain',
           issue: `${githubRoot(scope)}/issues/${scope.issue}`,
           endpoint: scope.endpoint,
-          report: `Factory v2 start attempt ${latest.attempt} was reserved without a verified native runId; inspect session runs before retrying.`,
+          report: `Factory v2 start attempt ${uncertain.attempt} was reserved without a verified native runId; inspect session runs before retrying.`,
         };
       }
       const native = previousNative = await session.workflow.getRun(latest.record.runId);
@@ -215,52 +217,69 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     };
     const sameDestination = (prior) => prior && prior.base === scope.base &&
       prior.branch === scope.branch && pathKey(prior.worktree) === pathKey(scope.worktree);
-    const latestMatches = sameDestination(latest.record?.scope);
-    const previousItems = journal.keysWithPrefix(`${baseKey}:attempt-`)
-      .filter((key) => key.endsWith(':native')).map((key) => journal.read(key)).filter((record) => record.repairItem);
-    const previousItem = previousItems.filter((record) => sameDestination(record.scope)).sort((a, b) => b.attempt - a.attempt)[0];
-    if (previousItem) {
-      assert(['actor', 'authorityRef', 'backend', 'worktree'].every((key) => previousItem.scope[key] === scope[key]),
+    const matching = attempts.filter(({ record }) => sameDestination(record.scope));
+    const predecessor = matching.at(-1)?.record;
+    const previousItem = predecessor?.repairItem ? predecessor : null;
+    const legacy = predecessor && !previousItem;
+    let legacyMaximum;
+    let predecessorRunIds;
+    let prior;
+    if (predecessor) {
+      assert(matching.every(({ record }) => ['actor', 'authorityRef', 'backend', 'worktree']
+        .every((key) => record.scope[key] === scope[key])),
         'Same-item continuation must preserve the original actor, authority and execution owner.');
-      const prior = previousItem.runId === previousNative?.runId
-        ? previousNative : await session.workflow.getRun(previousItem.runId);
-      assert(prior?.runId === previousItem.runId && ['completed', 'cancelled'].includes(prior.status),
-        'Same-item predecessor is not verifiably settled.');
-      if (prior.result?.status === 'merged') {
-        return { engine: 'v2', runId: prior.runId, nativeStatus: prior.status, result: prior.result,
-          report: formatV2Status(prior, previousItem, journal) };
+      const readSettled = async (record) => {
+        const native = record.runId === previousNative?.runId ? previousNative : await session.workflow.getRun(record.runId);
+        assert(native?.runId === record.runId && ['completed', 'cancelled'].includes(native.status),
+          'Same-item predecessor is not verifiably settled.');
+        return native;
+      };
+      prior = await readSettled(predecessor);
+      if (prior.result?.status === 'merged') return {
+        engine: 'v2', runId: prior.runId, nativeStatus: prior.status, result: prior.result,
+        report: formatV2Status(prior, predecessor, journal),
+      };
+      const holdLegacy = (reason) => ({
+        engine: 'v2', status: 'blocked', runId: predecessor.runId, nativeStatus: prior.status,
+        issue: `${githubRoot(scope)}/issues/${scope.issue}`, endpoint: predecessor.scope.endpoint,
+        report: `Same-item continuation held: ${reason}.`,
+      });
+      if (matching.some(({ record }) => Boolean(record.repairItem) !== Boolean(previousItem))) {
+        return holdLegacy('retained legacy and repair-batch admissions disagree');
       }
-    } else if (previousItems.length) {
-      assert(previousItems.every(({ scope: prior }) => prior.authorityRef !== scope.authorityRef &&
+      if (legacy) {
+        const maxima = new Set();
+        const runIds = new Set(matching.flatMap(({ record }) => [...(record.predecessorRunIds ?? []), record.runId]));
+        for (const { record, reservation } of matching) {
+          const native = record === predecessor ? prior : await readSettled(record);
+          if (native.result?.status === 'merged') return {
+            engine: 'v2', runId: native.runId, nativeStatus: native.status, result: native.result,
+            report: formatV2Status(native, record, journal),
+          };
+          const recorded = [record.legacyMaximum, reservation?.legacyMaximum,
+            native.result?.iterationMaximum, native.args?.maxIterations].filter((value) => value !== undefined);
+          if (!maxima.size && !recorded.length) {
+            return holdLegacy('the original legacy iteration maximum is missing, invalid, or inconsistent');
+          }
+          for (const maximum of recorded) maxima.add(maximum);
+        }
+        [legacyMaximum] = maxima;
+        if (maxima.size !== 1 || !Number.isSafeInteger(legacyMaximum) || legacyMaximum < 1 || legacyMaximum > 10) {
+          return holdLegacy('the original legacy iteration maximum is missing, invalid, or inconsistent');
+        }
+        predecessorRunIds = [...runIds];
+      }
+    } else {
+      assert(attempts.every(({ record: { scope: prior } }) => prior.authorityRef !== scope.authorityRef &&
         prior.branch !== scope.branch && pathKey(prior.worktree) !== pathKey(scope.worktree)),
       'Separate admission requires distinct authority, branch and worktree.');
-    }
-    const legacy = !previousItem && latestMatches && latest.record && !latest.record.repairItem;
-    let legacyMaximum;
-    if (legacy) {
-      const maxima = [...new Set([latest.record.legacyMaximum, latest.reservation?.legacyMaximum,
-        previousNative?.result?.iterationMaximum, previousNative?.args?.maxIterations]
-        .filter((value) => value !== undefined))];
-      if (maxima.length !== 1 || !Number.isSafeInteger(maxima[0]) || maxima[0] < 1 || maxima[0] > 10) {
-        return {
-          engine: 'v2',
-          status: 'blocked',
-          runId: latest.record.runId,
-          nativeStatus: previousNative.status,
-          issue: `${githubRoot(scope)}/issues/${scope.issue}`,
-          endpoint: latest.record.scope.endpoint,
-          report: 'Same-item continuation held: the original legacy iteration maximum is missing, invalid, or inconsistent.',
-        };
-      }
-      [legacyMaximum] = maxima;
     }
     const repairItem = previousItem
       ? { ...previousItem.repairItem, predecessor: previousItem.runId, attempt: nextAttempt }
       : legacy ? undefined : { key: `${baseKey}:item-${nextAttempt}`, maximum: resolveCorrectionBudget(readFactoryConfig(),
         args.maxIterations === undefined ? {} : { maximum: args.maxIterations, consumed: 0 }).maximum,
         admission: nextAttempt, attempt: nextAttempt };
-    const predecessorRunIds = legacy ? [...(latest.record.predecessorRunIds ?? []), latest.record.runId] : undefined;
-    const inheritedLenses = previousItem?.reviewLenses ?? (legacy ? previousNative?.args?.reviewLenses : undefined);
+    const inheritedLenses = previousItem?.reviewLenses ?? (legacy ? prior.args?.reviewLenses : undefined);
     const reviewLenses = args.reviewLenses ?? inheritedLenses;
     if (reviewLenses !== undefined) {
       assert(Array.isArray(reviewLenses) && reviewLenses.length > 0 && reviewLenses.length <= 8 &&
@@ -323,7 +342,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   const target = { repository: args.repository, issue: args.issue, host: storedGitHubHost(args.host) };
   assert(isCanonicalGitHubRepository(target.repository) && Number.isSafeInteger(target.issue) && target.issue > 0,
     'Exact repository and issue are required');
-  const latest = readLatestV2Attempt(journal, v2IssueKey(target));
+  const latest = latestV2Attempt(readV2Attempts(journal, v2IssueKey(target)));
   if (!latest.record) return null;
 
   const native = await session.workflow.getRun(latest.record.runId);
@@ -364,5 +383,5 @@ export function findV2Record(journal, target) {
     issue: target.issue,
     host: target.host ? githubHost(target.host) : undefined,
   });
-  return readLatestV2Attempt(journal, baseKey).record;
+  return latestV2Attempt(readV2Attempts(journal, baseKey)).record;
 }

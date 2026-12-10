@@ -21,7 +21,14 @@ export const workflowV2Name = 'workloom-factory-v2';
 const defaultLenses = ['architecture', 'engineering', 'security'];
 const maxTransitions = 64;
 class CandidateHold extends Error {}
-const checkoutFingerprint = (wt) => digest([wt.headSha, wt.dirtyFiles, wt.conflictFiles, wt.mergeHead ?? null]);
+function checkoutFingerprint(wt) {
+  const state = [wt.headSha, wt.dirtyFiles, wt.conflictFiles, wt.mergeHead ?? null];
+  if (wt.dirtyFiles.length) {
+    if (!wt.dirtyFingerprint) throw new CandidateHold('Dirty checkout contents could not be verified.');
+    state.push(wt.dirtyFingerprint);
+  }
+  return digest(state);
+}
 const isCleanCheckout = (wt) => !wt.dirtyFiles.length && !wt.conflictFiles.length && !wt.mergeHead;
 const sameLenses = (a, b) => a.length === b.length && a.every((lens, i) => lens === b[i]);
 const fullPatchLimit = 160_000;
@@ -417,18 +424,39 @@ export function defineAutonomousWorkflow({
         }
       };
       const checkout = { worktree: scope.worktree, branch: scope.branch, signal: ctx.signal };
-      const readCheckout = (baseSha) => reality.worktreeState({ ...checkout, baseSha });
-      const syncCheckout = () => reality.syncBase({ ...checkout, base: scope.base });
+      const readCheckout = (baseSha) => reality.worktreeState({ ...checkout, baseSha, includeDirtyContent: Boolean(item) });
+      const syncCheckout = (expected) => reality.syncBase({ ...checkout, base: scope.base, expectedHead: expected?.headSha });
       const requireUnchangedCheckout = async (expected, baseSha, action) => {
         const current = await readCheckout(baseSha);
         if (current.branch !== scope.branch || checkoutFingerprint(current) !== checkoutFingerprint(expected)) {
           throw new CandidateHold(`Checkout changed before ${action}; reconcile its state before another write.`);
         }
+        return current;
       };
       const requireCleanRecovery = async () => {
         const current = await readCheckout();
         if (!isCleanCheckout(current)) {
           throw new CandidateHold('Checkout has uncommitted changes or a pending merge; reconcile them before recovery writes.');
+        }
+        return current;
+      };
+      const syncReceipts = () => {
+        const after = itemEvidence.writes.at(-1)?.ordinal ?? 'admission';
+        const prefix = `sync:${after}:`;
+        const keys = journal.keysWithPrefix(`${item.key}:${prefix}`);
+        return { prefix, count: keys.length, latest: keys.length ? journal.read(`${item.key}:${prefix}${keys.length}`) : null };
+      };
+      const observeSync = async (sync, expected) => {
+        if (!item) return readCheckout(sync.baseSha);
+        if (sync.status === 'up-to-date') return requireUnchangedCheckout(expected, sync.baseSha, 'resuming after base sync');
+        const current = await readCheckout(sync.baseSha);
+        if (current.branch !== scope.branch || current.headSha !== sync.headSha ||
+            (sync.status === 'merged' ? !isCleanCheckout(current) : sync.status !== 'conflicts' || current.headSha !== expected.headSha)) {
+          throw new CandidateHold('Checkout does not match the observed base sync; reconcile before another write.');
+        }
+        if (sync.status === 'merged') {
+          const receipts = syncReceipts();
+          claim(`${receipts.prefix}${receipts.count + 1}`, { headSha: current.headSha, checkout: checkoutFingerprint(current) });
         }
         return current;
       };
@@ -481,29 +509,16 @@ export function defineAutonomousWorkflow({
             throw new CandidateHold('Existing PR ownership or head does not match the admitted item.');
           }
         }
-        // Resolve any interrupted source claim before an operation that can change HEAD.
-        const uncertain = itemEvidence.writes.filter((write) => !itemEvidence.outcomes.has(write.ordinal));
-        if (uncertain.length) await reality.verifyWorktree(checkout);
-        for (const write of uncertain) {
-          await observed('Uncertain corrective effects', async () => {
-            const detail = await ctx.session?.workflow?.getRunDetail(write.runId);
-            const agents = detail?.agents?.filter((agent) => agent.label === write.label);
-            const current = await requireCleanRecovery();
-            assert(detail?.runId === write.runId && detail.liveAgentCount === 0 && agents?.length === 1 &&
-              agents[0].runId === write.runId && ['completed', 'failed', 'cancelled'].includes(agents[0].status) &&
-              Number.isSafeInteger(agents[0].startedAt) && Number.isSafeInteger(agents[0].completedAt) &&
-              agents[0].startedAt >= write.claimedAt && agents[0].completedAt >= agents[0].startedAt &&
-              agents[0].agentId && agents[0].toolCallId &&
-              current.branch === scope.branch && current.headSha !== write.headSha &&
-              (!existingPr || [write.headSha, write.prHead, current.headSha].includes(existingPr.headSha)) &&
-              await reality.isAncestor({ worktree: scope.worktree, fromSha: write.headSha, toSha: current.headSha, signal: ctx.signal }),
-            `Source batch ${write.ordinal} (${write.label}) has no attributable settled checkout effect; do not replay or refund it.`);
-            claim(`outcome:${write.ordinal}`, { ordinal: write.ordinal, status: 'reconciled',
-              headSha: current.headSha, checkout: checkoutFingerprint(current),
-              worker: { id: agents[0].agentId, call: agents[0].toolCallId, completedAt: agents[0].completedAt } });
-          });
+        const uncertain = itemEvidence.writes.find((write) => {
+          const outcome = itemEvidence.outcomes.get(write.ordinal);
+          return !outcome || outcome.status === 'reconciled' ||
+            ['failed', 'empty', 'incomplete'].includes(outcome.status) &&
+            (!write.checkout || outcome.checkout !== write.checkout);
+        });
+        if (uncertain) {
+          // Native worker settlement and Git ancestry alone do not identify who changed the checkout.
+          throw new CandidateHold(`Uncertain corrective effects: source batch ${uncertain.ordinal} (${uncertain.label}) has no attributable checkout outcome; reconcile before any write. Do not replay or refund it.`);
         }
-        refreshEvidence();
       }
 
       if (itemEvidence?.writes.length) {
@@ -512,21 +527,25 @@ export function defineAutonomousWorkflow({
         await reality.ensureWorktree({ ...checkout, base: scope.base });
       }
 
+      let recoveryCheckout;
       if (item) {
-        const current = await requireCleanRecovery();
-        if (itemEvidence.writes.length) {
-          const lastWrite = itemEvidence.outcomes.get(itemEvidence.writes.at(-1).ordinal);
-          if (current.branch !== scope.branch || !lastWrite ||
-              (current.headSha === lastWrite.headSha
-                ? checkoutFingerprint(current) !== lastWrite.checkout
-                : !await observed('Could not verify retained checkout ancestry', () =>
-                  reality.isAncestor({ ...checkout, fromSha: lastWrite.headSha, toSha: current.headSha })))) {
-            throw new CandidateHold('Checkout does not match or cleanly descend from the last observed source batch; reconcile before recovery writes.');
-          }
+        const current = recoveryCheckout = await requireCleanRecovery();
+        const receipts = syncReceipts();
+        const starting = journal.read(`${item.key}:starting-checkout`);
+        const lastWrite = itemEvidence.writes.at(-1);
+        const retained = receipts.count ? receipts.latest : lastWrite ? itemEvidence.outcomes.get(lastWrite.ordinal) : starting;
+        const fingerprint = checkoutFingerprint(current);
+        const allowedStart = !retained && !itemEvidence.writes.length && !receipts.count &&
+          (existingPr ? !item.predecessor && current.headSha === existingPr.headSha :
+            current.headSha === scope.baseSha || current.headSha === await reality.readRemoteRef(scope.base, ctx.signal));
+        if (current.branch !== scope.branch || (!allowedStart &&
+            (current.headSha !== retained?.headSha || fingerprint !== retained?.checkout))) {
+          throw new CandidateHold('Checkout does not match the retained source outcome, observed sync, or admitted starting revision; reconcile before recovery writes.');
         }
+        if (allowedStart) claim('starting-checkout', { headSha: current.headSha, checkout: fingerprint });
       }
-      const initialSync = await syncCheckout();
-      const initialWt = await readCheckout(initialSync.baseSha);
+      const initialSync = await syncCheckout(recoveryCheckout);
+      const initialWt = await observeSync(initialSync, recoveryCheckout);
       if (item && existingPr?.state === 'open' && existingPr.headSha !== initialWt.headSha &&
           !await observed('Could not verify existing published candidate ancestry', () =>
             reality.isAncestor({ worktree: scope.worktree, fromSha: existingPr.headSha, toSha: initialWt.headSha, signal: ctx.signal }))) {
@@ -855,9 +874,10 @@ export function defineAutonomousWorkflow({
         // 3b. Sync with latest target branch (skip if MERGE_HEAD conflicts are already pending resolution)
         if (item) await requireUnchangedCheckout(observedCheckout, baseSha, 'sync or repair');
         if (nextTask !== 'resolve-conflicts') {
-          const sync = await syncCheckout();
+          const sync = await syncCheckout(item ? observedCheckout : undefined);
           baseSha = sync.baseSha;
           headSha = sync.headSha;
+          if (item) observedCheckout = await observeSync(sync, observedCheckout);
           if (sync.status === 'merged') {
             reporter.logPhase('Address (sync)', 'passed', `Merged latest ${scope.base} (${baseSha.slice(0, 7)}) cleanly into ${scope.branch}.`, { pr, headSha });
           } else if (sync.status === 'conflicts') {
@@ -868,7 +888,7 @@ export function defineAutonomousWorkflow({
         }
 
         // 3c. Determine whether Build (initial implementation) or Address (repairs/comments/conflicts) is due
-        let wt = observedCheckout = await readCheckout(baseSha);
+        let wt = item ? observedCheckout : await readCheckout(baseSha);
         if (item && nextTask === 'fix-review' && repairInputs?.baseSha !== baseSha) {
           reporter.logPhase('Review', 'pending', 'Base changed before repair; reassessing without a source dispatch.', { pr, headSha });
           nextTask = null;
@@ -961,6 +981,7 @@ export function defineAutonomousWorkflow({
             await requireUnchangedCheckout(wt, baseSha, 'source dispatch');
             ctx.signal?.throwIfAborted();
             const sourceClaim = { ordinal, label, runId: ctx.runId, claimedAt: now(), headSha: wt.headSha, baseSha,
+              checkout: checkoutFingerprint(wt),
               prHead: pr?.headSha ?? null };
             claim(`write:${ordinal}`, sourceClaim);
             itemEvidence.writes.push(sourceClaim);
@@ -975,6 +996,7 @@ export function defineAutonomousWorkflow({
             headSha = wt.headSha;
             lastCandidate.headSha = headSha;
             if (wt.branch !== scope.branch) candidateHold('Worker changed checkout ownership; reconcile the claimed source batch.');
+            const workerCheckout = checkoutFingerprint(wt);
             if (dispatchError) {
               // A thrown dispatch is not proof that the native worker stopped.
               await observed('Corrective dispatch failed; effects are uncertain', async () => {
@@ -984,11 +1006,17 @@ export function defineAutonomousWorkflow({
                     workers[0].runId !== ctx.runId || !['completed', 'failed', 'cancelled'].includes(workers[0].status) ||
                     !Number.isSafeInteger(workers[0].startedAt) || workers[0].startedAt < sourceClaim.claimedAt ||
                     !Number.isSafeInteger(workers[0].completedAt) || workers[0].completedAt < workers[0].startedAt) throw dispatchError;
+                if (workerCheckout !== sourceClaim.checkout) {
+                  throw new Error('Checkout changed without an attributable source outcome.');
+                }
               });
             }
-            claim(`outcome:${ordinal}`, { ordinal, status: dispatchError ? 'failed' : !workerResult ? 'empty' :
-              workerResult.conflict ? 'conflict' : workerResult.blocked ? 'blocked' : workerResult.done === true ? 'done' : 'incomplete',
-              headSha: wt.headSha, checkout: checkoutFingerprint(wt) });
+            const status = dispatchError ? 'failed' : !workerResult ? 'empty' : workerResult.conflict ? 'conflict'
+              : workerResult.blocked ? 'blocked' : workerResult.done === true ? 'done' : 'incomplete';
+            if (['empty', 'incomplete'].includes(status) && workerCheckout !== sourceClaim.checkout) {
+              candidateHold('Checkout changed without an attributable source outcome; reconcile the claimed source batch.');
+            }
+            claim(`outcome:${ordinal}`, { ordinal, status, headSha: wt.headSha, checkout: workerCheckout });
             refreshEvidence();
           } else {
             await reality.verifyWorktree(checkout);
@@ -1104,10 +1132,10 @@ export function defineAutonomousWorkflow({
         const validatedHead = headSha;
         const validatedBase = baseSha;
         if (item) await requireUnchangedCheckout(wt, baseSha, 'pre-push sync');
-        const prePushSync = await syncCheckout();
+        const prePushSync = await syncCheckout(item ? wt : undefined);
         baseSha = prePushSync.baseSha;
         headSha = prePushSync.headSha;
-        if (item) observedCheckout = await readCheckout(baseSha);
+        if (item) observedCheckout = await observeSync(prePushSync, wt);
         if (prePushSync.status === 'conflicts') {
           nextTask = 'resolve-conflicts';
           taskDetails = `Target ${scope.base} moved and conflicted in:\n${prePushSync.conflictFiles.join('\n')}`;
@@ -1149,7 +1177,7 @@ export function defineAutonomousWorkflow({
             }
           }
         }
-        const pushedHead = await reality.pushBranch({ worktree: scope.worktree, branch: scope.branch, signal: ctx.signal });
+        const pushedHead = await reality.pushBranch({ ...checkout, expectedHead: item ? headSha : undefined });
         if (pushedHead !== headSha) candidateHold('Pushed head differs from the locally validated revision.');
         const prTitle = conventionalTitle(issue);
         const prBody = [

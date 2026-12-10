@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -123,6 +123,7 @@ function makeFakeReality(overrides = {}) {
         headSha: state.headSha,
         commitsAhead: state.commitsAhead,
         dirtyFiles: state.dirtyFiles,
+        dirtyFingerprint: state.dirtyFiles.length ? digest(state.dirtyContent ?? '') : undefined,
         conflictFiles: state.conflictFiles,
         mergeHead: state.mergeHead,
       };
@@ -1342,6 +1343,68 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
           throw new Error(`Unexpected git command: ${command}`);
         },
       });
+
+      test('createReality binds dirty checkout evidence to raw files and the staged index', async () => {
+        const worktree = mkdtempSync(join(process.cwd(), '.factory-dirty-test-'));
+        const git = (...args) => defaultExec('git', args, { cwd: worktree });
+        const file = join(worktree, 'tracked');
+        const untracked = join(worktree, 'untracked');
+        try {
+          await git('init');
+          writeFileSync(file, 'base');
+          await git('add', 'tracked');
+          await git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'Initial');
+          const reality = createReality(makeScope());
+          const read = () => reality.worktreeState({ worktree, includeDirtyContent: true });
+
+          writeFileSync(file, Buffer.from([0, 0xff]));
+          writeFileSync(untracked, 'one');
+          const first = await read();
+          assert.deepEqual(first.dirtyFiles, [' M tracked', '?? untracked']);
+          assert.equal((await read()).dirtyFingerprint, first.dirtyFingerprint);
+          writeFileSync(file, Buffer.from([0, 0xfe]));
+          const binary = await read();
+          assert.deepEqual(binary.dirtyFiles, first.dirtyFiles);
+          assert.notEqual(binary.dirtyFingerprint, first.dirtyFingerprint);
+          writeFileSync(untracked, 'two');
+          const changed = await read();
+          assert.deepEqual(changed.dirtyFiles, first.dirtyFiles);
+          assert.notEqual(changed.dirtyFingerprint, binary.dirtyFingerprint);
+
+          await git('add', 'tracked');
+          writeFileSync(file, 'final working content');
+          const staged = await read();
+          writeFileSync(file, 'different staged content');
+          await git('add', 'tracked');
+          writeFileSync(file, 'final working content');
+          const restaged = await read();
+          assert.deepEqual(restaged.dirtyFiles, staged.dirtyFiles);
+          assert.notEqual(restaged.dirtyFingerprint, staged.dirtyFingerprint);
+        } finally {
+          rmSync(worktree, { recursive: true, force: true });
+        }
+      });
+
+      test('createReality requires verified branch protection as well as effective rules for every endpoint', async () => {
+        const native = { login: 'alice', identityVerified: true, writeAccessVerified: true,
+          status: 'inspection-required', reads: [] };
+        const reality = createReality({ ...makeScope(), readNativeRules: () => native });
+        const setProtection = (availability, data) => {
+          native.reads = [{ api: 'effective-rules', availability: 'available', data: [] },
+            ...(availability ? [{ api: 'branch-protection', availability, data }] : [])];
+        };
+        for (const endpoint of ['draft', 'ready', 'merge']) {
+          const request = { base: 'main', endpoint };
+          for (const unavailable of ['denied', 'unknown', undefined]) {
+            setProtection(unavailable);
+            await assert.rejects(reality.readReviewPolicy(request), /Could not verify applicable native review policy/);
+          }
+          setProtection('not-protected');
+          const withoutProtection = await reality.readReviewPolicy(request);
+          setProtection('available', { required_linear_history: { enabled: true } });
+          assert.notEqual(await reality.readReviewPolicy(request), withoutProtection);
+        }
+      });
       if (denied) {
         for (const action of [reality.syncBase, reality.pushBranch]) {
           await assert.rejects(action(scope), new RegExp(`origin ${denied} destination`));
@@ -1349,6 +1412,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         assert.deepEqual(effects, []);
       } else {
         await reality.syncBase(scope);
+        await assert.rejects(reality.pushBranch({ ...scope, expectedHead: HEAD_SHA_2 }), /head changed before push/);
         assert.equal(await reality.pushBranch(scope), HEAD_SHA_1);
         assert.deepEqual(effects, ['fetch', 'push']);
       }
@@ -1367,17 +1431,26 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       const runId = 'legacy-run';
       fx.journal.claim(v2IssueKey(scope), { version: 2, engine: 'v2', scope, runId });
       fx.runs.set(runId, { runId, status: 'completed', ...limits });
+      const separate = await fx.start({ scope: { ...scope, authorityRef: 'turn:2', branch: 'feat/164-separate',
+        worktree: 'E:\\octo\\164-separate' } });
+      assert.ok(fx.runs.get(separate.runId).args.repairItem);
+      fx.runs.get(separate.runId).status = 'completed';
       const following = await fx.start({ maxIterations: 9 });
       if (expected === null) {
         assert.equal(following.status, 'blocked');
         assert.match(following.report, /original legacy iteration maximum/);
-        assert.equal(fx.runs.size, 1);
-        assert.deepEqual(fx.journal.keysWithPrefix(`${v2IssueKey(scope)}:attempt-`), []);
+        assert.equal(fx.runs.size, 2);
+        assert.equal(fx.journal.keysWithPrefix(`${v2IssueKey(scope)}:attempt-`).length, 2);
       } else {
         const args = fx.runs.get(following.runId).args;
         assert.equal(args.maxIterations, expected);
         assert.deepEqual(args.predecessorRunIds, [runId]);
         assert.equal(args.repairItem, undefined);
+        fx.runs.get(following.runId).status = 'completed';
+        const next = await fx.start({ maxIterations: 7 });
+        const nextArgs = fx.runs.get(next.runId).args;
+        assert.equal(nextArgs.maxIterations, expected);
+        assert.deepEqual(nextArgs.predecessorRunIds, [runId, following.runId]);
       }
     });
   });
@@ -1386,6 +1459,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     for (const [name, changes, blocker] of [
       ['same-head dirt', { dirtyFiles: [' M user-edit.mjs'] }, /uncommitted changes/],
       ['descendant with dirt', { headSha: HEAD_SHA_2, dirtyFiles: ['?? user-notes.md'] }, /uncommitted changes/],
+      ['unattributed clean descendant', { headSha: HEAD_SHA_2 }, /checkout does not match/i],
       ['pending merge', { mergeHead: BASE_SHA_2 }, /pending merge/],
       ['wrong origin', { wrongOrigin: true }, /origin push destination/],
       ['changed branch', { branch: 'another-branch' }, /checkout does not match/i],
@@ -1419,6 +1493,30 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         state.dirtyFiles = ['?? user-notes.md'];
         return { ok: false, failedCommand: 'npm test', outputTail: 'Test failed.' };
       },
+    });
+
+    test('#183 edits to the same dirty path after Build never reach clean-dirty', async () => {
+      let afterBuild = false;
+      const fx = beginRepairScenario({
+        verifyWorktree(state) {
+          if (afterBuild) {
+            // This check runs immediately before the next source dispatch, not the worker's snapshot.
+            afterBuild++;
+            if (afterBuild === 3) state.dirtyContent = 'unrelated edits';
+          }
+        },
+      });
+      const result = await fx.run(await fx.start(), async (_prompt, { label }) => {
+        assert.match(label, /^v2:build:/);
+        afterBuild = 1;
+        fx.state.dirtyFiles = [' M watch.mjs'];
+        fx.state.dirtyContent = 'worker contents';
+        return buildHead(fx.state);
+      });
+      assert.equal(result.status, 'blocked');
+      assert.match(result.blocker, /Checkout changed before source dispatch/);
+      assert.equal(result.repairs.consumed, 0);
+      assert.equal(fx.state.pr, null);
     });
     const result = await fx.run(await fx.start(), async (_prompt, { label }) => {
       assert.match(label, /^v2:build:/);
@@ -1614,7 +1712,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
   });
 
   test('#183 unsuccessful repair spends once before a PR; uncertain effects cannot be replayed', async (t) => {
-    for (const behavior of ['empty', 'disconnected', 'reconciled']) await t.test(behavior, async () => {
+    for (const behavior of ['empty', 'disconnected', 'failed without changes', 'settled with unrelated commit']) await t.test(behavior, async () => {
       let calls = 0;
       const fx = beginRepairScenario();
       const work = async (_prompt, { label }) => {
@@ -1622,32 +1720,34 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         if (label.startsWith('v2:address:')) {
           calls++;
           if (behavior === 'empty') return null;
-          if (behavior === 'reconciled') {
-            buildHead(fx.state);
+          if (['failed without changes', 'settled with unrelated commit'].includes(behavior)) {
             const native = fx.runs.get('candidate-1');
             const settledAt = Date.now();
             native.agents.push({ runId: native.runId, label, status: 'completed', agentId: 'a1', toolCallId: 't1',
               startedAt: settledAt, completedAt: settledAt });
           }
+          if (behavior === 'failed without changes') throw new Error('Settled worker failed without changes');
           throw Object.assign(new Error('Worker disconnected after dispatch'), { name: 'AbortError' });
         }
         return cleanReview();
       };
       const first = await fx.start();
-      if (behavior === 'empty') {
+      const observed = ['empty', 'failed without changes'].includes(behavior);
+      if (observed) {
         const result = await fx.run(first, work);
         assert.equal(result.repairs.consumed, 1);
         assert.equal(fx.state.pr, null);
       } else {
         await assert.rejects(fx.run(first, work), { name: 'AbortError' });
         fx.runs.get(first.runId).status = 'cancelled';
+        if (behavior === 'settled with unrelated commit') buildHead(fx.state);
       }
       const following = await fx.start({ maxIterations: 8 });
       const result = await fx.run(following, work);
       assert.equal(calls, 1);
       assert.deepEqual(result.repairs, { maximum: 1, consumed: 1, remaining: 0 });
-      if (behavior === 'reconciled') assert.equal(result.status, 'verified-draft', result.blocker);
-      else assert.match(result.blocker, behavior === 'empty' ? /Repair budget exhausted/ : /Uncertain corrective effects/);
+      assert.match(result.blocker, observed ? /Repair budget exhausted/ : /Uncertain corrective effects/);
+      assert.equal(fx.state.pr, null);
     });
   });
 

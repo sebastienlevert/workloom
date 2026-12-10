@@ -61,18 +61,21 @@ and optional `guidance`):
   broader contracts, missing evidence, or unverifiable ancestry or delta widen
   review; an incomplete full patch holds delivery. Review and proof are bound
   to live acceptance, the candidate, review policy and verified publication.
+  All endpoints hold when branch protection or effective rules cannot be verified.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`
   limit (or the explicit `maxIterations` override). Each dispatched corrective
   source batch, including conflicts or failed attempts, consumes one repair.
   Initial Build, clean syncs, independent panels, and CI waits do not spend it.
   The last repair can still be reviewed, proved, and delivered. Same-item
   resumes and follow-ups keep the original allowance and bounded evidence.
-  Uncertain worker effects must be reconciled rather than replayed or refunded.
-  Recovery holds on uncommitted changes, a pending merge, or a checkout that
-  does not match or cleanly descend from the retained outcome. Fetch and push
-  destinations must both match the admitted GitHub repository.
-  Legacy runs retain their iteration accounting; a same-item follow-up holds
-  if the original iteration maximum cannot be verified. Status reports repair
+  An interrupted worker without an attributable checkout outcome holds even
+  if the worker is settled and the checkout has advanced. Recovery requires
+  an exact match to retained checkout evidence, including any observed clean
+  base sync; ancestry alone is insufficient. A dirty checkout is compared by
+  content before cleanup, and uncommitted changes or pending merges hold on
+  recovery. Fetch and push destinations must match the admitted repository.
+  Legacy items keep their original iteration accounting across other admissions;
+  a follow-up holds if the original maximum cannot be verified. Status reports repair
   usage, full and delta panels, and reasons for widening separately.
 - **Rich host-session progress logs (`v2/progress.mjs`):** Emits timestamped,
   clickable, secret-redacted Markdown milestones at entry and every phase

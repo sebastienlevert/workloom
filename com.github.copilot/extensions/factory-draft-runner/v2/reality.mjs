@@ -1,12 +1,15 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { lstat, open, readlink } from 'node:fs/promises';
+import { dirname, join, win32 } from 'node:path';
 import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
 
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
 
 export function defaultExec(file, args, options = {}) {
   const { cwd, input, timeout = 60_000, signal, env } = options;
@@ -258,11 +261,12 @@ export function createReality({
     return { worktree, reused: false };
   }
 
-  async function syncBase({ worktree, branch, base, signal }) {
+  async function syncBase({ worktree, branch, base, expectedHead, signal }) {
     await verifyWorktree({ worktree, branch, signal });
     await git(worktree, ['fetch', 'origin', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
     const baseSha = await git(worktree, ['rev-parse', `refs/remotes/origin/${base}`], { signal });
     let headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
+    if (expectedHead && headSha !== expectedHead) throw new Error('Checkout head changed before base sync.');
     const mergeHead = await readMergeHead(worktree, signal);
     if (mergeHead) {
       if (mergeHead !== baseSha) throw new Error('Unfinished merge targets an earlier base; reconcile it before continuing.');
@@ -270,32 +274,106 @@ export function createReality({
       return { status: 'conflicts', baseSha, headSha, conflictFiles: files ? files.split(/\r?\n/) : [] };
     }
     try {
-      await git(worktree, ['merge-base', '--is-ancestor', baseSha, 'HEAD'], { signal });
+      await git(worktree, ['merge-base', '--is-ancestor', baseSha, expectedHead ?? 'HEAD'], { signal });
       return { status: 'up-to-date', baseSha, headSha, conflictFiles: [] };
     } catch { /* Not an ancestor yet; merge non-destructively. */ }
 
     try {
       await git(worktree, ['merge', '--no-ff', '--no-edit', baseSha], { signal });
-      headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
-      return { status: 'merged', baseSha, headSha, conflictFiles: [] };
     } catch {
       const conflictsRaw = await git(worktree, ['diff', '--name-only', '--diff-filter=U'], { signal });
       const conflictFiles = conflictsRaw ? conflictsRaw.split(/\r?\n/).filter(Boolean) : [];
       if (!conflictFiles.length) throw new Error('Git merge failed without conflict markers');
       return { status: 'conflicts', baseSha, headSha, conflictFiles };
     }
+    if (expectedHead) {
+      const [merged, ...parents] = (await git(worktree, ['rev-list', '--parents', '-1', 'HEAD'], { signal })).split(' ');
+      if (!isSha(merged) || parents.length !== 2 || parents[0] !== expectedHead || parents[1] !== baseSha) {
+        throw new Error('Checkout head is not the observed base sync commit.');
+      }
+      headSha = merged;
+    } else {
+      headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
+    }
+    return { status: 'merged', baseSha, headSha, conflictFiles: [] };
   }
 
-  async function worktreeState({ worktree, baseSha, signal }) {
+  async function dirtyContent(worktree, entries, signal) {
+    const paths = [...new Set(entries.map((entry) => entry.slice(3)))].sort();
+    if (paths.length > 512) throw new Error('Dirty checkout exceeds the content evidence path bound.');
+    let remaining = MAX_DIRTY_BYTES;
+    const files = [];
+    const sameStat = (a, b) => a && b && ['dev', 'ino', 'mode', 'size', 'mtimeNs', 'ctimeNs'].every((key) => a[key] === b[key]);
+    const stat = (path) => lstat(path, { bigint: true }).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    for (const path of paths) {
+      signal?.throwIfAborted();
+      const parts = path.split('/');
+      if (path.includes('\ufffd') || process.platform === 'win32' && win32.isAbsolute(path) ||
+          parts.some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git' ||
+            process.platform === 'win32' && /[\\:]/.test(part))) {
+        throw new Error('Dirty checkout contains an unsupported path.');
+      }
+      let parent = worktree;
+      for (const part of parts.slice(0, -1)) {
+        parent = join(parent, part);
+        const info = await stat(parent);
+        if (info && !info.isDirectory()) throw new Error('Dirty checkout path traverses a non-directory.');
+      }
+      const file = join(worktree, ...parts);
+      const before = await stat(file);
+      if (!before) {
+        files.push([path, null]);
+        continue;
+      }
+      if (before.isSymbolicLink()) {
+        files.push([path, 'link', (await readlink(file, { encoding: 'buffer' })).toString('base64')]);
+      } else if (before.isFile() && before.size <= BigInt(remaining)) {
+        const handle = await open(file, 'r');
+        try {
+          if (!sameStat(before, await handle.stat({ bigint: true }))) throw new Error('Dirty checkout changed while reading its contents.');
+          const hash = createHash('sha256');
+          let bytes = 0;
+          for await (const chunk of handle.createReadStream({ autoClose: false, end: Number(before.size), signal })) {
+            bytes += chunk.length;
+            hash.update(chunk);
+          }
+          if (BigInt(bytes) !== before.size || !sameStat(before, await handle.stat({ bigint: true }))) {
+            throw new Error('Dirty checkout changed while reading its contents.');
+          }
+          remaining -= bytes;
+          files.push([path, Number(before.mode), hash.digest('hex')]);
+        } finally {
+          await handle.close();
+        }
+      } else {
+        throw new Error('Dirty checkout contains an unsupported entry or exceeds the content evidence byte bound.');
+      }
+      if (!sameStat(before, await stat(file))) throw new Error('Dirty checkout changed while reading its contents.');
+    }
+    return files;
+  }
+
+  async function worktreeState({ worktree, baseSha, includeDirtyContent = false, signal }) {
     const headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
     const branch = await git(worktree, ['branch', '--show-current'], { signal });
     const countRaw = baseSha ? await git(worktree, ['rev-list', '--count', `${baseSha}..HEAD`], { signal }) : null;
-    const dirtyRaw = await git(worktree, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'], { signal });
-    const dirtyFiles = dirtyRaw ? dirtyRaw.split(/\r?\n/).filter(Boolean) : [];
+    const statusArgs = ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'];
+    const dirtyRaw = includeDirtyContent
+      ? (await exec('git', ['--no-pager', ...statusArgs, '-z', '--no-renames'], { cwd: worktree, signal })).stdout
+      : await git(worktree, statusArgs, { signal });
+    const dirtyFiles = dirtyRaw.split(includeDirtyContent ? '\0' : /\r?\n/).filter(Boolean);
     const conflictsRaw = await git(worktree, ['diff', '--name-only', '--diff-filter=U'], { signal });
     const conflictFiles = conflictsRaw ? conflictsRaw.split(/\r?\n/).filter(Boolean) : [];
     const mergeHead = await readMergeHead(worktree, signal);
-    return { branch, headSha, ...(baseSha ? { commitsAhead: Number(countRaw) || 0 } : {}), dirtyFiles, conflictFiles, mergeHead };
+    let dirtyFingerprint;
+    if (includeDirtyContent && dirtyFiles.length) {
+      const index = await git(worktree, ['ls-files', '--stage', '-z'], { signal });
+      dirtyFingerprint = digest([index, await dirtyContent(worktree, dirtyFiles, signal)]);
+    }
+    return { branch, headSha, ...(baseSha ? { commitsAhead: Number(countRaw) || 0 } : {}), dirtyFiles, conflictFiles, mergeHead, dirtyFingerprint };
   }
 
   function readMergeHead(worktree, signal) {
@@ -327,17 +405,19 @@ export function createReality({
     return true;
   }
 
-  async function readReviewPolicy({ base, endpoint }) {
+  async function readReviewPolicy({ base }) {
     const native = readNativeRules({ host, repository, branch: base });
     if (!native.login || native.login.toLowerCase() !== actor.toLowerCase() ||
         !native.identityVerified || !native.writeAccessVerified) {
       throw new Error('Authenticated actor or repository write access does not match the admitted item.');
     }
-    // Full protection inspection can require admin rights. The effective-rule read
-    // remains necessary for draft/ready, including for authenticated non-admins.
-    if (!native.reads?.some((read) => read.api === 'effective-rules' &&
-        ['available', 'feature-unavailable'].includes(read.availability)) ||
-        endpoint === 'merge' && native.status === 'blocked') {
+    const verified = (api, allowed) => {
+      const reads = native.reads?.filter((read) => read?.api === api);
+      return reads?.length === 1 && allowed.includes(reads[0].availability);
+    };
+    if (native.status === 'blocked' || native.reads?.length !== 2 ||
+        !verified('branch-protection', ['available', 'not-protected', 'feature-unavailable']) ||
+        !verified('effective-rules', ['available', 'feature-unavailable'])) {
       throw new Error('Could not verify applicable native review policy.');
     }
     return digest(native.reads);
@@ -471,10 +551,11 @@ export function createReality({
     return { ok: true, passed, failedCommand: null, outputTail: '' };
   }
 
-  async function pushBranch({ worktree, branch, signal }) {
+  async function pushBranch({ worktree, branch, expectedHead, signal }) {
     await verifyWorktree({ worktree, branch, signal });
     const headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
-    await git(worktree, ['push', 'origin', `HEAD:refs/heads/${branch}`], { signal });
+    if (expectedHead && headSha !== expectedHead) throw new Error('Checkout head changed before push.');
+    await git(worktree, ['push', 'origin', `${expectedHead ?? 'HEAD'}:refs/heads/${branch}`], { signal });
     const remoteSha = await readRemoteRef(branch, signal);
     if (remoteSha !== headSha) {
       throw new Error(`Push verification failed: local ${headSha} != remote ${remoteSha}`);
