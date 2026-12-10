@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
 import { createController, defineDraftWorkflow, pinProfile, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
+import { observeHoldCheckout } from '../com.github.copilot/extensions/factory-draft-runner/hold-checkout.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
 import { phaseStartFailure, phaseResultFailure, workerStartFailure } from '../com.github.copilot/extensions/factory-draft-runner/phase-start.mjs';
@@ -3641,7 +3642,39 @@ test('terminal Triage and Implement holds settle and report without a question o
   }
 });
 
-test('a validation hold preserves local work and classified guidance but ignores native report forgery', async (t) => {
+test('hold checkout observation verifies the session worktree registration without inspecting local changes', async (t) => {
+  const root = mkdtempSync(join(process.cwd(), '.workloom-hold-checkout-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const anchor = join(root, 'primary');
+  const worktree = join(root, 'reserved');
+  const detached = join(root, 'other');
+  const git = (...args) => execFileSync('git', args, { cwd: anchor, stdio: 'pipe', encoding: 'utf8' });
+  mkdirSync(anchor);
+  git('init', '-b', scope.base);
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-m', 'fixture');
+  git('remote', 'add', 'origin', 'https://github.com/test-owner/project.git');
+  const observed = () => observeHoldCheckout({ ...scope, worktree }, anchor);
+
+  assert.equal((await observed()).state, 'missing');
+  git('worktree', 'add', '-b', scope.branch, worktree);
+  writeFileSync(join(worktree, 'private-filename'), 'test data');
+  assert.equal((await observed()).state, 'present');
+  assert.equal(readFileSync(join(worktree, 'private-filename'), 'utf8'), 'test data');
+
+  git('worktree', 'add', '--detach', detached);
+  const marker = /^gitdir: (.+)$/.exec(readFileSync(join(worktree, '.git'), 'utf8').trim())[1];
+  const backlink = join(resolve(worktree, marker), 'gitdir');
+  const registered = readFileSync(backlink);
+  writeFileSync(backlink, join(detached, '.git') + '\n');
+  assert.equal((await observed()).state, 'not-verified');
+  writeFileSync(backlink, registered);
+
+  const alias = join(root, 'alias');
+  symlinkSync(worktree, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal((await observeHoldCheckout({ ...scope, worktree: alias }, anchor)).state, 'not-verified');
+});
+
+test('a validation hold leaves an unowned checkout untouched and ignores native report forgery', async (t) => {
   const h = await harness(t, { loop: true, phaseStart: true, capability: true,
     respond({ attempt, result }) {
       classifyFixture(attempt, result);
@@ -3649,7 +3682,7 @@ test('a validation hold preserves local work and classified guidance but ignores
         'Required test suite (pnpm test) did not pass during pnpm run test:component (Storybook suite).'),
         disposition: 'gate-blocked', holdDiagnostic: validationHold } : result;
     } });
-  const worktree = join(h.path, 'owned-checkout');
+  const worktree = join(h.path, 'unowned-checkout');
   mkdirSync(worktree);
   const git = (...args) => execFileSync('git', args, { cwd: worktree, stdio: 'pipe' });
   git('init', '-b', scope.branch);
@@ -3659,7 +3692,7 @@ test('a validation hold preserves local work and classified guidance but ignores
   await h.invoke({ action: 'start', scope: { ...scope, worktree } });
   const { result } = await h.settle();
   assert.equal(result.status, 'blocked');
-  assert.match(result.report, /checkout observed with local changes/);
+  assert.match(result.report, /local state not verified; inspect the reserved checkout/);
   assert.match(result.report, /required pnpm test failed in pnpm test:component/);
   assert.match(result.report, /Validation gate not satisfied/);
   assert.doesNotMatch(result.report, /private-filename|--retry|--resume/);
@@ -3669,6 +3702,7 @@ test('a validation hold preserves local work and classified guidance but ignores
   h.connect();
   const status = await h.invoke({ action: 'status', ...select });
   assert.match(status.current.detail, /required pnpm test failed in pnpm test:component/);
+  assert.match(status.report, /local state not verified; inspect the reserved checkout/);
   assert.doesNotMatch(status.result.reason, /required pnpm test/);
   assert.doesNotMatch(JSON.stringify(status), /FORGED|private-filename|owner-choice/);
 });

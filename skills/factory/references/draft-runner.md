@@ -244,9 +244,11 @@ private detail is omitted. A classified capability hold retains its own
 prescribed action.
 
 The summary names the reserved branch and worktree identifier without
-exposing the local path. It distinguishes observed local changes, a missing
-checkout and unverified local state; the absence of a PR receipt does not
-establish that nothing was pushed. A failed full gate after implementation
+exposing the local path. It distinguishes a verified worktree registration,
+a missing checkout and unverified local state. Factory checks registration
+against the session's repository without running Git in the held checkout.
+It does not inspect local changes or infer that nothing was pushed from a
+missing PR receipt. A failed full gate after implementation
 is not a no-effect preflight hold: keep the work, inspect the reserved checkout
 and obtain a passing full gate before seeking authorized continuation.
 Factory shows a retry command only for independently established eligibility;
