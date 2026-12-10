@@ -1673,6 +1673,86 @@ test('agentic runner selectively recovers one settled review lens and preserves 
   });
 });
 
+test('native panel keeps the full 185-unit finding through restart, Address, and corrected-head review', async (t) => {
+  let visible = false;
+  const source = ' skills/factory/scripts/review-panel.mjs:74';
+  const evidence = 'The bound fixture demonstrates the state mismatch. '.padEnd(185 - source.length) + source;
+  const h = await harness(t, { ...agentic,
+    projectUsage: (agents) => agents.filter(({ label }) => visible || label !== 'native-run:review:lens:engineering:execute'),
+    respond({ attempt, result }) {
+      if (attempt.phase === 'triage') Object.assign(result.receipt, separateGate);
+      if (['publish-re-review', 'proof'].includes(attempt.phase)) assert.equal(attempt.inputs.revalidate.head, 'e'.repeat(40));
+      return result;
+    },
+    lensResponse(subject, receipt) {
+      return subject.candidate.head === target.head && subject.lens.id === 'engineering'
+        ? { ...receipt, finding: { ...panelFinding, evidence } } : receipt;
+    },
+  });
+  await h.invoke({ action: 'start', scope, reviewLensConcurrency: 1 });
+  assert.equal((await h.settle()).status, 'paused');
+  const peer = h.read('native-run:review:lens:architecture:result');
+  assert(peer);
+  assert.equal(h.read('native-run:publish-review:intent'), undefined);
+  visible = true;
+  h.connect();
+  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+  assert.deepEqual(h.read('native-run:review:lens:architecture:result'), peer);
+  assert.deepEqual(h.lenses.map(({ subject }) => [subject.candidate.head, subject.lens.id]),
+    [target.head, 'e'.repeat(40)].flatMap((head) => ['architecture', 'engineering', 'security'].map((id) => [head, id])));
+  assert(h.lenses.every(({ prompt }) => /Finding evidence: aim for 160, hard limit 256/.test(prompt)));
+  const phases = h.calls.map(({ attempt }) => attempt.phase);
+  assert.equal(h.peak, 1);
+  assert.deepEqual(phases.filter((phase) => ['publish-review', 'correct', 'revalidate', 'publish-re-review', 'proof'].includes(phase)),
+    ['publish-review', 'correct', 'revalidate', 'publish-re-review', 'proof']);
+  const { attempt: initial } = h.calls.find(({ attempt }) => attempt.phase === 'publish-review');
+  assert.equal(initial.inputs.review.clean, false);
+  assert(initial.inputs.review.panel.body.includes(`Evidence: ${evidence}.`));
+  const { attempt: address } = h.calls.find(({ attempt }) => attempt.phase === 'correct');
+  assert.equal(address.inputs.correction.feedback.source, evidence);
+  const { attempt: proof } = h.calls.find(({ attempt }) => attempt.phase === 'proof');
+  assert.equal(proof.inputs['publish-re-review'].publication.candidate.head, 'e'.repeat(40));
+  assert.equal(proof.inputs['publish-re-review'].publication.candidate.baseSha, scope.baseSha);
+});
+
+test('native panel holds on format only with attributable evidence and never leaks rejected values', async (t) => {
+  const sentinel = 'fixture-private-sentinel';
+  for (const [kind, problem] of [['missing', 'missing'], ['unsafe', 'unsafe'], ['oversized', 'over hard limit'],
+    ['foreign'], ['stale'], ['incomplete history']]) await t.test(kind, async (t) => {
+    const h = await harness(t, { ...agentic,
+      readEventPage: kind === 'incomplete history' ? (page) => ({ ...page, hasMore: true }) : undefined,
+      lensResponse(subject, receipt) {
+        if (subject.lens.id !== 'engineering') return receipt;
+        if (kind === 'incomplete history') return;
+        receipt.finding = { ...panelFinding, evidence: kind === 'missing' ? undefined : kind === 'unsafe'
+          ? `credential: ${sentinel}` : `${sentinel} `.padEnd(257, 'x') };
+        if (kind === 'foreign') receipt.binding = 'f'.repeat(64);
+        if (kind === 'stale') receipt.candidate = { ...subject.candidate, head: 'd'.repeat(40) };
+        return receipt;
+      },
+    });
+    await h.invoke({ action: 'start', scope, reviewLensConcurrency: 1 });
+    const { result } = await h.settle();
+    assert.equal(result.status, 'blocked');
+    const key = 'native-run:review:lens:engineering';
+    assert.equal(h.read(`${key}:result`), undefined);
+    assert.equal(h.read(`${key}:format`)?.reason, problem ? result.reason : undefined);
+    const peer = h.read('native-run:review:lens:architecture:result');
+    assert(peer);
+    h.connect();
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.deepEqual(h.read('native-run:review:lens:architecture:result'), peer);
+    const expected = problem ? `Review lens engineering: evidence is ${problem}` : 'native history could not be verified';
+    for (const value of [status.current.reason, result.report, JSON.stringify(h.logs), JSON.stringify(h.questions)]) {
+      assert(!value.includes(sentinel));
+    }
+    assert(status.current.reason.includes(expected));
+    assert(result.report.includes(expected));
+    assert(!h.lenses.some(({ label }) => label.includes(':repeat:')));
+    assert(!h.calls.some(({ attempt }) => ['publish-review', 'correct', 'proof'].includes(attempt.phase)));
+  });
+});
+
 test('agentic runner does not add a decision turn to required ready and merge gates', async (t) => {
   for (const endpoint of ['ready', 'merge']) await t.test(endpoint, async (t) => {
     const item = endpoint === 'merge' ? mergeScope : { ...scope, endpoint,
