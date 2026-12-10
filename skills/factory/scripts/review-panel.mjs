@@ -40,8 +40,9 @@ const binding = (value) => hash(JSON.stringify(value, (_key, current) => current
   ? Object.fromEntries(Object.keys(current).sort().map((key) => [key, current[key]])) : current));
 const text = (value, maximum) => typeof value === 'string' && value.trim().length > 0 &&
   value.length <= maximum && !/[\x00-\x1f<>]/.test(value);
-const pathComponent = /^(?:[a-z0-9_.-]+|\[(?:\.\.\.)?[a-z0-9_-]+\]|\[\[\.\.\.[a-z0-9_-]+\]\])$/i;
-const credential = /\b(?:bearer|basic)\s+\S+|\b(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?["']?\s*[:=]|\b(?:gh[pousr]_|github_pat_|npm_|sk-|xox[baprs]-|AKIA|ASIA|eyJ)[\w-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
+const pathComponent = /^(?:[a-z0-9_.-]+|\([a-z0-9_-]+\)|\[(?:\.\.\.)?[a-z0-9_-]+\]|\[\[\.\.\.[a-z0-9_-]+\]\])$/i;
+const credential = /\b(?:bearer|basic)\s+\S+|\b(?:[a-z\d]+_)*(?:token|secret|password|passphrase|api[-_ ]?key|credential|authorization)s?(?:_[a-z\d]+)*["']?\s*[:=]|\b(?:gh[pousr]_|github_pat_|npm_|sk-|xox[baprs]-|AKIA|ASIA|eyJ)[\w-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
+const citationCharacters = { '%28': '(', '%29': ')', '%5b': '[', '%5d': ']' };
 
 function sourcePath(value) {
   return value.split('/').every((part) => part !== '.' && part !== '..' && pathComponent.test(part));
@@ -56,7 +57,7 @@ function safePanelProse(value, candidate) {
   const citation = (url) => {
     if (!url.startsWith(root)) return false;
     const [pathname, fragment, extra] = url.slice(root.length).split('#');
-    const decoded = pathname.replace(/%5b/gi, '[').replace(/%5d/gi, ']');
+    const decoded = pathname.replace(/%28|%29|%5b|%5d/gi, (character) => citationCharacters[character.toLowerCase()]);
     return extra === undefined && (fragment === undefined || /^[a-z0-9_-]+$/i.test(fragment)) &&
       /^(?:blob|tree|issues|pull|commit|actions\/runs)\//.test(decoded) && sourcePath(decoded);
   };
@@ -64,8 +65,11 @@ function safePanelProse(value, candidate) {
     (link, label, url) => citation(url) ? label : link)
     .replace(/https:\/\/[^\s`"',;)]+/gi, (url) => citation(url.replace(/\.$/, '')) ? '' : url);
   if (/\]\s*[\[(]|(?:^|[\s`"'(=])\/|\b[a-z][a-z0-9+.-]*:\/|\b(?:file|data|javascript|mailto):/i.test(rest)) return false;
-  return !rest.split(/[\s`"'(),;:]+/).some((part) => part.includes('/') &&
-    !sourcePath(part.replace(/(?:#L\d+(?:-L\d+)?)?\.?$/, '')));
+  return !rest.split(/[\s`"',;]+/).some((part) => {
+    if (!part.includes('/')) return false;
+    const path = part.replace(/\.$/, '').replace(/^\((.*)\)$/, '$1').replace(/(?::\d+(?:-\d+)?|#L\d+(?:-L\d+)?)$/, '');
+    return !sourcePath(path);
+  });
 }
 
 function verifyProse(attempt, field, value, limit) {
@@ -166,9 +170,11 @@ export function verifyLens(attempt, receipt) {
   if (receipt.dispositions !== undefined) {
     const dispositions = receipt.dispositions;
     assert(Array.isArray(dispositions) && dispositions.length <= attempt.priorFindings.length &&
-      dispositions.every((item) => item && Object.keys(item).length === 3 &&
+      dispositions.every((item) => item && (modern
+        ? Object.keys(item).every((key) => ['id', 'state', 'evidence'].includes(key))
+        : Object.keys(item).length === 3) &&
         attempt.priorFindings.some(({ id }) => id === item.id) &&
-        ['resolved', 'open'].includes(item.state) && (modern ? Object.hasOwn(item, 'evidence') : text(item.evidence, 160))) &&
+        ['resolved', 'open'].includes(item.state) && (modern || text(item.evidence, 160))) &&
       new Set(dispositions.map(({ id }) => id)).size === dispositions.length, 'Invalid prior finding dispositions');
     if (modern) for (const { evidence } of dispositions) verifyProse(attempt, 'disposition evidence', evidence, dispositionLimit);
   }
@@ -217,7 +223,7 @@ export function consolidatePanel(attempts, receipts, ledger) {
   const body = [`Workloom review panel v${panelVersion} on head ${candidate.head}, base ${candidate.baseSha}.`,
     ...summaries, '', ...(!findings.some(({ actionable }) => actionable) ? ['No actionable findings.'] : []), ...sections,
     ...(dispositions.length ? ['', 'Prior finding dispositions:', ...dispositions] : [])].join('\n');
-  assert(Buffer.byteLength(body) <= panelBodyLimit, panelBodyHold);
+  if (attempts[0].intakeVersion === panelIntakeVersion) assert(Buffer.byteLength(body) <= panelBodyLimit, panelBodyHold);
   return { candidate, body, bodySha256: hash(body), findings };
 }
 

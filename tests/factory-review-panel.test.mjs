@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { modelPanelGrants } from '../skills/factory/scripts/panel-scheduling.mjs';
 import { consolidatePanel, lensFormatHold, modelPanelDispatch, panelBodyHold, panelIntakeVersion, reviewPanelAttempts, reviewPanelPolicy,
-  verifyLens } from '../skills/factory/scripts/review-panel.mjs';
+  verifyLens, verifyPanelPublication } from '../skills/factory/scripts/review-panel.mjs';
 
 const script = fileURLToPath(new URL('../skills/factory/scripts/review-panel.mjs', import.meta.url));
 
@@ -34,6 +34,8 @@ test('exact finding evidence survives the concise target and remains bounded and
     assert(panel.body.includes(`Evidence: ${evidence}.`));
   }
   for (const evidence of ['app/[id]/page.tsx:3', 'app/[...parts]/page.tsx:3', 'app/[[...parts]]/page.tsx:3',
+    'See app/(shop)/[id]/page.tsx:3.', 'See (app/(shop)/[id]/page.tsx#L3).',
+    'https://github.com/example/project/blob/main/app/%28shop%29/%5Bid%5D/page.tsx#L3',
     '[source](https://github.com/example/project/blob/main/app/%5Bid%5D/page.tsx#L3)']) {
     assert.equal(consolidate(evidence).findings[0].reports[0].finding.evidence, evidence);
   }
@@ -53,7 +55,8 @@ test('exact finding evidence survives the concise target and remains bounded and
     ['https://github.com/example/project/issues/7?token=not-a-real-secret', 'unsafe'],
     ['Observed separated\u2028lines', 'unsafe'], ['credential: fixture-sentinel', 'unsafe'],
     ['A fixture includes npm_' + 'syntheticOnly'.repeat(3), 'unsafe'],
-    ['A fixture includes "password": "not-a-secret"', 'unsafe']]) {
+    ['A fixture includes "password": "not-a-secret"', 'unsafe'],
+    ...['GH_TOKEN', 'GITHUB_TOKEN', 'AZURE_CLIENT_SECRET', 'API_KEY_VALUE'].map((key) => [`An empty assignment: ${key}=`, 'unsafe'])]) {
     assert.throws(() => consolidate(evidence), (error) =>
       lensFormatHold(error)?.startsWith(`Review lens engineering: evidence is ${problem}.`));
   }
@@ -64,18 +67,39 @@ test('exact finding evidence survives the concise target and remains bounded and
     assert.throws(() => verifyLens(attempts[1], { ...withFinding(undefined), ...override }), (error) =>
       !lensFormatHold(error) && /Stale, foreign/.test(error.message));
   }
+  const id = 'a'.repeat(64);
+  const [reReview] = reviewPanelAttempts({ ...input, attempt: 'run:re-review',
+    intakeVersion: panelIntakeVersion, priorFindings: [{ id }] });
+  const reply = { ...receipts[0], binding: reReview.binding, dispositions: [{ id, state: 'open' }] };
+  assert.throws(() => verifyLens(reReview, reply), (error) =>
+    lensFormatHold(error)?.startsWith('Review lens architecture: disposition evidence is missing.'));
+  assert.throws(() => verifyLens(reReview, { ...reply, dispositions: [{ ...reply.dispositions[0], foreign: true }] }),
+    /Invalid prior finding dispositions/);
 });
 
 test('consolidation holds when individually safe findings exceed the aggregate UTF-8 budget', () => {
   const candidate = { repository: 'example/project', pr: 7, head: 'b'.repeat(40), baseSha: 'a'.repeat(40) };
   const overrides = ['operations', 'support', 'compatibility'].map((id) => ({ id, scope: 'Check behavior.' }));
   const source = Buffer.from(`\x60\x60\x60workloom-review-panel\n${JSON.stringify(overrides)}\n\x60\x60\x60\n`);
-  const attempts = reviewPanelAttempts({ candidate, panel: reviewPanelPolicy(candidate.baseSha, source), attempt: 'run:review' });
-  const receipts = (char) => attempts.map(({ binding, lens }) => ({ version: 1, binding, lens: lens.id, candidate,
+  const panel = reviewPanelPolicy(candidate.baseSha, source);
+  const allocation = { id: 'legacy-batch', pin: { version: 1, requested: 1, aggregateLimit: 2, backend: 'subagent' },
+    slots: ['feature-1'], coordinatorSlots: 1 };
+  const grant = { allocationFingerprint: modelPanelGrants(allocation).fingerprint, slot: 'feature-1', generation: 1 };
+  const input = { candidate, panel, attempt: { id: 'run:review', allocation, grant } };
+  const attempts = reviewPanelAttempts({ ...input, intakeVersion: panelIntakeVersion });
+  const legacy = reviewPanelAttempts(input);
+  const receipts = (subjects, char) => subjects.map(({ binding, lens }) => ({ version: 1, binding, lens: lens.id, candidate,
     summary: char.repeat(450), finding: { invariant: lens.id, trigger: char.repeat(160), impact: char.repeat(160),
       correction: char.repeat(160), evidence: 'src/review.mjs:25' } }));
-  assert.equal(consolidatePanel(attempts, receipts('a')).findings.length, 6);
-  assert.throws(() => consolidatePanel(attempts, receipts('界')), { message: panelBodyHold });
+  const ledger = (subjects) => subjects.map(({ binding, lens: { id } }) => ({ binding, slot: 'worker-1', status: 'settled',
+    agentId: `agent-${id}`, readyId: `ready-${id}`, startId: `start-${id}`, source: `settled-${id}` }));
+  assert.equal(consolidatePanel(attempts, receipts(attempts, 'a'), ledger(attempts)).findings.length, 6);
+  assert.throws(() => consolidatePanel(attempts, receipts(attempts, '界'), ledger(attempts)), { message: panelBodyHold });
+  const historical = consolidatePanel(legacy, receipts(legacy, '界'), ledger(legacy));
+  assert(Buffer.byteLength(historical.body) > 12000);
+  const publication = { version: 1, candidate, actor: 'maintainer', state: 'COMMENTED', id: 9,
+    bodySha256: historical.bodySha256, url: 'https://github.com/example/project/pull/7#pullrequestreview-9' };
+  assert.equal(verifyPanelPublication(historical, publication, 'maintainer'), publication.url);
 });
 
 test('model coordinator reuses only a settled feature slot without changing its capacity pin', () => {

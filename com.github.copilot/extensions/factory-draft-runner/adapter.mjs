@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile, validateFactoryConfig } from '../../../skills/factory/scripts/phase-config.mjs';
 import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
-import { reviewPanelAttempts, verifyLens, consolidatePanel, isPanelHoldReason, lensFormatHold, panelBodyHold, panelIntakeVersion,
+import { reviewPanelAttempts, verifyLens, consolidatePanel, isPanelHoldReason, lensFormatHold, panelBodyHold, panelBodyLimit, panelIntakeVersion,
   panelDispatchHold, panelFindingGuidance, panelHistoryHold, panelRecoveryHold } from '../../../skills/factory/scripts/review-panel.mjs';
 import { createPanelWorkerBudget, pinPanelScheduling, runnerPanelCapacity } from '../../../skills/factory/scripts/panel-scheduling.mjs';
 import { digest } from './journal.mjs';
@@ -486,6 +486,7 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection,
     if (error.message === panelBodyHold) return block(panelBodyHold);
     throw error;
   }
+  if (Buffer.byteLength(panel.body) > panelBodyLimit) return block(panelBodyHold);
   const feedbackFor = (finding) => ({
     cause: `panel-${digest(finding.invariant.trim().toLowerCase()).slice(0, 24)}`,
     observation: `${finding.trigger}; ${finding.impact}`, expected: finding.invariant,
