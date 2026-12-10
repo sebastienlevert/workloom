@@ -52,6 +52,7 @@ function safePanelProse(value, candidate) {
   if (/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}<>\\]/u.test(value) ||
     /^\s*\[[^\]]+\]:|&(?:#\d+|#x[\da-f]+|[a-z]+);|(?:^|\s)~\/|\b[\w.+-]+@[\w.-]+\b|\bwww\./i.test(value) ||
     credential.test(value) ||
+    credential.test(value.replace(/([A-Z])([A-Z][a-z])/g, '$1_$2').replace(/([a-z\d])([A-Z])/g, '$1_$2')) ||
     /^\s*(?:\{\s*"|\[\s*["{\[]|(?:trace|debug|info|warn|error|fatal)\s*[:\[]|\$\s|\d{4}-\d{2}-\d{2}[T ])/i.test(value)) return false;
   const root = `${githubRoot(candidate)}/`;
   const citation = (url) => {
@@ -67,7 +68,8 @@ function safePanelProse(value, candidate) {
   if (/\]\s*[\[(]|(?:^|[\s`"'(=])\/|\b[a-z][a-z0-9+.-]*:\/|\b(?:file|data|javascript|mailto):/i.test(rest)) return false;
   return !rest.split(/[\s`"',;]+/).some((part) => {
     if (!part.includes('/')) return false;
-    const path = part.replace(/\.$/, '').replace(/^\((.*)\)$/, '$1').replace(/(?::\d+(?:-\d+)?|#L\d+(?:-L\d+)?)$/, '');
+    const path = part.replace(/[.!?:]$/, '').replace(/^\((.*)\)$/, '$1').replace(/:$/, '')
+      .replace(/(?::\d+(?::\d+|-\d+)?|#L\d+(?:-L\d+)?)$/, '');
     return !sourcePath(path);
   });
 }
