@@ -17,12 +17,12 @@ At a real fork the controller supplies bounded scope, evidence fingerprints,
 candidate, policy, remaining allowance and an enumerated action set. For
 example, a choice between current actionable panel findings changes which
 finding Address sees first. An independent re-review on the next candidate
-determines which old findings still apply. In v3, silence does not clear an old
+determines which old findings still apply. Starting with v3, silence does not clear an old
 finding: a required reviewer must give a current-candidate disposition with
 evidence, with no opposing required reviewer, before it can be cleared. The coordinator
 cannot override convergence limits, change a candidate, or route around a gate.
 
-Fresh v3 runs call the existing workflow-local coordinator with its pinned
+Fresh agentic runs pin v4 and call the existing workflow-local coordinator with its pinned
 model and reasoning effort, not a separate decision service or session. Its
 role uses the workflow-local SDK declaration with `tools: []` and
 `infer: false`, not the general custom-agent `skills` or `mcpServers` fields.
@@ -31,6 +31,15 @@ native call and the pinned model settings before
 accepting its structured choice. It rechecks live authorization, policy, issue,
 plan and candidate evidence before dispatch. A single eligible next action
 requires neither a model call nor a question.
+
+The v4 reply names the exact snapshot and an eligible action. The two
+explanations must be trimmed, safe single lines. Each field accepts up to
+1,024 Unicode code points and persists at most 240. A safe field above 240
+is replaced with a fixed notice; the other field and the decision stay intact.
+The controller applies the same guard to a recovered native reply. It records
+only the bounded form and rejects malformed, unsafe, oversized or foreign
+replies with fixed diagnostics, without displaying their contents.
+Already pinned v3 runs retain their original reply limit and recovery contract.
 
 If the coordinator is unavailable before dispatch, or its call settles without
 a usable answer or explicitly cannot choose, the runner can ask the developer

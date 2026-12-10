@@ -203,7 +203,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
                 model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort } };
               enter(observation);
               try {
-                const proposal = await decideAction?.(snapshot);
+                const proposal = await decideAction?.(snapshot, { prompt, schema: opts.schema });
                 const { agentId, toolCallId } = observation;
                 agentEvents.push({ agentId, id: `${agentId}-start`, type: 'subagent.started', data: { toolCallId } });
                 if (proposal != null) agentEvents.push({ agentId, id: `${agentId}-reply`, type: 'assistant.message',

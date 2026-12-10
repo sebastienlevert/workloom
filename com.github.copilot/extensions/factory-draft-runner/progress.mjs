@@ -1,10 +1,11 @@
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
+import { isPanelHoldReason } from '../../../skills/factory/scripts/review-panel.mjs';
 import { unresolvedReviewFinding } from './runner.mjs';
 import { phaseDiagnostics } from './phase-start.mjs';
 import { privateCritiqueDiagnostics } from './private-critique.mjs';
 import { recoveryExhausted, recoveryHold, recoveryPending } from './worker-recovery.mjs';
 import { capabilityHold, projectDiagnostic, unavailableHold, unresolvedCapability } from './capability-holds.mjs';
-import { coordinationStale, developerPending } from './coordination.mjs';
+import { coordinationStale, coordinatorRejection, developerPending } from './coordination.mjs';
 
 const narrative = {
   triage: ['Check the exact issue, ownership, and checkout prerequisites before planning.',
@@ -131,6 +132,7 @@ const displayableHoldReasons = new Set([
   ...phaseDiagnostics,
   unresolvedReviewFinding,
   coordinationStale, developerPending,
+  ...Object.values(coordinatorRejection),
   capabilityHold, unavailableHold, unresolvedCapability,
   recoveryExhausted, recoveryHold, recoveryPending,
   'The private critique retry is already reserved or its predecessor evidence changed.',
@@ -155,6 +157,7 @@ const displayableHoldReasons = new Set([
 ]);
 function holdReason(id, reason) {
   if (id === 'draft-critique' && privateCritiqueDiagnostics.includes(reason)) return reason;
+  if (['review', 're-review'].includes(id) && isPanelHoldReason(reason)) return reason;
   if (displayableHoldReasons.has(reason)) return reason;
   if (id === 'revalidate-base' && typeof reason === 'string' &&
     /^The proposed advance changed verified private-planning evidence \((?:acceptance|dependencies|access|destination|policy)(?:, (?:acceptance|dependencies|access|destination|policy))*\)\.$/.test(reason)) return reason;

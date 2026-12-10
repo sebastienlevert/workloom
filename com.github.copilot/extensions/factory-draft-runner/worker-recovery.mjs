@@ -166,7 +166,7 @@ function parseReply(content) {
   try { return JSON.parse(block?.[1] ?? content); } catch { return; }
 }
 
-export async function observeCoordinatorResult(session, native) {
+export async function observeCoordinatorResult(session, native, { classifyReply = false } = {}) {
   const events = await exactAgentEvents(session, native.agentId, { classifyForeign: true });
   const [start] = events;
   const end = events.at(-1);
@@ -217,6 +217,10 @@ export async function observeCoordinatorResult(session, native) {
   }
   assert(!turn, 'Coordinator turn did not settle');
   if (native.status !== 'completed') return;
+  if (classifyReply && content !== undefined) {
+    if (typeof content === 'string' && content.length > 32768) return { inputTooLarge: true };
+    return { replyPresent: true, proposal: typeof content === 'string' ? parseReply(content) : undefined };
+  }
   if (typeof content === 'string' && content.length <= 32768) return parseReply(content);
 }
 

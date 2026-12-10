@@ -1,0 +1,63 @@
+# Autonomous Factory runner v2
+
+`workloom-factory-v2` is a thin, self-healing workflow engine registered beside
+the original runner under the same `workloom_factory_runner` tool. Select it on
+a fresh start with `engine: "v2"` (or `/factory owner/repo#123 --runner --v2`).
+
+## Core split of responsibilities
+
+| Layer | Owns |
+|---|---|
+| **Deterministic controller (`v2/reality.mjs`, `v2/workflow.mjs`)** | Live Git and GitHub facts, worktree creation/reuse, `origin/<base>` merging and conflict detection, local validation (`git diff --check`, `npm run validate`, `npm test`), idempotent PR/comment/review creation, CI polling and failed-log extraction, trusted `APPROVALS.yml` and native branch-rule enforcement, and exact-`HEAD` guarded squash merge. |
+| **Agent workers (`v2/prompts.mjs`)** | High-latitude engineering judgment in four focused roles (**Planner**, **Critic**, **Builder**, **Reviewer**) using short 2–5 KB prompts and unconstrained Markdown prose. |
+
+Workers never echo SHA-256 phase tokens, parse internal `events.jsonl` logs, or
+fit findings into 160-character presentation caps. Outbound sanitization
+(`v2/sanitize.mjs`) redacts recognizable credentials at GitHub/log boundaries
+without discarding valid findings.
+
+## Granular configurable phases
+
+`workloom-factory-v2` declares and transitions through eight distinct phases so
+`overview`, `status`, and host-session logs show exact progress and each phase
+can be configured independently via `phases.<name>` (`model`, `reasoningEffort`,
+and optional `guidance`):
+
+1. **Discover:** Inspects live Git/GitHub state, worktree, base SHA, and existing PR.
+   An already-merged PR completes immediately; an existing open PR with commits
+   skips planning and enters validation/review directly.
+2. **Plan:** Drafts a private (or `publishPlan: true` published) implementation
+   plan.
+3. **Review (reusable):** Unified multi-lens independent review engine
+   (`reviewLenses`, or `planReviewLenses` for plan review) reused across **Plan**
+   review, **Build** review, and post-**Address** re-review.
+4. **Build:** Initial greenfield implementation of the accepted plan in the
+   isolated task worktree.
+5. **Test:** Deterministic local validation (`git diff --check`, `npm run validate`,
+   `npm test`, or repo-specific commands).
+6. **Address:** Dedicated repair phase handling merge conflicts / target-branch
+   movement, failing local tests, P0/P1 blocking review findings, live human PR
+   comments, and failing hosted CI logs.
+7. **Prove:** Publishes the idempotent revision-bound delivery proof comment.
+8. **Deliver:** Monitors CI (with bounded monotonic `ctx.pause`), rechecks target
+   freshness, evaluates trusted `APPROVALS.yml` and native branch rules, marks
+   ready, and submits exact-`HEAD` squash merge.
+
+## Anti-oscillation & host-session visibility
+
+- **Severity-gated convergence:** Reviewers separate concrete P0/P1
+  `blockingFindings` from non-blocking P2 `advisoryNotes`. Both are published in
+  the PR `COMMENT` review, but only `blockingFindings` trigger another `Address`
+  iteration.
+- **Cross-round review memory & oscillation detection:** Prior round verdicts and
+  fixes are passed to subsequent `Review` and `Address` turns. Explicit
+  `conflict` verdicts or alternating cross-lens reversals on overlapping files
+  settle immediately as `blocked` with both competing constraints summarized.
+- **Durable iteration budget across `resume`:** Consumed iterations persist in
+  the session journal so resumed runs only spend the remaining `maxIterations`
+  budget.
+- **Rich host-session progress logs (`v2/progress.mjs`):** Emits timestamped,
+  clickable, secret-redacted Markdown milestones at entry and every phase
+  transition, ending with a v1-style summary table (`Phase | Status | Summary |
+  Elapsed | AIC | Model | Thinking`). Logging errors are swallowed so
+  observability never blocks delivery.

@@ -65,6 +65,54 @@
             "description": "Fresh starts only: agentic by default; deterministic opts into the original sequence.",
             "enum": ["agentic", "deterministic"]
           },
+          "engine": {
+            "type": "string",
+            "description": "Runner engine selection: v2 uses the thin self-healing autonomous workflow; v1 keeps the original phase-by-phase runner.",
+            "enum": ["v1", "v2"]
+          },
+          "publishPlan": {
+            "type": "boolean",
+            "description": "Factory v2 only: publish the accepted plan as an issue comment (default false; private plan by default)."
+          },
+          "maxIterations": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10,
+            "description": "Factory v2 only: maximum self-healing build/sync/validate/review/CI iterations (default 5)."
+          },
+          "maxPlanRounds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5,
+            "description": "Factory v2 only: maximum private Planner/Critic rounds (default 3)."
+          },
+          "reviewLenses": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 6,
+            "items": { "type": "string" },
+            "description": "Factory v2 only: independent parallel review lenses reused across Plan and Build/Address reviews (default architecture, engineering, security)."
+          },
+          "planReviewLenses": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 6,
+            "items": { "type": "string" },
+            "description": "Factory v2 only: optional subset/override of reviewLenses for Plan review (defaults to reviewLenses)."
+          },
+          "phases": {
+            "type": "object",
+            "description": "Factory v2 only: optional per-phase overrides (plan, build, test, review, address, prove, deliver) for model, reasoningEffort, and scoped guidance.",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "model": { "type": "string" },
+                "reasoningEffort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"] },
+                "guidance": { "type": "string", "maxLength": 2000 }
+              },
+              "additionalProperties": false
+            }
+          },
           "reviewLensConcurrency": { "type": "integer", "minimum": 1, "maximum": 6 },
           "scope": {
             "type": "object",

@@ -654,12 +654,136 @@ test('Factory registers a decision-only coordinator with the workflow agent SDK 
   assert.deepEqual(registration, { name: 'workloom-coordinator-v1', tools: [], infer: false });
 });
 
+const agentic = { agentic: true, loop: true, panel: true, observePanelCapacity: true };
+const selectAction = (snapshot, action) => ({ snapshot: snapshot.fingerprint, action,
+  reason: 'Address the selected verified defect first.', evidenceNeeded: 'Independent review of the corrected head.' });
+const twoFindings = (subject, receipt) => subject.candidate.head === target.head && subject.lens.id !== 'security'
+  ? { ...receipt, finding: { ...panelFinding, invariant: `Keep ${subject.lens.id} evidence current` } } : receipt;
+const decisionKey = 'native-run:coordination:repair-1';
+const boundedNotice = 'Coordinator explanation exceeded the display limit.';
+
+test('agentic runner bounds the observed explanation without changing the selected repair', async (t) => {
+  let loseRepairReply = true;
+  const h = await harness(t, { ...agentic, lensResponse: twoFindings,
+    decideAction(snapshot, call) {
+      assert.match(call.prompt, /240 Unicode code points.*1024 per field/);
+      for (const field of ['reason', 'evidenceNeeded']) {
+        assert.equal(call.schema.properties[field].maxLength, 1024);
+        assert.equal(call.schema.properties[field].minLength, 1);
+      }
+      assert.deepEqual(call.schema.required, ['snapshot', 'action', 'reason', 'evidenceNeeded']);
+      assert.equal(call.schema.additionalProperties, false);
+      return { ...selectAction(snapshot, snapshot.actions[1].id), reason: 'r'.repeat(234), evidenceNeeded: 'e'.repeat(247) };
+    },
+    respond({ attempt, mode, result }) {
+      if (attempt.phase === 'correct' && mode === 'execute' && loseRepairReply) {
+        loseRepairReply = false;
+        return;
+      }
+      return result;
+    },
+  });
+  await h.invoke({ action: 'start', scope });
+  const kickoff = h.read(issueKey(scope)).binding;
+  const { feedbackProtocol, panelProtocol, panelScheduling, owners } = kickoff;
+  const legacyFixture = { feedbackProtocol, panelProtocol, panelScheduling, coordination: { version: 3, decisions: 8, lensRepeats: 3 } };
+  assert.equal(kickoff.coordination.version, 4);
+  assert.equal((await h.settle()).status, 'paused');
+  const [snapshot] = h.decisions;
+  assert.equal(snapshot.candidate.head, target.head);
+  assert.equal(snapshot.actions.filter(({ kind }) => kind === 'repair').length, 2);
+  const action = snapshot.actions[1].id;
+  const saved = h.read(`${decisionKey}:verdict`);
+  assert.deepEqual(saved.proposal, { snapshot: snapshot.fingerprint, action, reason: 'r'.repeat(234), evidenceNeeded: boundedNotice });
+  assert.deepEqual(saved.verdict, { disposition: 'dispatch', action, reason: 'r'.repeat(234), evidenceNeeded: boundedNotice });
+  assert.equal(h.read('native-run:coordination-budget:1'), snapshot.fingerprint);
+  const repairs = () => h.calls.filter(({ attempt, mode }) => attempt.phase === 'correct' && mode === 'execute');
+  assert.equal(repairs()[0].attempt.inputs.correction.feedback.cause, snapshot.actions[1].invariant);
+  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+  assert.deepEqual(h.read(`${decisionKey}:verdict`), saved);
+  assert.equal(h.decisions.length, 1);
+  assert.equal(repairs().length, 1);
+  assert.equal(h.read('native-run:coordination-budget:2'), undefined);
+  assert.equal(h.questions.filter(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')).length, 0);
+
+  for (const accepted of [false, true]) await t.test(`pinned v3 ${accepted ? 'accepted' : 'rejected'} reply`, async (t) => {
+    const old = await harness(t, { ...agentic, lensResponse: twoFindings,
+      decideAction(snapshot, { prompt, schema }) {
+        assert.doesNotMatch(prompt, /1024 per field/);
+        assert.deepEqual(schema.properties.evidenceNeeded, { type: 'string' });
+        return { ...selectAction(snapshot, snapshot.actions[1].id), evidenceNeeded: 'e'.repeat(accepted ? 240 : 247) };
+      },
+    });
+    await old.recordPinnedKickoff(scope, owners, legacyFixture);
+    assert.equal((await old.settle()).result.status, accepted ? 'verified-draft' : 'blocked');
+    const original = old.read(`${decisionKey}:verdict`);
+    assert.equal(original.verdict.reason, accepted ? 'Address the selected verified defect first.' : 'invalid-proposal');
+    old.connect();
+    assert.equal((await old.invoke({ action: 'status', ...select })).result.status, accepted ? 'verified-draft' : 'blocked');
+    assert.deepEqual(old.read(`${decisionKey}:verdict`), original);
+    assert.equal(old.calls.filter(({ attempt }) => attempt.phase === 'correct').length, accepted ? 1 : 0);
+  });
+  await t.test('unknown pin does not fall back to a known contract', async (t) => {
+    const future = await harness(t, agentic);
+    await future.recordPinnedKickoff(scope, owners, { ...legacyFixture, coordination: { ...legacyFixture.coordination, version: 5 } });
+    assert.equal((await future.settle()).status, 'halted');
+    assert.equal(future.calls.length, 0);
+  });
+});
+
+test('agentic runner validates both entire explanation lines before shortening', async (t) => {
+  const exact = '😀'.repeat(240), over = '😀'.repeat(241), max = '😀'.repeat(1024);
+  const invalidText = 'private-fixture-note'.repeat(15);
+  const cases = [
+    ['both at display limit', { reason: exact, evidenceNeeded: exact }, [exact, exact]],
+    ['reason above display limit', { reason: over }, [boundedNotice]],
+    ['evidence at input limit', { evidenceNeeded: max }, [undefined, boundedNotice]],
+    ['both fields over display limit', { reason: max, evidenceNeeded: over }, [boundedNotice, boundedNotice]],
+    ['reason too large', { reason: max + 'x' }, /accepted input limit/],
+    ['evidence too large', { evidenceNeeded: 'x'.repeat(1025) }, /accepted input limit/],
+    ['absolute size guard', { evidenceNeeded: 'x'.repeat(2049) }, /accepted input limit/],
+    ['unsafe after display limit', { evidenceNeeded: invalidText + '<>' }, /safe single lines/],
+    ['Unicode line separator', { reason: invalidText + '\u2028x' }, /safe single lines/],
+    ['lone surrogate', { evidenceNeeded: invalidText + '\ud800' }, /safe single lines/],
+    ['surrounding whitespace', { reason: invalidText + ' ' }, /safe single lines/],
+    ['empty explanation', { reason: '' }, /safe single lines/],
+    ['wrong field type', { reason: false }, /four required string fields/],
+    ['extra field', { extra: invalidText }, /four required string fields/],
+    ['missing field', { evidenceNeeded: undefined }, /four required string fields/],
+    ['foreign snapshot', { snapshot: 'd'.repeat(64) }, /verified decision snapshot/],
+    ['ineligible action', { action: 'repair-no-longer-eligible' }, /outside the eligible set/],
+  ];
+  for (const [name, patch, expected] of cases) await t.test(name, async (t) => {
+    const h = await harness(t, { ...agentic, lensResponse: twoFindings, decideAction(snapshot) {
+      const reply = { ...selectAction(snapshot, snapshot.actions[1].id), ...patch };
+      if (Object.hasOwn(patch, 'evidenceNeeded') && patch.evidenceNeeded === undefined) delete reply.evidenceNeeded;
+      return reply;
+    } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    const status = await h.invoke({ action: 'status', ...select });
+    const saved = h.read(`${decisionKey}:verdict`);
+    const valid = Array.isArray(expected);
+    assert.equal(result.status, valid ? 'verified-draft' : 'blocked');
+    assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, valid ? 1 : 0);
+    assert.equal(h.questions.length, 0);
+    assert.equal(h.decisions.length, 1);
+    assert.equal(h.read('native-run:coordination-budget:2'), undefined);
+    if (valid) {
+      const original = selectAction(h.decisions[0], h.decisions[0].actions[1].id);
+      assert.deepEqual(saved.proposal, { ...original, reason: expected[0] ?? original.reason,
+        evidenceNeeded: expected[1] ?? original.evidenceNeeded });
+    } else {
+      assert.equal(saved.proposal, undefined);
+      assert.match(result.reason, expected);
+      assert.equal(status.result.reason, result.reason);
+      assert.equal(status.current.reason, result.reason);
+      assert(!JSON.stringify([saved, status]).includes('private-fixture-note'));
+    }
+  });
+});
+
 test('agentic runner makes only evidence-bound choices at real forks', async (t) => {
-  const agentic = { agentic: true, loop: true, panel: true, observePanelCapacity: true };
-  const selectAction = (snapshot, action) => ({ snapshot: snapshot.fingerprint, action,
-    reason: 'Address the selected verified defect first.', evidenceNeeded: 'Independent review of the corrected head.' });
-  const twoFindings = (subject, receipt) => subject.candidate.head === target.head && subject.lens.id !== 'security'
-    ? { ...receipt, finding: { ...panelFinding, invariant: `Keep ${subject.lens.id} evidence current` } } : receipt;
   for (const selection of [0, 1]) await t.test(`repair choice ${selection + 1}`, async (t) => {
     const h = await harness(t, { ...agentic, lensResponse: twoFindings,
       decideAction: (snapshot) => selectAction(snapshot, snapshot.actions[selection].id),
@@ -711,7 +835,7 @@ test('agentic runner makes only evidence-bound choices at real forks', async (t)
     let loseReply = true;
     const h = await harness(t, { ...agentic, lensResponse: twoFindings,
       observeDecisionRoute: async () => true,
-      decideAction: (snapshot) => selectAction(snapshot, snapshot.actions[1].id),
+      decideAction: (snapshot) => ({ ...selectAction(snapshot, snapshot.actions[1].id), reason: 'r'.repeat(247) }),
       afterClaim(key) {
         if (loseReply && key.endsWith(':coordination:repair-1:verdict')) {
           loseReply = false;
@@ -726,6 +850,7 @@ test('agentic runner makes only evidence-bound choices at real forks', async (t)
     assert.equal(h.decisions.length, 1);
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').length, 1);
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 1);
+    assert.equal(h.read(`${decisionKey}:verdict`).proposal.reason, boundedNotice);
     assert.equal(h.read('native-run:coordination-budget:2'), undefined);
   });
   await t.test('an interrupted coordinator reservation is never replayed', async (t) => {
@@ -826,16 +951,22 @@ test('agentic runner preserves correction groups when reviewers reuse a prior ca
 test('agentic runner reconciles a late coordinator settlement without replay or double charge', async (t) => {
   const lifecycle = ['lifecycle', 'startup-model', 'wrong-startup-model', 'late-model-change', 'mismatched-turn', 'wrong-reply-turn'];
   const safe = ['proposal', 'fallback', 'lifecycle', 'startup-model', 'failed'];
-  for (const scenario of [...safe, ...lifecycle.filter((name) => !safe.includes(name)),
+  const rejected = ['oversized-reply', 'malformed-reply'];
+  for (const scenario of [...safe, ...rejected, ...lifecycle.filter((name) => !safe.includes(name)), 'wrong-native-model',
     'permission', 'nested-agent', 'cancelled', 'tool-count', 'unknown-count']) await t.test(scenario, async (t) => {
     const usable = !['fallback', 'failed'].includes(scenario);
-    const unsafe = !safe.includes(scenario);
+    const unsafe = !safe.includes(scenario) && !rejected.includes(scenario);
     let visible = false;
     const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
       projectUsage: (agents) => agents.flatMap((agent) => !agent.label.includes(':coordination:') ? [agent] : !visible ? [] :
-        [{ ...agent, status: scenario === 'failed' ? 'failed' : agent.status }]),
+        [{ ...agent, status: scenario === 'failed' ? 'failed' : agent.status,
+          ...(scenario === 'wrong-native-model' && { model: { resolved: 'foreign-model' } }) }]),
       projectEvents(events) {
         return events.flatMap((event) => {
+          if (rejected.includes(scenario) && event.type === 'assistant.message' && event.agentId.startsWith('decision-')) {
+            const content = scenario === 'oversized-reply' ? 'private-fixture-note'.repeat(2000) : '{private-fixture-note';
+            return [{ ...event, data: { ...event.data, content } }];
+          }
           if (lifecycle.includes(scenario) && event.type === 'assistant.message' && event.agentId.startsWith('decision-')) {
             const { model, reasoningEffort } = h.profile.selections.coordinator;
             const entry = (type, data) => ({ ...event, id: type, type, data });
@@ -859,7 +990,7 @@ test('agentic runner reconciles a late coordinator settlement without replay or 
         });
       },
       decideAction: (snapshot) => usable ? { snapshot: snapshot.fingerprint, action: snapshot.actions[1].id,
-        reason: 'Address the second defect first.', evidenceNeeded: 'Independent re-review.' } : undefined,
+        reason: 'Address the second defect first.', evidenceNeeded: 'e'.repeat(247) } : undefined,
       lensResponse: (subject, receipt) => subject.candidate.head === target.head && subject.lens.id !== 'security'
         ? { ...receipt, finding: { ...panelFinding, invariant: 'Verify ' + subject.lens.id } } : receipt,
       answer(form) {
@@ -872,6 +1003,17 @@ test('agentic runner reconciles a late coordinator settlement without replay or 
     assert(!h.questions.some(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')));
     visible = true;
     const resumed = await h.invoke({ action: 'resume', ...select });
+    if (rejected.includes(scenario)) {
+      assert.equal(resumed.result.status, 'blocked');
+      assert.match(resumed.result.reason, scenario === 'oversized-reply' ? /accepted input limit/ : /four required string fields/);
+      assert.equal(h.read(`${decisionKey}:verdict`).proposal, undefined);
+      assert(!JSON.stringify(resumed).includes('private-fixture-note'));
+      assert(!h.questions.some(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')));
+      assert.equal(h.decisions.length, 1);
+      assert.equal(h.read('native-run:coordination-budget:2'), undefined);
+      assert(!h.calls.some(({ attempt }) => ['correct', 'proof'].includes(attempt.phase)));
+      return;
+    }
     if (unsafe) {
       assert.equal(resumed.nativeStatus, 'paused');
       assert(!h.calls.some(({ attempt }) => ['correct', 'proof'].includes(attempt.phase)));
@@ -883,6 +1025,7 @@ test('agentic runner reconciles a late coordinator settlement without replay or 
     assert.equal(resumed.result.status, 'verified-draft');
     assert.equal(h.decisions.length, 1);
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'correct').length, 1);
+    if (usable) assert.equal(h.read(`${decisionKey}:verdict`).proposal.evidenceNeeded, boundedNotice);
     assert.equal(h.questions.filter(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')).length, usable ? 0 : 1);
     assert.equal(h.read('native-run:coordination-budget:2'), undefined);
   });
@@ -927,7 +1070,7 @@ test('agentic runner resumes a declined or interrupted developer choice and char
       coordinatorAvailable: modelTried,
       decideAction(snapshot) {
         if (scenario === 'model-hold') return { snapshot: snapshot.fingerprint, action: 'hold',
-          reason: 'The two fixes have competing priorities.', evidenceNeeded: 'Developer prioritization.' };
+          reason: 'The two fixes have competing priorities.', evidenceNeeded: 'e'.repeat(247) };
       },
       lensResponse(subject, receipt) {
         return subject.candidate.head === target.head && subject.lens.id !== 'security'
@@ -966,6 +1109,7 @@ test('agentic runner resumes a declined or interrupted developer choice and char
       return;
     }
     assert.equal(first.status, 'paused');
+    if (scenario === 'model-hold') assert.equal(h.read(`${decisionKey}:escalation`).proposal.evidenceNeeded, boundedNotice);
     const waiting = await h.invoke({ action: 'status', ...select });
     assert.equal(waiting.coordination.state, 'input-required');
     assert.equal(waiting.attention, 'input-required');
@@ -1042,6 +1186,86 @@ test('agentic runner selectively recovers one settled review lens and preserves 
     assert.equal(h.decisions.length, 0);
     assert(!h.questions.some(({ requestedSchema }) => Object.hasOwn(requestedSchema.properties, 'action')));
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'publish-review').length, blocked ? 0 : 1);
+  });
+});
+
+test('native panel keeps the full 185-unit finding through restart, Address, and corrected-head review', async (t) => {
+  let visible = false;
+  const source = ' skills/factory/scripts/review-panel.mjs:74';
+  const evidence = 'The bound fixture demonstrates the state mismatch. '.padEnd(185 - source.length) + source;
+  const h = await harness(t, { ...agentic,
+    projectUsage: (agents) => agents.filter(({ label }) => visible || label !== 'native-run:review:lens:engineering:execute'),
+    respond({ attempt, result }) {
+      if (attempt.phase === 'triage') Object.assign(result.receipt, separateGate);
+      if (['publish-re-review', 'proof'].includes(attempt.phase)) assert.equal(attempt.inputs.revalidate.head, 'e'.repeat(40));
+      return result;
+    },
+    lensResponse(subject, receipt) {
+      return subject.candidate.head === target.head && subject.lens.id === 'engineering'
+        ? { ...receipt, finding: { ...panelFinding, evidence } } : receipt;
+    },
+  });
+  await h.invoke({ action: 'start', scope, reviewLensConcurrency: 1 });
+  assert.equal((await h.settle()).status, 'paused');
+  const peer = h.read('native-run:review:lens:architecture:result');
+  assert(peer);
+  assert.equal(h.read('native-run:publish-review:intent'), undefined);
+  visible = true;
+  h.connect();
+  assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+  assert.deepEqual(h.read('native-run:review:lens:architecture:result'), peer);
+  assert.deepEqual(h.lenses.map(({ subject }) => [subject.candidate.head, subject.lens.id]),
+    [target.head, 'e'.repeat(40)].flatMap((head) => ['architecture', 'engineering', 'security'].map((id) => [head, id])));
+  assert(h.lenses.every(({ prompt }) => /Finding evidence: aim for 160, hard limit 256/.test(prompt)));
+  const phases = h.calls.map(({ attempt }) => attempt.phase);
+  assert.equal(h.peak, 1);
+  assert.deepEqual(phases.filter((phase) => ['publish-review', 'correct', 'revalidate', 'publish-re-review', 'proof'].includes(phase)),
+    ['publish-review', 'correct', 'revalidate', 'publish-re-review', 'proof']);
+  const { attempt: initial } = h.calls.find(({ attempt }) => attempt.phase === 'publish-review');
+  assert.equal(initial.inputs.review.clean, false);
+  assert(initial.inputs.review.panel.body.includes(`Evidence: ${evidence}.`));
+  const { attempt: address } = h.calls.find(({ attempt }) => attempt.phase === 'correct');
+  assert.equal(address.inputs.correction.feedback.source, evidence);
+  const { attempt: proof } = h.calls.find(({ attempt }) => attempt.phase === 'proof');
+  assert.equal(proof.inputs['publish-re-review'].publication.candidate.head, 'e'.repeat(40));
+  assert.equal(proof.inputs['publish-re-review'].publication.candidate.baseSha, scope.baseSha);
+});
+
+test('native panel holds on format only with attributable evidence and never leaks rejected values', async (t) => {
+  const sentinel = 'fixture-private-sentinel';
+  for (const [kind, problem] of [['missing', 'missing'], ['unsafe', 'unsafe'], ['oversized', 'over hard limit'],
+    ['foreign'], ['stale'], ['incomplete history']]) await t.test(kind, async (t) => {
+    const h = await harness(t, { ...agentic,
+      readEventPage: kind === 'incomplete history' ? (page) => ({ ...page, hasMore: true }) : undefined,
+      lensResponse(subject, receipt) {
+        if (subject.lens.id !== 'engineering') return receipt;
+        if (kind === 'incomplete history') return;
+        receipt.finding = { ...panelFinding, evidence: kind === 'missing' ? undefined : kind === 'unsafe'
+          ? `credential: ${sentinel}` : `${sentinel} `.padEnd(257, 'x') };
+        if (kind === 'foreign') receipt.binding = 'f'.repeat(64);
+        if (kind === 'stale') receipt.candidate = { ...subject.candidate, head: 'd'.repeat(40) };
+        return receipt;
+      },
+    });
+    await h.invoke({ action: 'start', scope, reviewLensConcurrency: 1 });
+    const { result } = await h.settle();
+    assert.equal(result.status, 'blocked');
+    const key = 'native-run:review:lens:engineering';
+    assert.equal(h.read(`${key}:result`), undefined);
+    assert.equal(h.read(`${key}:format`)?.reason, problem ? result.reason : undefined);
+    const peer = h.read('native-run:review:lens:architecture:result');
+    assert(peer);
+    h.connect();
+    const status = await h.invoke({ action: 'status', ...select });
+    assert.deepEqual(h.read('native-run:review:lens:architecture:result'), peer);
+    const expected = problem ? `Review lens engineering: evidence is ${problem}` : 'native history could not be verified';
+    for (const value of [status.current.reason, result.report, JSON.stringify(h.logs), JSON.stringify(h.questions)]) {
+      assert(!value.includes(sentinel));
+    }
+    assert(status.current.reason.includes(expected));
+    assert(result.report.includes(expected));
+    assert(!h.lenses.some(({ label }) => label.includes(':repeat:')));
+    assert(!h.calls.some(({ attempt }) => ['publish-review', 'correct', 'proof'].includes(attempt.phase)));
   });
 });
 

@@ -247,8 +247,13 @@ credits use the exact native run total or measured direct-worker usage when
 the total is unavailable. Partial coverage and unmeasured values are labeled.
 The command never starts, resumes or watches work.
 
-Use `/factory owner/repo#123 --runner --status` for one issue's details. The
-legacy batch controls below are unchanged.
+Use `/factory owner/repo#123 --runner --status` for one issue's details.
+Pass `--v2` (`engine: "v2"`) on a fresh `--runner` start to use the thin,
+self-healing autonomous runner (`workloom-factory-v2`), which handles base
+sync, test/review/CI repair loops, and policy-gated delivery without rigid
+worker ceremony; see the
+[autonomous runner v2 reference](../skills/factory/references/autonomous-runner-v2.md).
+The legacy batch controls below are unchanged.
 
 ```text
 /factory status <batch-id>
