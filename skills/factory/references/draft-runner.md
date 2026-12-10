@@ -254,10 +254,12 @@ A classified capability hold retains its own prescribed action.
 The summary names the reserved branch and worktree identifier without
 exposing the local path. It distinguishes a verified worktree registration,
 a missing checkout and unverified local state. Factory checks registration
-against the session's repository without running Git in the held checkout.
-If the check exceeds its reporting deadline, local state stays unverified.
-It does not inspect local changes or infer that nothing was pushed from a
-missing PR receipt. A failed full gate after implementation
+against the session's repository. After registration is verified, a bounded
+read-only status check reports only whether top-level changes are present.
+It omits filenames and submodule state; use the branch in the repository's
+worktree list to locate the checkout. Unavailable state stays unverified.
+The report does not infer that nothing was pushed from a missing PR receipt.
+A failed full gate after implementation
 is not a no-effect preflight hold: keep the work, inspect the reserved checkout
 and obtain a passing full gate before seeking authorized continuation.
 Factory shows a retry command for verified Triage and Plan Critique holds

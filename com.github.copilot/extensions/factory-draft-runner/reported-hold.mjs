@@ -47,6 +47,10 @@ const prerequisites = {
     'Verify the applicable policy and obtain the required evidence.'],
   'owner-decision-missing': ['policy', 'A required owner decision is missing',
     'Record the required decision on the original issue.'],
+  'migration-approach-undecided': ['policy', 'No migration approach has been selected',
+    'Record the selected migration approach and its acceptance criteria on the original issue.'],
+  'target-api-version-missing': ['scope', 'The target API version is unspecified',
+    'Record the supported target API version and compatibility requirements on the original issue.'],
   'acceptance-evidence-missing': ['review', 'Required acceptance evidence is missing',
     'Provide the missing verification evidence against the original acceptance criteria.'],
   'dependency-unavailable': ['validation', 'A required dependency is unavailable',
@@ -145,6 +149,10 @@ function projectLegacy(reason) {
   if (/^(?:(?:missing|required) (?:exact|current)[ -]head proof|(?:exact|current)[ -]head proof (?:is )?(?:missing|required))$/.test(text))
     return { kind: 'proof-evidence' };
   if (/^(?:the )?(?:original )?issue is closed$/.test(text)) return prerequisite('issue-closed');
+  if (/^(?:the )?target api version (?:is missing|is unspecified|has not been specified)$/.test(text))
+    return prerequisite('target-api-version-missing');
+  if (/^(?:the )?owner (?:must|needs to) (?:choose|decide on) (?:a|the) migration approach$/.test(text))
+    return prerequisite('migration-approach-undecided');
   if (text === 'integration tests failed because the database is unavailable')
     return prerequisite('integration-database-unavailable');
   const refused = /^([a-z]{1,16}) connection (?:was |is )?refused$/.exec(text);

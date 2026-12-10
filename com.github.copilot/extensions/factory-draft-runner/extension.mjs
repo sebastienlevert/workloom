@@ -14,7 +14,7 @@ const journalAccess = {
   scanEntries: (...args) => journal.scanEntries(...args),
 };
 const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model));
-const workflowV2 = defineWorkflow(defineAutonomousWorkflow());
+const workflowV2 = defineWorkflow(defineAutonomousWorkflow({ journal: journalAccess }));
 const session = await joinSession({
   workflows: [workflow, workflowV2],
   tools: [{

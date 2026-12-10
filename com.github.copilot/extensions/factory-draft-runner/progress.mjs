@@ -230,7 +230,10 @@ function holdGuidance(entry, scope, observation) {
   const state = {
     reserved: 'reserved; not inspected',
     missing: 'checkout path missing; branch publication not inferred',
-    present: 'checkout registration verified; local changes not inspected',
+    present: 'checkout registration verified; ' + ({
+      present: 'local changes observed',
+      none: 'no top-level local changes observed',
+    }[checkout.changes] ?? 'local changes not verified'),
     'not-verified': 'local state not verified; inspect the reserved checkout',
   }[checkout.state];
   return {
@@ -243,6 +246,7 @@ function holdGuidance(entry, scope, observation) {
         'Reconcile the original run and reserved successor read-only; do not replay or start another write.',
       reportedHoldAction(entry.reportedHold), entry.diagnostic && projectDiagnostic(entry.diagnostic)?.action]
       .filter(Boolean).join(' ') || holdNext[entry.phase.id] || 'Inspect this run and resolve the verified prerequisite before continuing.') +
+      (checkout.state === 'present' ? ' Use git worktree list in this repository to locate the exact branch.' : '') +
       (reference ? ' ' + escapeProse(reference) : ''),
   };
 }

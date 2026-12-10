@@ -1,11 +1,15 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { githubHost, githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
+import { lstat, open, readlink } from 'node:fs/promises';
+import { dirname, join, win32 } from 'node:path';
+import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
+import { digest } from '../journal.mjs';
 
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
 
 export function defaultExec(file, args, options = {}) {
   const { cwd, input, timeout = 60_000, signal, env } = options;
@@ -136,6 +140,10 @@ export function createReality({
 
   async function readIssue(issueNumber, signal) {
     const data = await ghApi(`${repoRoot}/issues/${issueNumber}`, { signal });
+    if (data.number !== issueNumber || data.pull_request || typeof data.title !== 'string' ||
+        !('body' in data) || (data.body !== null && typeof data.body !== 'string')) {
+      throw new Error('Could not read original issue acceptance.');
+    }
     return {
       number: data.number,
       title: data.title,
@@ -168,6 +176,7 @@ export function createReality({
       headSha: pr.head?.sha,
       baseSha: pr.base?.sha,
       baseRef: pr.base?.ref,
+      headRef: pr.head?.ref,
       mergeCommitSha: pr.merge_commit_sha ?? null,
     };
   }
@@ -184,6 +193,7 @@ export function createReality({
       isDraft: Boolean(pr.draft),
       mergeable: pr.mergeable,
       headSha: pr.head?.sha,
+      headRef: pr.head?.ref,
       baseSha: pr.base?.sha,
       baseRef: pr.base?.ref,
       headRepoFullName: pr.head?.repo?.full_name ?? null,
@@ -207,15 +217,36 @@ export function createReality({
     return repoDir ?? dirname(worktree);
   }
 
+  async function verifyOrigin(cwd, signal) {
+    for (const [kind, flags] of [['fetch', []], ['push', ['--push']]]) {
+      let target;
+      try {
+        const { stdout } = await exec('git', ['--no-pager', 'remote', 'get-url', ...flags, '--all', 'origin'], { cwd, signal });
+        target = parseGitHubRemote(stdout.replace(/\r?\n$/, ''));
+      } catch {
+        signal?.throwIfAborted();
+      }
+      if (target?.host !== host || target.repository !== repository.toLowerCase()) {
+        throw new Error(`Checkout origin ${kind} destination does not match the admitted GitHub repository.`);
+      }
+    }
+  }
+
+  async function verifyWorktree({ worktree, branch, signal }) {
+    if (await git(worktree, ['rev-parse', '--show-prefix'], { signal }) !== '' ||
+        await git(worktree, ['branch', '--show-current'], { signal }) !== branch) {
+      throw new Error('Checkout root or branch does not match the admitted worktree.');
+    }
+    await verifyOrigin(worktree, signal);
+  }
+
   async function ensureWorktree({ worktree, branch, base, signal }) {
     if (existsSync(join(worktree, '.git'))) {
-      const current = await git(worktree, ['branch', '--show-current'], { signal });
-      if (current !== branch) {
-        throw new Error(`Worktree ${worktree} is on branch "${current}", expected "${branch}"`);
-      }
+      await verifyWorktree({ worktree, branch, signal });
       return { worktree, reused: true };
     }
     const baseRepo = await resolveBaseRepo(worktree, signal);
+    await verifyOrigin(baseRepo, signal);
     await git(baseRepo, ['fetch', 'origin', '--prune', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
     let branchExists = false;
     try {
@@ -230,45 +261,255 @@ export function createReality({
     return { worktree, reused: false };
   }
 
-  async function syncBase({ worktree, base, signal }) {
+  async function syncBase({ worktree, branch, base, expectedHead, signal }) {
+    await verifyWorktree({ worktree, branch, signal });
     await git(worktree, ['fetch', 'origin', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
     const baseSha = await git(worktree, ['rev-parse', `refs/remotes/origin/${base}`], { signal });
     let headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
+    if (expectedHead && headSha !== expectedHead) throw new Error('Checkout head changed before base sync.');
+    const mergeHead = await readMergeHead(worktree, signal);
+    if (mergeHead) {
+      if (mergeHead !== baseSha) throw new Error('Unfinished merge targets an earlier base; reconcile it before continuing.');
+      const files = await git(worktree, ['diff', '--name-only', '--diff-filter=U'], { signal });
+      return { status: 'conflicts', baseSha, headSha, conflictFiles: files ? files.split(/\r?\n/) : [] };
+    }
     try {
-      await git(worktree, ['merge-base', '--is-ancestor', baseSha, 'HEAD'], { signal });
+      await git(worktree, ['merge-base', '--is-ancestor', baseSha, expectedHead ?? 'HEAD'], { signal });
       return { status: 'up-to-date', baseSha, headSha, conflictFiles: [] };
     } catch { /* Not an ancestor yet; merge non-destructively. */ }
 
     try {
       await git(worktree, ['merge', '--no-ff', '--no-edit', baseSha], { signal });
-      headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
-      return { status: 'merged', baseSha, headSha, conflictFiles: [] };
     } catch {
       const conflictsRaw = await git(worktree, ['diff', '--name-only', '--diff-filter=U'], { signal });
       const conflictFiles = conflictsRaw ? conflictsRaw.split(/\r?\n/).filter(Boolean) : [];
       if (!conflictFiles.length) throw new Error('Git merge failed without conflict markers');
       return { status: 'conflicts', baseSha, headSha, conflictFiles };
     }
+    if (expectedHead) {
+      const [merged, ...parents] = (await git(worktree, ['rev-list', '--parents', '-1', 'HEAD'], { signal })).split(' ');
+      if (!isSha(merged) || parents.length !== 2 || parents[0] !== expectedHead || parents[1] !== baseSha) {
+        throw new Error('Checkout head is not the observed base sync commit.');
+      }
+      headSha = merged;
+    } else {
+      headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
+    }
+    return { status: 'merged', baseSha, headSha, conflictFiles: [] };
   }
 
-  async function worktreeState({ worktree, baseSha, signal }) {
+  async function dirtyContent(worktree, entries, signal) {
+    const paths = [...new Set(entries.map((entry) => entry.slice(3)))].sort();
+    if (paths.length > 512) throw new Error('Dirty checkout exceeds the content evidence path bound.');
+    let remaining = MAX_DIRTY_BYTES;
+    const files = [];
+    const sameStat = (a, b) => a && b && ['dev', 'ino', 'mode', 'size', 'mtimeNs', 'ctimeNs'].every((key) => a[key] === b[key]);
+    const stat = (path) => lstat(path, { bigint: true }).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    for (const path of paths) {
+      signal?.throwIfAborted();
+      const parts = path.split('/');
+      if (path.includes('\ufffd') || process.platform === 'win32' && win32.isAbsolute(path) ||
+          parts.some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git' ||
+            process.platform === 'win32' && /[\\:]/.test(part))) {
+        throw new Error('Dirty checkout contains an unsupported path.');
+      }
+      let parent = worktree;
+      for (const part of parts.slice(0, -1)) {
+        parent = join(parent, part);
+        const info = await stat(parent);
+        if (info && !info.isDirectory()) throw new Error('Dirty checkout path traverses a non-directory.');
+      }
+      const file = join(worktree, ...parts);
+      const before = await stat(file);
+      if (!before) {
+        files.push([path, null]);
+        continue;
+      }
+      if (before.isSymbolicLink()) {
+        files.push([path, 'link', (await readlink(file, { encoding: 'buffer' })).toString('base64')]);
+      } else if (before.isFile() && before.size <= BigInt(remaining)) {
+        const handle = await open(file, 'r');
+        try {
+          if (!sameStat(before, await handle.stat({ bigint: true }))) throw new Error('Dirty checkout changed while reading its contents.');
+          const hash = createHash('sha256');
+          let bytes = 0;
+          for await (const chunk of handle.createReadStream({ autoClose: false, end: Number(before.size), signal })) {
+            bytes += chunk.length;
+            hash.update(chunk);
+          }
+          if (BigInt(bytes) !== before.size || !sameStat(before, await handle.stat({ bigint: true }))) {
+            throw new Error('Dirty checkout changed while reading its contents.');
+          }
+          remaining -= bytes;
+          files.push([path, Number(before.mode), hash.digest('hex')]);
+        } finally {
+          await handle.close();
+        }
+      } else {
+        throw new Error('Dirty checkout contains an unsupported entry or exceeds the content evidence byte bound.');
+      }
+      if (!sameStat(before, await stat(file))) throw new Error('Dirty checkout changed while reading its contents.');
+    }
+    return files;
+  }
+
+  async function worktreeState({ worktree, baseSha, includeDirtyContent = false, signal }) {
     const headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
-    const countRaw = await git(worktree, ['rev-list', '--count', `${baseSha}..HEAD`], { signal });
-    const dirtyRaw = await git(worktree, ['status', '--porcelain=v1'], { signal });
-    const dirtyFiles = dirtyRaw ? dirtyRaw.split(/\r?\n/).filter(Boolean) : [];
+    const branch = await git(worktree, ['branch', '--show-current'], { signal });
+    const countRaw = baseSha ? await git(worktree, ['rev-list', '--count', `${baseSha}..HEAD`], { signal }) : null;
+    const statusArgs = ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'];
+    const dirtyRaw = includeDirtyContent
+      ? (await exec('git', ['--no-pager', ...statusArgs, '-z', '--no-renames'], { cwd: worktree, signal })).stdout
+      : await git(worktree, statusArgs, { signal });
+    const dirtyFiles = dirtyRaw.split(includeDirtyContent ? '\0' : /\r?\n/).filter(Boolean);
     const conflictsRaw = await git(worktree, ['diff', '--name-only', '--diff-filter=U'], { signal });
     const conflictFiles = conflictsRaw ? conflictsRaw.split(/\r?\n/).filter(Boolean) : [];
-    return { headSha, commitsAhead: Number(countRaw) || 0, dirtyFiles, conflictFiles };
+    const mergeHead = await readMergeHead(worktree, signal);
+    let dirtyFingerprint;
+    if (includeDirtyContent && dirtyFiles.length) {
+      const index = await git(worktree, ['ls-files', '--stage', '-z'], { signal });
+      dirtyFingerprint = digest([index, await dirtyContent(worktree, dirtyFiles, signal)]);
+    }
+    return { branch, headSha, ...(baseSha ? { commitsAhead: Number(countRaw) || 0 } : {}), dirtyFiles, conflictFiles, mergeHead, dirtyFingerprint };
+  }
+
+  function readMergeHead(worktree, signal) {
+    return git(worktree, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], { signal }).catch((error) => {
+      if (error.code !== 1 || signal?.aborted) throw error;
+      return null;
+    });
   }
 
   async function readDiff({ worktree, baseSha, headSha, maxBytes = 48_000, signal }) {
-    const stat = await git(worktree, ['diff', '--stat', `${baseSha}..${headSha}`], { signal });
-    const rawPatch = await git(worktree, ['diff', `${baseSha}..${headSha}`], { signal });
+    if (!isSha(baseSha) || !isSha(headSha)) throw new Error('Review diff requires exact revisions.');
+    const gitDiff = (flags) => exec('git', ['--no-pager', 'diff', '--no-ext-diff', '--no-textconv',
+      '--no-color', '--no-renames', '--ignore-submodules=none', '--submodule=short', ...flags, baseSha, headSha, '--'], { cwd: worktree, signal });
+    const [{ stdout: stat }, { stdout: filesRaw }, { stdout: rawPatch }] = await Promise.all([
+      gitDiff(['--stat']), gitDiff(['--name-only', '-z']), gitDiff(['--binary', '--full-index']),
+    ]);
+    const files = filesRaw.split('\0').filter(Boolean);
+    const broadImpact = /^(?:GIT binary patch|(?:(?:new|deleted) file |old |new )mode (?:120000|160000)|index .* (?:120000|160000)\r?$|Submodule )/m.test(rawPatch);
     const truncated = Buffer.byteLength(rawPatch, 'utf8') > maxBytes;
     const patch = truncated
       ? `${Buffer.from(rawPatch, 'utf8').subarray(0, maxBytes).toString('utf8')}\n...[diff truncated at ${maxBytes} bytes; inspect files directly in worktree]`
       : rawPatch;
-    return { stat, patch, truncated };
+    return { stat, files, patch, truncated, broadImpact };
+  }
+
+  async function isAncestor({ worktree, fromSha, toSha, signal }) {
+    if (!isSha(fromSha) || !isSha(toSha)) return false;
+    await git(worktree, ['merge-base', '--is-ancestor', fromSha, toSha], { signal });
+    return true;
+  }
+
+  async function readReviewPolicy({ base }) {
+    const native = readNativeRules({ host, repository, branch: base });
+    if (!native.login || native.login.toLowerCase() !== actor.toLowerCase() ||
+        !native.identityVerified || !native.writeAccessVerified) {
+      throw new Error('Authenticated actor or repository write access does not match the admitted item.');
+    }
+    const verified = (api, allowed) => {
+      const reads = native.reads?.filter((read) => read?.api === api);
+      return reads?.length === 1 && allowed.includes(reads[0].availability);
+    };
+    if (native.status === 'blocked' || native.reads?.length !== 2 ||
+        !verified('branch-protection', ['available', 'not-protected', 'feature-unavailable']) ||
+        !verified('effective-rules', ['available', 'feature-unavailable'])) {
+      throw new Error('Could not verify applicable native review policy.');
+    }
+    return digest(native.reads);
+  }
+
+  async function readChangedFiles({ worktree, fromSha, toSha, signal }) {
+    if (!fromSha || !toSha || fromSha === toSha) return [];
+    if (!isSha(fromSha) || !isSha(toSha)) throw new Error('Changed files require exact revisions.');
+    const raw = await git(worktree, ['diff', '--name-only', '--no-renames', '-z', fromSha, toSha, '--'], { signal });
+    return raw.split('\0').filter(Boolean);
+  }
+
+  const trustedAssociations = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+  async function readPrFeedback({ pr, headSha, signal }) {
+    const items = [];
+    // 1. Query unresolved, non-outdated review threads via GraphQL; require trusted collaborator & exclude actor/bots.
+    try {
+      const [repoOwner, repoName] = repository.split('/');
+      const data = await ghGraphql(
+        `query($owner:String!,$name:String!,$number:Int!){
+          repository(owner:$owner,name:$name){
+            pullRequest(number:$number){
+              reviewThreads(first:50){
+                nodes{
+                  isResolved
+                  isOutdated
+                  path
+                  line
+                  comments(last:10){
+                    nodes{
+                      databaseId
+                      body
+                      author{ login __typename }
+                      authorAssociation
+                      commit{ oid }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }`,
+        { owner: repoOwner, name: repoName, number: pr },
+        signal
+      );
+      const threads = data?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
+      for (const thread of threads) {
+        if (thread.isResolved || thread.isOutdated) continue;
+        const comments = thread.comments?.nodes ?? [];
+        const latest = comments.at(-1);
+        if (!latest || typeof latest.body !== 'string' || !latest.body.trim()) continue;
+        if (latest.body.includes('<!-- workloom:v2-')) continue;
+        const login = latest.author?.login ?? '';
+        if (!login || latest.author?.__typename === 'Bot') continue;
+        if (login.toLowerCase() === actor.toLowerCase()) continue;
+        if (!trustedAssociations.has(latest.authorAssociation)) continue;
+        if (headSha && latest.commit?.oid && latest.commit.oid !== headSha) continue;
+        items.push({
+          id: `thread:${latest.databaseId ?? `${thread.path}:${thread.line}`}`,
+          author: login,
+          path: thread.path ?? null,
+          line: thread.line ?? null,
+          body: sanitizeText(latest.body).slice(0, 1200),
+        });
+      }
+    } catch { /* Fall through to review-level check if GraphQL threads are unavailable. */ }
+
+    // 2. Include active CHANGES_REQUESTED reviews bound to headSha from trusted collaborators (excluding actor/bots).
+    const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal }).catch(() => []);
+    const latestByUser = new Map();
+    for (const r of Array.isArray(reviews) ? reviews : []) {
+      const login = r.user?.login?.toLowerCase();
+      if (!login || r.user?.type === 'Bot' || login === actor.toLowerCase()) continue;
+      if (!trustedAssociations.has(r.author_association)) continue;
+      if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) {
+        latestByUser.set(login, r);
+      }
+    }
+    for (const r of latestByUser.values()) {
+      if (r.state !== 'CHANGES_REQUESTED') continue;
+      if (headSha && r.commit_id && r.commit_id !== headSha) continue;
+      if (typeof r.body !== 'string' || !r.body.trim() || r.body.includes('<!-- workloom:v2-')) continue;
+      items.push({
+        id: `review:${r.id}`,
+        author: r.user?.login ?? 'reviewer',
+        path: null,
+        line: null,
+        body: sanitizeText(r.body).slice(0, 1200),
+      });
+    }
+    return items;
   }
 
   function detectValidationCommands(worktree, baseSha, explicitCommands) {
@@ -310,9 +551,11 @@ export function createReality({
     return { ok: true, passed, failedCommand: null, outputTail: '' };
   }
 
-  async function pushBranch({ worktree, branch, signal }) {
+  async function pushBranch({ worktree, branch, expectedHead, signal }) {
+    await verifyWorktree({ worktree, branch, signal });
     const headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
-    await git(worktree, ['push', 'origin', `HEAD:refs/heads/${branch}`], { signal });
+    if (expectedHead && headSha !== expectedHead) throw new Error('Checkout head changed before push.');
+    await git(worktree, ['push', 'origin', `${expectedHead ?? 'HEAD'}:refs/heads/${branch}`], { signal });
     const remoteSha = await readRemoteRef(branch, signal);
     if (remoteSha !== headSha) {
       throw new Error(`Push verification failed: local ${headSha} != remote ${remoteSha}`);
@@ -337,35 +580,58 @@ export function createReality({
     return { ...verified, created: true };
   }
 
-  async function postCommentIdempotent({ number, marker, body, signal }) {
+  const matchesPublication = (entry, safeBody) => typeof safeBody === 'string' && entry?.body === safeBody &&
+    entry.user?.login?.toLowerCase() === actor.toLowerCase() && Number.isSafeInteger(entry.id) &&
+    typeof entry.html_url === 'string' && entry.html_url.startsWith(`${githubRoot({ host, repository })}/`);
+
+  async function postCommentIdempotent({ number, marker, body, verify = false, signal }) {
+    const safeBody = `${marker}\n${sanitizeText(body)}`;
     const comments = await ghApi(`${repoRoot}/issues/${number}/comments?per_page=100`, { paginate: true, signal });
-    const existing = comments.find((c) => typeof c.body === 'string' && c.body.includes(marker));
+    const existing = comments.find((c) => verify ? matchesPublication(c, safeBody) &&
+      c.issue_url?.endsWith(`/${repoRoot}/issues/${number}`) :
+      typeof c.body === 'string' && c.body.includes(marker));
     if (existing) {
       return { id: existing.id, url: existing.html_url, reused: true };
     }
-    const safeBody = `${marker}\n${sanitizeText(body)}`;
     const posted = await ghApi(`${repoRoot}/issues/${number}/comments`, {
       method: 'POST',
       body: { body: safeBody },
       signal,
     });
+    if (verify && (!matchesPublication(posted, safeBody) || !posted.issue_url?.endsWith(`/${repoRoot}/issues/${number}`))) {
+      throw new Error('Proof publication could not be verified.');
+    }
     return { id: posted.id, url: posted.html_url, reused: false };
   }
 
-  async function postReviewIdempotent({ pr, headSha, marker, body, signal }) {
+  async function postReviewIdempotent({ pr, headSha, marker, body, verify = false, signal }) {
+    const safeBody = `${marker}\n${sanitizeText(body)}`;
+    const matchesReview = (review) => review?.commit_id === headSha &&
+      review.state === 'COMMENTED' && matchesPublication(review, safeBody);
     const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal });
-    const existing = reviews.find((r) => r.commit_id === headSha && r.state === 'COMMENTED' &&
-      typeof r.body === 'string' && r.body.includes(marker));
+    const existing = reviews.find((r) => verify ? matchesReview(r) : r.commit_id === headSha &&
+      r.state === 'COMMENTED' && typeof r.body === 'string' && r.body.includes(marker));
     if (existing) {
       return { id: existing.id, url: existing.html_url, reused: true };
     }
-    const safeBody = `${marker}\n${sanitizeText(body)}`;
     const posted = await ghApi(`${repoRoot}/pulls/${pr}/reviews`, {
       method: 'POST',
       body: { commit_id: headSha, event: 'COMMENT', body: safeBody },
       signal,
     });
+    if (verify && !matchesReview(posted)) throw new Error('Independent review publication could not be verified.');
     return { id: posted.id, url: posted.html_url, reused: false };
+  }
+
+  async function verifyPublication({ kind, number, headSha, ref, signal }) {
+    const endpoint = kind === 'review'
+      ? `${repoRoot}/pulls/${number}/reviews/${ref.id}`
+      : `${repoRoot}/issues/comments/${ref.id}`;
+    const entry = await ghApi(endpoint, { signal });
+    return entry?.id === ref.id && entry.html_url === ref.url &&
+      matchesPublication(entry, entry.body) && digest(entry.body) === ref.hash &&
+      (kind === 'review' ? entry.commit_id === headSha && entry.state === 'COMMENTED'
+        : entry.issue_url?.endsWith(`/${repoRoot}/issues/${number}`));
   }
 
   async function inspectCi({ headSha, signal }) {
@@ -676,8 +942,12 @@ export function createReality({
     return { eligible: true, pr: livePr };
   }
 
-  async function markReady({ pr, nodeId, headSha, signal }) {
+  async function markReady({ pr, nodeId, headSha, base, baseSha, signal }) {
     const live = await readPr(pr, signal);
+    if (live.state !== 'open' || live.headSha !== headSha || (nodeId && live.nodeId !== nodeId) ||
+        (base && live.baseRef !== base) || (baseSha && live.baseSha !== baseSha)) {
+      throw new Error(`PR #${pr} changed before marking ready`);
+    }
     if (!live.isDraft) return live;
     await ghGraphql(
       'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft headRefOid}}}',
@@ -685,7 +955,8 @@ export function createReality({
       signal
     );
     const verified = await readPr(pr, signal);
-    if (verified.isDraft || verified.headSha !== headSha) {
+    if (verified.isDraft || verified.state !== 'open' || verified.headSha !== headSha ||
+        (base && verified.baseRef !== base) || (baseSha && verified.baseSha !== baseSha)) {
       throw new Error(`PR #${pr} ready transition could not be verified`);
     }
     return verified;
@@ -727,14 +998,20 @@ export function createReality({
     findPrByBranch,
     readPr,
     ensureWorktree,
+    verifyWorktree,
     syncBase,
     worktreeState,
     readDiff,
+    isAncestor,
+    readReviewPolicy,
+    readChangedFiles,
+    readPrFeedback,
     runValidation,
     pushBranch,
     ensureDraftPr,
     postCommentIdempotent,
     postReviewIdempotent,
+    verifyPublication,
     inspectCi,
     evaluateMergeGate,
     markReady,

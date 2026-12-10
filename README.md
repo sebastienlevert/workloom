@@ -41,7 +41,7 @@ Workloom to read the site.
 | [skill-eval](skills/skill-eval/SKILL.md) | Compare an explicitly selected workflow with a baseline using outcomes and effort. |
 | [triage](skills/triage/SKILL.md) | Assess new-issue impact/priority, rank or publish a backlog, recommend next X work, and assess review feedback. |
 | [post](skills/post/SKILL.md) | Publish reviewed findings at their PR diff lines. |
-| [address](skills/address/SKILL.md) | Fix feedback and conflicts, then reply with evidence. |
+| [address](skills/address/SKILL.md) | Fix feedback and conflicts on one PR or your own open PRs in one repository. |
 | [resolve](skills/resolve/SKILL.md) | Merge target advances into the PR branch, reconcile conflicts, and reply with evidence. |
 | [watch](skills/watch/SKILL.md) | Keep a PR's feedback, conflicts, and CI moving. |
 | [approve](skills/approve/SKILL.md) | Approve eligible PRs under repository policy. |
@@ -345,7 +345,7 @@ due owners in order, reuses unchanged evidence, and stops on completion or a
 stable blocker unless continued watching was explicitly requested. Legacy owned
 timers must be verified retired before their replacement is activated.
 
-`/address`, `/resolve` and `/review` support `--watch`: run once immediately,
+`/address`, `/resolve` and `/review` support exact-PR `--watch`: run once immediately,
 then repeat after **1h, 2h, 4h, 12h, then every 24h** while enabled. Newly detected
 GitHub activity requiring action within that skill's scope resets the next wait
 to **1h**; unchanged or irrelevant activity keeps backing off. Activity is
@@ -356,8 +356,20 @@ Each watch retains the skill's original scope and permissions. `/review --post`
 reviews first, then invokes `/post` to publish the result; combine it with
 `--watch` for recurring review and publication. Without explicit posting authority,
 review stays advisory. `/post` itself is one-shot and has no watch.
-Other skills' scheduling is unchanged. Daily execution requires the host session
-to remain available.
+
+`/address --repo owner/repo` makes one pass over your open, ready PRs in that
+repository. Use `--repo host/owner/repo` for an explicit Enterprise host and
+`--draft` to include drafts alongside ready PRs without changing readiness.
+Address handles existing actionable feedback and confirmed conflicts only.
+Repeat the same one-shot request in the same session to resume an exact owned
+checkpoint or continue scanning other PRs if that checkpoint is still blocked.
+Add `--watch` for one session-scoped schedule that rediscovers eligible PRs,
+including when there are none yet. Its quiet waits are **1h, 2h, 4h, 8h, then
+every 24h**; new actionable work resets the next wait to **1h**, and an
+incomplete scan without such work keeps the current wait.
+Use `/address status --repo owner/repo` or `/address stop --repo owner/repo`
+for the matching run. A watch is not an unattended service: daily execution
+requires the host session to remain available. Other skills' scheduling is unchanged.
 
 ## Install
 

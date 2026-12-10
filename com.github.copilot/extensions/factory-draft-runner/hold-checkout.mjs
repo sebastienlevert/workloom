@@ -103,5 +103,10 @@ async function inspectCheckout(scope, anchor, signal) {
   };
   if (![...destinations.values()].some(({ fetch, push }) =>
     fetch.length && push.length && [...fetch, ...push].every(matchesScope))) return;
-  return reservedCheckout(scope, 'present');
+  const registered = reservedCheckout(scope, 'present');
+  try {
+    const status = await git('--git-dir', admin, '--work-tree', checkout,
+      '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '--untracked-files=normal', '--ignore-submodules=all');
+    return { ...registered, changes: status.length ? 'present' : 'none' };
+  } catch { return registered; }
 }
