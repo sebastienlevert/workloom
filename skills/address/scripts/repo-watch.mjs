@@ -255,15 +255,15 @@ function observe(state, event) {
     const old = prior.findings[key];
     const unchanged = old?.evidence === finding.evidence;
     const wasHandled = unchanged && old.state === 'handled';
-    const actionable = finding.disposition === 'actionable' && !hold && !wasHandled && !finding.suppressed;
+    const actionable = finding.disposition === 'actionable' && !wasHandled && !finding.suppressed;
     const next = {
       evidence: finding.evidence,
       state: wasHandled || finding.disposition === 'handled' ? 'handled' : actionable ? 'actionable' : 'pending',
       attempts: unchanged ? old.attempts : 0,
       ...(finding.suppressed ? { suppressed: true } : {}),
     };
-    if (actionable && next.attempts < 3 && (checkpoint ? unchanged : !next.attempts)) {
-      if (!unchanged || old.state === 'pending') newActionable = true;
+    if (actionable && (!unchanged || old.state === 'pending')) newActionable = true;
+    if (actionable && !hold && next.attempts < 3 && (checkpoint ? unchanged : !next.attempts)) {
       calls.push(key);
     }
     current.findings[key] = next;

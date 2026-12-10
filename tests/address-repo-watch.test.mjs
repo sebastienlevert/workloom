@@ -242,6 +242,31 @@ test('complete quiet cadence, pending and incomplete scans, genuine unblocking, 
   assert.equal(h.owners.length, 1);
 });
 
+test('new feedback resets daily cadence without dispatching on dirty or queued PRs', () => {
+  for (const [guards, options, hold] of [
+    [{}, { worktree: { kind: 'dirty' } }, 'dirty'],
+    [{ queued: true }, {}, 'queue-or-auto-merge'],
+  ]) {
+    const h = harness();
+    h.start();
+    h.quiet();
+    let interval;
+    for (let i = 0; i < 4; i++) { h.due(); interval = h.quiet(); }
+    assert.equal(interval, '24h');
+
+    const sources = [{ id: 'comment1', author: 'reviewer' }];
+    for (const [actionable, interval] of [[true, '1h'], [false, '2h']]) {
+      h.due();
+      h.step('discover', { numbers: [8] });
+      assert.equal(h.inspect(8, { ...guards, sources }, [finding(['comment1'])], options).action, 'next-pr');
+      assert.equal(h.state.prs[8].hold, hold);
+      assert.equal(h.step('finish').actionable, actionable);
+      assert.equal(h.activate(), interval);
+    }
+    assert.equal(h.owners.length, 0);
+  }
+});
+
 test('unchanged conflicts and blockers do not reset; an exact owned checkpoint can resume but a lookalike cannot', () => {
   const h = harness();
   h.start();
