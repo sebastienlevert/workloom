@@ -1,0 +1,82 @@
+{
+  "scope": {
+    "repository": "test-owner/project",
+    "issue": 7,
+    "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "protocol": {
+    "riskyPlan": false,
+    "reviewPanel": true,
+    "validation": "separate"
+  },
+  "limits": {
+    "corrections": 2,
+    "dispatches": 32,
+    "resumes": 0
+  },
+  "outcomes": [
+    ["triage", "pass"],
+    ["draft-plan", "pass"],
+    ["plan", "write"],
+    ["implement", "write"],
+    ["validate", "pass"],
+    ["review:lens:architecture", "pass"],
+    ["review:lens:engineering", "finding", "current-owner"],
+    ["review:lens:security", "pass"],
+    ["publish-review", "write"],
+    ["correct", "write"],
+    ["revalidate-2", "pass"],
+    ["re-review-2:lens:architecture", "pass"],
+    ["re-review-2:lens:engineering", "finding", "current-validation"],
+    ["re-review-2:lens:security", "pass"],
+    ["publish-re-review-2", "write"],
+    ["correct-2", "write"],
+    ["revalidate-3", "pass"],
+    ["re-review-3:lens:architecture", "pass"],
+    ["re-review-3:lens:engineering", "pass"],
+    ["re-review-3:lens:security", "pass"],
+    ["publish-re-review-3", "write"],
+    ["proof-3", "write"],
+    ["assess", "pass"]
+  ],
+  "events": [],
+  "expected": {
+    "trace": [
+      "dispatch native-run:triage:execute",
+      "dispatch native-run:draft-plan:execute",
+      "dispatch native-run:plan:execute plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "write native-run:plan plan-comment comment=9 plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:implement:execute plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "write native-run:implement draft-pr pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb branch=feat/7-scenario plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:validate:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:review:lens:architecture:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "dispatch native-run:review:lens:engineering:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "dispatch native-run:review:lens:security:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "dispatch native-run:publish-review:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "write native-run:publish-review review-comment comment=41 pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "dispatch native-run:correct:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42 charge=1/2",
+      "write native-run:correct head-update pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee branch=feat/7-scenario previous=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "dispatch native-run:revalidate-2:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:re-review-2:lens:architecture:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "dispatch native-run:re-review-2:lens:engineering:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "dispatch native-run:re-review-2:lens:security:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "dispatch native-run:publish-re-review-2:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "write native-run:publish-re-review-2 review-comment comment=42 pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "dispatch native-run:correct-2:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42 charge=2/2",
+      "write native-run:correct-2 head-update pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081 branch=feat/7-scenario previous=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "dispatch native-run:revalidate-3:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081 plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "dispatch native-run:re-review-3:lens:architecture:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081",
+      "dispatch native-run:re-review-3:lens:engineering:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081",
+      "dispatch native-run:re-review-3:lens:security:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081",
+      "dispatch native-run:publish-re-review-3:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081 plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "write native-run:publish-re-review-3 review-comment comment=43 pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081",
+      "dispatch native-run:proof-3:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081 plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42",
+      "write native-run:proof-3 proof-comment comment=19 pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081",
+      "dispatch native-run:assess:execute pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081 plan=0de87ad2e72feae94c09811afbb25091ae244868a7423170c0a04239708ccf42"
+    ],
+    "terminal": {
+      "status": "verified-draft",
+      "candidate": "pr=12 base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa head=e1c05f8e49a880b484de1dcf3808ae93e7875081"
+    }
+  }
+}

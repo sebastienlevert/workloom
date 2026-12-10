@@ -7,6 +7,7 @@ export const roundBudget = 'The shared correction budget is exhausted. See the e
 export const roundStalled = 'Private plan feedback did not converge within the existing guards. See the exact-run critique page; a material change is needed before further work.';
 export const writerBlocked = 'The Plan Issue writer could not resolve the private feedback with existing access. See the exact-run critique page for the condition and next step.';
 export const roundAccess = 'The controller could not verify the private critique worker settlement and permission evidence; no revision was authorized.';
+const accessNextStep = 'Reconcile the exact critique access or settlement evidence before allowing another revision.';
 const redacted = '[Redacted: sensitive or private detail]';
 const unavailable = '[Unavailable: reviewer did not supply evidence]';
 const dispositions = new Set(['resolved', 'open']);
@@ -88,7 +89,7 @@ function entry(item, plans) {
   return { id: contentId(value), ...value };
 }
 
-function canonicalRound(raw, attempt, handoff, saved) {
+function canonicalRound(raw, attempt, handoff, saved, accessHold = false) {
   if (!keys(raw, saved ? [...Object.keys(metadata(attempt, handoff)), 'verdict', 'findings', 'advisories', 'dispositions', 'condition', 'nextStep', 'outstanding']
     : ['verdict', 'findings', 'advisories', 'dispositions', 'condition', 'nextStep']) ||
     !['accepted', 'revise', 'assess', 'external', ...(saved ? ['unavailable'] : [])].includes(raw.verdict) ||
@@ -124,7 +125,10 @@ function canonicalRound(raw, attempt, handoff, saved) {
   const safe = { ...metadata(attempt, handoff), verdict: missing ? 'unavailable' : raw.verdict, findings, advisories, dispositions,
     condition: missing ? condition ?? roundUnavailable : condition,
     nextStep: missing ? nextStep ?? 'Provide the missing or redacted material evidence privately.' : nextStep, outstanding };
-  if (bytes(safe) > maxRoundBytes) throw new Error('Review exceeds the complete-round transport limit');
+  const withAccessHold = (saved || accessHold) && safe.verdict === 'external' &&
+    condition === roundAccess && nextStep === accessNextStep;
+  const bounded = withAccessHold ? { ...safe, condition: null, nextStep: null } : safe;
+  if (bytes(bounded) > maxRoundBytes) throw new Error('Review exceeds the complete-round transport limit');
   if (saved && digest(safe) !== digest(raw)) throw new Error('Changed review round');
   return safe;
 }
@@ -182,8 +186,8 @@ export function holdRound(attempt, handoff, receipt) {
     advisories: advisories.map(fields),
     dispositions,
     condition: roundAccess,
-    nextStep: 'Reconcile the exact critique access or settlement evidence before allowing another revision.',
-  }, attempt, handoff, false);
+    nextStep: accessNextStep,
+  }, attempt, handoff, false, true);
   return { ...receipt, accepted: false, review };
 }
 

@@ -1,4 +1,5 @@
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
+import { isPanelHoldReason } from '../../../skills/factory/scripts/review-panel.mjs';
 import { unresolvedReviewFinding } from './runner.mjs';
 import { phaseDiagnostics } from './phase-start.mjs';
 import { privateCritiqueDiagnostics } from './private-critique.mjs';
@@ -158,6 +159,7 @@ const displayableHoldReasons = new Set([
 ]);
 function holdReason(id, reason) {
   if (id === 'draft-critique' && privateCritiqueDiagnostics.includes(reason)) return reason;
+  if (['review', 're-review'].includes(id) && isPanelHoldReason(reason)) return reason;
   if (displayableHoldReasons.has(reason)) return reason;
   if (id === 'revalidate-base' && typeof reason === 'string' &&
     /^The proposed advance changed verified private-planning evidence \((?:acceptance|dependencies|access|destination|policy)(?:, (?:acceptance|dependencies|access|destination|policy))*\)\.$/.test(reason)) return reason;
