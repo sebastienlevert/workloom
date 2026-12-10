@@ -13,7 +13,7 @@ import { digest } from './journal.mjs';
 import { coordinationPin, coordinationSnapshot, coordinatorRole, decide, decisionBalance,
   decisionGuidance, decisionSchema, developerPausePrefix, usesWorkflowCoordinator, verifyCoordinationPin } from './coordination.mjs';
 import { bindScope, issueKey, implementRetryKey, phases, phasesFor, feedbackPhases, runFactory, readSubmission, readTimeline, seedCheckpoint,
-  privatePredecessor, readPrivateRecovery, implementPredecessor, readImplementRecovery, selectPinnedPhase,
+  privatePredecessor, readPrivateRecovery, implementPredecessor, inspectImplementPredecessor, readImplementRecovery, selectPinnedPhase,
   dispatchCapabilityHold, dispatchDeveloperInput, repairIdentity, unresolvedReviewFinding } from './runner.mjs';
 import { bindCheckpoint, checkpointAcceptance, privateRecoveryCheckpointVersion } from './checkpoint.mjs';
 import { describeProgress, displayHoldReason, displayPostMergeEvidence, formatFinish, formatOverview, formatStatus, localTimestamp,
@@ -27,7 +27,8 @@ import { findV2Record, handleV2Action } from './v2/controller.mjs';
 import { workflowV2Name } from './v2/workflow.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
   readPromotion, revalidatePromotion } from './promotion.mjs';
-import { dispatchPrivateCritique, handoffFailure, privateCritiqueVersion, verifyImplementStartFailure, verifyLegacyPrivateFailure,
+import { dispatchPrivateCritique, handoffFailure, privateCritiqueVersion, inspectFinishingImplementStartFailure,
+  verifyImplementStartFailure, verifyLegacyPrivateFailure,
   verifySettledBaseMovement } from './private-critique.mjs';
 import { baseMovementVersion, baseRevalidation, scopeAtBase } from './private-base.mjs';
 import { phaseHoldKinds, PhaseStartError, workerStartFailure } from './phase-start.mjs';
@@ -786,7 +787,7 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff, pa
         'A previously dispatched successor might have made effects. Only verify the existing draft and evidence; never create or change anything.',
     ] : []),
     'Return only structured JSON. Echo attemptId and binding exactly. Use status passed with a verified receipt, blocked with reason for a concrete hold, or unknown with reason for ambiguous side effects.',
-    ...(packet ? [currentBlockerInstructions] : []),
+    ...(packet || handoff ? [currentBlockerInstructions] : []),
     `For passed, receipt fields are exactly baseSha: string and ${outputFields}${phase.id === 'plan' && readOnlyPlan ||
       phase.id === 'draft-critique' && privateRecovery ? ', acceptanceSha256: string (live issue-body SHA-256)' : ''}${proofFields}${validationFields}${verifyDeliveryPolicy ? ', deliveryPolicy: exact independently verified scope.deliveryPolicy' : ''}${verifyPanelPolicy ? ', panelPolicy: normalized trusted-base panel observation' : ''}${repairRoute ? ', finding: string only when clean is false' : ''}${loopFields}${capabilityFields}. Do not return raw logs, prompts or credentials.`,
     ...(attempt.capabilityProtocol ? [instructions['capability-holds']] : []),
@@ -1335,7 +1336,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
                 ? await dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, reviewOwner,
                   dispatch: (handoff, label) => nativeAgent(describeWorker(phase, attempt, mode, instructions, journal, handoff), {
                     label, schema: capabilitySchema({ ...replySchema, required: [...replySchema.required, 'handoffFingerprint'],
-                      properties: { ...replySchema.properties, handoffFingerprint: { type: 'string' },
+                      properties: { ...replySchema.properties, handoffFingerprint: { type: 'string' }, currentBlocker: currentBlockerSchema,
                         disposition: { type: 'string', enum: ['handoff-unusable'] } } }, attempt),
                     model: attempt.selection.model, reasoningEffort: attempt.selection.reasoningEffort,
                   }) })
@@ -1398,7 +1399,8 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
           const held = items.filter(({ result }) => result.status === 'blocked');
           return held.length > 0 && held.every(({ result, timeline }) => matchesTerminalHold(result, timeline));
         });
-        if (!batch) Object.assign(items[0], retryGuidance(ctx.runId, kickoff, journal, result, items[0].timeline));
+        if (!batch) Object.assign(items[0], await retryGuidance(ctx.session, kickoff, journal,
+          { runId: ctx.runId, result, status: 'completed' }, items[0].timeline, { finishing: true }));
         if (!feedbackProtocol) for (const item of items) {
           const byPhase = new Map(item.timeline.map((entry) => [entry.phase.id, entry]));
           item.timeline = phasesFor(item.scope, item.timeline[0]?.receipt?.validationMode === 'separate', critiqueRecovery, panelProtocol)
@@ -1434,14 +1436,37 @@ function matchesTerminalHold(result, timeline) {
 
 const factoryCommand = (scope, option) => '`/factory ' + githubRepoArg(scope) + '#' + scope.issue + ' --runner ' + option + '`';
 
-function retryGuidance(runId, kickoff, journal, result, timeline) {
-  const { scope, retryOf, checkpoint, promotion } = kickoff.binding;
-  if (!scope || retryOf || checkpoint || promotion || result?.inputRequired ||
-    journal.read(`${issueKey(scope)}:retry`) ||
-    !settledTriageHold({ status: 'completed', result, runId }, journal, timeline[0])) return;
-  const option = '--retry' + (scope.endpoint === 'merge' ? ' --merge' : scope.endpoint === 'ready' ? ' --mode ready' :
-    scope.deliveryPolicy?.selection === 'explicit' ? ' --mode draft' : '');
-  return { followUp: 'After resolving the blocker and rechecking the original scope, use ' + factoryCommand(scope, option) + '.' };
+async function retryGuidance(session, kickoff, journal, native, timeline, { finishing = false } = {}) {
+  const { scope, retryOf, checkpoint, promotion, implementRecovery } = kickoff.binding;
+  const { runId, result } = native;
+  if (!scope || checkpoint || promotion || implementRecovery || native.status !== 'completed' ||
+    !matchesTerminalHold(result, timeline) || pendingInput(journal, runId) ||
+    retryOf && result.phase !== 'implement') return;
+  const successor = retryOf ? implementRetryKey(scope) : `${issueKey(scope)}:retry`;
+  if (journal.read(successor)) return;
+  let prerequisite;
+  try {
+    if (settledTriageHold(native, journal, timeline[0])) {
+      prerequisite = 'After resolving the blocker and rechecking the original scope, use ';
+    } else if (result.phase === 'critique') {
+      bindCritiqueRetry(native, kickoff, journal, scope, timeline);
+      prerequisite = 'After correcting the existing owned plan without changing original acceptance, verifying the same base ' +
+        'and checking that the destination is unclaimed, use ';
+    } else if (result.phase === 'implement' && session) {
+      const prior = inspectImplementPredecessor(journal, scope, runId, kickoff.fingerprint);
+      assertSettledImplement(native, journal, runId, prior.hold);
+      verifyImplementOwners(kickoff.binding, scope);
+      await verifyInitialTriageHold(session, journal, scope, prior);
+      await (finishing ? inspectFinishingImplementStartFailure : verifyImplementStartFailure)(session, journal, native, prior.hold);
+      if (journal.read(successor) || pendingInput(journal, runId)) return;
+      prerequisite = 'After resolving the no-effect preflight blocker, verify the same base, unchanged issue acceptance and accepted plan, ' +
+        'and independently confirm no reserved checkout, branch or PR exists. With fresh retry authority, use ';
+    }
+  } catch { /* Unverified recovery eligibility must not hide the hold. */ }
+  if (!prerequisite) return;
+  const option = '--retry' + (scope.endpoint === 'merge' ? ' --merge' :
+    scope.deliveryPolicy?.selection === 'explicit' ? ` --mode ${scope.endpoint}` : '');
+  return { followUp: prerequisite + factoryCommand(scope, option) + '.' };
 }
 
 function displayResult(result, current, batchItems) {
@@ -1479,7 +1504,7 @@ const deliveryEvidence = (promotion, receipt) => ({
   binding: receipt.binding,
 });
 
-async function itemView(native, scope, profile, journal, usage, binding, history, promotion, kickoff) {
+async function itemView(native, scope, profile, journal, usage, binding, history, promotion, kickoff, session) {
   const issue = `${githubRoot(scope)}/issues/${scope.issue}`;
   const summary = { issue, endpoint: scope.endpoint, ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) };
   let timeline;
@@ -1492,7 +1517,7 @@ async function itemView(native, scope, profile, journal, usage, binding, history
     const active = entries.find((entry) => !['passed', 'skipped', 'retrying'].includes(entry.status));
     const checkout = shouldObserveCheckout({ status: active?.status, phase: active?.phase.id })
       ? await observeHoldCheckout(scope) : undefined;
-    const retry = kickoff && native.status === 'completed' && retryGuidance(native.runId, kickoff, journal, native.result, entries);
+    const retry = kickoff && await retryGuidance(session, kickoff, journal, native, entries);
     const recover = native.status === 'paused' && native.canResume !== false &&
       native.terminal?.pauseInfo?.key === `recover-v1:${scope.issue}:${active?.phase.id}` &&
       ['awaiting-evidence', 'started'].includes(active?.status);
@@ -1511,7 +1536,7 @@ async function itemView(native, scope, profile, journal, usage, binding, history
     timeline, current: current ?? null };
 }
 
-async function statusView(native, kickoff, journal, workflow, usage) {
+async function statusView(native, kickoff, journal, workflow, usage, session) {
   const { scope, profile, batch, retryOf, promotion, critiqueRecovery, privateRecovery, implementRecovery, movementRecovery } = kickoff.binding;
   usage ??= await readUsage(workflow, native.runId);
   const summary = { asOf: localTimestamp(Date.now()), ...compact(native),
@@ -1568,7 +1593,7 @@ async function statusView(native, kickoff, journal, workflow, usage) {
     } catch { return { ...summary, timelineStatus: 'unavailable; could not verify the recovery predecessor' }; }
     const { checkpoint } = kickoff.binding;
     const item = await itemView(native, scope, profile, journal, usage, workflowBinding(kickoff, native.runId),
-      privateHistory, undefined, kickoff);
+      privateHistory, undefined, kickoff, session);
     if (checkpoint && (native.result?.phase === 'checkpoint' || native.status === 'running' &&
       journal.read(`${native.runId}:checkpoint-recovery:result`) === undefined)) {
       const blocked = native.result?.phase === 'checkpoint';
@@ -1864,13 +1889,13 @@ function canRetry(native, kickoff, journal) {
   return settledTriageHold(native, journal, checkpointTimeline(native, kickoff, journal)[0]);
 }
 
-function bindCritiqueRetry(native, kickoff, journal, scope) {
+function bindCritiqueRetry(native, kickoff, journal, scope, timeline) {
   const { runId, result } = native;
   assert(typeof runId === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(runId) && kickoff.binding.scope.baseSha === scope.baseSha &&
     !kickoff.binding.checkpoint && !kickoff.binding.retryOf && native.status === 'completed' &&
     result?.status === 'blocked' && result.phase === 'critique' && result.inputRequired !== true &&
     !pendingInput(journal, runId), 'Critique retry requires a settled original hold with no pending input and the exact original base');
-  const [triage, plan, hold] = checkpointTimeline(native, kickoff, journal);
+  const [triage, plan, hold] = timeline ?? checkpointTimeline(native, kickoff, journal);
   assert(triage?.phase.id === 'triage' && triage.status === 'passed' && plan?.phase.id === 'plan' && plan.status === 'passed' &&
     hold?.phase.id === 'critique' && hold.status === 'blocked' && hold.reason === result.reason,
   'Native Critique hold does not match the pinned Triage, Plan and Critique records');
@@ -2022,15 +2047,19 @@ async function verifyInitialTriageHold(session, journal, scope, prior) {
   assert(native.runId === runId && canRetry(native, root, journal));
 }
 
+function verifyImplementOwners(binding, scope) {
+  const { feedback, splitProof, requiredChecksOnly, validationProtocol, feedbackProtocol, panelProtocol,
+    privateCritiqueProtocol, phaseStartProtocol, baseMovement, capabilityProtocol, owners } = binding;
+  pinnedOwnerInstructions(ownerInstructions(scope.endpoint, feedback, splitProof, requiredChecksOnly, validationProtocol,
+    feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, baseMovement, capabilityProtocol), owners, !scope.host);
+}
+
 async function bindImplementRetry(session, native, kickoff, journal, scope, evidence) {
   const { runId } = native;
   const prior = implementPredecessor(journal, scope, runId, kickoff.fingerprint);
   assertSettledImplement(native, journal, runId, prior.hold);
   await verifyInitialTriageHold(session, journal, scope, prior);
-  const { feedback, splitProof, requiredChecksOnly, validationProtocol, feedbackProtocol, panelProtocol,
-    privateCritiqueProtocol, phaseStartProtocol, baseMovement, capabilityProtocol, owners } = kickoff.binding;
-  pinnedOwnerInstructions(ownerInstructions(scope.endpoint, feedback, splitProof, requiredChecksOnly, validationProtocol,
-    feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, baseMovement, capabilityProtocol), owners, !scope.host);
+  verifyImplementOwners(kickoff.binding, scope);
   const observed = await verifyImplementStartFailure(session, journal, native, prior.hold);
   const { issueBodySha256, issueCreatedAt, issueLastEditedAt, implement } = evidence ?? {};
   const timestamp = (value) => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value)
@@ -2334,7 +2363,7 @@ export function createController({ session, journal, workflow, workflowV2,
         const { scope } = existing.binding;
         assert(scope && scope.endpoint !== 'ready' && !existing.binding.panelProtocol && !adopted &&
           native.status === 'completed' && native.result?.status === 'blocked' &&
-          native.result.phase === 'proof' && !pendingInput(journal, native.runId), 'No settled pre-merge proof hold');
+          native.result.phase === 'proof', 'No settled pre-merge proof hold');
         const frontier = {};
         const timeline = checkpointTimeline(native, existing, journal, frontier);
         assert(!existing.binding.movementRecovery && frontier.base === scope.baseSha,
@@ -2344,6 +2373,10 @@ export function createController({ session, journal, workflow, workflowV2,
         const proof = timeline.find(({ phase }) => phase.id === 'proof');
         assert(plan && draft && proof?.status === 'blocked' && proof.reason === native.result.reason &&
           !timeline.some(({ phase, receipt }) => phase.id === 'correct' && receipt), 'No unambiguous settled proof checkpoint');
+        if (existing.binding.humanInput) {
+          settleLegacyBlockedInput(journal, native.runId, () => matchesTerminalHold(native.result, timeline));
+        }
+        assert(!pendingInput(journal, native.runId), 'No settled pre-merge proof hold');
         const view = await statusView(native, existing, journal, session.workflow);
         const steps = view.timeline.flatMap(({ usage }) => usage);
         const credits = steps.reduce((sum, entry) => sum + (entry.nanoAiu ?? 0), 0);
@@ -2426,7 +2459,7 @@ export function createController({ session, journal, workflow, workflowV2,
           return { status: 'blocked', reason: 'The one replacement for this issue is already reserved.', runId: native.runId };
         }
         if (args.action !== 'resume') {
-          const status = await statusView(native, existing, journal, session.workflow);
+          const status = await statusView(native, existing, journal, session.workflow, undefined, session);
           return args.action === 'status' ? { ...status, report: formatStatus(status, existing.binding.profile?.modelNames) } : status;
         }
         assert(!legacyAdoption || ownerAdoption, 'Legacy claim-based continuation cannot resume');
@@ -2435,7 +2468,7 @@ export function createController({ session, journal, workflow, workflowV2,
         if (hold) return hold;
         invocation.signal?.throwIfAborted();
         return statusView(await session.workflow.resume(run.runId, { notifyOnComplete: true, logPhaseNames: false }),
-          existing, journal, session.workflow);
+          existing, journal, session.workflow, undefined, session);
       }
     }
     if (!retryOf && !continuation) {
@@ -2539,6 +2572,6 @@ export function createController({ session, journal, workflow, workflowV2,
     if (!journal.claim(`${key}:native`, run)) {
       assert(digest(journal.read(`${key}:native`)) === digest(run), 'Native admission receipt differs');
     }
-    return statusView(admitted, kickoff, journal, session.workflow);
+    return statusView(admitted, kickoff, journal, session.workflow, undefined, session);
   };
 }

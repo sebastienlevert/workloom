@@ -962,6 +962,13 @@ export function readPrivateRecovery(journal, scope, recovery) {
 }
 
 export function implementPredecessor(journal, scope, runId, kickoffFingerprint) {
+  const prior = inspectImplementPredecessor(journal, scope, runId, kickoffFingerprint);
+  assert(prior.original.binding.scope.authorityRef !== scope.authorityRef,
+    'The Implement retry must have fresh authority.');
+  return prior;
+}
+
+export function inspectImplementPredecessor(journal, scope, runId, kickoffFingerprint) {
   const root = issueKey(scope);
   const key = journal.read(`${root}:retry:native`)?.runId === runId ? `${root}:retry` : root;
   const original = journal.read(key);
@@ -977,7 +984,7 @@ export function implementPredecessor(journal, scope, runId, kickoffFingerprint) 
     original.fingerprint === kickoffFingerprint && admitted?.runId === runId && admitted.fingerprint === kickoffFingerprint &&
     digest(binding) === kickoffFingerprint && binding.scope && !binding.batch && !binding.implementRecovery &&
     (key === root ? !binding.retryOf : triageReplacement) &&
-    !binding.checkpoint && !binding.promotion && binding.scope.authorityRef !== scope.authorityRef &&
+    !binding.checkpoint && !binding.promotion &&
     digest({ ...binding.scope, authorityRef: scope.authorityRef }) === digest(scope),
   'The original Implement scope, base, authority or admission does not match.');
   const { profile, scope: originalScope, feedback, splitProof, validationProtocol, feedbackProtocol, panelProtocol,

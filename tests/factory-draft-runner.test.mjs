@@ -2180,9 +2180,16 @@ test('explicit Implement preflight retry keeps the original plan and has at most
         },
       });
       await h.invoke({ action: 'start', scope });
-      assert.equal((await h.settle()).result.phase, 'implement');
+      const { result: held } = await h.settle();
+      assert.equal(held.phase, 'implement');
+      const guidance = /verify the same base, unchanged issue acceptance and accepted plan.*--runner --retry/;
+      if (['permission', 'extra-activity'].includes(variant)) assert.doesNotMatch(held.report, /--runner --retry/);
+      else assert.match(held.report, guidance);
       const plan = h.read('native-run:plan:result').receipt;
       if (variant === 'later-intent') h.claim('native-run:proof:intent', plan.fingerprint);
+      const status = await h.invoke({ action: 'status', ...select });
+      if (['permission', 'extra-activity', 'later-intent'].includes(variant)) assert.equal(status.current?.followUp, undefined);
+      else assert.match(status.current.followUp, guidance);
       const retry = { ...structuredClone(freshPrivateRetry), retryEvidence: { ...privateEvidence, implement: {
         issueUrl: 'https://github.com/test-owner/project/issues/7', issueOpen: true, actor: scope.actor, actorCanWrite: true,
         baseSha: scope.baseSha, pushRepository: 'https://github.com/test-owner/project',
@@ -2289,7 +2296,13 @@ test('settled Triage replacement can continue Implement once after verified lega
       assert.equal((await h.settle()).result.phase, 'triage');
       const replacement = await h.invoke({ action: 'retry', scope: { ...ready, authorityRef: 'retry-triage' } });
       assert.equal(replacement.runId, 'native-run-2');
-      assert.equal((await h.settle()).result.phase, 'implement');
+      const { result: held } = await h.settle();
+      assert.equal(held.phase, 'implement');
+      if (['extra-shell', 'unmatched-result', 'provider-tool'].includes(variant)) {
+        assert.doesNotMatch(held.report, /--runner --retry/);
+      } else {
+        assert.match(held.report, /with fresh retry authority, use.*--runner --retry --mode ready/i);
+      }
       const plan = h.read('native-run-2:plan:result').receipt;
       const retry = { action: 'retry', scope: { ...ready, authorityRef: 'recover-implement' },
         retryEvidence: { ...privateEvidence, implement: {
@@ -2892,6 +2905,9 @@ test('explicit Critique retry recovers the original plan read-only and dispatche
     const predecessor = h.recordLegacyCritique(item, { plan: blockedPlan });
     const snapshots = predecessor.saved();
     h.connect();
+    const held = await h.invoke({ action: 'status', ...select });
+    assert.match(held.current.followUp, /correcting the existing owned plan.*same base.*--runner --retry/);
+    assert.equal(held.current.followUp.includes('--merge'), item.endpoint === 'merge');
     const retry = { action: 'retry', scope: { ...item, authorityRef: 'user-turn-2' } };
     const promises = await Promise.allSettled([h.invoke(retry), h.invoke(retry)]);
     assert(promises.some(({ value }) => value?.nativeStatus === 'running'));
@@ -2930,6 +2946,7 @@ test('Critique retry refuses disputed predecessors, pending input, scope drift a
   ]) {
     const h = await harness(t);
     h.recordLegacyCritique(scope, invalid);
+    assert.equal((await h.invoke({ action: 'status', ...select })).current?.followUp, undefined);
     assert.equal((await h.invoke({ action: 'retry', scope: { ...scope, authorityRef: 'user-turn-2' } })).status, 'blocked');
     assert.equal(h.starts, 0);
   }
@@ -3697,6 +3714,42 @@ test('retry retires an orphaned legacy acknowledgement only for a matching compl
   assert.equal((await h.settle()).result.status, 'verified-draft');
 });
 
+test('proof checkpoint export retires only a verified legacy acknowledgement', async (t) => {
+  const h = await harness(t, { phaseStart: true, respond: ({ attempt, result }) => attempt.phase === 'proof'
+    ? { ...privateBlock(attempt, 'Missing exact-head proof.'), disposition: 'gate-blocked' } : result });
+  await h.invoke({ action: 'start', scope });
+  const settled = await h.settle();
+  const legacy = 'native-run:human-input:blocked';
+  h.claim(legacy, { version: 1 });
+  const request = { action: 'checkpoint', ...select };
+  h.reviseNative('native-run', () => ({ ...settled, result: { ...settled.result, reportedHoldRef: 'f'.repeat(64) } }));
+  await assert.rejects(h.invoke(request), /No settled pre-merge proof hold/);
+  assert.equal(h.read(`${legacy}:settled`), undefined);
+  h.reviseNative('native-run', () => settled);
+  assert.equal((await h.invoke(request)).phase, 'proof');
+  assert.deepEqual(h.read(`${legacy}:settled`), { version: 1 });
+  const reconcile = 'native-run:human-input:reconcile';
+  h.claim(reconcile, { version: 1 });
+  await assert.rejects(h.invoke(request), /No settled pre-merge proof hold/);
+  assert.equal(h.read(`${reconcile}:settled`), undefined);
+});
+
+test('incompatible display detail never interrupts a settled scope or candidate hold', async (t) => {
+  for (const disposition of ['scope-changed', 'candidate-changed']) await t.test(disposition, async (t) => {
+    const h = await harness(t, { phaseStart: true, answer: () => new Promise(() => {}), respond({ attempt, result }) {
+      return attempt.phase === 'implement' ? { ...privateBlock(attempt, 'See currentBlocker.'), disposition,
+        currentBlocker: { kind: 'test-gate', coverage: 'full', manager: 'cargo', script: 'test' } } : result;
+    } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await settleWithoutInput(h);
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.phase, 'implement');
+    assert.doesNotMatch(result.report, /cargo|--retry|--resume/);
+    assert.equal(h.questions.length, 0);
+    assert.deepEqual(h.calls.filter(({ attempt }) => attempt.phase === 'implement').map(({ mode }) => mode), ['execute']);
+  });
+});
+
 test('ordinary Triage and Implement blockers identify the missing evidence and next step', async (t) => {
   const denied = { version: 1, kind: 'denied-permission', prerequisite: 'native-phase-access',
     evidence: 'permission-denied', missing: 'authorized-access' };
@@ -3711,10 +3764,21 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
     'legacy suite flake': ['implement', 'pnpm test failed due to a pre-existing Storybook flake in WorkIqConnectionCard.stories.tsx.',
       { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /pnpm test failed \(suspected Storybook flake\)/,
       /obtain a passing full gate/],
+    'nested component flake': ['implement', 'pnpm test failed because test:component had a pre-existing Storybook flake in WorkIqConnectionCard.stories.tsx.',
+      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /pnpm test failed in pnpm test:component \(suspected Storybook flake\)/,
+      /obtain a passing full gate/],
+    'coverage threshold': ['implement', 'Branch coverage is below the required 82.5% threshold.',
+      { disposition: 'gate-blocked', holdDiagnostic: validationHold }, /Branch coverage is below the required 82\.5% threshold/,
+      /obtain passing validation/],
+    'cargo test': ['implement', 'Required cargo test failed.', { disposition: 'gate-blocked', holdDiagnostic: validationHold },
+      /required cargo test failed/, /obtain a passing full gate/],
     'structured suite flake': ['implement', 'See currentBlocker.', { disposition: 'gate-blocked', holdDiagnostic: validationHold,
       currentBlocker: { kind: 'test-gate', coverage: 'full', manager: 'pnpm', script: 'test', component: 'test:component',
         category: 'storybook', cause: 'suspected-flake' } },
     /full pnpm test failed in pnpm test:component \(suspected Storybook flake\)/, /obtain a passing full gate/],
+    'public check identifier': ['implement', 'See currentBlocker.', { disposition: 'gate-blocked', holdDiagnostic: validationHold,
+      currentBlocker: { kind: 'current-prerequisite', domain: 'validation', summary: 'ArchitectureCheck failed the dependency rule' } },
+    /ArchitectureCheck failed the dependency rule/, /obtain passing validation/],
   };
   for (const [name, [phase, reason, diagnostic, detail, action]] of Object.entries(tests)) await t.test(name, async (t) => {
     const h = await harness(t, { loop: true, phaseStart: true, capability: true, respond({ attempt, result, prompt }) {
@@ -3818,6 +3882,10 @@ test('untrusted, ambiguous and oversized worker reasons do not become display ev
     ['Policy approval is required but was granted.'],
     ['Policy approval is required. It was granted.'],
     ['See currentBlocker.', { kind: 'acceptance-missing', note: 'kiwileak' }],
+    ...['Missing token kiwileak', 'Missing check kiwileak.test', 'Missing C:\\kiwileak', 'Missing kiwileak\n',
+      'Required check did not fail', 'Check failed but recovered',
+      'Missing ' + 'kiwileak '.repeat(20)].map((summary) => ['See currentBlocker.',
+      { kind: 'current-prerequisite', domain: 'validation', summary }]),
     ['Full pnpm test failed. The rerun passed.', report],
   ]) {
     const h = await harness(t, { phaseStart: true, respond: ({ attempt }) =>
@@ -3832,11 +3900,16 @@ test('untrusted, ambiguous and oversized worker reasons do not become display ev
 });
 
 test('private critique projects only substantive evidence from the exact handoff', async (t) => {
-  for (const variant of ['prose', 'classified', 'tampered', 'private', 'foreign']) await t.test(variant, async (t) => {
+  for (const variant of ['prose', 'structured', 'classified', 'tampered', 'private', 'foreign']) await t.test(variant, async (t) => {
     const h = await harness(t, { loop: true, privateCritique: 'default', phaseStart: true, capability: true,
-      risky: true, respond({ attempt, result }) {
+      risky: true, respond({ attempt, result, prompt }) {
         classifyFixture(attempt, result);
         if (attempt.phase !== 'draft-critique') return result;
+        if (variant === 'structured') {
+          assert.match(prompt, /current-prerequisite/);
+          return { ...privateBlock(attempt, 'See currentBlocker.'), holdDiagnostic: reviewHold,
+            currentBlocker: { kind: 'current-prerequisite', domain: 'review', summary: 'Plan is missing a reconnect test' } };
+        }
         return { ...privateBlock(attempt, variant === 'private' ? coverageGap + ' The passcode is kiwileak.' : coverageGap),
           ...(variant === 'classified' ? { holdDiagnostic: reviewHold } : {}),
           ...(variant === 'foreign' ? { binding: 'mismatched' } : {}) };
@@ -3848,8 +3921,10 @@ test('private critique projects only substantive evidence from the exact handoff
     const key = 'native-run:draft-critique:handoff-result';
     const saved = h.read(key);
     const projected = !['private', 'foreign'].includes(variant);
-    assert.equal(saved?.reportedHold?.slots.kind, projected ? 'resume-coverage' : undefined);
-    if (projected) assert.match(result.report, /Private Plan Critique worker reports missing coverage.*followed by resume/);
+    assert.equal(saved?.reportedHold?.slots.kind, !projected ? undefined : variant === 'structured' ? 'current-prerequisite' : 'resume-coverage');
+    const expected = variant === 'structured' ? /Private Plan Critique worker reports: Plan is missing a reconnect test/
+      : /Private Plan Critique worker reports missing coverage.*followed by resume/;
+    if (projected) assert.match(result.report, expected);
     if (variant === 'classified') assert.match(result.report, /Review gate not satisfied/);
     if (variant === 'tampered') {
       saved.reportedHold.slots.kind = 'owner-choice';
@@ -3859,7 +3934,7 @@ test('private critique projects only substantive evidence from the exact handoff
     const status = await h.invoke({ action: 'status', ...select });
     assert.equal(status.result.status, 'blocked');
     assert.match(status.report, /On hold/);
-    if (projected && variant !== 'tampered') assert.match(status.current.reason, /Private Plan Critique worker reports missing coverage/);
+    if (projected && variant !== 'tampered') assert.match(status.current.reason, expected);
     else assert.doesNotMatch(JSON.stringify(status), /worker reports missing coverage|owner decision|kiwileak/);
     assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage', 'draft-plan', 'draft-critique']);
     assert.equal(h.questions.length, 0);

@@ -50,9 +50,10 @@ function checkedDraft(journal, attempt, draftAttempt) {
   return plan;
 }
 
-async function settledCritic(workflow, runId, label, { completedRun = false } = {}) {
+async function settledCritic(workflow, runId, label, { completedRun = false, finishing = false } = {}) {
   const detail = await workflow.getRunDetail(runId);
-  assert(detail.runId === runId && (!completedRun || detail.status === 'completed' && detail.liveAgentCount === 0));
+  assert(detail.runId === runId && (!completedRun || detail.liveAgentCount === 0 &&
+    (detail.status === 'completed' || finishing && detail.status === 'running')));
   const matches = detail.agents.filter((agent) => agent.label === label);
   assert(matches.length === 1);
   const [agent] = matches;
@@ -278,7 +279,7 @@ function normalize(attempt, handoff, response, live = true) {
     response.handoffFingerprint !== handoff.fingerprint ||
     hasDiagnostic && !attempt.capabilityProtocol ||
     !Object.keys(response).every((key) => ['attemptId', 'binding', 'handoffFingerprint', 'status', 'receipt', 'reason',
-      'disposition', 'holdDiagnostic'].includes(key))) return;
+      'disposition', 'holdDiagnostic', 'currentBlocker'].includes(key))) return;
   if (response.disposition !== undefined) {
     if (response.disposition !== 'handoff-unusable' || response.status !== 'blocked' ||
       response.reason !== handoffFailure || response.receipt !== undefined) return;
@@ -305,7 +306,7 @@ function normalize(attempt, handoff, response, live = true) {
     const reason = diagnostic ? capabilityHold : attempt.capabilityProtocol ? unavailableHold
       : 'Private Plan Critique reported a blocker, not a verified handoff failure.';
     const detail = live && response.receipt === undefined && (!hasDiagnostic || diagnostic)
-      ? bindReportedHold(attempt, handoff.fingerprint, response.reason, diagnostic) : undefined;
+      ? bindReportedHold(attempt, handoff.fingerprint, response.reason, diagnostic, response.currentBlocker) : undefined;
     return { ...block(attempt, reason), ...(diagnostic ? { diagnostic } : {}), ...(detail ? { reportedHold: detail } : {}) };
   }
   if (response.status === 'unknown') return { ...block(attempt, 'The original private critique outcome could not be verified.'), status: 'unknown' };
@@ -413,6 +414,10 @@ export async function verifyImplementStartFailure(session, journal, native, hold
   return verifySettledStartFailure(session, journal, native, hold, 'implement');
 }
 
+export async function inspectFinishingImplementStartFailure(session, journal, native, hold) {
+  return verifySettledStartFailure(session, journal, native, hold, 'implement', true);
+}
+
 function withoutProviderMetadata(event) {
   const tools = event.data?.serverTools;
   if (event.type !== 'assistant.message' || tools?.provider !== 'openai-responses' ||
@@ -421,10 +426,11 @@ function withoutProviderMetadata(event) {
   return { ...event, data };
 }
 
-async function verifySettledStartFailure(session, journal, native, hold, skill) {
+async function verifySettledStartFailure(session, journal, native, hold, skill, finishing = false) {
   const { attempt } = hold;
+  if (usesPhaseStart(attempt)) assert(skill === 'implement' && hold.reason === workerStartFailure);
   const label = `${attempt.attemptId}:execute`;
-  const { detail, agent } = await settledCritic(session.workflow, native.runId, label, { completedRun: true });
+  const { detail, agent } = await settledCritic(session.workflow, native.runId, label, { completedRun: true, finishing });
   assert(detail.agents.every((other) => other === agent || other.runId === native.runId &&
     Number.isSafeInteger(other.completedAt) && other.completedAt <= agent.startedAt));
   const activity = reviewerActivity(await exactAgentEvents(session, agent.agentId), agent.agentId);
@@ -443,7 +449,7 @@ async function verifySettledStartFailure(session, journal, native, hold, skill) 
     const beforeProbes = checks.slice(0, -6);
     const probes = skill === 'implement' && packet && onlyOwnerSkillLoad(beforeProbes, skill)
       ? verifiedImplementHashProbes(checks.slice(-6), attempt, packet) : undefined;
-    assert(skill === 'implement' && (onlyOwnerSkillLoad(events, skill) || probes) && hold.reason === workerStartFailure &&
+    assert((onlyOwnerSkillLoad(events, skill) || probes) &&
       reply.disposition === 'start-unusable' && reply.phaseStartFingerprint === packet.fingerprint &&
       reply.phaseStartFingerprint === hold.stored.phaseStartFingerprint && Object.keys(reply).length === 6);
     return { agentId: agent.agentId, toolCallId: agent.toolCallId, startEventId: final.id, startedAt: detail.startedAt,

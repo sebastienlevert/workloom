@@ -84,8 +84,6 @@ export function checkPhaseReply(attempt, packet, response) {
     response.attemptId !== attempt.attemptId || response.binding !== attempt.binding) return;
   const { phaseStartFingerprint, disposition, holdDiagnostic, currentBlocker, ...result } = response;
   if (!attempt.capabilityProtocol && Object.hasOwn(response, 'holdDiagnostic')) return;
-  if (Object.hasOwn(response, 'currentBlocker') && (result.status !== 'blocked' ||
-    result.receipt !== undefined || ![undefined, 'gate-blocked', 'access-unavailable'].includes(disposition))) return;
   if (!Object.keys(result).every((key) => ['attemptId', 'binding', 'status', 'reason', 'receipt'].includes(key))) return;
   if (disposition !== undefined && (result.status !== 'blocked' || result.receipt !== undefined ||
     !Object.hasOwn(phaseHolds, disposition))) return;

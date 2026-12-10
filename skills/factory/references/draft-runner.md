@@ -238,11 +238,12 @@ or change delivery authority.
 A settled blocker ends the run without asking for acknowledgement. Factory
 logs and returns the summary, including the held phase, the available reason
 and what to do next. Status can show the same controller-checked detail after
-reconnect. Workers with a checked phase start can identify a current blocker
-using allowlisted fields, for example missing issue acceptance, denied issue
-access, or a failing validation command and suspected suite flake. Factory
-attributes that detail to the worker; it is not independent gate evidence.
-Unsupported detail, resolved failures, logs and private paths are not shown.
+reconnect. Workers with a checked phase start or private Critique handoff
+can identify a current blocker using coded fields or one short, screened
+clause for another unsatisfied prerequisite, such as a coverage threshold
+or missing reconnect test. Use only public check or scenario names and safe
+metrics. Factory attributes detail to the worker; it is not independent gate
+evidence. Unsafe detail is omitted without changing the blocked outcome.
 A classified capability hold retains its own prescribed action.
 
 The summary names the reserved branch and worktree identifier without
@@ -253,9 +254,13 @@ It does not inspect local changes or infer that nothing was pushed from a
 missing PR receipt. A failed full gate after implementation
 is not a no-effect preflight hold: keep the work, inspect the reserved checkout
 and obtain a passing full gate before seeking authorized continuation.
-Factory shows a retry command only for independently established eligibility;
-the command still requires fresh authority and normal live checks. An actual
-interruption can offer read-only reconciliation or leaving the run paused.
-Neither choice replays an uncertain write. On restart or explicit retry,
-Factory can retire an old acknowledgement-only input claim after verifying the
-terminal hold. This does not answer or clear any reconciliation request.
+Factory shows a retry command for verified Triage and Plan Critique holds
+or independently verified no-effect Implement start failures. Plan Critique
+requires a separately corrected owned plan on the unchanged base; Implement
+requires unchanged acceptance and plan plus independent confirmation that the
+reserved destination remains unclaimed. Retry still requires fresh authority
+and normal live checks. An actual interruption can offer read-only
+reconciliation or leaving the run paused. Neither choice replays an uncertain
+write. On restart, explicit retry or proof checkpoint export, Factory can
+retire an old acknowledgement-only input claim after verifying the terminal
+hold. This does not answer or clear any reconciliation request.
