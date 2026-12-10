@@ -263,12 +263,54 @@ export function createReality({
 
   async function readDiff({ worktree, baseSha, headSha, maxBytes = 48_000, signal }) {
     const stat = await git(worktree, ['diff', '--stat', `${baseSha}..${headSha}`], { signal });
+    const filesRaw = await git(worktree, ['diff', '--name-only', `${baseSha}..${headSha}`], { signal });
+    const files = filesRaw ? filesRaw.split(/\r?\n/).filter(Boolean) : [];
     const rawPatch = await git(worktree, ['diff', `${baseSha}..${headSha}`], { signal });
     const truncated = Buffer.byteLength(rawPatch, 'utf8') > maxBytes;
     const patch = truncated
       ? `${Buffer.from(rawPatch, 'utf8').subarray(0, maxBytes).toString('utf8')}\n...[diff truncated at ${maxBytes} bytes; inspect files directly in worktree]`
       : rawPatch;
-    return { stat, patch, truncated };
+    return { stat, files, patch, truncated };
+  }
+
+  async function readPrFeedback({ pr, headSha, signal }) {
+    const [reviewComments, reviews] = await Promise.all([
+      ghApi(`${repoRoot}/pulls/${pr}/comments?per_page=100`, { paginate: true, signal }).catch(() => []),
+      ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal }).catch(() => []),
+    ]);
+    const items = [];
+    for (const c of Array.isArray(reviewComments) ? reviewComments : []) {
+      if (typeof c.body !== 'string' || !c.body.trim() || c.body.includes('<!-- workloom:v2-')) continue;
+      if (c.user?.type === 'Bot') continue;
+      if (headSha && c.commit_id && c.commit_id !== headSha && c.original_commit_id !== headSha) continue;
+      items.push({
+        id: c.id,
+        author: c.user?.login ?? 'reviewer',
+        path: c.path ?? null,
+        line: c.line ?? c.original_line ?? null,
+        body: sanitizeText(c.body).slice(0, 1200),
+      });
+    }
+    const latestByUser = new Map();
+    for (const r of Array.isArray(reviews) ? reviews : []) {
+      const login = r.user?.login?.toLowerCase();
+      if (!login || r.user?.type === 'Bot') continue;
+      if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) {
+        latestByUser.set(login, r);
+      }
+    }
+    for (const r of latestByUser.values()) {
+      if (r.state === 'CHANGES_REQUESTED' && typeof r.body === 'string' && r.body.trim() && !r.body.includes('<!-- workloom:v2-')) {
+        items.push({
+          id: r.id,
+          author: r.user?.login ?? 'reviewer',
+          path: null,
+          line: null,
+          body: sanitizeText(r.body).slice(0, 1200),
+        });
+      }
+    }
+    return items;
   }
 
   function detectValidationCommands(worktree, baseSha, explicitCommands) {
@@ -730,6 +772,7 @@ export function createReality({
     syncBase,
     worktreeState,
     readDiff,
+    readPrFeedback,
     runValidation,
     pushBranch,
     ensureDraftPr,

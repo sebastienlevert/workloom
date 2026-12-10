@@ -92,7 +92,8 @@ function makeFakeReality(overrides = {}) {
     ciCalls: 0,
     readyCalls: 0,
     mergeCalls: 0,
-    diff: { stat: '1 file changed, 20 insertions(+)', patch: '+export const ok = true;\n' },
+    diff: { stat: '1 file changed, 20 insertions(+)', files: ['src/index.mjs'], patch: '+export const ok = true;\n' },
+    prFeedback: [],
     mergeGate: { eligible: true },
     ...overrides.initial,
   };
@@ -120,6 +121,10 @@ function makeFakeReality(overrides = {}) {
       };
     },
     async readDiff() { return state.diff; },
+    async readPrFeedback() {
+      if (overrides.readPrFeedback) return overrides.readPrFeedback(state);
+      return state.prFeedback;
+    },
     async runValidation() {
       state.validateCalls++;
       if (overrides.runValidation) return overrides.runValidation(state);
@@ -228,15 +233,15 @@ test('sanitize redacts recognizable secrets without mangling prose', () => {
 test('v2 happy path: draft mode keeps plan private by default and settles verified-draft', async () => {
   const { state, realityFactory } = makeFakeReality();
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
-  const { ctx, getInputCalls } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }) }, async (_prompt, { label }) => {
+  const { ctx, getInputCalls, phases, logs } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }) }, async (_prompt, { label }) => {
     if (label.startsWith('v2:plan:')) return { plan: '## Plan\nEdit `src/index.mjs` and add tests.', blocked: false, reason: '' };
-    if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Clear, minimal, and complete.' };
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Clear, minimal, and complete.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
     if (label.startsWith('v2:build:')) {
       state.headSha = HEAD_SHA_1;
       state.commitsAhead = 1;
       return { done: true, summary: 'Implemented change and committed.', blocked: false, reason: '' };
     }
-    if (label.startsWith('v2:review:')) return { clean: true, summary: 'Looks solid.', findings: '' };
+    if (label.startsWith('v2:review:')) return { verdict: 'clean', summary: 'Looks solid.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
     throw new Error(`Unexpected label: ${label}`);
   });
 
@@ -251,6 +256,14 @@ test('v2 happy path: draft mode keeps plan private by default and settles verifi
   assert.equal(state.readyCalls, 0);
   assert.equal(state.mergeCalls, 0);
   assert.equal(getInputCalls(), 0);
+  // Verify granular phase sequence & rich host-session logging (#173 + #174)
+  assert.deepEqual(
+    phases.map((p) => p.name),
+    ['Discover', 'Plan', 'Review', 'Build', 'Test', 'Review', 'Prove'],
+  );
+  assert.ok(logs.some((l) => l.includes('Factory v2: Started.')));
+  assert.match(out.report, /\| Phase \| Status \| Summary \| Elapsed \| AIC \| Model \| Thinking \|/);
+  assert.match(out.report, /\| \*\*Total\*\* \|/);
 });
 
 test('v2 happy path: publishPlan=true publishes plan comment and merge mode merges exact HEAD', async () => {
@@ -260,13 +273,13 @@ test('v2 happy path: publishPlan=true publishes plan comment and merge mode merg
     { scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }), publishPlan: true },
     async (_prompt, { label }) => {
       if (label.startsWith('v2:plan:')) return { plan: '## Plan\nShip cleanly.', blocked: false, reason: '' };
-      if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Approved.' };
+      if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Approved.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
       if (label.startsWith('v2:build:')) {
         state.headSha = HEAD_SHA_1;
         state.commitsAhead = 1;
         return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
       }
-      if (label.startsWith('v2:review:')) return { clean: true, summary: 'Clean.', findings: '' };
+      if (label.startsWith('v2:review:')) return { verdict: 'clean', summary: 'Clean.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
       throw new Error(`Unexpected label: ${label}`);
     },
   );
@@ -282,11 +295,11 @@ test('v2 happy path: publishPlan=true publishes plan comment and merge mode merg
   assert.equal(state.mergeCalls, 1);
 });
 
-test('v2 self-heals multi-round long prose critique and transient read-only worker disconnects', async () => {
+test('v2 self-heals multi-round long prose plan review and transient read-only worker disconnects', async () => {
   const { state, realityFactory } = makeFakeReality();
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
   const seenLabels = [];
-  let criticRound1Done = false;
+  let planReviewRound1Done = false;
   let plannerAttempts = 0;
 
   const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }) }, async (prompt, { label }) => {
@@ -297,16 +310,19 @@ test('v2 self-heals multi-round long prose critique and transient read-only work
       if (label.includes(':r2:')) assert.match(prompt, /detailed multi-paragraph critique exceeding 160 characters/);
       return { plan: `## Plan attempt ${plannerAttempts}\nCover edge cases.`, blocked: false, reason: '' };
     }
-    if (label.startsWith('v2:critic:')) {
-      if (!criticRound1Done) {
-        criticRound1Done = true;
+    if (label.startsWith('v2:plan-review:')) {
+      if (!planReviewRound1Done && label.includes(':architecture:')) {
+        planReviewRound1Done = true;
         return {
-          verdict: 'revise',
-          feedback: 'This is a detailed multi-paragraph critique exceeding 160 characters by a wide margin. ' +
+          verdict: 'changes_requested',
+          summary: 'Needs concrete edge cases.',
+          blockingFindings: 'This is a detailed multi-paragraph critique exceeding 160 characters by a wide margin. ' +
             'It explains exact file paths, failure modes, and acceptance criteria that Factory v1 would have rejected on length caps.',
+          advisoryNotes: '',
+          conflictDetail: '',
         };
       }
-      return { verdict: 'accept', feedback: 'All concerns addressed.' };
+      return { verdict: 'clean', summary: 'All concerns addressed.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
     }
     if (label.startsWith('v2:build:')) {
       state.headSha = HEAD_SHA_1;
@@ -315,7 +331,7 @@ test('v2 self-heals multi-round long prose critique and transient read-only work
     }
     if (label.startsWith('v2:review:')) {
       if (label.endsWith(':try-1') && label.includes(':security:')) return null; // Transient reviewer disconnect
-      return { clean: true, summary: 'Approved after retry.', findings: '' };
+      return { verdict: 'clean', summary: 'Approved after retry.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
     }
     throw new Error(`Unexpected label: ${label}`);
   });
@@ -327,7 +343,7 @@ test('v2 self-heals multi-round long prose critique and transient read-only work
   assert.ok(seenLabels.includes('v2:review:iter-1:security:try-2'));
 });
 
-test('v2 self-heals base merge conflicts, local test failures, long-prose review findings, and CI failures', async () => {
+test('v2 self-heals base merge conflicts, local test failures, long-prose review findings, and CI failures via Address phase', async () => {
   let stage = 0;
   let conflictInjected = false;
   const { state, realityFactory } = makeFakeReality({
@@ -361,30 +377,32 @@ test('v2 self-heals base merge conflicts, local test failures, long-prose review
   });
 
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
-  const builderPrompts = [];
+  const workerPrompts = [];
   let reviewPass = 0;
 
   const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'ready' }), maxIterations: 6 }, async (prompt, { label }) => {
     if (label.startsWith('v2:plan:')) return { plan: '## Plan\nBuild it.', blocked: false, reason: '' };
-    if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Go.' };
-    if (label.startsWith('v2:build:')) {
-      builderPrompts.push({ label, prompt });
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Go.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
+    if (label.startsWith('v2:build:') || label.startsWith('v2:address:')) {
+      workerPrompts.push({ label, prompt });
       stage++;
       state.conflictFiles = [];
       state.commitsAhead = stage;
       state.headSha = `000000000000000000000000000000000000000${stage}`;
-      return { done: true, summary: `Builder iteration ${stage}`, blocked: false, reason: '' };
+      return { done: true, summary: `Work iteration ${stage}`, blocked: false, conflict: false, reason: '' };
     }
     if (label.startsWith('v2:review:')) {
       if (label.includes(':security:')) reviewPass++;
       if (reviewPass === 1 && label.includes(':security:')) {
         return {
-          clean: false,
+          verdict: 'changes_requested',
           summary: 'Found an injection edge case.',
-          findings: 'This detailed finding is intentionally well over 160 characters so we prove v2 passes complete prose findings directly to Builder and redacts leaked tokens like ghp_1234567890abcdefghijklmnopqrstuvwx before publishing.',
+          blockingFindings: 'This detailed finding is intentionally well over 160 characters so we prove v2 passes complete prose findings directly to Address and redacts leaked tokens like ghp_1234567890abcdefghijklmnopqrstuvwx before publishing.',
+          advisoryNotes: '',
+          conflictDetail: '',
         };
       }
-      return { clean: true, summary: 'Clean.', findings: '' };
+      return { verdict: 'clean', summary: 'Clean.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
     }
     throw new Error(`Unexpected label: ${label}`);
   });
@@ -394,16 +412,16 @@ test('v2 self-heals base merge conflicts, local test failures, long-prose review
   assert.equal(out.endpoint, 'ready');
   assert.equal(state.readyCalls, 1);
   assert.equal(state.mergeCalls, 0);
-  // Builder ran for: implement, resolve-conflicts, fix-tests, fix-review, fix-ci
+  // Build ran for implement; dedicated Address ran for resolve-conflicts, fix-tests, fix-review, fix-ci
   assert.deepEqual(
-    builderPrompts.map((b) => b.label.split(':').at(-1)),
-    ['implement', 'resolve-conflicts', 'fix-tests', 'fix-review', 'fix-ci'],
+    workerPrompts.map((b) => `${b.label.split(':')[1]}:${b.label.split(':').at(-1)}`),
+    ['build:implement', 'address:resolve-conflicts', 'address:fix-tests', 'address:fix-review', 'address:fix-ci'],
   );
-  assert.match(builderPrompts[1].prompt, /src\/index\.mjs/);
-  assert.match(builderPrompts[2].prompt, /AssertionError: expected 2 to equal 1/);
-  assert.match(builderPrompts[3].prompt, /intentionally well over 160 characters/);
-  assert.match(builderPrompts[4].prompt, /unused variable foo/);
-  assert.doesNotMatch(builderPrompts[4].prompt, /ghp_123456/);
+  assert.match(workerPrompts[1].prompt, /src\/index\.mjs/);
+  assert.match(workerPrompts[2].prompt, /AssertionError: expected 2 to equal 1/);
+  assert.match(workerPrompts[3].prompt, /intentionally well over 160 characters/);
+  assert.match(workerPrompts[4].prompt, /unused variable foo/);
+  assert.doesNotMatch(workerPrompts[4].prompt, /ghp_123456/);
   assert.ok(state.reviews.every((r) => !r.body.includes('ghp_123456')));
 });
 
@@ -481,13 +499,13 @@ test('v2 hard merge gates: blocks without consent, on APPROVALS.yml denial, and 
     const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
     const { ctx, getInputCalls } = makeFakeContext({ scope: sc.scope }, async (_prompt, { label }) => {
       if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
-      if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Ok' };
+      if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Ok', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
       if (label.startsWith('v2:build:')) {
         state.headSha = HEAD_SHA_1;
         state.commitsAhead = 1;
         return { done: true, summary: 'Done', blocked: false, reason: '' };
       }
-      if (label.startsWith('v2:review:')) return { clean: true, summary: 'Ok', findings: '' };
+      if (label.startsWith('v2:review:')) return { verdict: 'clean', summary: 'Ok', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
       throw new Error(`Unexpected: ${label}`);
     });
 
@@ -522,13 +540,13 @@ test('v2 detects base movement right before merge and syncs/re-verifies before m
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
   const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }) }, async (_prompt, { label }) => {
     if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
-    if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Ok' };
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Ok', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
     if (label.startsWith('v2:build:')) {
       state.headSha = HEAD_SHA_1;
       state.commitsAhead = 1;
       return { done: true, summary: 'Done', blocked: false, reason: '' };
     }
-    if (label.startsWith('v2:review:')) return { clean: true, summary: 'Ok', findings: '' };
+    if (label.startsWith('v2:review:')) return { verdict: 'clean', summary: 'Ok', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
     throw new Error(`Unexpected: ${label}`);
   });
 
@@ -550,11 +568,11 @@ test('v2 settles immediately when iteration budget is exhausted and redacts leak
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
   const { ctx, getInputCalls } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }), maxIterations: 2 }, async (_prompt, { label }) => {
     if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
-    if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Ok' };
-    if (label.startsWith('v2:build:')) {
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Ok', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
+    if (label.startsWith('v2:build:') || label.startsWith('v2:address:')) {
       state.headSha = HEAD_SHA_1;
       state.commitsAhead = 1;
-      return { done: true, summary: 'Tried', blocked: false, reason: '' };
+      return { done: true, summary: 'Tried', blocked: false, conflict: false, reason: '' };
     }
     throw new Error(`Unexpected: ${label}`);
   });
@@ -821,15 +839,15 @@ test('v2 catches dirty working tree after Builder and bounds ctx.pause keys clea
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
   const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'ready' }), ciMaxPolls: 1, maxCiPauses: 3 }, async (_prompt, { label }) => {
     if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
-    if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Ok' };
-    if (label.startsWith('v2:build:')) {
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Ok', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
+    if (label.startsWith('v2:build:') || label.startsWith('v2:address:')) {
       builderCalls++;
       state.headSha = HEAD_SHA_1;
       state.commitsAhead = 1;
       state.dirtyFiles = builderCalls === 1 ? [' M src/index.mjs'] : [];
-      return { done: true, summary: 'Built', blocked: false, reason: '' };
+      return { done: true, summary: 'Built', blocked: false, conflict: false, reason: '' };
     }
-    if (label.startsWith('v2:review:')) return { clean: true, summary: 'Clean', findings: '' };
+    if (label.startsWith('v2:review:')) return { verdict: 'clean', summary: 'Clean', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
     throw new Error(`Unexpected: ${label}`);
   });
   ctx.pause = async (key) => { pausedKeys.push(key); };
@@ -943,4 +961,178 @@ test('createReality enforces effective rulesets, renamed files, superseded revie
   });
   assert.equal(policyEdit.eligible, false);
   assert.match(policyEdit.reason, /APPROVALS\.yml blocked merge/);
+});
+
+test('#177 severity gating: advisoryNotes are published without triggering another Address loop', async () => {
+  const { state, realityFactory } = makeFakeReality();
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  let addressCalls = 0;
+
+  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }) }, async (_prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Ok', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
+    if (label.startsWith('v2:build:')) {
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return { done: true, summary: 'Built', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:address:')) {
+      addressCalls++;
+      return { done: true, summary: 'Should not run', blocked: false, conflict: false, reason: '' };
+    }
+    if (label.startsWith('v2:review:')) {
+      return {
+        verdict: 'clean',
+        summary: 'No P0/P1 defects; minor P2 note.',
+        blockingFindings: '',
+        advisoryNotes: 'P2: Consider renaming helper foo() to formatFoo() later.',
+        conflictDetail: '',
+      };
+    }
+    throw new Error(`Unexpected: ${label}`);
+  });
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'verified-draft');
+  assert.equal(addressCalls, 0);
+  assert.match(state.reviews[0].body, /Advisory Notes \(non-blocking\)/);
+  assert.match(state.reviews[0].body, /Consider renaming helper foo/);
+});
+
+test('#177 oscillation detection: alternating cross-lens reversals settle immediately on round 2 (PR #172 pattern)', async () => {
+  const { state, realityFactory } = makeFakeReality({
+    initial: {
+      diff: { stat: '1 file changed', files: ['reported-hold.mjs'], patch: '+export function project() {}\n' },
+    },
+  });
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  let iterReviewPrompt2 = '';
+  let buildCount = 0;
+
+  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }), maxIterations: 5 }, async (prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Ok', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
+    if (label.startsWith('v2:build:') || label.startsWith('v2:address:')) {
+      buildCount++;
+      state.headSha = `000000000000000000000000000000000000000${buildCount}`;
+      state.commitsAhead = buildCount;
+      return { done: true, summary: `Changed reported-hold.mjs (#${buildCount})`, blocked: false, conflict: false, reason: '' };
+    }
+    if (label.startsWith('v2:review:iter-1:')) {
+      // Round 1: security blocks free-form text; architecture & engineering clean
+      if (label.includes(':security:')) {
+        return { verdict: 'changes_requested', summary: 'Forbid free-form text; use strict allowlist.', blockingFindings: 'Remove free-form text.', advisoryNotes: '', conflictDetail: '' };
+      }
+      return { verdict: 'clean', summary: 'Clean.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
+    }
+    if (label.startsWith('v2:review:iter-2:')) {
+      if (label.includes(':architecture:')) {
+        iterReviewPrompt2 = prompt;
+        return { verdict: 'changes_requested', summary: 'Strict allowlist drops valid blockers; restore free-form text.', blockingFindings: 'Preserve arbitrary sanitized text.', advisoryNotes: '', conflictDetail: '' };
+      }
+      return { verdict: 'clean', summary: 'Clean.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
+    }
+    throw new Error(`Should have stopped on oscillation before ${label}`);
+  });
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'blocked');
+  assert.equal(out.iterations, 2);
+  assert.match(out.blocker, /Cross-lens review oscillation detected on reported-hold\.mjs/);
+  // Verify round 2 reviewer received round 1 review memory
+  assert.match(iterReviewPrompt2, /Prior review rounds & settled constraints/);
+  assert.match(iterReviewPrompt2, /Forbid free-form text/);
+});
+
+test('#177 durable iteration budget: resuming after 3 consumed iterations only runs remaining budget', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'workloom-v2-budget-'));
+  try {
+    const journal = openJournal(workspace);
+    // Simulate 3 iterations already consumed in attempt 1
+    journal.claim('v2:run:run-resume-budget:iter:1', { iter: 1 });
+    journal.claim('v2:run:run-resume-budget:iter:2', { iter: 2 });
+    journal.claim('v2:run:run-resume-budget:iter:3', { iter: 3 });
+
+    const { state, realityFactory } = makeFakeReality({
+      initial: {
+        headSha: HEAD_SHA_1,
+        commitsAhead: 1,
+        pr: { number: 101, nodeId: 'PR_101', url: 'https://github.com/octo/demo/pull/101', state: 'open', isDraft: true, headSha: HEAD_SHA_1, baseSha: BASE_SHA },
+      },
+      runValidation() {
+        return { ok: false, failedCommand: 'npm test', outputTail: 'still failing', passed: [] };
+      },
+    });
+    const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {}, journal });
+    let addressCalls = 0;
+    const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }), maxIterations: 5 }, async (_prompt, { label }) => {
+      if (label.startsWith('v2:address:')) {
+        addressCalls++;
+        return { done: true, summary: 'Attempted fix', blocked: false, conflict: false, reason: '' };
+      }
+      throw new Error(`Unexpected: ${label}`);
+    });
+    ctx.runId = 'run-resume-budget';
+
+    const out = await wf.run(ctx);
+    assert.equal(out.status, 'blocked');
+    // Only iterations 4 and 5 ran: validation fails on iter 4 -> Address runs on iter 5 -> validation fails -> stops!
+    assert.equal(state.validateCalls, 2);
+    assert.equal(addressCalls, 1);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('#174 per-phase overrides, reusable plan review, live PR comments via Address, and #173 log resilience', async () => {
+  const { state, realityFactory } = makeFakeReality({
+    initial: {
+      headSha: HEAD_SHA_1,
+      commitsAhead: 1,
+      pr: { number: 101, nodeId: 'PR_101', url: 'https://github.com/octo/demo/pull/101', state: 'open', isDraft: true, headSha: HEAD_SHA_1, baseSha: BASE_SHA },
+      prFeedback: [{ id: 9, author: 'reviewer1', path: 'src/index.mjs', line: 4, body: 'Please handle null input safely.' }],
+    },
+  });
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  const observedOptions = [];
+
+  const { ctx, phases } = makeFakeContext(
+    {
+      scope: makeScope({ endpoint: 'draft' }),
+      phases: {
+        address: { model: 'custom-address-model', reasoningEffort: 'xhigh', guidance: 'Always add a regression test for reviewer comments.' },
+        review: { model: 'custom-review-model', reasoningEffort: 'medium', guidance: 'Focus on null safety.' },
+      },
+    },
+    async (prompt, options) => {
+      observedOptions.push({ ...options, prompt });
+      if (options.label.startsWith('v2:address:iter-1:fix-comments')) {
+        state.headSha = HEAD_SHA_2;
+        state.commitsAhead = 2;
+        state.prFeedback = [];
+        return { done: true, summary: 'Handled null input safely.', blocked: false, conflict: false, reason: '' };
+      }
+      if (options.label.startsWith('v2:review:')) {
+        return { verdict: 'clean', summary: 'Verified.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
+      }
+      throw new Error(`Unexpected: ${options.label}`);
+    },
+  );
+  // Simulate throwing ctx.log to verify logging errors never break workflow execution (#173)
+  ctx.log = () => { throw new Error('Host log channel disconnected'); };
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'verified-draft');
+  assert.ok(phases.some((p) => p.name === 'Address'));
+  assert.ok(phases.some((p) => p.name === 'Prove'));
+  const addrCall = observedOptions.find((o) => o.label.startsWith('v2:address:'));
+  assert.equal(addrCall.model, 'custom-address-model');
+  assert.equal(addrCall.reasoningEffort, 'xhigh');
+  assert.match(addrCall.prompt, /Always add a regression test for reviewer comments/);
+  assert.match(addrCall.prompt, /Please handle null input safely/);
+  const revCall = observedOptions.find((o) => o.label.startsWith('v2:review:'));
+  assert.equal(revCall.model, 'custom-review-model');
+  assert.equal(revCall.reasoningEffort, 'medium');
+  assert.match(revCall.prompt, /Focus on null safety/);
+  assert.match(out.report, /\| Phase \| Status \| Summary \| Elapsed \| AIC \| Model \| Thinking \|/);
 });

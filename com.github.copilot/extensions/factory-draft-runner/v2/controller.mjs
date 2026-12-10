@@ -87,32 +87,68 @@ function defaultModels() {
       planning: config.phases?.planning,
       implementation: config.phases?.implementation,
       review: config.phases?.review,
+      proof: config.phases?.proof,
+      delivery: config.phases?.delivery,
     };
   } catch {
     return {};
   }
 }
 
+const validPhaseNames = new Set(['plan', 'build', 'test', 'review', 'address', 'prove', 'deliver']);
+const validEfforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+function normalizePhaseOverrides(raw) {
+  if (raw === undefined) return undefined;
+  assert(raw && typeof raw === 'object' && !Array.isArray(raw), 'Factory v2 phases must be an object');
+  const out = {};
+  for (const [phase, entry] of Object.entries(raw)) {
+    assert(validPhaseNames.has(phase), `Unknown Factory v2 phase override "${phase}"`);
+    assert(entry && typeof entry === 'object' && !Array.isArray(entry), `Phase "${phase}" override must be an object`);
+    const clean = {};
+    if (entry.model !== undefined) {
+      assert(typeof entry.model === 'string' && /^[a-z0-9][a-z0-9._-]*$/i.test(entry.model), `Invalid model for phase "${phase}"`);
+      clean.model = entry.model;
+    }
+    if (entry.reasoningEffort !== undefined) {
+      assert(validEfforts.has(entry.reasoningEffort), `Invalid reasoningEffort for phase "${phase}"`);
+      clean.reasoningEffort = entry.reasoningEffort;
+    }
+    if (entry.guidance !== undefined) {
+      assert(typeof entry.guidance === 'string' && entry.guidance.length <= 2000, `Guidance for phase "${phase}" must be a bounded string`);
+      clean.guidance = entry.guidance;
+    }
+    out[phase] = clean;
+  }
+  return out;
+}
+
 export function formatV2Status(native, record) {
   const scope = record.scope;
   const issueUrl = `${githubRoot(scope)}/issues/${scope.issue}`;
   const res = native.result ?? {};
-  const prCell = res.prUrl ? `[PR #${res.pr}](${res.prUrl})` : '—';
+  const prCell = res.prUrl
+    ? `[PR #${res.pr}](${res.prUrl})${res.headSha ? ` (\`${res.headSha.slice(0, 7)}\`)` : ''}`
+    : '—';
+  const currentPhase = native.currentPhase?.title ??
+    native.phases?.findLast?.((p) => p.status === 'active' || p.status === 'running' || p.status === 'completed')?.title ??
+    (native.status === 'completed' ? 'Settled' : 'Running');
   const statusLabel = native.status === 'completed' ? (res.status ?? 'completed') : native.status;
+  const iterInfo = Number.isSafeInteger(res.iterations) && res.iterations > 0 ? ` (${res.iterations} iter)` : '';
   const detail = res.blocker
     ? sanitizeText(res.blocker).replace(/\r?\n/g, ' ').slice(0, 300)
     : res.mergeCommit
       ? `Merged as ${res.mergeCommit.slice(0, 12)}`
       : native.status === 'running'
-        ? 'Running autonomous Factory v2 loop.'
-        : `Status: ${statusLabel}`;
+        ? `Active phase: ${currentPhase}.`
+        : `Status: ${statusLabel}${iterInfo}`;
 
   return [
     `Factory v2 status: ${statusLabel}`,
     '',
-    '| Issue | PR | Endpoint | Engine | Status | Summary |',
+    '| Issue | PR | Endpoint | Phase | Status | Summary |',
     '| --- | --- | --- | --- | --- | --- |',
-    `| [Issue #${scope.issue}](${issueUrl}) | ${prCell} | ${scope.endpoint} | v2 | ${statusLabel} | ${detail.replace(/\|/g, '&#124;')} |`,
+    `| [Issue #${scope.issue}](${issueUrl}) | ${prCell} | ${scope.endpoint} | ${currentPhase} | ${statusLabel} | ${detail.replace(/\|/g, '&#124;')} |`,
   ].join('\n');
 }
 
@@ -174,6 +210,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       };
     }
 
+    const normalizedPhases = normalizePhaseOverrides(args.phases);
     const workflowArgs = {
       scope,
       ...(args.repoDir ? { repoDir: args.repoDir } : {}),
@@ -181,6 +218,8 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       ...(args.maxIterations !== undefined ? { maxIterations: args.maxIterations } : {}),
       ...(args.maxPlanRounds !== undefined ? { maxPlanRounds: args.maxPlanRounds } : {}),
       ...(args.reviewLenses !== undefined ? { reviewLenses: args.reviewLenses } : {}),
+      ...(args.planReviewLenses !== undefined ? { planReviewLenses: args.planReviewLenses } : {}),
+      ...(normalizedPhases ? { phases: normalizedPhases } : {}),
       models: models ?? defaultModels(),
     };
     const admitted = await session.workflow.start(workflowV2 ?? workflowV2Name, {

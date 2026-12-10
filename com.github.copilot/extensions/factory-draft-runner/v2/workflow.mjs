@@ -1,5 +1,14 @@
-import { builderPrompt, builderSchema, criticPrompt, criticSchema, plannerPrompt, plannerSchema,
-  reviewerPrompt, reviewerSchema } from './prompts.mjs';
+import {
+  addressPrompt,
+  addressSchema,
+  builderPrompt,
+  builderSchema,
+  plannerPrompt,
+  plannerSchema,
+  reviewPrompt,
+  reviewerSchema,
+} from './prompts.mjs';
+import { createV2Reporter } from './progress.mjs';
 import { createReality } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
@@ -49,29 +58,162 @@ async function callReadOnlyAgent(ctx, labelBase, prompt, options, maxRetries = 2
   return null;
 }
 
-function modelOpts(models, role) {
-  const entry = models?.[role];
-  if (!entry) return {};
+const phaseModelFallback = {
+  plan: 'planning',
+  build: 'implementation',
+  address: 'implementation',
+  review: 'review',
+  prove: 'proof',
+  deliver: 'delivery',
+  test: 'delivery',
+};
+
+function resolvePhaseConfig(phases, models, phaseName) {
+  const override = phases?.[phaseName] ?? {};
+  const fallbackKey = phaseModelFallback[phaseName] ?? phaseName;
+  const fallback = models?.[phaseName] ?? models?.[fallbackKey] ?? {};
+  const model = override.model ?? fallback.model;
+  const reasoningEffort = override.reasoningEffort ?? fallback.reasoningEffort;
+  const guidance = typeof override.guidance === 'string' ? override.guidance : '';
   return {
-    ...(entry.model ? { model: entry.model } : {}),
-    ...(entry.reasoningEffort ? { reasoningEffort: entry.reasoningEffort } : {}),
+    modelOpts: {
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    },
+    model: model ?? null,
+    reasoningEffort: reasoningEffort ?? null,
+    guidance,
   };
 }
 
-function formatSummaryReport(outcome) {
-  const lines = [
-    `Factory v2 summary: ${outcome.status}`,
-    `Issue: ${outcome.issueUrl ?? `#${outcome.issue}`}`,
-    `Endpoint: ${outcome.endpoint}`,
-    ...(outcome.prUrl ? [`PR: ${outcome.prUrl} (head ${outcome.headSha?.slice(0, 12) ?? 'unknown'})`] : []),
-    ...(outcome.mergeCommit ? [`Merge commit: ${outcome.mergeCommit}`] : []),
-    ...(outcome.planUrl ? [`Plan comment: ${outcome.planUrl}`] : []),
-    ...(outcome.reviewUrl ? [`Review: ${outcome.reviewUrl}`] : []),
-    ...(outcome.proofUrl ? [`Proof: ${outcome.proofUrl}`] : []),
-    `Iterations: ${outcome.iterations}`,
-    ...(outcome.blocker ? ['', `Blocker: ${outcome.blocker}`] : []),
-  ];
-  return lines.join('\n');
+/**
+ * Normalizes both the current severity-gated reviewerSchema and legacy
+ * { clean, summary, findings } / { verdict: 'accept'|'revise'|'blocked', feedback } shapes.
+ */
+function normalizeReviewResult(raw) {
+  if (!raw || raw.__failed) return raw;
+  if (typeof raw.verdict === 'string') {
+    const v = raw.verdict;
+    if (v === 'accept' || v === 'clean') {
+      return {
+        verdict: 'clean',
+        summary: raw.summary || raw.feedback || 'Clean.',
+        blockingFindings: '',
+        advisoryNotes: raw.advisoryNotes || '',
+        conflictDetail: '',
+      };
+    }
+    if (v === 'conflict') {
+      return {
+        verdict: 'conflict',
+        summary: raw.summary || 'Cross-lens requirement conflict detected.',
+        blockingFindings: raw.blockingFindings || '',
+        advisoryNotes: raw.advisoryNotes || '',
+        conflictDetail: raw.conflictDetail || raw.blockingFindings || raw.summary || 'Conflicting constraints across lenses.',
+      };
+    }
+    if (v === 'blocked') {
+      return {
+        verdict: 'blocked',
+        summary: raw.summary || raw.feedback || 'External blocker reported.',
+        blockingFindings: raw.blockingFindings || raw.feedback || '',
+        advisoryNotes: raw.advisoryNotes || '',
+        conflictDetail: '',
+      };
+    }
+    const blocking = String(raw.blockingFindings || raw.feedback || raw.findings || '').trim();
+    if (!blocking) {
+      return {
+        verdict: 'clean',
+        summary: raw.summary || 'No blocking P0/P1 findings.',
+        blockingFindings: '',
+        advisoryNotes: raw.advisoryNotes || '',
+        conflictDetail: '',
+      };
+    }
+    return {
+      verdict: 'changes_requested',
+      summary: raw.summary || 'Actionable P0/P1 findings.',
+      blockingFindings: blocking,
+      advisoryNotes: raw.advisoryNotes || '',
+      conflictDetail: '',
+    };
+  }
+  // Legacy { clean, summary, findings } fallback
+  const isClean = raw.clean === true || !String(raw.findings ?? '').trim();
+  return {
+    verdict: isClean ? 'clean' : 'changes_requested',
+    summary: raw.summary || (isClean ? 'Clean.' : 'Actionable findings.'),
+    blockingFindings: isClean ? '' : String(raw.findings ?? '').trim(),
+    advisoryNotes: '',
+    conflictDetail: '',
+  };
+}
+
+/**
+ * Detects alternating cross-lens oscillation across consecutive rounds on overlapping files:
+ * e.g., lens A flips clean -> blocking while lens B flips blocking -> clean.
+ */
+export function detectOscillation(prevRound, currRound) {
+  if (!prevRound || !currRound) return null;
+  const prevBlocking = new Set(prevRound.lenses.filter((l) => l.verdict === 'changes_requested').map((l) => l.lens));
+  const currBlocking = new Set(currRound.lenses.filter((l) => l.verdict === 'changes_requested').map((l) => l.lens));
+  if (!prevBlocking.size || !currBlocking.size) return null;
+
+  const newlyBlocking = [...currBlocking].filter((lens) => !prevBlocking.has(lens));
+  const newlyClean = [...prevBlocking].filter((lens) => !currBlocking.has(lens));
+  if (!newlyBlocking.length || !newlyClean.length) return null;
+
+  const prevFiles = new Set(prevRound.files ?? []);
+  const currFiles = currRound.files ?? [];
+  const overlap = prevFiles.size && currFiles.length
+    ? currFiles.filter((f) => prevFiles.has(f))
+    : [];
+  if (prevFiles.size && currFiles.length && !overlap.length) return null;
+
+  const prevDetails = prevRound.lenses
+    .filter((l) => newlyClean.includes(l.lens))
+    .map((l) => `${l.lens} (round ${prevRound.iter}): ${l.summary}`)
+    .join('; ');
+  const currDetails = currRound.lenses
+    .filter((l) => newlyBlocking.includes(l.lens))
+    .map((l) => `${l.lens} (round ${currRound.iter}): ${l.summary}`)
+    .join('; ');
+
+  return {
+    newlyBlocking,
+    newlyClean,
+    overlap,
+    reason:
+      `Cross-lens review oscillation detected on ${overlap.length ? overlap.join(', ') : 'the same PR'}: ` +
+      `fixing [${prevDetails}] triggered opposing findings from [${currDetails}]. ` +
+      `Decide which constraint takes precedence before continuing.`,
+  };
+}
+
+function readPriorIterationCount(journal, runId) {
+  if (!journal || !runId || typeof journal.keysWithPrefix !== 'function') return 0;
+  try {
+    const keys = journal.keysWithPrefix(`v2:run:${runId}:iter:`);
+    let max = 0;
+    for (const key of keys) {
+      const m = /:iter:(\d+)$/.exec(key);
+      if (m) {
+        const n = Number(m[1]);
+        if (n > max) max = n;
+      }
+    }
+    return max;
+  } catch {
+    return 0;
+  }
+}
+
+function recordIterationStart(journal, runId, iter, headSha) {
+  if (!journal || !runId || typeof journal.claim !== 'function') return;
+  try {
+    journal.claim(`v2:run:${runId}:iter:${iter}`, { iter, headSha, startedAt: Date.now() });
+  } catch { /* Best-effort durable iteration accounting. */ }
 }
 
 function conventionalTitle(issue) {
@@ -85,16 +227,22 @@ function conventionalTitle(issue) {
 export function defineAutonomousWorkflow({
   realityFactory = createReality,
   sleep = defaultSleep,
+  journal = null,
+  now = Date.now,
 } = {}) {
   return {
     meta: {
       name: workflowV2Name,
-      description: 'Self-healing autonomous Factory v2 workflow: reality-first recovery, private plan/critique loop, convergent build/sync/validate/review/CI loop, and guarded delivery.',
+      description: 'Self-healing autonomous Factory v2 workflow with granular configurable phases (Discover, Plan, Build, Test, Review, Address, Prove, Deliver), reusable multi-lens Review, anti-oscillation convergence, and rich host-session logging.',
       phases: [
         { title: 'Discover', detail: 'Inspect live Git and GitHub state' },
-        { title: 'Plan', detail: 'Private Planner and independent Critic loop' },
-        { title: 'Build and Self-Heal', detail: 'Implement, sync target, validate, review, and repair' },
-        { title: 'Deliver', detail: 'Verify CI, policy, and guarded endpoint transition' },
+        { title: 'Plan', detail: 'Draft private or published implementation plan' },
+        { title: 'Build', detail: 'Implement the accepted plan in the isolated worktree' },
+        { title: 'Test', detail: 'Run deterministic local validation and tests' },
+        { title: 'Review', detail: 'Unified independent multi-lens review (plan and code)' },
+        { title: 'Address', detail: 'Resolve conflicts, failing tests, review findings, PR comments, and CI failures' },
+        { title: 'Prove', detail: 'Publish revision-bound delivery proof' },
+        { title: 'Deliver', detail: 'Verify CI, target freshness, policy, and guarded endpoint transition' },
       ],
     },
     run: async (ctx) => {
@@ -105,10 +253,16 @@ export function defineAutonomousWorkflow({
       const maxPlanRounds = Number.isSafeInteger(args.maxPlanRounds) && args.maxPlanRounds > 0 ? args.maxPlanRounds : 3;
       const maxIterations = Number.isSafeInteger(args.maxIterations) && args.maxIterations > 0 ? args.maxIterations : 5;
       const reviewLenses = Array.isArray(args.reviewLenses) && args.reviewLenses.length ? args.reviewLenses : defaultLenses;
+      const planReviewLenses = Array.isArray(args.planReviewLenses) && args.planReviewLenses.length ? args.planReviewLenses : reviewLenses;
       const ciPollMs = Number.isSafeInteger(args.ciPollMs) && args.ciPollMs >= 0 ? args.ciPollMs : 15_000;
       const ciMaxPolls = Number.isSafeInteger(args.ciMaxPolls) && args.ciMaxPolls > 0 ? args.ciMaxPolls : 20;
+      const maxCiPauses = Number.isSafeInteger(args.maxCiPauses) && args.maxCiPauses > 0 ? args.maxCiPauses : 3;
       const publishPlan = args.publishPlan === true;
       const models = args.models ?? {};
+      const phaseOverrides = args.phases ?? {};
+
+      const phaseCfg = (name) => resolvePhaseConfig(phaseOverrides, models, name);
+      const reporter = createV2Reporter({ ctx, scope, now });
 
       const reality = realityFactory({
         host: scope.host,
@@ -127,16 +281,30 @@ export function defineAutonomousWorkflow({
           ...fields,
           ...(fields.blocker ? { blocker: sanitizeText(fields.blocker) } : {}),
         };
-        outcome.report = formatSummaryReport(outcome);
+        outcome.report = reporter.formatFinishTable(outcome);
         try { ctx.log(outcome.report); } catch { /* Best-effort logging. */ }
         return outcome;
       };
 
+      const priorIters = readPriorIterationCount(journal, ctx.runId);
+      reporter.logEntry(
+        priorIters > 0 ? 'resumed' : 'started',
+        priorIters > 0
+          ? `Resuming after ${priorIters}/${maxIterations} previously consumed iteration(s).`
+          : `Base ${scope.base} (${scope.baseSha?.slice(0, 7) ?? 'live'}).`
+      );
+
       // 1. Discover live reality first
       ctx.phase('Discover');
+      const discoverStart = now();
       const issue = await reality.readIssue(scope.issue, ctx.signal);
       let existingPr = await reality.findPrByBranch(scope.branch, ctx.signal);
       if (existingPr?.state === 'merged') {
+        reporter.logPhase('Discover', 'passed', `PR #${existingPr.number} is already merged as ${existingPr.mergeCommitSha?.slice(0, 7) ?? 'verified'}.`, {
+          pr: existingPr,
+          headSha: existingPr.headSha,
+          elapsedMs: now() - discoverStart,
+        });
         return finish({
           status: 'merged',
           issueUrl: issue.url,
@@ -149,6 +317,7 @@ export function defineAutonomousWorkflow({
         });
       }
       if (issue.state !== 'open') {
+        reporter.logPhase('Discover', 'blocked', `Issue #${scope.issue} is ${issue.state}, not open.`, { elapsedMs: now() - discoverStart });
         return finish({
           status: 'blocked',
           issueUrl: issue.url,
@@ -169,18 +338,99 @@ export function defineAutonomousWorkflow({
         baseSha: initialSync.baseSha,
         signal: ctx.signal,
       });
+      reporter.logPhase(
+        'Discover',
+        'passed',
+        existingPr
+          ? `Reusing open PR #${existingPr.number} (${initialWt.commitsAhead} commit(s) ahead of ${scope.base} @ ${initialSync.baseSha.slice(0, 7)}); sync=${initialSync.status}.`
+          : `Worktree ready on ${scope.branch} (${initialWt.commitsAhead} commit(s) ahead of ${scope.base} @ ${initialSync.baseSha.slice(0, 7)}); sync=${initialSync.status}.`,
+        { pr: existingPr, headSha: initialWt.headSha, elapsedMs: now() - discoverStart }
+      );
 
-      // 2. Private Plan & Independent Critique (durable via ctx.step; skipped on resume if PR already exists with commits)
+      // Reusable multi-lens Review helper (shared by Plan review AND Candidate code review)
+      async function runReviewPanel({ subject, labelPrefix, plan, prObj, headSha, baseSha, diff, lenses, history }) {
+        ctx.phase('Review');
+        const cfg = phaseCfg('review');
+        const started = now();
+        reporter.logPhase(
+          subject === 'plan' ? 'Review (plan)' : 'Review',
+          'started',
+          `Launching ${lenses.length} independent lens(es): ${lenses.join(', ')}.`,
+          { pr: prObj, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, record: false }
+        );
+
+        const rawResults = await ctx.parallel(
+          lenses.map((lens) => async () => {
+            const lensStart = now();
+            const raw = await callReadOnlyAgent(
+              ctx,
+              `${labelPrefix}:${lens}`,
+              reviewPrompt({
+                subject,
+                lens,
+                issue,
+                repository: scope.repository,
+                plan,
+                pr: prObj?.number,
+                headSha,
+                base: scope.base,
+                baseSha,
+                worktree: scope.worktree,
+                diffStat: diff?.stat,
+                diff: diff?.patch,
+                reviewHistory: history,
+                guidance: cfg.guidance,
+              }),
+              { schema: reviewerSchema, ...cfg.modelOpts }
+            );
+            const normalized = normalizeReviewResult(raw);
+            if (normalized && !normalized.__failed) {
+              reporter.logPhase(
+                subject === 'plan' ? `Review (plan: ${lens})` : `Review (${lens})`,
+                normalized.verdict === 'clean' ? 'passed' : normalized.verdict,
+                normalized.summary,
+                { pr: prObj, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, elapsedMs: now() - lensStart }
+              );
+            }
+            return normalized;
+          })
+        );
+
+        const missingLens = lenses.find((_, i) => !rawResults[i] || rawResults[i].__failed);
+        if (missingLens) {
+          return {
+            ok: false,
+            missingLens,
+            elapsedMs: now() - started,
+            results: rawResults,
+          };
+        }
+        return {
+          ok: true,
+          elapsedMs: now() - started,
+          results: lenses.map((lens, i) => ({ lens, ...rawResults[i] })),
+        };
+      }
+
+      // 2. Plan & Reusable Plan Review (durable via ctx.step; skipped on resume if PR already exists with commits)
       let acceptedPlan = '';
       let planUrl = null;
 
       if (!(existingPr && existingPr.state === 'open' && initialWt.commitsAhead > 0)) {
-        ctx.phase('Plan');
         const planResult = await ctx.step('accepted-plan-v2', async () => {
+          const planCfg = phaseCfg('plan');
           let priorPlan = '';
-          let criticFeedback = '';
+          let reviewFeedback = '';
+          const planHistory = [];
+
           for (let round = 1; round <= maxPlanRounds; round++) {
-            ctx.log(`[v2] Planning round ${round}/${maxPlanRounds} for #${scope.issue}`);
+            ctx.phase('Plan');
+            const planStart = now();
+            reporter.logPhase('Plan', 'started', `Drafting plan (round ${round}/${maxPlanRounds}).`, {
+              model: planCfg.model,
+              reasoningEffort: planCfg.reasoningEffort,
+              record: false,
+            });
             const draft = await callReadOnlyAgent(
               ctx,
               `v2:plan:r${round}`,
@@ -191,47 +441,67 @@ export function defineAutonomousWorkflow({
                 baseSha: initialSync.baseSha,
                 worktree: scope.worktree,
                 priorPlan,
-                criticFeedback,
+                reviewFeedback,
+                reviewHistory: planHistory,
                 round,
+                guidance: planCfg.guidance,
               }),
-              { schema: plannerSchema, ...modelOpts(models, 'planning') }
+              { schema: plannerSchema, ...planCfg.modelOpts }
             );
             if (!draft || draft.__failed) {
               return { accepted: false, reason: `Planner failed to produce a usable plan after retries: ${draft?.reason ?? 'empty response'}` };
             }
             if (draft.blocked) {
+              reporter.logPhase('Plan', 'blocked', draft.reason || 'Planner reported an external blocker.', {
+                model: planCfg.model,
+                reasoningEffort: planCfg.reasoningEffort,
+                elapsedMs: now() - planStart,
+              });
               return { accepted: false, reason: sanitizeText(draft.reason || 'Planner reported an external blocker.') };
             }
             priorPlan = draft.plan;
+            reporter.logPhase('Plan', 'passed', `Plan draft round ${round} ready for independent review.`, {
+              model: planCfg.model,
+              reasoningEffort: planCfg.reasoningEffort,
+              elapsedMs: now() - planStart,
+            });
 
-            ctx.log(`[v2] Independent critique round ${round}/${maxPlanRounds} for #${scope.issue}`);
-            const critique = await callReadOnlyAgent(
-              ctx,
-              `v2:critic:r${round}`,
-              criticPrompt({
-                issue,
-                repository: scope.repository,
-                base: scope.base,
-                baseSha: initialSync.baseSha,
-                worktree: scope.worktree,
-                plan: priorPlan,
-              }),
-              { schema: criticSchema, ...modelOpts(models, 'review') }
-            );
-            if (!critique || critique.__failed) {
-              return { accepted: false, reason: `Plan critic failed to respond after retries: ${critique?.reason ?? 'empty response'}` };
+            // Reuse the unified Review engine for plan review
+            const panel = await runReviewPanel({
+              subject: 'plan',
+              labelPrefix: `v2:plan-review:r${round}`,
+              plan: priorPlan,
+              prObj: null,
+              headSha: initialWt.headSha,
+              baseSha: initialSync.baseSha,
+              diff: null,
+              lenses: planReviewLenses,
+              history: planHistory,
+            });
+            if (!panel.ok) {
+              return { accepted: false, reason: `Plan reviewer (${panel.missingLens}) failed to respond after retries.` };
             }
-            if (critique.verdict === 'accept') {
+
+            planHistory.push({ round, lenses: panel.results });
+            const conflictEntry = panel.results.find((r) => r.verdict === 'conflict');
+            if (conflictEntry) {
+              return { accepted: false, reason: `Plan review flagged a requirement conflict (${conflictEntry.lens}): ${conflictEntry.conflictDetail}` };
+            }
+            const blockedEntry = panel.results.find((r) => r.verdict === 'blocked');
+            if (blockedEntry) {
+              return { accepted: false, reason: sanitizeText(blockedEntry.blockingFindings || blockedEntry.summary || 'Plan reviewer reported a blocker.') };
+            }
+            const revisions = panel.results.filter((r) => r.verdict === 'changes_requested');
+            if (!revisions.length) {
               return { accepted: true, plan: priorPlan, rounds: round };
             }
-            if (critique.verdict === 'blocked') {
-              return { accepted: false, reason: sanitizeText(critique.feedback || 'Critic reported an unresolvable blocker.') };
-            }
-            criticFeedback = critique.feedback;
+            reviewFeedback = revisions
+              .map((r) => `### ${r.lens} plan findings\n${r.blockingFindings || r.summary}`)
+              .join('\n\n');
           }
           return {
             accepted: false,
-            reason: `Plan did not reach independent acceptance within ${maxPlanRounds} rounds. Latest critic feedback:\n${sanitizeText(criticFeedback)}`,
+            reason: `Plan did not reach independent acceptance within ${maxPlanRounds} rounds. Latest review feedback:\n${sanitizeText(reviewFeedback)}`,
           };
         });
 
@@ -253,11 +523,13 @@ export function defineAutonomousWorkflow({
             signal: ctx.signal,
           });
           planUrl = posted.url;
+          reporter.logPhase('Plan', 'passed', 'Published accepted implementation plan.', {
+            links: [{ label: 'Plan comment', url: planUrl }],
+          });
         }
       }
 
-      // 3. Convergent Self-Healing Build -> Sync -> Validate -> Review -> CI -> Deliver Loop
-      ctx.phase('Build and Self-Heal');
+      // 3. Convergent Build -> Test -> Review -> Address -> Prove -> Deliver Loop
       let nextTask = initialSync.status === 'conflicts' ? 'resolve-conflicts' : null;
       let taskDetails = initialSync.status === 'conflicts'
         ? `Conflicted files after merging ${scope.base} (${initialSync.baseSha.slice(0, 12)}):\n${initialSync.conflictFiles.join('\n')}`
@@ -268,48 +540,122 @@ export function defineAutonomousWorkflow({
       let reviewUrl = null;
       let proofUrl = null;
       let lastBlocker = '';
+      const reviewHistory = [];
+      const handledCommentHeads = new Set();
 
-      for (let iter = 1; iter <= maxIterations; iter++) {
+      if (priorIters >= maxIterations) {
+        return finish({
+          status: 'blocked',
+          issueUrl: issue.url,
+          pr: pr?.number ?? null,
+          prUrl: pr?.url ?? null,
+          headSha,
+          baseSha,
+          planUrl,
+          iterations: priorIters,
+          blocker: `Iteration budget (${maxIterations}) was already exhausted in prior attempt(s).`,
+        });
+      }
+
+      for (let iter = priorIters + 1; iter <= maxIterations; iter++) {
         ctx.signal?.throwIfAborted();
-        ctx.log(`[v2] Iteration ${iter}/${maxIterations} (${nextTask ?? 'evaluate'})`);
+        recordIterationStart(journal, ctx.runId, iter, headSha);
+        reporter.logPhase(
+          'Iteration',
+          'started',
+          `Iteration ${iter}/${maxIterations} (${nextTask ?? 'evaluate'}).`,
+          { pr, headSha, record: false }
+        );
 
         // 3a. Sync with latest target branch (skip if MERGE_HEAD conflicts are already pending resolution)
         if (nextTask !== 'resolve-conflicts') {
           const sync = await reality.syncBase({ worktree: scope.worktree, base: scope.base, signal: ctx.signal });
           baseSha = sync.baseSha;
           headSha = sync.headSha;
-          if (sync.status === 'conflicts') {
+          if (sync.status === 'merged') {
+            reporter.logPhase('Address (sync)', 'passed', `Merged latest ${scope.base} (${baseSha.slice(0, 7)}) cleanly into ${scope.branch}.`, { pr, headSha });
+          } else if (sync.status === 'conflicts') {
             nextTask = 'resolve-conflicts';
             taskDetails = `Conflicted files after merging ${scope.base} (${baseSha.slice(0, 12)}):\n${sync.conflictFiles.join('\n')}`;
+            reporter.logPhase('Address (sync)', 'blocked', `Merge conflicts in: ${sync.conflictFiles.join(', ')}.`, { pr, headSha });
           }
         }
 
-        // 3b. Run Builder when work or repair is due
+        // 3b. Determine whether Build (initial implementation) or Address (repairs/comments/conflicts) is due
         let wt = await reality.worktreeState({ worktree: scope.worktree, baseSha, signal: ctx.signal });
-        if (!nextTask && (wt.commitsAhead === 0 || wt.dirtyFiles.length > 0 || wt.conflictFiles.length > 0)) {
-          nextTask = wt.conflictFiles.length ? 'resolve-conflicts' : 'implement';
-          if (wt.conflictFiles.length) taskDetails = `Conflicted files:\n${wt.conflictFiles.join('\n')}`;
+        if (!nextTask) {
+          if (wt.conflictFiles.length) {
+            nextTask = 'resolve-conflicts';
+            taskDetails = `Conflicted files:\n${wt.conflictFiles.join('\n')}`;
+          } else if (wt.dirtyFiles.length) {
+            nextTask = 'clean-dirty';
+            taskDetails = `Uncommitted working-tree changes:\n${wt.dirtyFiles.join('\n')}`;
+          } else if (wt.commitsAhead === 0) {
+            nextTask = 'implement';
+          } else if (pr && !handledCommentHeads.has(headSha) && typeof reality.readPrFeedback === 'function') {
+            const feedback = await reality.readPrFeedback({ pr: pr.number, headSha, signal: ctx.signal });
+            handledCommentHeads.add(headSha);
+            if (feedback.length) {
+              nextTask = 'fix-comments';
+              taskDetails = feedback
+                .map((c) => `- **${c.author}**${c.path ? ` (${c.path}${c.line ? `:${c.line}` : ''})` : ''}: ${c.body}`)
+                .join('\n');
+            }
+          }
         }
 
         if (nextTask) {
-          const built = await ctx.agent(
-            builderPrompt({
-              issue,
-              repository: scope.repository,
-              plan: acceptedPlan,
-              worktree: scope.worktree,
-              branch: scope.branch,
-              base: scope.base,
-              taskKind: nextTask,
-              details: taskDetails,
-            }),
-            { label: `v2:build:iter-${iter}:${nextTask}`, schema: builderSchema, ...modelOpts(models, 'implementation') }
+          const isBuild = nextTask === 'implement';
+          const phaseName = isBuild ? 'Build' : 'Address';
+          const cfg = phaseCfg(isBuild ? 'build' : 'address');
+          ctx.phase(phaseName);
+          const workStart = now();
+          reporter.logPhase(
+            isBuild ? 'Build' : `Address (${nextTask})`,
+            'started',
+            isBuild ? 'Implementing accepted plan in isolated worktree.' : `Addressing ${nextTask}.`,
+            { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, record: false }
           );
-          if (!built) {
-            lastBlocker = `Builder returned no usable result during ${nextTask} (iteration ${iter}).`;
+
+          const workerResult = isBuild
+            ? await ctx.agent(
+              builderPrompt({
+                issue,
+                repository: scope.repository,
+                plan: acceptedPlan,
+                worktree: scope.worktree,
+                branch: scope.branch,
+                base: scope.base,
+                details: taskDetails,
+                guidance: cfg.guidance,
+              }),
+              { label: `v2:build:iter-${iter}:implement`, schema: builderSchema, ...cfg.modelOpts }
+            )
+            : await ctx.agent(
+              addressPrompt({
+                issue,
+                repository: scope.repository,
+                plan: acceptedPlan,
+                worktree: scope.worktree,
+                branch: scope.branch,
+                base: scope.base,
+                taskKind: nextTask,
+                details: taskDetails,
+                reviewHistory,
+                guidance: cfg.guidance,
+              }),
+              { label: `v2:address:iter-${iter}:${nextTask}`, schema: addressSchema, ...cfg.modelOpts }
+            );
+
+          const workElapsed = now() - workStart;
+          if (!workerResult) {
+            lastBlocker = `${phaseName} returned no usable result during ${nextTask} (iteration ${iter}).`;
+            reporter.logPhase(phaseName, 'blocked', lastBlocker, { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, elapsedMs: workElapsed });
             continue;
           }
-          if (built.blocked) {
+          if (workerResult.conflict) {
+            const conflictReason = sanitizeText(workerResult.reason || workerResult.summary || 'Address worker flagged contradictory review constraints.');
+            reporter.logPhase(phaseName, 'blocked', conflictReason, { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, elapsedMs: workElapsed });
             return finish({
               status: 'blocked',
               issueUrl: issue.url,
@@ -318,13 +664,40 @@ export function defineAutonomousWorkflow({
               headSha,
               baseSha,
               planUrl,
+              reviewUrl,
               iterations: iter,
-              blocker: built.reason || `Builder reported a blocker during ${nextTask}.`,
+              blocker: `Cross-lens conflict reported during ${nextTask}: ${conflictReason}`,
             });
+          }
+          if (workerResult.blocked) {
+            reporter.logPhase(phaseName, 'blocked', workerResult.reason || `${phaseName} reported a blocker.`, { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, elapsedMs: workElapsed });
+            return finish({
+              status: 'blocked',
+              issueUrl: issue.url,
+              pr: pr?.number ?? null,
+              prUrl: pr?.url ?? null,
+              headSha,
+              baseSha,
+              planUrl,
+              reviewUrl,
+              iterations: iter,
+              blocker: workerResult.reason || `${phaseName} reported a blocker during ${nextTask}.`,
+            });
+          }
+
+          if (reviewHistory.length && workerResult.summary) {
+            reviewHistory[reviewHistory.length - 1].fixSummary = workerResult.summary;
           }
 
           wt = await reality.worktreeState({ worktree: scope.worktree, baseSha, signal: ctx.signal });
           headSha = wt.headSha;
+          reporter.logPhase(
+            isBuild ? 'Build' : `Address (${nextTask})`,
+            'passed',
+            workerResult.summary || `Completed ${nextTask} (${wt.commitsAhead} commit(s) ahead).`,
+            { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, elapsedMs: workElapsed }
+          );
+
           if (wt.conflictFiles.length) {
             nextTask = 'resolve-conflicts';
             taskDetails = `Unresolved merge conflicts remain:\n${wt.conflictFiles.join('\n')}`;
@@ -332,7 +705,7 @@ export function defineAutonomousWorkflow({
             continue;
           }
           if (wt.dirtyFiles.length) {
-            nextTask = 'implement';
+            nextTask = 'clean-dirty';
             taskDetails = `Uncommitted working-tree changes remain; stage and commit (or clean) all changes before validation:\n${wt.dirtyFiles.join('\n')}`;
             lastBlocker = `Uncommitted working-tree changes remain (${wt.dirtyFiles.length} file(s)).`;
             continue;
@@ -347,7 +720,9 @@ export function defineAutonomousWorkflow({
           taskDetails = '';
         }
 
-        // 3c. Deterministic local validation
+        // 3c. Dedicated Test phase (deterministic local validation)
+        ctx.phase('Test');
+        const testStart = now();
         const validation = await reality.runValidation({
           worktree: scope.worktree,
           baseSha,
@@ -355,11 +730,21 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         if (!validation.ok) {
+          reporter.logPhase('Test', 'failed', `Failed command: ${validation.failedCommand}. Routing to Address.`, {
+            pr,
+            headSha,
+            elapsedMs: now() - testStart,
+          });
           nextTask = 'fix-tests';
           taskDetails = `Failed validation command: ${validation.failedCommand}\n\n${validation.outputTail}`;
           lastBlocker = `Validation failed (${validation.failedCommand}): ${validation.outputTail.slice(0, 400)}`;
           continue;
         }
+        reporter.logPhase('Test', 'passed', `Passed: ${validation.passed.join(', ')}.`, {
+          pr,
+          headSha,
+          elapsedMs: now() - testStart,
+        });
 
         // 3d. Recheck target freshness right before pushing
         const prePushSync = await reality.syncBase({ worktree: scope.worktree, base: scope.base, signal: ctx.signal });
@@ -369,9 +754,11 @@ export function defineAutonomousWorkflow({
           nextTask = 'resolve-conflicts';
           taskDetails = `Target ${scope.base} moved and conflicted in:\n${prePushSync.conflictFiles.join('\n')}`;
           lastBlocker = taskDetails;
+          reporter.logPhase('Address (sync)', 'blocked', `Target moved with conflicts in: ${prePushSync.conflictFiles.join(', ')}.`, { pr, headSha });
           continue;
         }
         if (prePushSync.status === 'merged') {
+          ctx.phase('Test');
           const postMergeVal = await reality.runValidation({
             worktree: scope.worktree,
             baseSha,
@@ -382,6 +769,7 @@ export function defineAutonomousWorkflow({
             nextTask = 'fix-tests';
             taskDetails = `After merging latest ${scope.base} (${baseSha.slice(0, 12)}), failed command: ${postMergeVal.failedCommand}\n\n${postMergeVal.outputTail}`;
             lastBlocker = `Post-sync validation failed (${postMergeVal.failedCommand}).`;
+            reporter.logPhase('Test', 'failed', `Post-sync validation failed (${postMergeVal.failedCommand}).`, { pr, headSha });
             continue;
           }
         }
@@ -409,31 +797,28 @@ export function defineAutonomousWorkflow({
           body: prBody,
           signal: ctx.signal,
         });
-
-        // 3f. Parallel Independent Review (free prose, automatic read-only retries)
-        const diff = await reality.readDiff({ worktree: scope.worktree, baseSha, headSha, signal: ctx.signal });
-        const reviewResults = await ctx.parallel(
-          reviewLenses.map((lens) => () => callReadOnlyAgent(
-            ctx,
-            `v2:review:iter-${iter}:${lens}`,
-            reviewerPrompt({
-              issue,
-              repository: scope.repository,
-              plan: acceptedPlan,
-              pr: pr.number,
-              headSha,
-              baseSha,
-              worktree: scope.worktree,
-              diffStat: diff.stat,
-              diff: diff.patch,
-              lens,
-            }),
-            { schema: reviewerSchema, ...modelOpts(models, 'review') }
-          ))
+        reporter.logPhase(
+          'Build',
+          'passed',
+          pr.created ? `Pushed ${headSha.slice(0, 7)} and opened draft PR #${pr.number}.` : `Pushed ${headSha.slice(0, 7)} to PR #${pr.number}.`,
+          { pr, headSha, links: [{ label: `PR #${pr.number}`, url: pr.url }], record: false }
         );
 
-        const missingLens = reviewLenses.find((_, i) => !reviewResults[i] || reviewResults[i].__failed);
-        if (missingLens) {
+        // 3f. Unified Parallel Independent Review (P0/P1 severity gated + cross-round memory)
+        const diff = await reality.readDiff({ worktree: scope.worktree, baseSha, headSha, signal: ctx.signal });
+        const panel = await runReviewPanel({
+          subject: 'candidate',
+          labelPrefix: `v2:review:iter-${iter}`,
+          plan: acceptedPlan,
+          prObj: pr,
+          headSha,
+          baseSha,
+          diff,
+          lenses: reviewLenses,
+          history: reviewHistory,
+        });
+
+        if (!panel.ok) {
           return finish({
             status: 'blocked',
             issueUrl: issue.url,
@@ -443,26 +828,40 @@ export function defineAutonomousWorkflow({
             baseSha,
             planUrl,
             iterations: iter,
-            blocker: `Independent reviewer (${missingLens}) did not return a usable verdict after retries.`,
+            blocker: `Independent reviewer (${panel.missingLens}) did not return a usable verdict after retries.`,
           });
         }
 
         const reviewLines = [
           `## Factory v2 Independent Review (head \`${headSha}\`, base \`${baseSha}\`)`,
           '',
-          ...reviewLenses.map((lens, i) => `- **${lens}**: ${reviewResults[i].clean ? 'Clean' : 'Actionable findings'} — ${reviewResults[i].summary}`),
+          ...panel.results.map((r) => `- **${r.lens}**: ${r.verdict} — ${r.summary}`),
         ];
-        const actionableSections = reviewLenses
-          .map((lens, i) => ({ lens, res: reviewResults[i] }))
-          .filter(({ res }) => !res.clean);
+        const blockingSections = panel.results.filter((r) => r.verdict === 'changes_requested');
+        const advisorySections = panel.results.filter((r) => r.advisoryNotes && r.advisoryNotes.trim());
+        const conflictSections = panel.results.filter((r) => r.verdict === 'conflict');
+        const blockedSections = panel.results.filter((r) => r.verdict === 'blocked');
 
-        if (actionableSections.length) {
-          reviewLines.push('', '### Findings');
-          for (const { lens, res } of actionableSections) {
-            reviewLines.push('', `#### ${lens}`, res.findings || res.summary);
+        if (blockingSections.length) {
+          reviewLines.push('', '### Blocking Findings (P0/P1)');
+          for (const r of blockingSections) {
+            reviewLines.push('', `#### ${r.lens}`, r.blockingFindings || r.summary);
           }
-        } else {
-          reviewLines.push('', 'No actionable findings.');
+        }
+        if (conflictSections.length) {
+          reviewLines.push('', '### Cross-Lens Conflicts');
+          for (const r of conflictSections) {
+            reviewLines.push('', `#### ${r.lens}`, r.conflictDetail || r.summary);
+          }
+        }
+        if (advisorySections.length) {
+          reviewLines.push('', '### Advisory Notes (non-blocking)');
+          for (const r of advisorySections) {
+            reviewLines.push('', `#### ${r.lens}`, r.advisoryNotes);
+          }
+        }
+        if (!blockingSections.length && !conflictSections.length && !blockedSections.length) {
+          reviewLines.push('', 'No blocking P0/P1 findings.');
         }
 
         const postedReview = await reality.postReviewIdempotent({
@@ -473,23 +872,82 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         reviewUrl = postedReview.url;
+        reporter.logPhase(
+          'Review',
+          blockingSections.length || conflictSections.length || blockedSections.length ? 'changes_requested' : 'passed',
+          blockingSections.length
+            ? `Published review with P0/P1 findings from: ${blockingSections.map((r) => r.lens).join(', ')}.`
+            : 'Published clean independent review.',
+          { pr, headSha, links: [{ label: 'Review', url: reviewUrl }] }
+        );
 
-        if (actionableSections.length) {
+        const currentRound = { iter, headSha, files: diff.files ?? [], lenses: panel.results };
+        const prevRound = reviewHistory.at(-1) ?? null;
+        reviewHistory.push(currentRound);
+
+        if (conflictSections.length) {
+          return finish({
+            status: 'blocked',
+            issueUrl: issue.url,
+            pr: pr.number,
+            prUrl: pr.url,
+            headSha,
+            baseSha,
+            planUrl,
+            reviewUrl,
+            iterations: iter,
+            blocker: `Cross-lens conflict flagged by ${conflictSections.map((r) => r.lens).join(', ')}: ${conflictSections.map((r) => r.conflictDetail).join(' | ')}`,
+          });
+        }
+        if (blockedSections.length) {
+          return finish({
+            status: 'blocked',
+            issueUrl: issue.url,
+            pr: pr.number,
+            prUrl: pr.url,
+            headSha,
+            baseSha,
+            planUrl,
+            reviewUrl,
+            iterations: iter,
+            blocker: `Reviewer blocked delivery (${blockedSections.map((r) => r.lens).join(', ')}): ${blockedSections.map((r) => r.blockingFindings || r.summary).join(' | ')}`,
+          });
+        }
+        if (blockingSections.length) {
+          const oscillation = detectOscillation(prevRound, currentRound);
+          if (oscillation) {
+            reporter.logPhase('Review', 'blocked', oscillation.reason, { pr, headSha, links: [{ label: 'Review', url: reviewUrl }] });
+            return finish({
+              status: 'blocked',
+              issueUrl: issue.url,
+              pr: pr.number,
+              prUrl: pr.url,
+              headSha,
+              baseSha,
+              planUrl,
+              reviewUrl,
+              iterations: iter,
+              blocker: oscillation.reason,
+            });
+          }
           nextTask = 'fix-review';
-          taskDetails = actionableSections
-            .map(({ lens, res }) => `### ${lens} findings\n${res.findings || res.summary}`)
+          taskDetails = blockingSections
+            .map((r) => `### ${r.lens} blocking findings\n${r.blockingFindings || r.summary}`)
             .join('\n\n');
-          lastBlocker = `Independent review found unresolved issues (${actionableSections.map(({ lens }) => lens).join(', ')}).`;
+          lastBlocker = `Independent review found unresolved P0/P1 issues (${blockingSections.map((r) => r.lens).join(', ')}).`;
           continue;
         }
 
-        // 3g. Idempotent Delivery Proof Comment
+        // 3g. Dedicated Prove phase (idempotent delivery proof comment)
+        ctx.phase('Prove');
+        const proveStart = now();
         const proofBody = [
           `## Delivery proof (Factory v2)`,
           '',
           `- **Candidate:** \`${headSha}\` against base \`${baseSha}\``,
           `- **Independent review:** ${reviewUrl}`,
           `- **Validation passed:** ${validation.passed.map((cmd) => `\`${cmd}\``).join(', ')}`,
+          ...(advisorySections.length ? [`- **Non-blocking advisory notes:** ${advisorySections.length} lens(es) noted in review`] : []),
           '',
           `Note: Automated checks ran in the isolated task worktree on the exact pushed commit.`,
         ].join('\n');
@@ -500,6 +958,12 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         proofUrl = postedProof.url;
+        reporter.logPhase('Prove', 'passed', 'Published revision-bound delivery proof.', {
+          pr,
+          headSha,
+          elapsedMs: now() - proveStart,
+          links: [{ label: 'Proof', url: proofUrl }],
+        });
 
         if (endpoint === 'draft') {
           return finish({
@@ -516,21 +980,28 @@ export function defineAutonomousWorkflow({
           });
         }
 
-        // 4. Deliver: CI check & self-healing, base freshness, ready/merge gates
+        // 4. Dedicated Deliver phase: CI check & self-healing, base freshness, ready/merge gates
         ctx.phase('Deliver');
-        const maxCiPauses = Number.isSafeInteger(args.maxCiPauses) && args.maxCiPauses > 0 ? args.maxCiPauses : 3;
+        const deliverStart = now();
         let ci = await reality.inspectCi({ headSha, signal: ctx.signal });
         let ciPauseCount = 0;
         while (ci.status === 'pending') {
           for (let poll = 0; ci.status === 'pending' && poll < ciMaxPolls; poll++) {
-            ctx.log(`[v2] Waiting for CI checks on ${headSha.slice(0, 12)} (${poll + 1}/${ciMaxPolls})`);
+            reporter.logPhase('Deliver', 'pending', `Waiting for CI checks on ${headSha.slice(0, 7)} (${poll + 1}/${ciMaxPolls}).`, {
+              pr,
+              headSha,
+              record: false,
+            });
             await sleep(ciPollMs, ctx.signal);
             ci = await reality.inspectCi({ headSha, signal: ctx.signal });
           }
           if (ci.status !== 'pending') break;
           if (typeof ctx.pause === 'function' && ciPauseCount < maxCiPauses) {
             ciPauseCount++;
-            ctx.log(`[v2] Pausing (${ciPauseCount}/${maxCiPauses}) while CI checks remain pending on ${headSha.slice(0, 12)}.`);
+            reporter.logPhase('Deliver', 'paused', `Pausing (${ciPauseCount}/${maxCiPauses}) while CI checks remain pending on ${headSha.slice(0, 7)}.`, {
+              pr,
+              headSha,
+            });
             await ctx.pause(`pending-ci:${headSha.slice(0, 12)}:iter-${iter}:pause-${ciPauseCount}`);
             ci = await reality.inspectCi({ headSha, signal: ctx.signal });
           } else {
@@ -538,8 +1009,10 @@ export function defineAutonomousWorkflow({
           }
         }
         if (ci.status === 'failed') {
+          const failedNames = ci.failedChecks.map((c) => `${c.name} (${c.conclusion})`).join(', ');
+          reporter.logPhase('Deliver', 'failed', `CI failed (${failedNames}). Routing to Address.`, { pr, headSha });
           nextTask = 'fix-ci';
-          taskDetails = `Failed CI checks: ${ci.failedChecks.map((c) => `${c.name} (${c.conclusion})`).join(', ')}\n\n${ci.logTail}`;
+          taskDetails = `Failed CI checks: ${failedNames}\n\n${ci.logTail}`;
           lastBlocker = `CI failed (${ci.failedChecks.map((c) => c.name).join(', ')}).`;
           continue;
         }
@@ -562,13 +1035,19 @@ export function defineAutonomousWorkflow({
         // Recheck target branch freshness before ready/merge
         const liveBase = await reality.readRemoteRef(scope.base, ctx.signal);
         if (liveBase !== baseSha) {
-          ctx.log(`[v2] Base ${scope.base} advanced to ${liveBase.slice(0, 12)} during CI; syncing and re-verifying.`);
+          reporter.logPhase('Deliver', 'pending', `Base ${scope.base} advanced to ${liveBase.slice(0, 7)} during CI; syncing and re-verifying.`, { pr, headSha });
           lastBlocker = `Base branch ${scope.base} kept advancing during delivery.`;
           continue;
         }
 
         if (endpoint === 'ready') {
           await reality.markReady({ pr: pr.number, nodeId: pr.nodeId, headSha, signal: ctx.signal });
+          reporter.logPhase('Deliver', 'passed', `Marked PR #${pr.number} ready for review.`, {
+            pr,
+            headSha,
+            elapsedMs: now() - deliverStart,
+            links: [{ label: `PR #${pr.number}`, url: pr.url }],
+          });
           return finish({
             status: 'verified-ready',
             issueUrl: issue.url,
@@ -596,11 +1075,12 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         if (gate.baseMoved) {
-          ctx.log(`[v2] Base moved to ${gate.liveBase?.slice(0, 12)} at merge gate; syncing and re-verifying.`);
+          reporter.logPhase('Deliver', 'pending', `Base moved to ${gate.liveBase?.slice(0, 7)} at merge gate; syncing and re-verifying.`, { pr, headSha });
           lastBlocker = gate.reason;
           continue;
         }
         if (!gate.eligible) {
+          reporter.logPhase('Deliver', 'blocked', gate.reason, { pr, headSha, elapsedMs: now() - deliverStart });
           return finish({
             status: 'blocked',
             issueUrl: issue.url,
@@ -627,10 +1107,16 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         if (mergeOutcome.baseMoved) {
-          ctx.log(`[v2] Base moved to ${mergeOutcome.liveBase?.slice(0, 12)} right before merge; syncing and re-verifying.`);
+          reporter.logPhase('Deliver', 'pending', `Base moved to ${mergeOutcome.liveBase?.slice(0, 7)} right before merge; syncing and re-verifying.`, { pr, headSha });
           lastBlocker = `Base ${scope.base} moved before merge submission.`;
           continue;
         }
+        reporter.logPhase('Deliver', 'passed', `Merged PR #${pr.number} as ${mergeOutcome.mergeCommitSha?.slice(0, 7)}.`, {
+          pr,
+          headSha,
+          elapsedMs: now() - deliverStart,
+          links: [{ label: `PR #${pr.number}`, url: pr.url }],
+        });
         return finish({
           status: 'merged',
           issueUrl: issue.url,
