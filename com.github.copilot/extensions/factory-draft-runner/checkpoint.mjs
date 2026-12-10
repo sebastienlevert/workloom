@@ -34,13 +34,24 @@ const checkpointHolds = {
   invalid: ['Checkpoint recovery did not return a usable verification receipt.',
     'Independently verify the saved checkpoint and draft before seeking another continuation.', true],
 };
-export const checkpointBlock = (code) => ({ status: 'blocked', phase: checkpointPhase.id, reason: checkpointHolds[code][0] });
+const unverifiedAcceptance = ' Original issue acceptance remains unverified.';
+const unverifiedShip = ' Prior Ship effects remain unverified; no new submission was started.';
+export const checkpointBlock = (code, { acceptanceUnverified = false, shipUnverified = false } = {}) => ({
+  status: 'blocked', phase: checkpointPhase.id,
+  reason: checkpointHolds[code][0] + (acceptanceUnverified ? unverifiedAcceptance : '') + (shipUnverified ? unverifiedShip : ''),
+});
 
 export function checkpointHold(reason) {
-  const hold = Object.values(checkpointHolds).find(([text]) => text === reason);
+  if (typeof reason !== 'string') return;
+  const shipUnverified = reason.endsWith(unverifiedShip);
+  const prefix = shipUnverified ? reason.slice(0, -unverifiedShip.length) : reason;
+  const acceptanceUnverified = prefix.endsWith(unverifiedAcceptance);
+  const blocker = acceptanceUnverified ? prefix.slice(0, -unverifiedAcceptance.length) : prefix;
+  const hold = Object.values(checkpointHolds).find(([text]) => text === blocker);
   if (!hold) return;
   const [, action, canContinue] = hold;
-  return { reason, action, canContinue };
+  return { reason, action: action + (acceptanceUnverified ? ' Verify unchanged issue acceptance before any advancement.' : '') +
+    (shipUnverified ? ' ' + checkpointHolds['ship-effects'][1] : ''), canContinue: !shipUnverified && canContinue };
 }
 
 export function checkpointAcceptance(checkpoint, localReceipts, { required = true } = {}) {

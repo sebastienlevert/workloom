@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -132,7 +131,7 @@ async function harness(t, { risky = false, respond, failAdmission, projectUsage 
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
   agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens, now } = {}) {
-  const path = mkdtempSync(join(tmpdir(), 'workloom-draft-runner-'));
+  const path = mkdtempSync(join(process.cwd(), '.workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
   const config = readFactoryConfig();
@@ -2155,10 +2154,10 @@ test('phase packets reject changed reservations and only reconcile an uncertain 
 });
 
 test('explicit Implement preflight retry keeps the original plan and has at most one writer', async (t) => {
-  for (const variant of ['legacy', 'inline', 'permission', 'extra-activity', 'competing-work', 'later-intent', 'lost-admission']) {
+  for (const variant of ['legacy', 'inline', 'stale-recovery', 'permission', 'extra-activity', 'competing-work', 'later-intent', 'lost-admission']) {
     await t.test(variant, async (t) => {
       let writes = 0;
-      const h = await harness(t, { phaseStart: variant === 'inline', loop: true, privateCritique: true, risky: true,
+      const h = await harness(t, { phaseStart: ['inline', 'stale-recovery'].includes(variant), loop: true, privateCritique: true, risky: true,
         failAdmission: (count) => variant === 'lost-admission' && count === 2,
         legacyReadFailure: variant === 'permission' ? 'EACCES' : 'ENOENT',
         legacyEvents: (events) => variant === 'extra-activity' ? [
@@ -2205,7 +2204,7 @@ test('explicit Implement preflight retry keeps the original plan and has at most
         return;
       }
       const admission = await h.invoke(retry);
-      if (!['legacy', 'inline'].includes(variant)) {
+      if (!['legacy', 'inline', 'stale-recovery'].includes(variant)) {
         assert.equal(admission.status, 'blocked');
         assert.equal(h.starts, 1);
         assert.equal(writes, 1);
@@ -2213,6 +2212,21 @@ test('explicit Implement preflight retry keeps the original plan and has at most
       }
       assert.equal(admission.retryOf, 'native-run');
       assert.equal(admission.retryKind, 'implement-preflight');
+      if (variant === 'stale-recovery') {
+        h.reviseNative('native-run', (run) => ({ ...run, result: { ...run.result, reason: 'Changed predecessor' } }));
+        const { result } = await settleWithoutInput(h);
+        assert.equal(result.phase, 'implement');
+        assert.match(result.report, /settled original Implement preflight evidence changed or is unavailable/);
+        assert.match(result.report, /Reserved branch feat\/7-example, worktree 7-example/);
+        assert.match(result.report, /Reconcile the original run and reserved successor read-only/);
+        assert.doesNotMatch(result.report, /--runner --retry|--runner --resume/);
+        assert.equal(h.read('native-run-2:implement:intent'), undefined);
+        assert.equal(writes, 1);
+        assert.deepEqual(h.finishReports, [held.report, result.report]);
+        const status = await h.invoke({ action: 'status', ...select });
+        assert.match(status.current.reason, /settled original Implement preflight evidence changed or is unavailable/);
+        return;
+      }
       const outcome = await h.settle();
       assert.equal(outcome.result.status, 'verified-draft');
       assert.equal((await h.invoke(retry)).runId, 'native-run-2');
@@ -2745,7 +2759,7 @@ test('a settled merge-readiness hold reuses verified proof without replaying ear
 });
 
 test('a settled Ship hold reruns readiness only after matching no-effect reconciliation', async (t) => {
-  for (const shipUnchanged of [true, false]) {
+  for (const [shipUnchanged, blocker] of [[true], [false], [false, 'checkout']]) {
     let priorRun;
     const previous = { ...mergeScope, authorityRef: 'first-ship' };
     const next = { ...mergeScope, authorityRef: 'retry-ship' };
@@ -2754,6 +2768,7 @@ test('a settled Ship hold reruns readiness only after matching no-effect reconci
       recoverCheckpoint(prompt) {
         if (!priorRun) return { owner: scope.actor };
         assert.match(prompt, /native merge queue and auto-merge state/);
+        if (blocker) return { blocker };
         return { owner: scope.actor, shipUnchanged, shipRetryOf: priorRun,
           proofUrl: `https://github.com/${scope.repository}/pull/12#issuecomment-19` };
       },
@@ -2775,6 +2790,11 @@ test('a settled Ship hold reruns readiness only after matching no-effect reconci
     const resumed = await h.invoke({ action: 'continue', scope: next, checkpoint });
     const settled = (await h.settle()).result;
     assert.equal(settled.phase, shipUnchanged ? 'ship' : 'checkpoint');
+    if (!shipUnchanged) {
+      if (blocker) assert.match(settled.report, /clean checkout at the exact draft revision/);
+      assert.match(settled.report, /Prior Ship effects (?:remain unverified|could not be ruled out); no new submission/);
+      assert.doesNotMatch(settled.report, /--runner --continue/);
+    }
     assert.equal((await h.invoke({ action: 'status', ...select })).runId, resumed.runId);
     assert.deepEqual(h.calls.filter(({ attempt }) => attempt.scope.authorityRef === next.authorityRef)
       .map(({ attempt }) => attempt.phase), shipUnchanged ? ['merge-check', 'ship'] : []);
@@ -3055,8 +3075,12 @@ test('Critique successor reconciles an interrupted boundary read and preserves t
 });
 
 test('a private Critique proof checkpoint requires the original acceptance before continuing or promoting', async (t) => {
-  for (const observedHash of [privateEvidence.issueBodySha256, 'f'.repeat(64), undefined]) {
-    await t.test(observedHash === privateEvidence.issueBodySha256 ? 'unchanged' : observedHash ? 'changed' : 'unavailable',
+  for (const [name, observedHash, blocker] of [
+    ['unchanged', privateEvidence.issueBodySha256], ['changed', 'f'.repeat(64)], ['unavailable'],
+    ['checkout blocks before acceptance can be read', undefined, 'checkout'],
+    ['validation blocks despite verified acceptance', privateEvidence.issueBodySha256, 'validation'],
+  ]) {
+    await t.test(name,
       async (t) => {
         const h = await harness(t, {
           loop: true, risky: true, legacyReadFailure: 'ENOENT',
@@ -3064,7 +3088,7 @@ test('a private Critique proof checkpoint requires the original acceptance befor
             assert.match(prompt, /"planRunId":"native-run"/);
             assert.match(prompt, /return the independently observed hash as acceptanceSha256/);
             assert(prompt.includes(`"acceptanceSha256":"${privateEvidence.issueBodySha256}"`));
-            return { owner: scope.actor, acceptanceSha256: observedHash };
+            return blocker ? { blocker, acceptanceSha256: observedHash } : { owner: scope.actor, acceptanceSha256: observedHash };
           },
           respond({ attempt, result }) {
             if (attempt.attemptId === 'native-run:draft-critique') {
@@ -3087,7 +3111,7 @@ test('a private Critique proof checkpoint requires the original acceptance befor
         assert.equal(checkpoint.planHash, h.read('native-run:draft-plan:result').receipt.fingerprint);
         assert(!JSON.stringify(checkpoint).includes(privateEvidence.issueBodySha256));
         const continuation = { action: 'continue', scope: { ...scope, authorityRef: 'user-turn-3' }, checkpoint };
-        if (observedHash === privateEvidence.issueBodySha256) {
+        if (name === 'unchanged') {
           const other = await harness(t);
           await assert.rejects(other.invoke(continuation), /requires the original verified acceptance fingerprint in this session/);
           assert.equal(other.starts, 0);
@@ -3098,7 +3122,7 @@ test('a private Critique proof checkpoint requires the original acceptance befor
         }
         await h.invoke(continuation);
         const { result } = await h.settle();
-        if (observedHash === privateEvidence.issueBodySha256) {
+        if (name === 'unchanged') {
           assert.equal(result.status, 'verified-draft');
           assert((await h.invoke({ action: 'status', ...select })).timeline);
           await h.invoke(promoteDraft);
@@ -3107,7 +3131,22 @@ test('a private Critique proof checkpoint requires the original acceptance befor
           assert.equal(h.promotions[0].data.promotion.plan.acceptanceSha256, privateEvidence.issueBodySha256);
         } else {
           assert.equal(result.phase, 'checkpoint');
-          assert.match(result.reason, /acceptance fingerprint no longer matches or could not be verified/);
+          if (blocker) {
+            const expected = blocker === 'checkout' ? /clean checkout at the exact draft revision/ : /Current candidate validation/;
+            assert.match(result.reason, expected);
+            assert.match(result.report, expected);
+            assert.match(result.report, /Reserved branch feat\/7-example, worktree 7-example/);
+            assert.match(result.report, /--runner --continue/);
+            assert.equal(result.report.includes('Original issue acceptance remains unverified'), !observedHash);
+            assert.equal(h.finishReports.at(-1), result.report);
+            assert.equal(h.questions.length, 0);
+            const status = await h.invoke({ action: 'status', ...select });
+            assert.match(status.current.reason, expected);
+            assert.match(status.current.followUp, /--runner --continue/);
+          } else {
+            assert.match(result.reason, /acceptance fingerprint no longer matches or could not be verified/);
+          }
+          assert.equal(h.read('native-run-3:checkpoint-recovery:result'), undefined);
           assert(!h.calls.some(({ attempt }) => attempt.attemptId.startsWith('native-run-3:')));
         }
         for (const phase of ['plan', 'implement']) {
@@ -3725,6 +3764,34 @@ test('retry retires an orphaned legacy acknowledgement only for a matching compl
   assert.equal((await h.settle()).result.status, 'verified-draft');
 });
 
+test('hold descriptions do not alter the v1 control journal or its retry boundary', async (t) => {
+  const detail = 'Node 22 is required but Node 20 is installed';
+  const h = await harness(t, { phaseStart: true, respond: ({ attempt, result }) =>
+    attempt.attemptId === 'native-run:triage' ? privateBlock(attempt, detail) : result });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await settleWithoutInput(h);
+  const key = 'native-run:triage:result';
+  const control = h.read(key);
+  const { version, slots, reference } = h.journal().holdReports.read(digest(control));
+  assert.equal(version, 1);
+  assert.equal(slots.text, detail);
+  assert.equal(reference, result.reportedHoldRef);
+  assert.deepEqual(Object.keys(control).sort(), ['attemptId', 'binding', 'phaseStartFingerprint', 'reason', 'status']);
+  assert.deepEqual(h.keys('native-run:triage:').sort(),
+    ['native-run:triage:intent', 'native-run:triage:phase-start:execute', key]);
+
+  // A rollback or lost display store must not invalidate settlement or retry evidence.
+  rmSync(h.journal().holdReports.pathFor(digest(control)));
+  h.connect();
+  const status = await h.invoke({ action: 'status', ...select });
+  assert.equal(status.result.status, 'blocked');
+  assert.match(status.current.followUp, / --runner --retry/);
+  assert.doesNotMatch(status.report, /Node 22/);
+  const replacement = await h.invoke({ action: 'retry', scope: { ...scope, authorityRef: 'retry-without-display' } });
+  assert.equal(replacement.retryOf, 'native-run');
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+});
+
 test('proof checkpoint export retires only a verified legacy acknowledgement', async (t) => {
   const h = await harness(t, { phaseStart: true, respond: ({ attempt, result }) => attempt.phase === 'proof'
     ? { ...privateBlock(attempt, 'Missing exact-head proof.'), disposition: 'gate-blocked' } : result });
@@ -3794,6 +3861,11 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
       disposition: 'gate-blocked', holdDiagnostic: validationHold,
       currentBlocker: { kind: 'current-prerequisite', code: 'integration-database-unavailable' } },
     /Integration tests failed because the database is unavailable/, /Restore the test database.*obtain passing validation/],
+    'unclassified compilation failure': ['implement', 'TypeScript compilation failed because a declaration is missing',
+      { disposition: 'gate-blocked', holdDiagnostic: validationHold },
+      /TypeScript compilation failed because a declaration is missing/, /Verify and resolve the reported prerequisite/],
+    'unclassified runtime requirement': ['implement', 'Node 22 is required but Node 20 is installed',
+      { disposition: 'gate-blocked' }, /Node 22 is required but Node 20 is installed/, /Verify and resolve the reported prerequisite/],
   };
   for (const [name, [phase, reason, diagnostic, detail, action]] of Object.entries(tests)) await t.test(name, async (t) => {
     const h = await harness(t, { loop: true, phaseStart: true, capability: true, respond({ attempt, result, prompt }) {
@@ -3812,6 +3884,10 @@ test('ordinary Triage and Implement blockers identify the missing evidence and n
     const status = await h.invoke({ action: 'status', ...select });
     assert.match(status.result.reason, detail);
     assert.doesNotMatch(JSON.stringify([h.logs, status, h.read(`native-run:${phase}:result`)]), /WorkIqConnectionCard/);
+    if (name.startsWith('unclassified')) {
+      assert.doesNotMatch(result.report, /--retry|--resume/);
+      assert.doesNotMatch(JSON.stringify(h.read(`native-run:${phase}:result`)), detail);
+    }
     assert.equal(h.questions.length, 0);
   });
 });
@@ -3934,6 +4010,9 @@ test('untrusted, ambiguous and oversized worker reasons do not become display ev
     ['See currentBlocker.', { kind: 'acceptance-missing', note: 'kiwileak' }],
     ['kiwileak coverage is below 82.5% threshold.'],
     ['The plan is missing a kiwileak test.'],
+    ['Cannot connect because the bearer credential is kiwileak.'],
+    ['Cannot connect because ghp_kiwileak expired.'],
+    ['Cannot connect to private.kiwileak.'],
     ...['Missing token kiwileak', 'Missing check kiwileak.test', 'Missing C:\\kiwileak', 'Missing kiwileak\n',
       'kiwileak failed', 'Missing kiwileak',
       'Required check did not fail', 'Check failed but recovered',
@@ -3949,7 +4028,7 @@ test('untrusted, ambiguous and oversized worker reasons do not become display ev
     await h.invoke({ action: 'start', scope });
     const { result } = await h.settle();
     assert.equal(result.status, 'blocked');
-    assert.equal(h.read('native-run:triage:result').reportedHold, undefined);
+    assert.equal(h.journal().holdReports.read(digest(h.read('native-run:triage:result'))), undefined);
     assert.doesNotMatch(JSON.stringify([result, h.logs, h.read('native-run:triage:result'), await h.invoke({ action: 'status', ...select })]),
       /kiwileak|pnpm|missing policy approval|acceptance criteria are missing/);
   }
@@ -3977,14 +4056,20 @@ test('private critique projects only substantive evidence from the exact handoff
     const key = 'native-run:draft-critique:handoff-result';
     const saved = h.read(key);
     const projected = !['private', 'foreign'].includes(variant);
-    assert.equal(saved?.reportedHold?.slots.kind, !projected ? undefined : variant === 'structured' ? 'current-prerequisite' : 'resume-coverage');
+    const control = h.read('native-run:draft-critique:result');
+    const reportKey = saved && digest({ ...control, handoffFingerprint: saved.fingerprint });
+    const sidecar = reportKey && h.journal().holdReports.read(reportKey);
+    assert.equal(sidecar?.slots.kind, !projected ? undefined : variant === 'structured' ? 'current-prerequisite' : 'resume-coverage');
+    assert.equal(control.reportedHold, undefined);
+    assert.equal(saved?.reportedHold, undefined);
     const expected = variant === 'structured' ? /Private Plan Critique worker reports: The plan is missing a reconnect test/
       : /Private Plan Critique worker reports missing coverage.*followed by resume/;
     if (projected) assert.match(result.report, expected);
     if (variant === 'classified') assert.match(result.report, /Review gate not satisfied/);
     if (variant === 'tampered') {
-      saved.reportedHold.slots.kind = 'owner-choice';
-      writeFileSync(h.journal().pathFor(key), JSON.stringify({ version: 1, key, hash: digest(saved), value: saved }));
+      sidecar.slots.kind = 'owner-choice';
+      writeFileSync(h.journal().holdReports.pathFor(reportKey),
+        JSON.stringify({ version: 1, key: reportKey, hash: digest(sidecar), value: sidecar }));
     }
     h.connect();
     const status = await h.invoke({ action: 'status', ...select });
@@ -5233,7 +5318,30 @@ test('an existing unsettled promotion revalidation is not replayed', async (t) =
   const resumed = await h.invoke({ action: 'resume', ...select });
   assert.equal(resumed.result.status, 'blocked');
   assert.match(resumed.result.reason, /Prior draft revalidation did not settle/);
+  const report = h.finishReports.at(-1);
+  assert.match(report, /Outcome: On hold \(promotion\)/);
+  assert.match(report, /Prior draft revalidation did not settle/);
+  assert.match(report, /Reserved branch feat\/7-example, worktree 7-example/);
+  assert.match(report, /Reconcile the existing promotion reservation read-only/);
+  assert.equal(h.questions.length, 0);
   assert.equal(h.promotions.length, 0);
+  assert.deepEqual(phasesAfterDraft(h), []);
+});
+
+test('a promotion worker blocker reports its prerequisite and reserved checkout without delivery', async (t) => {
+  const h = await harness(t, { phaseStart: true,
+    recoverPromotion: (receipt) => ({ ...receipt, blocker: 'validation' }) });
+  await h.invoke({ action: 'start', scope });
+  assert.equal((await h.settle()).result.status, 'verified-draft');
+  await h.invoke(promoteDraft);
+  const { result } = await settleWithoutInput(h);
+  assert.equal(result.phase, 'promotion');
+  assert.match(result.report, /original validation or review could not be verified/);
+  assert.match(result.report, /Verify validation and review on the exact draft head/);
+  assert.match(result.report, /Reserved branch feat\/7-example, worktree 7-example/);
+  assert.match(result.report, /PR #12/);
+  assert.equal(h.finishReports.at(-1), result.report);
+  assert.equal(h.questions.length, 0);
   assert.deepEqual(phasesAfterDraft(h), []);
 });
 

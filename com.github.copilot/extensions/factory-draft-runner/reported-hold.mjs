@@ -58,7 +58,7 @@ export const currentBlockerSchema = {
     ])),
 };
 export const currentBlockerInstructions = [
-  'For a blocked result with a concrete prerequisite still unsatisfied at settlement, include a currentBlocker object from the schema. Do not rely on reason prose for display.',
+  'For a blocked result with a concrete prerequisite still unsatisfied at settlement, prefer a currentBlocker object from the schema. If no code fits, give one short sentence in reason naming the current prerequisite and why it failed. Omit sensitive details, paths, identifiers, commands and logs.',
   'Use kind "acceptance-missing" for missing acceptance criteria or "issue-access-denied" with access "read", "write" or "unspecified".',
   'Use "test-gate" with coverage "full", "required" or "reported", manager, script and optionally component, category and cause "suspected-flake" (requires category). For cargo, go, dotnet and pytest use script "test".',
   'Use "policy-approval", "dependency", "review-evidence", or "proof-evidence" for missing approval, a dependency that must merge, missing required independent review, or missing current-head proof, respectively. These kinds take no extra fields.',
@@ -120,6 +120,10 @@ function projectLegacy(reason) {
 function validSlots(slots, diagnostic) {
   if (!slots || typeof slots !== 'object' || Array.isArray(slots) ||
     !Object.hasOwn(slots, 'kind') || typeof slots.kind !== 'string') return false;
+  if (slots.kind === 'description') {
+    return Object.keys(slots).length === 2 && Object.hasOwn(slots, 'text') &&
+      description(slots.text) !== undefined && description(slots.text) === slots.text;
+  }
   if (slots.kind === 'current-prerequisite') {
     const { code, threshold } = slots;
     return Object.hasOwn(slots, 'code') && typeof code === 'string' && Object.hasOwn(prerequisites, code) &&
@@ -142,19 +146,43 @@ function validSlots(slots, diagnostic) {
 const reference = (attempt, token, slots) =>
   digest([attempt.attemptId, attempt.binding, attempt.scope.baseSha, token, slots]);
 
+const description = (reason) => {
+  if (typeof reason !== 'string' || reason.length > 200 || !/^[A-Za-z0-9][A-Za-z0-9 .,'()%-]*$/.test(reason) ||
+    /(?:[.!?]\s+|\.{2}|[\w-]+\.[A-Za-z]|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|AKIA|ASIA|eyJ)[\w-]+|[a-z\d-]{24}|\b[a-f0-9]{12}\b)/i.test(reason) ||
+    /\b(?:bearer|pass(?:word|phrase|code)|(?:recovery|seed) phrase|secret|token|credential|authorization|(?:api|access|private|ssh) key)s?\b/i.test(reason) ||
+    /\b(?:no longer|not failing|did not fail|resolved|recovered|granted|succeeded|passed|missing (?:an? |the )?\S+ (?:test|check))\b/i.test(reason)) return;
+  // Bare labels and verdicts are not descriptions of a current prerequisite.
+  if (!/\b(?:because|due to|requires?|cannot|could not|unable to|needs?|is (?:required|missing|unavailable|unsupported|incompatible))\b/i.test(reason)) return;
+  return reason.trim();
+};
+
 export function bindReportedHold(attempt, token, reason, diagnostic, currentBlocker) {
   // Do not present contradictory legacy replies as a current failure even if they include a code.
   if (currentBlocker !== undefined && typeof reason === 'string' &&
     /(?:^|[.!?]\s+)(?:the )?(?:rerun|retry|recheck) (?:has )?(?:passed|succeeded)\b/i.test(reason)) return;
-  const slots = currentBlocker === undefined ? projectLegacy(reason)
+  const prose = currentBlocker === undefined && description(reason);
+  const slots = currentBlocker === undefined ? projectLegacy(reason) ?? (prose ? { kind: 'description', text: prose } : undefined)
     : currentKinds.includes(currentBlocker?.kind) ? currentBlocker : undefined;
   if (validSlots(slots, diagnostic)) return { version: 1, slots, reference: reference(attempt, token, slots) };
 }
 
+export function saveReportedHold(journal, receipt, detail) {
+  if (!detail) return;
+  try { journal.holdReports.claim(digest(receipt), detail); }
+  catch { /* Display evidence is not required for settlement. */ }
+}
+
+export function readReportedHold(journal, attempt, receipt, token) {
+  if (receipt.status !== 'blocked' || receipt.receipt !== undefined || !token) return;
+  try {
+    const detail = journal.holdReports.read(digest(receipt));
+    if (verifyReportedHold(attempt, detail, receipt.diagnostic, token)) return detail;
+  } catch { /* A missing or damaged report must not change the verified outcome. */ }
+}
+
 export function verifyReportedHold(attempt, value, diagnostic, token) {
   return value?.version === 1 && Object.keys(value).length === 3 && validSlots(value.slots, diagnostic) &&
-    typeof value.reference === 'string' && /^[a-f0-9]{64}$/.test(value.reference) &&
-    (token === undefined || value.reference === reference(attempt, token, value.slots));
+    value.reference === reference(attempt, token, value.slots);
 }
 
 export function reportedHoldText(value, owner) {
@@ -162,6 +190,7 @@ export function reportedHoldText(value, owner) {
   if (!validSlots(slots)) return;
   const prefix = owner + ' worker reports';
   switch (slots.kind) {
+    case 'description': return prefix + ': ' + slots.text.replace(/\.?$/, '.');
     case 'test-gate': {
       const cmd = (script) => slots.manager === 'pytest' ? 'pytest' :
         slots.manager + (slots.manager === 'npm' && script !== 'test' ? ' run ' : ' ') + script;
@@ -205,5 +234,6 @@ export function reportedHoldAction(value) {
     'proof-evidence': 'Recover the proof for the exact candidate head.',
     'acceptance-missing': 'Add verifiable acceptance criteria to the original issue.',
     'issue-access-denied': 'Restore the required access for the bound actor on the original issue.',
+    description: 'Verify and resolve the reported prerequisite without replaying any prior write.',
   }[value?.slots?.kind];
 }

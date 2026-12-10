@@ -17,7 +17,7 @@ import { checkWorkerReservation, readOnlyRecovery, recoveryExhausted, recoveryHo
 import { capabilityHold, inventoryDiagnostic, missingInventory, projectDiagnostic, publicationCapabilityDiagnostic,
   runtimeCapabilityDiagnostic, unavailablePathDiagnostic,
   unresolvedCapability, validAssessment, verifyWorkerDiagnostic } from './capability-holds.mjs';
-import { verifyReportedHold } from './reported-hold.mjs';
+import { readReportedHold, saveReportedHold, verifyReportedHold } from './reported-hold.mjs';
 
 export const dispatchCapabilityHold = Symbol('dispatch capability hold');
 export const dispatchDeveloperInput = Symbol('dispatch developer choice');
@@ -148,8 +148,7 @@ function validateReceipt(attempt, result) {
     checkpointAcceptanceSha256, baseMovement, planMarker, capabilityProtocol, seededCapability } = attempt;
   assert(result && result.attemptId === attempt.attemptId && result.binding === attempt.binding &&
     ['passed', 'blocked', 'unknown'].includes(result.status) &&
-    keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt', ...(capabilityProtocol ? ['diagnostic'] : []),
-      ...(usesPhaseStart(attempt) || privateCritiqueProtocol ? ['reportedHold'] : [])]),
+    keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt', ...(capabilityProtocol ? ['diagnostic'] : [])]),
   'Missing or foreign worker result');
   if (result.status !== 'passed') {
     assert(bounded(result.reason, 1024), 'A bounded blocker is required');
@@ -161,12 +160,10 @@ function validateReceipt(attempt, result) {
     const diagnostic = result.status === 'blocked' && !typed && !movement && result.reason === capabilityHold &&
       result.receipt === undefined && verifyWorkerDiagnostic(attempt, result.diagnostic);
     assert(result.diagnostic === undefined || diagnostic, 'Invalid diagnostic result');
-    const detail = result.status === 'blocked' && !typed && !movement && result.receipt === undefined &&
-      verifyReportedHold(attempt, result.reportedHold, diagnostic);
     return { status: result.status, reason: result.reason, ...(typed || movement ? { receipt: result.receipt } : {}),
-      ...(diagnostic ? { diagnostic } : {}), ...(detail ? { reportedHold: result.reportedHold } : {}) };
+      ...(diagnostic ? { diagnostic } : {}) };
   }
-  assert(result.diagnostic === undefined && result.reportedHold === undefined, 'A passing receipt cannot carry a blocker');
+  assert(result.diagnostic === undefined, 'A passing receipt cannot carry a blocker');
   const r = result.receipt;
   assert(r && typeof r === 'object' && !Array.isArray(r) && r.baseSha === scope.baseSha,
     'Receipt is stale, incomplete or has a different base');
@@ -879,14 +876,15 @@ const reconcilingWrite = (attempt, mode) =>
 
 function checkedOutcome(journal, attempt, stored, mode, binding, producing) {
   if (!usesPhaseStart(attempt)) {
-    const { reportedHold, ...result } = validateReceipt(attempt, stored);
+    const { reportedHold: legacyDetail, ...control } = stored;
+    const result = validateReceipt(attempt, control);
     if (result.diagnostic) {
       assert(attempt.privateCritiqueProtocol);
-      verifyPrivateOutcome(journal, attempt, stored);
+      verifyPrivateOutcome(journal, attempt, control);
     }
-    if (reportedHold) {
+    if (attempt.privateCritiqueProtocol && result.status === 'blocked' && !result.receipt) {
       try {
-        const detail = verifyPrivateOutcome(journal, attempt, stored, { displayOnly: true });
+        const detail = verifyPrivateOutcome(journal, attempt, control, { displayOnly: true, legacyDetail });
         if (detail) return { ...result, reportedHold: detail };
       } catch { /* Display evidence is optional; it must not change the hold. */ }
     }
@@ -905,11 +903,19 @@ function checkedOutcome(journal, attempt, stored, mode, binding, producing) {
   const { value, diagnosticToken } = stored.recoveryFingerprint
     ? verifyRecoveredOutcome(journal, attempt, packet, stored)
     : { value: stored, diagnosticToken: packet.fingerprint };
-  const { phaseStartFingerprint, reportedHold, ...result } = value;
+  const { phaseStartFingerprint, reportedHold: legacyDetail, ...result } = value;
   assert(phaseStartFingerprint === packet.fingerprint, phaseResultFailure);
   if (result.diagnostic) assert(verifyWorkerDiagnostic(attempt, result.diagnostic, diagnosticToken), phaseResultFailure);
-  return validateReceipt(attempt, { ...result, ...(verifyReportedHold(attempt, reportedHold, result.diagnostic, diagnosticToken)
-    ? { reportedHold } : {}) });
+  const outcome = validateReceipt(attempt, result);
+  const detail = readReportedHold(journal, attempt, stored, diagnosticToken) ??
+    (outcome.status === 'blocked' && !outcome.receipt && verifyReportedHold(attempt, legacyDetail, outcome.diagnostic, diagnosticToken)
+      ? legacyDetail : undefined);
+  return detail ? { ...outcome, reportedHold: detail } : outcome;
+}
+
+function validateReply(attempt, response) {
+  const { reportedHold, ...control } = response ?? {};
+  return validateReceipt(attempt, control);
 }
 
 export function privatePredecessor(journal, scope, runId, kickoffFingerprint) {
@@ -1032,7 +1038,7 @@ export function readImplementRecovery(journal, scope, recovery) {
 
 async function correctWorker({ journal, attempt, packet, raw, observeWorker, invoke, signal, progress }) {
   const check = (reply) => checkPhaseReply(attempt, packet, reply);
-  const validate = (reply) => validateReceipt(attempt, reply);
+  const validate = (reply) => validateReply(attempt, reply);
   const usable = (reply) => {
     if (reply?.reason === workerStartFailure) return false;
     try { return validate(reply).status !== 'unknown'; } catch { return false; }
@@ -1062,8 +1068,10 @@ async function correctWorker({ journal, attempt, packet, raw, observeWorker, inv
     const value = { attemptId: attempt.attemptId, binding: attempt.binding, ...validate(response),
       phaseStartFingerprint: packet.fingerprint };
     const result = { reservation, action: performed, value };
+    const stored = { ...value, recoveryFingerprint: digest(result) };
+    saveReportedHold(journal, stored, response.reportedHold);
     assert(journal.claim(`${reservation.key}:result`, result), 'Worker recovery outcome was already recorded');
-    return { result: { ...value, recoveryFingerprint: digest(result) } };
+    return { result: stored };
   };
   if (recovered) return finish(recovered, action);
   const run = async (step) => {
@@ -1315,7 +1323,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
         if (!corrected) {
           if (readOnlyRecovery(phase.id)) {
             try {
-              if (validateReceipt(attempt, response).status === 'unknown' || response.reason === workerStartFailure)
+              if (validateReply(attempt, response).status === 'unknown' || response.reason === workerStartFailure)
                 throw new Error(phaseResultFailure);
             } catch {
               response = { attemptId: key, binding: attempt.binding, status: 'blocked', reason: phaseResultFailure };
@@ -1329,7 +1337,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
       if (!verifiedRecovery && binding.feedback === true && !panel && mode === 'execute' &&
         (response != null || reconcileUncertain) && phase.id !== 'ship') {
         let valid;
-        try { valid = validateReceipt(attempt, response); } catch { /* Only a new read can recover this. */ }
+        try { valid = validateReply(attempt, response); } catch { /* Only a new read can recover this. */ }
         if ((!attempt.workerRecoveryProtocol || reconcileUncertain) && (!valid || valid.status === 'unknown')) {
           if (checkDispatch) {
             const reason = await checkDispatch(attempt, 'reconcile');
@@ -1348,7 +1356,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
       if (verifiedRecovery) result = verifiedRecovery;
       else try {
         if (response == null) return hold(packetBound ? phaseResultFailure : 'No verified outcome; original dispatch remains reserved');
-        const checked = validateReceipt(attempt, response);
+        const checked = validateReply(attempt, response);
         // An observer's hold binds its own prerequisites, not the outcome of the earlier write.
         if (reconcilingWrite(attempt, mode) && checked.status !== 'passed') return hold(unresolvedCapability);
         if (checked.status === 'unknown') {
@@ -1366,6 +1374,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
         }
         result = { attemptId: attempt.attemptId, binding: attempt.binding, ...checked,
           ...(packetBound ? { phaseStartFingerprint: packet.fingerprint } : {}) };
+        if (packetBound) saveReportedHold(journal, result, response.reportedHold);
       } catch {
         return hold(packetBound ? phaseResultFailure : 'Worker returned invalid or stale evidence; no write replay');
       }
@@ -1516,10 +1525,13 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       const retrying = outcome.status === 'blocked' && privateFailureCanRetry(binding, journal, phase, attempt, stored, privateState);
       const recovered = stored.recoveryFingerprint ? journal.read(`${key}:worker-recovery:result`) : undefined;
       const recovery = recovered && { discrepancy: recovered.reservation.record.discrepancy, action: recovered.action };
-      const entry = { phase, attempt, ...outcome, ...(retrying || movement ? { status: 'retrying' } : {}), mode,
+      const { reportedHold, ...control } = outcome;
+      const entry = { phase, attempt, ...control, ...(retrying || movement ? { status: 'retrying' } : {}), mode,
         ...(recovery ? { recovery } : {}) };
       // The full result stays private, but can back a successor's inherited receipt.
       Object.defineProperty(entry, 'stored', { value: stored });
+      // Display metadata must not affect a successor's timeline fingerprint.
+      if (reportedHold) Object.defineProperty(entry, 'reportedHold', { value: reportedHold });
       timeline.push(entry);
       if (outcome.status === 'passed') {
         privateState.lastAttempt = attempt;

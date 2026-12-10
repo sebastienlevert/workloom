@@ -240,10 +240,11 @@ logs and returns the summary, including the held phase, the available reason
 and what to do next. Status can show the same controller-checked detail after
 reconnect. Workers with a checked phase start or private Critique handoff
 give a current blocker as allowlisted codes and, for a coverage blocker,
-an optional numeric threshold. Factory renders its own descriptions, not
-the worker's reason, raw check names or other identifiers. Factory attributes
-detail to the worker; it is not independent gate evidence. An unrecognized
-or invalid blocker does not change the blocked outcome.
+an optional numeric threshold. When no code fits, Factory can show a short,
+sanitized description of the current prerequisite. It omits unsafe prose,
+raw check names, and other identifiers. Factory attributes this detail to the
+worker and stores it separately from the gate receipts. It does not authorize
+retry or change the blocked outcome.
 A classified capability hold retains its own prescribed action.
 
 The summary names the reserved branch and worktree identifier without
@@ -269,6 +270,8 @@ retire an old acknowledgement-only input claim after verifying the terminal
 hold. This does not answer or clear any reconciliation request.
 
 A blocked shared checkpoint recovery reports the failed prerequisite, saved
-draft and reserved checkout. Where the checkpoint contract permits another
+draft and reserved checkout. It also notes unverified acceptance when the
+worker could not establish it; no phase advances without the required hash.
+Where the checkpoint contract permits another
 attempt, the summary points to a fresh `--continue` invocation. If prior
 effects cannot be ruled out, reconcile them read-only; do not replay.

@@ -7,8 +7,13 @@ export const digest = (value) => createHash('sha256').update(JSON.stringify(valu
 const limit = 64 * 1024;
 
 export function openJournal(workspacePath) {
+  return { ...openRecords(workspacePath, 'workloom-draft-runner-v1'),
+    holdReports: openRecords(workspacePath, 'workloom-draft-runner-reports-v1') };
+}
+
+function openRecords(workspacePath, name) {
   const files = join(workspacePath, 'files');
-  const directory = join(files, 'workloom-draft-runner-v1');
+  const directory = join(files, name);
   function checkDirectory(create = false) {
     for (const path of [workspacePath, files, directory]) {
       let stat = lstatSync(path, { throwIfNoEntry: false });

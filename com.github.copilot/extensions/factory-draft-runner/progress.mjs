@@ -9,6 +9,7 @@ import { coordinationStale, coordinatorRejection, developerPending } from './coo
 import { reportedHoldAction, reportedHoldText } from './reported-hold.mjs';
 import { reservedCheckout } from './hold-checkout.mjs';
 import { checkpointHold } from './checkpoint.mjs';
+import { promotionHold } from './promotion.mjs';
 import { boundedReportRead } from './reporting-budget.mjs';
 
 const narrative = {
@@ -133,6 +134,12 @@ function postMergeProse(value) {
 }
 
 const unavailableReason = 'No safe blocker detail is available.';
+export const predecessorHolds = {
+  'revalidate-base': 'The original settled base-drift evidence no longer matches the reserved successor.',
+  implement: 'The settled original Implement preflight evidence changed or is unavailable.',
+  'draft-critique': 'The settled legacy private critique evidence no longer matches the reservation.',
+  critique: 'The original Plan Critique evidence no longer matches the reserved successor.',
+};
 // Match fixed controller messages only; worker prose is not display evidence.
 const displayableHoldReasons = new Set([
   ...phaseDiagnostics,
@@ -163,6 +170,8 @@ const displayableHoldReasons = new Set([
 ]);
 function holdReason(id, reason) {
   if (id === 'checkpoint') return checkpointHold(reason)?.reason;
+  if (id === 'promotion') return promotionHold(reason) ? reason : undefined;
+  if (typeof reason === 'string' && Object.hasOwn(predecessorHolds, id) && predecessorHolds[id] === reason) return reason;
   if (id === 'draft-critique' && privateCritiqueDiagnostics.includes(reason)) return reason;
   if (['review', 're-review'].includes(id) && isPanelHoldReason(reason)) return reason;
   if (displayableHoldReasons.has(reason)) return reason;
@@ -211,6 +220,9 @@ function holdGuidance(entry, scope, observation) {
     checkout: 'Reserved branch ' + escapeProse(checkout.branch) +
       (checkout.name ? ', worktree ' + escapeProse(checkout.name) : ', worktree identifier unavailable') + ': ' + state + '.',
     next: escapeProse([entry.phase.id === 'checkpoint' && checkpointHold(entry.reason)?.action,
+      entry.phase.id === 'promotion' && promotionHold(entry.reason),
+      Object.hasOwn(predecessorHolds, entry.phase.id) && entry.reason === predecessorHolds[entry.phase.id] &&
+        'Reconcile the original run and reserved successor read-only; do not replay or start another write.',
       reportedHoldAction(entry.reportedHold), entry.diagnostic && projectDiagnostic(entry.diagnostic)?.action]
       .filter(Boolean).join(' ') || holdNext[entry.phase.id] || 'Inspect this run and resolve the verified prerequisite before continuing.'),
   };
@@ -663,7 +675,7 @@ export function formatFinish(items, labels, modelNames, startedAt, endedAt = Dat
       ? result.phase : null;
     const displayedHold = displayHoldReason(result.phase, result.reason);
     const holdInRow = timeline.findLastIndex((entry) => entry.phase.id === result.phase && entry.status === result.status &&
-      entry.reason === result.reason && entry.reportedHold?.reference === result.reportedHoldRef);
+      entry.reason === result.reason && (!entry.reportedHold || entry.reportedHold.reference === result.reportedHoldRef));
     const callableDiagnostic = result.diagnostic?.reference && evidence.findLast((item) =>
       item.phaseId === result.phase && item.diagnostic?.reference === result.diagnostic.reference)?.diagnostic;
     const guidance = result.status === 'blocked' && (evidence[holdInRow] ??
