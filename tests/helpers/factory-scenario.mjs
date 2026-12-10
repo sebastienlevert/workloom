@@ -38,7 +38,10 @@ function validateFixture(fixture) {
   assert(shape(scope, ['repository', 'issue', 'baseSha']) && typeof scope.repository === 'string' &&
     /^test-[a-z0-9-]{1,30}\/[a-z0-9-]{1,40}$/.test(scope.repository) && bounded(scope.issue, 1, 999999) &&
     typeof scope.baseSha === 'string' && sha.test(scope.baseSha), 'Invalid synthetic scope');
-  assert(shape(protocol, ['riskyPlan', 'reviewPanel', 'validation']) && typeof protocol.riskyPlan === 'boolean' &&
+  const protocolFields = ['riskyPlan', 'reviewPanel', 'validation'];
+  assert((shape(protocol, protocolFields) ||
+    shape(protocol, [...protocolFields, 'recovery']) && ['legacy', 'current'].includes(protocol.recovery)) &&
+    typeof protocol.riskyPlan === 'boolean' &&
     typeof protocol.reviewPanel === 'boolean' && ['inline', 'separate'].includes(protocol.validation), 'Invalid protocol');
   assert(shape(limits, ['corrections', 'dispatches', 'resumes']) && bounded(limits.corrections, 1, 12) &&
     bounded(limits.dispatches, 1, 96) && bounded(limits.resumes, 0, 4), 'Invalid fixture limits (corrections, dispatches or resumes)');
@@ -59,7 +62,7 @@ function validateFixture(fixture) {
           : writers.has(kind) ? action === 'write' : action === 'pass')),
     `Invalid outcome for ${id}`);
   }
-  assert(Array.isArray(events) && events.length <= limits.resumes &&
+  assert(Array.isArray(events) && events.length <= (protocol.recovery === 'current' ? limits.dispatches : limits.resumes) &&
     events.every((id, index) => typeof id === 'string' && events.indexOf(id) === index &&
       outcomes.some(([slot, action]) => slot === id && action === 'write') && seen.has(id + reconcileSuffix)) &&
     outcomes.every(([id, action]) => action !== 'read' || events.includes(id.slice(0, -reconcileSuffix.length))),
@@ -85,6 +88,7 @@ export async function runScenario(name, fixture) {
   try { validateFixture(fixture); }
   catch (error) { throw fail(error.message); }
   const { protocol, limits, outcomes, events, expected } = fixture;
+  const currentRecovery = protocol.recovery === 'current';
   const scope = { ...fixture.scope, actor: 'fixture-actor', base: 'main', backend: 'subagent', endpoint: 'draft',
     authorityRef: 'offline-scenario', branch: `feat/${fixture.scope.issue}-scenario`, worktree: 'E:\\scenario\\checkout' };
   const select = { repository: scope.repository, issue: scope.issue };
@@ -117,6 +121,7 @@ export async function runScenario(name, fixture) {
     const h = await harness({ after: (fn) => cleanup.push(fn) }, {
       loop: true, risky: protocol.riskyPlan, correctionLimit: limits.corrections, panel: protocol.reviewPanel,
       privateCritique: true, supportsInput: false,
+      phaseStart: currentRecovery, workerRecovery: currentRecovery,
       lensResponse(subject, result, { label }) {
         const [, action, cause] = take(label, candidate(subject.candidate));
         if (action === 'finding') result.finding = {
@@ -178,6 +183,11 @@ export async function runScenario(name, fixture) {
         publications.set(attemptId, { binding, result: structuredClone(result), kind, identity });
         observe(join('write', attemptId, kind, identity));
         if (events[eventIndex] === id) {
+          if (currentRecovery) {
+            eventIndex++;
+            observe(join('lost-reply', attemptId));
+            return undefined;
+          }
           interruption = attemptId;
           throw new Error('Simulated lost reply after committed write');
         }
@@ -203,6 +213,16 @@ export async function runScenario(name, fixture) {
     if (outcomeIndex !== outcomes.length) stop(`unused response after ${lastAttempt}: expected ${outcomes[outcomeIndex][0]}; actual <end>`);
     if (eventIndex !== events.length) stop(`unused interruption after ${lastAttempt}: expected ${events[eventIndex]}; actual <end>`);
     if (trace.length !== expected.trace.length) stop(`trace #${trace.length + 1} after ${lastAttempt}: expected ${expected.trace[trace.length]}; actual <end>`);
+    if (currentRecovery) for (const id of events) {
+      const at = `${start.runId}:${id}`;
+      const execute = h.read(`${at}:phase-start:execute`);
+      const reconcile = h.read(`${at}:phase-start:reconcile`);
+      const result = h.read(`${at}:result`);
+      if (!execute || !reconcile || reconcile.binding !== execute.binding ||
+        result?.phaseStartFingerprint !== reconcile.fingerprint) {
+        stop(`no checked reconciliation result for ${at}`);
+      }
+    }
     const done = native.result;
     const terminal = done?.status === 'verified-draft' && current && done.url === `https://github.com/${scope.repository}/pull/${current.pr}` &&
       done.head === current.head && done.base === current.baseSha

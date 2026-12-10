@@ -283,6 +283,7 @@ From the repository root, using Node 22 or newer:
 
 ```sh
 node scripts/factory-scenarios.mjs clean-draft
+node scripts/factory-scenarios.mjs lost-implement-reply
 node scripts/factory-scenarios.mjs --all
 ```
 
@@ -299,8 +300,11 @@ This minimal example defines seven worker outcomes and ten ordered observations:
 - `scope` binds a synthetic repository, issue, and base SHA. The driver fixes
   the endpoint to draft and supplies the synthetic actor, branch and checkout.
 - `protocol` selects risky-plan critique, review panel, and inline or simulated
-  separate validation. `limits` sets the pinned correction budget and independent
-  dispatch and resume ceilings.
+  separate validation. Set `"recovery": "current"` to enable both phase-start
+  and worker-recovery protocols, as in a fresh Factory run. Omit it or use
+  `"legacy"` for fixtures that exercise the earlier path.
+  `limits` sets the pinned correction budget and independent dispatch and
+  resume ceilings.
 - `outcomes` supplies one row per actual call, in order: `["triage", "pass"]`
   is a single reply; `["plan", "write"]` commits a simulated effect before
   replying. A `finding` row adds a cause. Use a numbered attempt for later
@@ -312,15 +316,22 @@ This minimal example defines seven worker outcomes and ten ordered observations:
   not copy a new trace into expectations before checking it against the case's
   intended behavior.
 
-For example, `interrupted-write` includes these lines (identities abbreviated):
+For example, `lost-implement-reply` commits one simulated draft PR, then the
+current recovery protocols reconcile the same attempt within the same
+activation, without a second write or a resume (identities abbreviated):
 
 ```text
 dispatch native-run:implement:execute plan=0de87ad…
 write native-run:implement draft-pr pr=12 base=aaaa… head=bbbb… branch=feat/7-scenario plan=0de87ad…
-resume native-run:implement
+lost-reply native-run:implement
 dispatch native-run:implement:reconcile plan=0de87ad…
 read native-run:implement pr=12 base=aaaa… head=bbbb… branch=feat/7-scenario plan=0de87ad…
 ```
+
+The runner checks that the journaled result binds to the reconcile start. This
+scenario uses a non-risky plan, so it does not depend on private Critique handoff
+changes. The legacy `interrupted-write` scenario exercises a halt and resume
+with the same journal before its reconciliation read.
 
 A mismatch stops at the first difference, even if the terminal state would
 match. For example: `clean-draft: response #5: expected review-2; actual native-run:review:execute`.

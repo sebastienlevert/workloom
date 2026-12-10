@@ -22,6 +22,11 @@ test('reports the first unexpected attempt or write even when the terminal expec
     [wrongOrder.expected.trace[5], wrongOrder.expected.trace[3]];
   await assert.rejects(runScenario(name, wrongOrder),
     /clean-draft: trace #4: expected write native-run:implement draft-pr .*; actual write native-run:plan plan-comment .*\nReplay:/);
+
+  const lostReply = loadScenario('lost-implement-reply');
+  lostReply.expected.trace[6] = 'resume native-run:implement';
+  await assert.rejects(runScenario('lost-implement-reply', lostReply),
+    /lost-implement-reply: trace #7: expected resume native-run:implement; actual lost-reply native-run:implement\nReplay:/);
 });
 
 test('rejects unused outcomes, ambiguous slots and unbounded limits', async () => {
