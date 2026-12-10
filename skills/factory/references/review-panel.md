@@ -74,3 +74,23 @@ instructions above. Reserve, start and settle exact lens workers under the
 parent's grants. Pass the same structured attempt and verified settlement
 ledger to both `consolidate` and `published`. Policy and COMMENT verification
 are unchanged.
+
+For enhanced intake, the controller pins `intakeVersion: 2` beside the
+original panel protocol. Model coordinators using that intake pass
+`intakeVersion: 2` in the verifier input and retain it through consolidation,
+publication verification and resume. An unpinned input retains the original
+160-unit evidence limit and receipt semantics. Never migrate a saved receipt
+by rereading candidate documentation.
+
+Give each enhanced lens the shared intake limits before it starts. Use one line per
+field, measured in UTF-16 code units: 450 for the summary, 160 each for
+invariant, trigger, impact, correction and prior disposition evidence. For
+finding evidence, aim for 160 and never exceed 256. Include the precise
+observation and its source, such as a repository-relative path and line or a
+same-repository HTTPS permalink without a query. Dynamic-route segments such
+as `[id]` and simple labeled same-repository links are accepted. Do not include private paths,
+credentials, logs or unsafe markup. The verifier preserves accepted evidence
+unchanged and checks the rendered COMMENT against its 12,000 UTF-8 byte limit.
+If evidence is missing or cannot fit safely, report the affected lens and
+field without quoting the value. An invalid finding is not a clean review or
+permission to dispatch another reviewer.
