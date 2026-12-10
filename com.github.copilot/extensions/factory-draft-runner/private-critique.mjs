@@ -214,34 +214,45 @@ function critiqueAccessBlocked(events, toolCallId, response) {
   const content = final.data.content;
   const fenced = /^\x60{3}json\r?\n([\s\S]+?)\r?\n\x60{3}\s*$/.exec(content);
   if (!same(JSON.parse(fenced?.[1] ?? content), response)) return true;
-  const pending = new Set();
-  const active = new Map(), started = new Set();
-  let needsFallback = false;
+  const permissions = new Set(), pending = new Map(), active = new Map(), used = new Set();
+  const failedReads = new Set();
   for (const { type, data } of events.slice(1, -1)) {
-    if (type === 'permission.requested') {
-      if (!hasEventId(data?.requestId) || pending.has(data.requestId)) return true;
-      pending.add(data.requestId);
+    if (type === 'assistant.message' && !noTools(data?.toolRequests)) {
+      if (!Array.isArray(data?.toolRequests)) return true;
+      for (const request of data.toolRequests) {
+        const id = request?.toolCallId;
+        if (!hasEventId(id) || used.has(id) || request.type !== 'function' || !hasEventId(request.name)) return true;
+        used.add(id);
+        pending.set(id, request);
+      }
+    } else if (type === 'permission.requested') {
+      if (!hasEventId(data?.requestId) || permissions.has(data.requestId)) return true;
+      permissions.add(data.requestId);
     } else if (type === 'permission.completed') {
-      if (!pending.delete(data?.requestId) ||
+      if (!permissions.delete(data?.requestId) ||
           !['approved', 'approved-for-session', 'approved-read-only-for-session'].includes(data?.result?.kind)) return true;
     } else if (type.startsWith('permission.')) return true;
     else if (type === 'tool.execution_start') {
-      if (!hasEventId(data?.toolCallId) || started.has(data.toolCallId)) return true;
-      started.add(data.toolCallId);
+      const request = pending.get(data?.toolCallId);
+      if (!request || request.name !== data.toolName || !same(request.arguments, data.arguments) ||
+          request.mcpServerName !== data.mcpServerName) return true;
+      pending.delete(data.toolCallId);
       active.set(data.toolCallId, data);
     } else if (type === 'tool.execution_complete') {
       const start = active.get(data?.toolCallId);
       if (!active.delete(data?.toolCallId) || data.fileEdits?.length) return true;
       const read = start.readOnly === true && !start.mcpServerName;
+      const input = read && start.arguments && digest([start.toolName, start.arguments]);
       if (data.success === true && !data.error) {
-        if (read) needsFallback = false;
-      } else if (data.success === false && read && !data.error?.remediation &&
+        if (input) failedReads.delete(input);
+      } else if (data.success === false && input && !data.error?.remediation &&
           ['ENOENT', 'ENOTDIR', 'EISDIR', 'COMMAND_FAILED'].includes(data.error?.code)) {
-        needsFallback = true;
+        failedReads.add(input);
       } else return true;
     }
   }
-  return pending.size > 0 || active.size > 0 || needsFallback || started.size !== last.data.totalToolCalls;
+  return permissions.size > 0 || pending.size > 0 || active.size > 0 || failedReads.size > 0 ||
+    used.size !== last.data.totalToolCalls;
 }
 
 export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, dispatch, reviewOwner }) {

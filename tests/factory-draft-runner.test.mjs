@@ -1757,18 +1757,25 @@ test('private critique rounds hold without dropping bounded reviews or spending 
   }
 });
 
+const critiqueRead = (final, id, path, error) => {
+  const args = { path };
+  return [
+    { ...final, id: `request-${id}`, data: { content: '', toolRequests: [
+      { toolCallId: id, type: 'function', name: 'view', arguments: args },
+    ] } },
+    { ...final, id: `start-${id}`, type: 'tool.execution_start',
+      data: { toolCallId: id, toolName: 'view', readOnly: true, arguments: args } },
+    { ...final, id: `end-${id}`, type: 'tool.execution_complete',
+      data: { toolCallId: id, success: !error, ...(error && { error: { code: error } }) } },
+  ];
+};
+
 test('a recovered missing read does not hide an objection about a plan with a separate capability gate', async (t) => {
   const prose = 'The draft needs a direct observation instead of a fixture-only assertion.';
   const h = await harness(t, { loop: true, risky: true, privateCritique: 'current', phaseStart: true, capability: true,
     typedEvents: (final, { attempt }) => attempt.attemptId !== 'native-run:draft-critique' ? [final] : [
-      { ...final, type: 'tool.execution_start', id: 'missing',
-        data: { toolCallId: 'first-read', toolName: 'view', readOnly: true } },
-      { ...final, type: 'tool.execution_complete', id: 'missing-result',
-        data: { toolCallId: 'first-read', success: false, error: { code: 'COMMAND_FAILED' } } },
-      { ...final, type: 'tool.execution_start', id: 'fallback',
-        data: { toolCallId: 'second-read', toolName: 'view', readOnly: true } },
-      { ...final, type: 'tool.execution_complete', id: 'fallback-result',
-        data: { toolCallId: 'second-read', success: true } }, final],
+      ...critiqueRead(final, 'first-read', 'fixture.md', 'ENOENT'),
+      ...critiqueRead(final, 'same-read', 'fixture.md'), final],
     respond({ attempt, result }) {
       classifyFixture(attempt, result, { draft: [{ ...isolationPrerequisite, path: 'native-read-only' }] });
       if (attempt.phase === 'draft-plan') {
@@ -1793,15 +1800,16 @@ test('a recovered missing read does not hide an objection about a plan with a se
 });
 
 test('private critique acceptance requires a complete matching native call', async (t) => {
-  for (const kind of ['empty history', 'unsettled read', 'wrong result', 'access denied']) await t.test(kind, async (t) => {
+  for (const kind of ['empty history', 'unsettled read', 'wrong result', 'access denied', 'unrelated read',
+    'unstarted request']) await t.test(kind, async (t) => {
     const h = await harness(t, { loop: true, risky: true, privateCritique: 'current',
       projectEvents: (events) => kind === 'empty history' ? [] : events,
       typedEvents(final) {
         if (kind === 'wrong result') return [{ ...final, data: { content: '{}' } }];
-        const read = { ...final, type: 'tool.execution_start', id: 'read-start',
-          data: { toolCallId: 'read', toolName: 'view', readOnly: true } };
-        return [read, ...(kind === 'access denied' ? [{ ...final, type: 'tool.execution_complete', id: 'read-end',
-          data: { toolCallId: 'read', success: false, error: { code: 'EACCES' } } }] : []), final];
+        const read = critiqueRead(final, 'read', 'fixture.md', kind === 'access denied' ? 'EACCES' : 'ENOENT');
+        if (kind === 'unstarted request') return [read[0], final];
+        if (kind === 'unsettled read') return [...read.slice(0, 2), final];
+        return [...read, ...(kind === 'unrelated read' ? critiqueRead(final, 'other-read', 'different.md') : []), final];
       },
       respond({ attempt, result }) {
         if (attempt.phase === 'draft-plan') result.receipt.accounting = [];
