@@ -1,0 +1,946 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
+import { openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
+import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
+import { defineAutonomousWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
+import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
+import manifest from '../com.github.copilot/extensions/factory-draft-runner/extension.json' with { type: 'json' };
+
+const BASE_SHA = '1111111111111111111111111111111111111111';
+const BASE_SHA_2 = '2222222222222222222222222222222222222222';
+const HEAD_SHA_1 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const HEAD_SHA_2 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const MERGE_SHA = 'cccccccccccccccccccccccccccccccccccccccc';
+
+function makeScope(overrides = {}) {
+  return {
+    host: 'github.com',
+    repository: 'octo/demo',
+    issue: 42,
+    actor: 'alice',
+    authorityRef: 'turn:1',
+    base: 'main',
+    baseSha: BASE_SHA,
+    branch: 'feat/42-autonomous',
+    worktree: 'E:\\octo\\42-autonomous',
+    backend: 'subagent',
+    endpoint: 'draft',
+    ...overrides,
+  };
+}
+
+function makeFakeContext(args, agentHandler) {
+  const steps = new Map();
+  const agentMemo = new Map();
+  const phases = [];
+  const logs = [];
+  let inputCalls = 0;
+
+  const ctx = {
+    runId: 'run-v2-test',
+    args,
+    log(message) { logs.push(message); },
+    phase(name, detail) { phases.push({ name, detail }); },
+    async step(key, fn) {
+      if (steps.has(key)) return steps.get(key);
+      const value = await fn();
+      steps.set(key, value);
+      return value;
+    },
+    async agent(prompt, options = {}) {
+      const memoKey = JSON.stringify({ prompt, options });
+      if (agentMemo.has(memoKey)) return agentMemo.get(memoKey);
+      const result = await agentHandler(prompt, options);
+      agentMemo.set(memoKey, result);
+      return result;
+    },
+    async parallel(thunks) {
+      return Promise.all(thunks.map(async (thunk) => {
+        try { return await thunk(); }
+        catch (err) {
+          if (err?.name === 'AbortError' || err?.data?.code === 'workflow_limit_reached') throw err;
+          return null;
+        }
+      }));
+    },
+    async input() {
+      inputCalls++;
+      throw new Error('Factory v2 must never block on a single-option modal input()');
+    },
+  };
+  return { ctx, steps, phases, logs, getInputCalls: () => inputCalls };
+}
+
+function makeFakeReality(overrides = {}) {
+  const state = {
+    issue: { number: 42, title: 'Add self-healing runner', body: 'Make factory autonomous and self-healing.', state: 'open', url: 'https://github.com/octo/demo/issues/42' },
+    baseSha: BASE_SHA,
+    headSha: BASE_SHA,
+    commitsAhead: 0,
+    dirtyFiles: [],
+    conflictFiles: [],
+    pr: null,
+    comments: [],
+    reviews: [],
+    syncCalls: 0,
+    validateCalls: 0,
+    ciCalls: 0,
+    readyCalls: 0,
+    mergeCalls: 0,
+    diff: { stat: '1 file changed, 20 insertions(+)', patch: '+export const ok = true;\n' },
+    mergeGate: { eligible: true },
+    ...overrides.initial,
+  };
+
+  const reality = {
+    host: 'github.com',
+    repository: 'octo/demo',
+    actor: 'alice',
+    async readIssue() { return state.issue; },
+    async readRemoteRef() { return state.baseSha; },
+    async findPrByBranch() { return state.pr; },
+    async readPr() { return state.pr; },
+    async ensureWorktree() { return { worktree: 'E:\\octo\\42-autonomous', branch: 'feat/42-autonomous', created: false }; },
+    async syncBase() {
+      state.syncCalls++;
+      if (overrides.syncBase) return overrides.syncBase(state);
+      return { status: 'up-to-date', baseSha: state.baseSha, headSha: state.headSha, conflictFiles: [] };
+    },
+    async worktreeState() {
+      return {
+        headSha: state.headSha,
+        commitsAhead: state.commitsAhead,
+        dirtyFiles: state.dirtyFiles,
+        conflictFiles: state.conflictFiles,
+      };
+    },
+    async readDiff() { return state.diff; },
+    async runValidation() {
+      state.validateCalls++;
+      if (overrides.runValidation) return overrides.runValidation(state);
+      return { ok: true, passed: ['git diff --check', 'npm test'] };
+    },
+    async pushBranch() { return state.headSha; },
+    async ensureDraftPr({ branch, base, title, body }) {
+      if (state.pr) return state.pr;
+      state.pr = {
+        number: 101,
+        nodeId: 'PR_101',
+        url: 'https://github.com/octo/demo/pull/101',
+        state: 'open',
+        isDraft: true,
+        title,
+        body,
+        headSha: state.headSha,
+        headRef: branch,
+        baseRef: base,
+        baseSha: state.baseSha,
+        mergeCommitSha: null,
+      };
+      return state.pr;
+    },
+    async postCommentIdempotent({ number, marker, body }) {
+      const existing = state.comments.find((c) => c.number === number && c.marker === marker);
+      if (existing) return { ...existing, reused: true };
+      const comment = {
+        id: state.comments.length + 1,
+        number,
+        marker,
+        body: sanitizeText(body),
+        url: `https://github.com/octo/demo/issues/${number}#issuecomment-${state.comments.length + 1}`,
+        reused: false,
+      };
+      state.comments.push(comment);
+      return comment;
+    },
+    async postReviewIdempotent({ pr, headSha, marker, body }) {
+      const existing = state.reviews.find((r) => r.pr === pr && r.marker === marker);
+      if (existing) return { ...existing, reused: true };
+      const review = {
+        id: state.reviews.length + 1,
+        pr,
+        headSha,
+        marker,
+        body: sanitizeText(body),
+        url: `https://github.com/octo/demo/pull/${pr}#pullrequestreview-${state.reviews.length + 1}`,
+        reused: false,
+      };
+      state.reviews.push(review);
+      return review;
+    },
+    async inspectCi() {
+      state.ciCalls++;
+      if (overrides.inspectCi) return overrides.inspectCi(state);
+      return { status: 'passed', checks: [{ name: 'ci', conclusion: 'success' }], failedChecks: [], logTail: '' };
+    },
+    async evaluateMergeGate(params) {
+      if (overrides.evaluateMergeGate) return overrides.evaluateMergeGate(state, params);
+      if (!params.hasMergeConsent) {
+        return { eligible: false, reason: 'Merge requires explicit --runner --merge consent from the user.' };
+      }
+      return state.mergeGate;
+    },
+    async markReady() {
+      state.readyCalls++;
+      if (state.pr) state.pr = { ...state.pr, isDraft: false };
+      return state.pr;
+    },
+    async squashMerge({ headSha, baseSha }) {
+      state.mergeCalls++;
+      if (overrides.squashMerge) return overrides.squashMerge(state, { headSha, baseSha });
+      if (state.baseSha !== baseSha) return { merged: false, baseMoved: true, liveBase: state.baseSha };
+      if (state.pr) state.pr = { ...state.pr, state: 'merged', isDraft: false, mergeCommitSha: MERGE_SHA };
+      return { merged: true, mergeCommitSha: MERGE_SHA, issueClosed: true };
+    },
+  };
+
+  return { state, realityFactory: () => reality };
+}
+
+test('sanitize redacts recognizable secrets without mangling prose', () => {
+  const input = [
+    'Normal architecture finding with detailed explanation.',
+    'Token: ghp_1234567890abcdefghijklmnopqrstuvwx',
+    'Fine-grained: github_pat_11ABCDEF1234567890_abcdefghijklmnopqrstuvwxyz',
+    'Header: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig',
+    'AWS: AKIAIOSFODNN7EXAMPLE',
+    'URL: https://alice:supersecretpassword@github.com/octo/demo.git',
+    '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----',
+  ].join('\n');
+
+  const cleaned = sanitizeText(input);
+  assert.match(cleaned, /Normal architecture finding/);
+  assert.doesNotMatch(cleaned, /ghp_123456/);
+  assert.doesNotMatch(cleaned, /github_pat_11/);
+  assert.doesNotMatch(cleaned, /eyJhbGciOi/);
+  assert.doesNotMatch(cleaned, /AKIAIOSFODNN7EXAMPLE/);
+  assert.doesNotMatch(cleaned, /supersecretpassword/);
+  assert.doesNotMatch(cleaned, /MIIEowIBAAKCAQEA/);
+  assert.match(cleaned, /\[REDACTED/);
+  assert.equal(clipTail('abcdef', 3), '...[truncated]\ndef');
+});
+
+test('v2 happy path: draft mode keeps plan private by default and settles verified-draft', async () => {
+  const { state, realityFactory } = makeFakeReality();
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  const { ctx, getInputCalls } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }) }, async (_prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: '## Plan\nEdit `src/index.mjs` and add tests.', blocked: false, reason: '' };
+    if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Clear, minimal, and complete.' };
+    if (label.startsWith('v2:build:')) {
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return { done: true, summary: 'Implemented change and committed.', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:review:')) return { clean: true, summary: 'Looks solid.', findings: '' };
+    throw new Error(`Unexpected label: ${label}`);
+  });
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'verified-draft');
+  assert.equal(out.endpoint, 'draft');
+  assert.equal(out.pr, 101);
+  assert.equal(out.headSha, HEAD_SHA_1);
+  assert.equal(out.planUrl, null);
+  assert.equal(state.comments.length, 1); // proof only, no plan comment
+  assert.equal(state.reviews.length, 1);
+  assert.equal(state.readyCalls, 0);
+  assert.equal(state.mergeCalls, 0);
+  assert.equal(getInputCalls(), 0);
+});
+
+test('v2 happy path: publishPlan=true publishes plan comment and merge mode merges exact HEAD', async () => {
+  const { state, realityFactory } = makeFakeReality();
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  const { ctx } = makeFakeContext(
+    { scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }), publishPlan: true },
+    async (_prompt, { label }) => {
+      if (label.startsWith('v2:plan:')) return { plan: '## Plan\nShip cleanly.', blocked: false, reason: '' };
+      if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Approved.' };
+      if (label.startsWith('v2:build:')) {
+        state.headSha = HEAD_SHA_1;
+        state.commitsAhead = 1;
+        return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
+      }
+      if (label.startsWith('v2:review:')) return { clean: true, summary: 'Clean.', findings: '' };
+      throw new Error(`Unexpected label: ${label}`);
+    },
+  );
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'merged');
+  assert.equal(out.endpoint, 'merge');
+  assert.equal(out.mergeCommit, MERGE_SHA);
+  assert.equal(out.issueClosed, true);
+  assert.ok(out.planUrl);
+  assert.equal(state.comments.length, 2); // plan comment + proof comment
+  assert.equal(state.readyCalls, 1);
+  assert.equal(state.mergeCalls, 1);
+});
+
+test('v2 self-heals multi-round long prose critique and transient read-only worker disconnects', async () => {
+  const { state, realityFactory } = makeFakeReality();
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  const seenLabels = [];
+  let criticRound1Done = false;
+  let plannerAttempts = 0;
+
+  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }) }, async (prompt, { label }) => {
+    seenLabels.push(label);
+    if (label.startsWith('v2:plan:')) {
+      plannerAttempts++;
+      if (plannerAttempts === 1) return null; // Transient SDK disconnect on read-only planner
+      if (label.includes(':r2:')) assert.match(prompt, /detailed multi-paragraph critique exceeding 160 characters/);
+      return { plan: `## Plan attempt ${plannerAttempts}\nCover edge cases.`, blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:critic:')) {
+      if (!criticRound1Done) {
+        criticRound1Done = true;
+        return {
+          verdict: 'revise',
+          feedback: 'This is a detailed multi-paragraph critique exceeding 160 characters by a wide margin. ' +
+            'It explains exact file paths, failure modes, and acceptance criteria that Factory v1 would have rejected on length caps.',
+        };
+      }
+      return { verdict: 'accept', feedback: 'All concerns addressed.' };
+    }
+    if (label.startsWith('v2:build:')) {
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return { done: true, summary: 'Implemented.', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:review:')) {
+      if (label.endsWith(':try-1') && label.includes(':security:')) return null; // Transient reviewer disconnect
+      return { clean: true, summary: 'Approved after retry.', findings: '' };
+    }
+    throw new Error(`Unexpected label: ${label}`);
+  });
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'verified-draft');
+  assert.ok(seenLabels.includes('v2:plan:r1:try-1'));
+  assert.ok(seenLabels.includes('v2:plan:r1:try-2'));
+  assert.ok(seenLabels.includes('v2:review:iter-1:security:try-2'));
+});
+
+test('v2 self-heals base merge conflicts, local test failures, long-prose review findings, and CI failures', async () => {
+  let stage = 0;
+  let conflictInjected = false;
+  const { state, realityFactory } = makeFakeReality({
+    syncBase(s) {
+      // Inject base conflict right after initial build (on pre-push sync)
+      if (stage === 1 && !conflictInjected) {
+        conflictInjected = true;
+        s.baseSha = BASE_SHA_2;
+        s.conflictFiles = ['src/index.mjs'];
+        return { status: 'conflicts', baseSha: BASE_SHA_2, headSha: s.headSha, conflictFiles: ['src/index.mjs'] };
+      }
+      return { status: 'up-to-date', baseSha: s.baseSha, headSha: s.headSha, conflictFiles: [] };
+    },
+    runValidation(s) {
+      if (s.validateCalls === 2) {
+        return { ok: false, failedCommand: 'npm test', outputTail: 'AssertionError: expected 2 to equal 1', passed: ['git diff --check'] };
+      }
+      return { ok: true, passed: ['git diff --check', 'npm test'] };
+    },
+    inspectCi(s) {
+      if (s.ciCalls === 1) {
+        return {
+          status: 'failed',
+          checks: [{ name: 'lint', conclusion: 'failure' }],
+          failedChecks: [{ name: 'lint', conclusion: 'failure' }],
+          logTail: sanitizeText('ESLint error: unused variable foo (token ghp_1234567890abcdefghijklmnopqrstuvwx)'),
+        };
+      }
+      return { status: 'passed', checks: [{ name: 'lint', conclusion: 'success' }], failedChecks: [], logTail: '' };
+    },
+  });
+
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  const builderPrompts = [];
+  let reviewPass = 0;
+
+  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'ready' }), maxIterations: 6 }, async (prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: '## Plan\nBuild it.', blocked: false, reason: '' };
+    if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Go.' };
+    if (label.startsWith('v2:build:')) {
+      builderPrompts.push({ label, prompt });
+      stage++;
+      state.conflictFiles = [];
+      state.commitsAhead = stage;
+      state.headSha = `000000000000000000000000000000000000000${stage}`;
+      return { done: true, summary: `Builder iteration ${stage}`, blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:review:')) {
+      if (label.includes(':security:')) reviewPass++;
+      if (reviewPass === 1 && label.includes(':security:')) {
+        return {
+          clean: false,
+          summary: 'Found an injection edge case.',
+          findings: 'This detailed finding is intentionally well over 160 characters so we prove v2 passes complete prose findings directly to Builder and redacts leaked tokens like ghp_1234567890abcdefghijklmnopqrstuvwx before publishing.',
+        };
+      }
+      return { clean: true, summary: 'Clean.', findings: '' };
+    }
+    throw new Error(`Unexpected label: ${label}`);
+  });
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'verified-ready');
+  assert.equal(out.endpoint, 'ready');
+  assert.equal(state.readyCalls, 1);
+  assert.equal(state.mergeCalls, 0);
+  // Builder ran for: implement, resolve-conflicts, fix-tests, fix-review, fix-ci
+  assert.deepEqual(
+    builderPrompts.map((b) => b.label.split(':').at(-1)),
+    ['implement', 'resolve-conflicts', 'fix-tests', 'fix-review', 'fix-ci'],
+  );
+  assert.match(builderPrompts[1].prompt, /src\/index\.mjs/);
+  assert.match(builderPrompts[2].prompt, /AssertionError: expected 2 to equal 1/);
+  assert.match(builderPrompts[3].prompt, /intentionally well over 160 characters/);
+  assert.match(builderPrompts[4].prompt, /unused variable foo/);
+  assert.doesNotMatch(builderPrompts[4].prompt, /ghp_123456/);
+  assert.ok(state.reviews.every((r) => !r.body.includes('ghp_123456')));
+});
+
+test('v2 reality-first resume: already-merged PR completes immediately without spawning agents', async () => {
+  const { realityFactory } = makeFakeReality({
+    initial: {
+      headSha: HEAD_SHA_1,
+      commitsAhead: 1,
+      pr: {
+        number: 101,
+        url: 'https://github.com/octo/demo/pull/101',
+        state: 'merged',
+        isDraft: false,
+        headSha: HEAD_SHA_1,
+        baseSha: BASE_SHA,
+        mergeCommitSha: MERGE_SHA,
+      },
+    },
+  });
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  let agentCalls = 0;
+  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }) }, async () => {
+    agentCalls++;
+    throw new Error('Should not invoke any agent when PR is already merged');
+  });
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'merged');
+  assert.equal(out.mergeCommit, MERGE_SHA);
+  assert.equal(agentCalls, 0);
+});
+
+test('v2 reality-first resume: existing open PR with commits skips planning and reuses PR', async () => {
+  const { state, realityFactory } = makeFakeReality({
+    initial: {
+      headSha: HEAD_SHA_1,
+      commitsAhead: 2,
+      pr: {
+        number: 101,
+        nodeId: 'PR_101',
+        url: 'https://github.com/octo/demo/pull/101',
+        state: 'open',
+        isDraft: true,
+        title: 'feat(factory): add self-healing runner',
+        headSha: HEAD_SHA_1,
+        baseSha: BASE_SHA,
+      },
+    },
+  });
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  const labels = [];
+  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }) }, async (_prompt, { label }) => {
+    labels.push(label);
+    if (label.startsWith('v2:review:')) return { clean: true, summary: 'Clean.', findings: '' };
+    throw new Error(`Unexpected agent on resume: ${label}`);
+  });
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'verified-draft');
+  assert.equal(out.pr, 101);
+  assert.ok(labels.every((l) => l.startsWith('v2:review:')));
+  assert.equal(state.reviews.length, 1);
+  assert.equal(state.comments.length, 1);
+});
+
+test('v2 hard merge gates: blocks without consent, on APPROVALS.yml denial, and on native rules without modal', async () => {
+  const scenarios = [
+    { name: 'missing-merge-consent', scope: makeScope({ endpoint: 'merge' }), mergeGate: { eligible: true }, match: /explicit --runner --merge consent/ },
+    { name: 'approval-policy-blocked', scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }), mergeGate: { eligible: false, reason: 'APPROVALS.yml blocked merge: symlink-change' }, match: /APPROVALS\.yml blocked merge/ },
+    { name: 'native-rules-blocked', scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }), mergeGate: { eligible: false, reason: 'Branch protection requires 1 independent approval(s); 0 present.' }, match: /Branch protection requires 1/ },
+  ];
+
+  for (const sc of scenarios) {
+    const { state, realityFactory } = makeFakeReality({ initial: { mergeGate: sc.mergeGate } });
+    const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+    const { ctx, getInputCalls } = makeFakeContext({ scope: sc.scope }, async (_prompt, { label }) => {
+      if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
+      if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Ok' };
+      if (label.startsWith('v2:build:')) {
+        state.headSha = HEAD_SHA_1;
+        state.commitsAhead = 1;
+        return { done: true, summary: 'Done', blocked: false, reason: '' };
+      }
+      if (label.startsWith('v2:review:')) return { clean: true, summary: 'Ok', findings: '' };
+      throw new Error(`Unexpected: ${label}`);
+    });
+
+    const out = await wf.run(ctx);
+    assert.equal(out.status, 'blocked', sc.name);
+    assert.match(out.blocker, sc.match, sc.name);
+    assert.equal(state.mergeCalls, 0, `${sc.name} must never merge`);
+    assert.equal(getInputCalls(), 0, `${sc.name} must settle immediately without modal`);
+  }
+});
+
+test('v2 detects base movement right before merge and syncs/re-verifies before merging', async () => {
+  let movedOnce = false;
+  const { state, realityFactory } = makeFakeReality({
+    squashMerge(s, { baseSha }) {
+      if (!movedOnce) {
+        movedOnce = true;
+        s.baseSha = BASE_SHA_2;
+        return { merged: false, baseMoved: true, liveBase: BASE_SHA_2 };
+      }
+      assert.equal(baseSha, BASE_SHA_2);
+      return { merged: true, mergeCommitSha: MERGE_SHA, issueClosed: true };
+    },
+    syncBase(s) {
+      if (movedOnce && s.headSha === HEAD_SHA_1) {
+        s.headSha = HEAD_SHA_2;
+        return { status: 'merged', baseSha: BASE_SHA_2, headSha: HEAD_SHA_2, conflictFiles: [] };
+      }
+      return { status: 'up-to-date', baseSha: s.baseSha, headSha: s.headSha, conflictFiles: [] };
+    },
+  });
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }) }, async (_prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
+    if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Ok' };
+    if (label.startsWith('v2:build:')) {
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return { done: true, summary: 'Done', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:review:')) return { clean: true, summary: 'Ok', findings: '' };
+    throw new Error(`Unexpected: ${label}`);
+  });
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'merged');
+  assert.equal(out.headSha, HEAD_SHA_2);
+  assert.equal(out.baseSha, BASE_SHA_2);
+  assert.equal(state.mergeCalls, 2);
+  // Proof posted for HEAD_SHA_1, then again for HEAD_SHA_2 after base sync
+  assert.equal(state.comments.length, 2);
+});
+
+test('v2 settles immediately when iteration budget is exhausted and redacts leaked secrets', async () => {
+  const { state, realityFactory } = makeFakeReality({
+    runValidation() {
+      return { ok: false, failedCommand: 'npm test', outputTail: 'still failing with ghp_1234567890abcdefghijklmnopqrstuvwx', passed: [] };
+    },
+  });
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  const { ctx, getInputCalls } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }), maxIterations: 2 }, async (_prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
+    if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Ok' };
+    if (label.startsWith('v2:build:')) {
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return { done: true, summary: 'Tried', blocked: false, reason: '' };
+    }
+    throw new Error(`Unexpected: ${label}`);
+  });
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'blocked');
+  assert.match(out.blocker, /Did not converge within 2 self-healing iterations/);
+  assert.match(out.blocker, /still failing/);
+  assert.doesNotMatch(out.blocker, /ghp_123456/);
+  assert.equal(getInputCalls(), 0);
+});
+
+test('createReality evaluates native rules and fails closed when merge consent is absent', async () => {
+  const reality = createReality({
+    host: 'github.com',
+    repository: 'octo/demo',
+    actor: 'alice',
+    exec: async () => { throw new Error('Should not shell out when merge consent is missing'); },
+  });
+  const gate = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42',
+    base: 'main',
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA_1,
+    pr: 101,
+    issue: 42,
+    hasMergeConsent: false,
+  });
+  assert.equal(gate.eligible, false);
+  assert.match(gate.reason, /Explicit merge consent \(--runner --merge\) is required/i);
+});
+
+test('createReality parses git diff --raw symlink mode and enforces real APPROVALS.yml policy', async () => {
+  const approvalsYaml = readFileSync(new URL('../APPROVALS.yml', import.meta.url), 'utf8');
+  let rawDiffLine = `:000000 120000 0000000000000000000000000000000000000000 ${HEAD_SHA_1} A\tbad-link\n`;
+  let fileName = 'bad-link';
+
+  const reality = createReality({
+    host: 'github.com',
+    repository: 'octo/demo',
+    actor: 'alice',
+    readNativeRules: () => ({ status: 'clear', reads: [] }),
+    exec: async (file, args) => {
+      if (file === 'git' && args.includes('ls-tree')) {
+        return { stdout: 'APPROVALS.yml\ndocs/guide.md\n', stderr: '' };
+      }
+      if (file === 'git' && args.includes('show') && args.includes(`${BASE_SHA}:APPROVALS.yml`)) {
+        return { stdout: approvalsYaml, stderr: '' };
+      }
+      if (file === 'git' && args.includes('diff') && args.includes('--raw')) {
+        return { stdout: rawDiffLine, stderr: '' };
+      }
+      if (file === 'gh' && args.includes('repos/octo/demo/git/ref/heads/main')) {
+        return { stdout: JSON.stringify({ object: { sha: BASE_SHA } }), stderr: '' };
+      }
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101')) {
+        return {
+          stdout: JSON.stringify({
+            number: 101,
+            node_id: 'PR_101',
+            html_url: 'https://github.com/octo/demo/pull/101',
+            state: 'open',
+            draft: true,
+            title: 'feat(factory): test policy',
+            body: '## Outcome\n\nCloses #42\n',
+            head: { sha: HEAD_SHA_1, ref: 'feat/42-autonomous' },
+            base: { sha: BASE_SHA, ref: 'main' },
+            mergeable_state: 'clean',
+          }),
+          stderr: '',
+        };
+      }
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/reviews?per_page=100')) {
+        return { stdout: '[]', stderr: '' };
+      }
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/files?per_page=100')) {
+        return {
+          stdout: JSON.stringify([{ filename: fileName, status: 'added', additions: 5, deletions: 0 }]),
+          stderr: '',
+        };
+      }
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/commits?per_page=100')) {
+        return {
+          stdout: JSON.stringify([{ sha: HEAD_SHA_1, author: { login: 'alice', type: 'User' } }]),
+          stderr: '',
+        };
+      }
+      if (file === 'gh' && args.some((a) => a.includes('protection') || a.includes('rules/branches'))) {
+        const err = new Error('HTTP 404: Branch not protected');
+        err.stderr = 'gh: Branch not protected (HTTP 404)';
+        throw err;
+      }
+      throw new Error(`Unexpected exec: ${file} ${args.join(' ')}`);
+    },
+  });
+
+  // 1. Symlink (mode 120000) is deterministically blocked from autonomous merge
+  const symlinkGate = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42',
+    base: 'main',
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA_1,
+    pr: 101,
+    issue: 42,
+    reviewUrl: 'https://github.com/octo/demo/pull/101#pullrequestreview-1',
+    hasMergeConsent: true,
+  });
+  assert.equal(symlinkGate.eligible, false);
+  assert.match(symlinkGate.reason, /High-risk diff blocked autonomous merge: symlink/);
+
+  // 2. Normal file (mode 100644) passes real APPROVALS.yml under explicit maintainer consent
+  fileName = 'docs/guide.md';
+  rawDiffLine = `:000000 100644 0000000000000000000000000000000000000000 ${HEAD_SHA_1} A\tdocs/guide.md\n`;
+  const regularGate = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42',
+    base: 'main',
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA_1,
+    pr: 101,
+    issue: 42,
+    reviewUrl: 'https://github.com/octo/demo/pull/101#pullrequestreview-1',
+    hasMergeConsent: true,
+  });
+  assert.equal(regularGate.eligible, true);
+});
+
+test('controller routes engine=v2 start/status/resume/overview while preserving single tool manifest', async () => {
+  assert.equal(manifest.tools.length, 1);
+  assert.equal(manifest.tools[0].name, 'workloom_factory_runner');
+  assert.deepEqual(manifest.tools[0].parameters.properties.engine.enum, ['v1', 'v2']);
+
+  const workspace = mkdtempSync(join(tmpdir(), 'workloom-v2-ctrl-'));
+  try {
+    const journal = openJournal(workspace);
+    const runStore = new Map();
+    let seq = 0;
+
+    const workflowV2 = { name: workflowV2Name };
+    const workflowV1 = defineDraftWorkflow(journal, () => null);
+    const session = {
+      sessionId: 'sess-1',
+      workspacePath: workspace,
+      rpc: { mode: { async get() { return 'autopilot'; } } },
+      workflow: {
+        async start(wf, { args }) {
+          assert.equal(wf, workflowV2);
+          const runId = `v2-run-${++seq}`;
+          const run = {
+            runId,
+            workflowName: workflowV2Name,
+            status: 'running',
+            revision: 1,
+            startedAt: Date.now() - 30_000,
+            observedAt: Date.now(),
+            phases: [{ title: 'Build and Self-Heal', status: 'running' }],
+            args,
+          };
+          runStore.set(runId, run);
+          return run;
+        },
+        async resume(runId) {
+          const existing = runStore.get(runId);
+          existing.status = 'running';
+          existing.revision++;
+          return existing;
+        },
+        async getRun(runId) { return runStore.get(runId); },
+        async getRunDetail(runId) { return runStore.get(runId); },
+        async listRuns() { return { runs: [...runStore.values()], omittedOlder: 0 }; },
+      },
+    };
+
+    const handle = createController({ session, journal, workflow: workflowV1, workflowV2 });
+    const inv = { sessionId: 'sess-1' };
+
+    const started = await handle({ action: 'start', engine: 'v2', scope: makeScope({ endpoint: 'ready' }) }, inv);
+    assert.equal(started.engine, 'v2');
+    assert.equal(started.nativeStatus, 'running');
+    assert.equal(started.runId, 'v2-run-1');
+
+    // Duplicate start returns existing active run without spawning a second workflow
+    const dup = await handle({ action: 'start', engine: 'v2', scope: makeScope({ endpoint: 'ready' }) }, inv);
+    assert.equal(dup.nativeStatus, 'running');
+    assert.equal(dup.runId, 'v2-run-1');
+    assert.equal(seq, 1);
+
+    // Status resolves v2 automatically even when engine is omitted
+    const status = await handle({ action: 'status', repository: 'octo/demo', issue: 42 }, inv);
+    assert.equal(status.engine, 'v2');
+    assert.equal(status.runId, 'v2-run-1');
+    assert.match(status.report, /Factory v2/);
+
+    // Overview lists active v2 workflow cleanly
+    const ov = await handle({ action: 'overview' }, inv);
+    assert.equal(ov.status, 'complete');
+    assert.match(ov.report, /#42/);
+    assert.match(ov.report, /Build and Self-Heal v2/);
+
+    // Paused v2 run can be resumed via controller
+    runStore.get('v2-run-1').status = 'paused';
+    runStore.get('v2-run-1').canResume = true;
+    const resumed = await handle({ action: 'resume', repository: 'octo/demo', issue: 42 }, inv);
+    assert.equal(resumed.engine, 'v2');
+    assert.equal(resumed.nativeStatus, 'running');
+    assert.equal(resumed.runId, 'v2-run-1');
+
+    // Pending/unstarted v2 run never shows final declared phase "Deliver v2"
+    runStore.get('v2-run-1').status = 'running';
+    runStore.get('v2-run-1').phases = [
+      { title: 'Discover', status: 'pending' },
+      { title: 'Deliver', status: 'pending' },
+    ];
+    const pendingOv = await handle({ action: 'overview' }, inv);
+    assert.match(pendingOv.report, /Autonomous v2/);
+    assert.doesNotMatch(pendingOv.report, /Deliver v2/);
+
+    // Terminal non-merged v2 run allows starting a successor attempt instead of wedging
+    runStore.get('v2-run-1').status = 'completed';
+    runStore.get('v2-run-1').result = { status: 'verified-draft' };
+    const successor = await handle({
+      action: 'start',
+      engine: 'v2',
+      scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }),
+    }, inv);
+    assert.equal(successor.runId, 'v2-run-2');
+    assert.equal(seq, 2);
+
+    // Reject option-like leading '-' branch names (Git option injection guard)
+    await assert.rejects(
+      () => handle({ action: 'start', engine: 'v2', scope: makeScope({ issue: 99, branch: '--upload-pack=evil' }) }, inv),
+      /Valid base, baseSha, and distinct branch are required/,
+    );
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('defaultExec delivers stdin input cleanly and runs shell-wrapped npm without EINVAL', async () => {
+  const payload = JSON.stringify({ hello: 'world' });
+  const { stdout } = await defaultExec(
+    process.execPath,
+    ['-e', "let d=''; process.stdin.setEncoding('utf8'); process.stdin.on('data', c => d += c); process.stdin.on('end', () => process.stdout.write(d));"],
+    { input: payload, timeout: 5000 },
+  );
+  assert.equal(stdout, payload);
+
+  const npmCmd = process.platform === 'win32'
+    ? { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'npm', '--version'] }
+    : { file: 'npm', args: ['--version'] };
+  const npmRes = await defaultExec(npmCmd.file, npmCmd.args, { timeout: 10_000 });
+  assert.match(npmRes.stdout.trim(), /^\d+\.\d+\.\d+/);
+});
+
+test('v2 catches dirty working tree after Builder and bounds ctx.pause keys cleanly on pending CI', async () => {
+  let builderCalls = 0;
+  const pausedKeys = [];
+  const { state, realityFactory } = makeFakeReality({
+    inspectCi(s) {
+      // Remain pending through two pauses, then pass
+      if (s.ciCalls <= 4) return { status: 'pending', checks: [{ name: 'ci', status: 'in_progress', conclusion: null }], failedChecks: [], logTail: '' };
+      return { status: 'passed', checks: [{ name: 'ci', status: 'completed', conclusion: 'success' }], failedChecks: [], logTail: '' };
+    },
+  });
+  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'ready' }), ciMaxPolls: 1, maxCiPauses: 3 }, async (_prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
+    if (label.startsWith('v2:critic:')) return { verdict: 'accept', feedback: 'Ok' };
+    if (label.startsWith('v2:build:')) {
+      builderCalls++;
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      state.dirtyFiles = builderCalls === 1 ? [' M src/index.mjs'] : [];
+      return { done: true, summary: 'Built', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:review:')) return { clean: true, summary: 'Clean', findings: '' };
+    throw new Error(`Unexpected: ${label}`);
+  });
+  ctx.pause = async (key) => { pausedKeys.push(key); };
+
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'verified-ready');
+  assert.equal(builderCalls, 2);
+  assert.equal(pausedKeys.length, 2);
+  assert.notEqual(pausedKeys[0], pausedKeys[1]);
+  assert.match(pausedKeys[0], /:pause-1$/);
+  assert.match(pausedKeys[1], /:pause-2$/);
+});
+
+test('createReality enforces effective rulesets, renamed files, superseded reviews, baseRef match, nested/empty policy, and commit authors', async () => {
+  const approvalsYaml = readFileSync(new URL('../APPROVALS.yml', import.meta.url), 'utf8');
+  let treeOutput = 'APPROVALS.yml\n';
+  let policyContent = approvalsYaml;
+  let prBaseRef = 'main';
+  let nativeReads = [];
+  let reviews = [
+    { user: { login: 'bob', type: 'User' }, state: 'CHANGES_REQUESTED', commit_id: HEAD_SHA_1, author_association: 'COLLABORATOR' },
+    { user: { login: 'bob', type: 'User' }, state: 'APPROVED', commit_id: HEAD_SHA_1, author_association: 'COLLABORATOR' },
+  ];
+  let filesPayload = [{ filename: 'docs/new.md', previous_filename: 'docs/old.md', status: 'renamed', additions: 2, deletions: 2 }];
+  let commitsPayload = [{ sha: HEAD_SHA_1, author: { login: 'alice', type: 'User' } }];
+  let rawDiffLine = `:100644 100644 ${BASE_SHA} ${HEAD_SHA_1} R100\tdocs/old.md\tdocs/new.md\n`;
+
+  const reality = createReality({
+    host: 'github.com',
+    repository: 'octo/demo',
+    actor: 'alice',
+    readNativeRules: () => ({ status: 'clear', login: 'alice', reads: nativeReads }),
+    exec: async (file, args) => {
+      if (file === 'git' && args.includes('ls-tree')) return { stdout: treeOutput, stderr: '' };
+      if (file === 'git' && args.includes('show')) return { stdout: policyContent, stderr: '' };
+      if (file === 'git' && args.includes('diff') && args.includes('--raw')) return { stdout: rawDiffLine, stderr: '' };
+      if (file === 'gh' && args.includes('repos/octo/demo/git/ref/heads/main')) return { stdout: JSON.stringify({ object: { sha: BASE_SHA } }), stderr: '' };
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101')) {
+        return {
+          stdout: JSON.stringify({
+            number: 101,
+            node_id: 'PR_101',
+            html_url: 'https://github.com/octo/demo/pull/101',
+            state: 'open',
+            draft: true,
+            title: 'docs: rename guide',
+            body: 'Closes #42\n',
+            user: { login: 'alice', type: 'User' },
+            author_association: 'OWNER',
+            head: { sha: HEAD_SHA_1, ref: 'feat/42', repo: { full_name: 'octo/demo' } },
+            base: { sha: BASE_SHA, ref: prBaseRef, repo: { full_name: 'octo/demo' } },
+          }),
+          stderr: '',
+        };
+      }
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/reviews?per_page=100')) return { stdout: JSON.stringify(reviews), stderr: '' };
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/files?per_page=100')) return { stdout: JSON.stringify(filesPayload), stderr: '' };
+      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/commits?per_page=100')) return { stdout: JSON.stringify(commitsPayload), stderr: '' };
+      if (file === 'gh' && args.some((a) => a.includes('/check-runs'))) return { stdout: JSON.stringify({ check_runs: [] }), stderr: '' };
+      throw new Error(`Unexpected exec: ${file} ${args.join(' ')}`);
+    },
+  });
+
+  // 1. Renamed file + superseded CHANGES_REQUESTED passes cleanly
+  const renamedOk = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
+  });
+  assert.equal(renamedOk.eligible, true);
+
+  // 2. Retargeted baseRef fails closed
+  prBaseRef = 'release';
+  const wrongBase = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
+  });
+  assert.equal(wrongBase.eligible, false);
+  assert.match(wrongBase.reason, /base \(release != main\)/);
+  prBaseRef = 'main';
+
+  // 3. Nested APPROVALS.yml without root policy fails closed
+  treeOutput = 'packages/core/APPROVALS.yml\ndocs/new.md\n';
+  const nestedOnly = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
+  });
+  assert.equal(nestedOnly.eligible, false);
+  assert.match(nestedOnly.reason, /Nested APPROVALS policy/);
+  treeOutput = 'APPROVALS.yml\n';
+
+  // 4. Empty root APPROVALS.yml fails closed instead of skipping evaluation
+  policyContent = '   \n';
+  const emptyPolicy = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
+  });
+  assert.equal(emptyPolicy.eligible, false);
+  assert.match(emptyPolicy.reason, /APPROVALS\.yml evaluation failed closed/);
+  policyContent = approvalsYaml;
+
+  // 5. Effective ruleset required_status_checks blocks when check-runs are missing
+  nativeReads = [{ api: 'effective-rules', data: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci/test' }] } }] }];
+  const missingCheck = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
+  });
+  assert.equal(missingCheck.eligible, false);
+  assert.match(missingCheck.reason, /Required status checks not yet green.*ci\/test/);
+
+  // 6. Policy-file edit (APPROVALS.yml) is classified high risk and blocked by APPROVALS.yml
+  nativeReads = [];
+  filesPayload = [{ filename: 'APPROVALS.yml', status: 'modified', additions: 1, deletions: 1 }];
+  rawDiffLine = `:100644 100644 ${BASE_SHA} ${HEAD_SHA_1} M\tAPPROVALS.yml\n`;
+  const policyEdit = await reality.evaluateMergeGate({
+    worktree: 'E:\\octo\\42', base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, pr: 101, issue: 42, hasMergeConsent: true,
+  });
+  assert.equal(policyEdit.eligible, false);
+  assert.match(policyEdit.reason, /APPROVALS\.yml blocked merge/);
+});
