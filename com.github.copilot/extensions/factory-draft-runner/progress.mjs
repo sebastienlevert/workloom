@@ -6,6 +6,8 @@ import { privateCritiqueDiagnostics } from './private-critique.mjs';
 import { recoveryExhausted, recoveryHold, recoveryPending } from './worker-recovery.mjs';
 import { capabilityHold, projectDiagnostic, unavailableHold, unresolvedCapability } from './capability-holds.mjs';
 import { coordinationStale, coordinatorRejection, developerPending } from './coordination.mjs';
+import { reportedHoldAction, reportedHoldText } from './reported-hold.mjs';
+import { reservedCheckout } from './hold-checkout.mjs';
 
 const narrative = {
   triage: ['Check the exact issue, ownership, and checkout prerequisites before planning.',
@@ -170,6 +172,45 @@ function holdReason(id, reason) {
 
 export const displayHoldReason = (id, reason) => escapeProse(clip(holdReason(id, reason) ?? unavailableReason));
 
+const holdNext = {
+  triage: 'Resolve the missing decision, ownership, or dependency on the original issue.',
+  'draft-plan': 'Resolve the planning prerequisite on the original issue.',
+  'draft-critique': 'Resolve the design or coverage blocker before implementation.',
+  plan: 'Verify the original issue and the accepted plan.',
+  critique: 'Resolve the design or coverage blocker before implementation.',
+  'revalidate-base': 'Recheck the bound target and the original issue before seeking continuation.',
+  'verify-recovered-plan': 'Reconcile the recovered plan and destination without writing.',
+  implement: 'Inspect the reserved checkout and resolve the reported prerequisite before seeking authorized continuation.',
+  validate: 'Obtain the validator’s passing terminal receipt for the exact draft.',
+  correct: 'Preserve the draft and resolve the reported correction or validation problem.',
+  revalidate: 'Obtain the validator’s passing terminal receipt for the corrected head.',
+  review: 'Obtain the required review for the exact candidate.',
+  're-review': 'Resolve the remaining finding on the exact candidate.',
+  proof: 'Recover proof for the exact candidate head.',
+  assess: 'Verify the existing draft and reconcile the missing delivery evidence.',
+  'ready-check': 'Verify the required checks, review and proof on the current draft.',
+  'merge-check': 'Obtain the required review, policy clearance or passing checks on the current candidate.',
+  ship: 'Check the existing PR, approvals and queue. Do not submit another merge.',
+  'verify-merge': 'Check the existing PR merge commit and issue closure without writing.',
+};
+
+function holdGuidance(entry, scope, observation) {
+  const checkout = observation ?? reservedCheckout(scope, entry.phase.id === 'triage' ? 'reserved' : 'not-verified');
+  const state = {
+    reserved: 'reserved; not inspected',
+    missing: 'checkout path missing; branch publication not inferred',
+    present: 'checkout observed present',
+    'local-changes': 'checkout observed with local changes',
+    'not-verified': 'local state not verified; inspect the reserved checkout',
+  }[checkout.state];
+  return {
+    checkout: 'Reserved branch ' + escapeProse(checkout.branch) +
+      (checkout.name ? ', worktree ' + escapeProse(checkout.name) : ', worktree identifier unavailable') + ': ' + state + '.',
+    next: escapeProse([reportedHoldAction(entry.reportedHold), entry.diagnostic && projectDiagnostic(entry.diagnostic)?.action]
+      .filter(Boolean).join(' ') || holdNext[entry.phase.id] || 'Inspect this run and resolve the verified prerequisite before continuing.'),
+  };
+}
+
 const shortRevision = (value) => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value)
   ? value.slice(0, 7) : null;
 
@@ -251,7 +292,8 @@ function selectOutcome(entry, scope, nativeStatus, draft, diagnostic) {
       : 'Native merge submission observed; merge is not verified.';
     detail += ' Check the existing outcome read-only.';
   } else if (status === 'blocked' || status === 'interrupted') {
-    note = diagnostic?.message ?? holdReason(id, reason);
+    const reported = status === 'blocked' && reportedHoldText(entry.reportedHold, id === 'draft-critique' ? 'Private Plan Critique' : phase.title);
+    note = [reported, diagnostic?.message].filter(Boolean).join(' ') || holdReason(id, reason);
     const state = status === 'blocked' ? 'On hold.' : 'No verified outcome; reconcile read-only.';
     detail = `${state} ${note ?? unavailableReason}${diagnostic ? ` ${diagnostic.action} Ref: ${diagnostic.reference.slice(0, 12)}.` : ''}`;
   } else if (id === 'draft-critique' && phase.privateRetry && ['started', 'awaiting-evidence'].includes(status)) {
@@ -276,12 +318,12 @@ function selectOutcome(entry, scope, nativeStatus, draft, diagnostic) {
       Object.hasOwn(pending, status) ? pending[status] : 'No verified outcome is available for this entry.';
   }
   return {
-    detail: escapeProse(diagnostic ? `${prefix}${detail}` : clip(`${prefix}${detail}`)),
-    ...(note ? { reason: escapeProse(clip(note)) } : reason ? { reason: unavailableReason } : {}),
+    detail: escapeProse(diagnostic || entry.reportedHold ? `${prefix}${detail}` : clip(`${prefix}${detail}`)),
+    ...(note ? { reason: escapeProse(entry.reportedHold ? note : clip(note)) } : reason ? { reason: unavailableReason } : {}),
   };
 }
 
-export function describeProgress(entry, scope, nativeStatus, labels) {
+export function describeProgress(entry, scope, nativeStatus, labels, checkout) {
   const { phase, attempt, candidate, status, receipt, mode, historical } = entry;
   const { id, title } = phase;
   const root = githubRoot(scope);
@@ -315,7 +357,9 @@ export function describeProgress(entry, scope, nativeStatus, labels) {
     issue: { number: scope.issue, url: `${root}/issues/${scope.issue}` },
     pr: draft, phase: title, status, ...outcome,
     ...(diagnostic ? { phaseId: id, diagnostic } : {}),
-    ...(detail ? { detail: diagnostic ? detail : clip(detail) } : {}),
+    ...(status === 'blocked' ? { phaseId: id, ...holdGuidance(entry, scope, checkout),
+      ...(entry.reportedHold ? { reportedHoldRef: entry.reportedHold.reference } : {}) } : {}),
+    ...(detail ? { detail: diagnostic || entry.reportedHold ? detail : clip(detail) } : {}),
     ...(attempt?.baseMovement ? { baseSha: attempt.scope.baseSha } : {}),
     ...(links.length ? { links } : {}),
     ...(attempt && ['started', 'awaiting-evidence', 'passed', 'blocked'].includes(status)
@@ -462,12 +506,18 @@ function phaseRows(item, names, { reconciled = false, asOf, prefix = [] } = {}) 
 }
 
 export function formatStatus(status, modelNames) {
+  const guidance = [];
   const rows = (status.items ?? [status]).map(({ issue, endpoint, timeline, current, timelineStatus }, index) => {
     const number = issue.split('/').at(-1);
     const pr = timeline?.findLast((entry) => entry.pr)?.pr;
     const prefix = [link(`Issue #${number}`, issue), pr ? link(`PR #${pr.number}`, pr.url) : missing, endpoint];
     const result = status.items ? status.result?.items?.[index] : status.result;
     const phase = current ?? timeline?.findLast((entry) => entry.status === 'passed');
+    if (phase?.status === 'blocked' && phase.checkout) {
+      guidance.push(`${prefix[0]} — ${phase.checkout} Next: ${phase.next}${phase.followUp ? ' ' + phase.followUp : ''}`);
+    } else if (phase?.next) {
+      guidance.push(`${prefix[0]} — Next: ${phase.next}`);
+    }
     if (!phase || (result?.phase && phase.status === 'pending')) {
       return row(...prefix, result?.phase ?? missing, outcomeLabel[result?.status] ?? 'Unavailable',
         result?.reason ?? (timelineStatus ? `Timeline ${timelineStatus}.` : 'No verified phase.'), missing, missing, missing, missing);
@@ -486,7 +536,7 @@ export function formatStatus(status, modelNames) {
   }[status.mergeState];
   return [`Factory status: ${capitalize(status.nativeStatus)}${status.result?.status ? ` — ${outcomeLabel[status.result.status] ?? status.result.status}` : ''}${status.attention === 'input-required' ? ' — Input required' : ''}`,
     ...(mergeState ? [`Merge: ${mergeState}.`] : []),
-    '', ...header, ...rows].join('\n');
+    '', ...header, ...rows, ...(guidance.length ? ['', ...guidance] : [])].join('\n');
 }
 
 function overviewCredits(native, workers) {
@@ -594,30 +644,34 @@ export function formatOverview(rows, coverage, asOf) {
   ].join('\n');
 }
 
-export function formatFinish(items, labels, modelNames, startedAt) {
+export function formatFinish(items, labels, modelNames, startedAt, endedAt = Date.now()) {
   const counts = new Map();
   const observed = [];
-  const endedAt = Date.now();
-  const details = items.map(({ scope, result, timeline }) => {
+  const details = items.map(({ scope, result, timeline, checkout, followUp }) => {
     const label = outcomeLabel[result.status] ?? 'Outcome unavailable';
     counts.set(label, (counts.get(label) ?? 0) + 1);
     const issue = link(`Issue #${scope.issue}`, `${githubRoot(scope)}/issues/${scope.issue}`);
     const plan = timeline.find(({ phase, status }) => phase.id === 'plan' && status === 'passed')?.receipt;
-    const evidence = timeline.map((entry) => describeProgress(entry, scope, undefined, labels));
+    const evidence = timeline.map((entry) => describeProgress(entry, scope, undefined, labels, checkout));
     const pr = evidence.findLast((item) => item.pr)?.pr;
     const phase = Object.hasOwn(narrative, result.phase) || ['checkpoint', 'promotion'].includes(result.phase)
       ? result.phase : null;
     const displayedHold = displayHoldReason(result.phase, result.reason);
-    const holdInRow = timeline.some((entry) => entry.phase.id === result.phase && entry.status === result.status &&
-      entry.reason === result.reason);
+    const holdInRow = timeline.findLastIndex((entry) => entry.phase.id === result.phase && entry.status === result.status &&
+      entry.reason === result.reason && entry.reportedHold?.reference === result.reportedHoldRef);
+    const callableDiagnostic = result.diagnostic?.reference && evidence.findLast((item) =>
+      item.phaseId === result.phase && item.diagnostic?.reference === result.diagnostic.reference)?.diagnostic;
+    const guidance = result.status === 'blocked' && (evidence[holdInRow] ??
+      holdGuidance({ phase: { id: phase } }, scope, checkout));
     const outcome = [
       issue,
       `Outcome: ${label}${phase ? ` (${phase})` : ''}`,
       ...(result.status !== 'verified-merge' && timeline.some(({ phase, status }) => phase.id === 'ship' && status === 'passed')
         ? ['Ship recorded a merge; final acceptance is not verified.'] : []),
       ...(plan?.postMergeChecks ? [`Post-merge checks: ${result.status === 'verified-merge' ? 'Verified' : 'Not yet verified'} (${plan.postMergeChecks.length}).`] : []),
-      ...(result.reason && !holdInRow ? [`Why: ${displayedHold}`] : []),
+      ...(result.reason && holdInRow < 0 ? [`Why: ${displayedHold}`] : []),
       pr ? link(`PR #${pr.number}`, pr.url) : 'PR: No verified PR receipt',
+      ...(guidance ? [guidance.checkout, `Next: ${holdInRow < 0 && callableDiagnostic ? escapeProse(callableDiagnostic.action) : guidance.next}${followUp ? ' ' + followUp : ''}`] : []),
     ];
     const rows = evidence.flatMap((item, index) => {
       observed.push(...item.usage);

@@ -5,7 +5,7 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile, validateFactoryConfig } from '../../../skills/factory/scripts/phase-config.mjs';
-import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
+import { githubHost, githubRepoArg, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyLens, consolidatePanel, isPanelHoldReason, lensFormatHold, panelBodyHold, panelBodyLimit, panelIntakeVersion,
   panelDispatchHold, panelFindingGuidance, panelHistoryHold, panelRecoveryHold } from '../../../skills/factory/scripts/review-panel.mjs';
 import { createPanelWorkerBudget, pinPanelScheduling, runnerPanelCapacity } from '../../../skills/factory/scripts/panel-scheduling.mjs';
@@ -20,6 +20,7 @@ import { describeProgress, displayHoldReason, displayPostMergeEvidence, formatFi
   logEntry, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
 import { chooseCoordinationAction, escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
+import { observeHoldCheckout } from './hold-checkout.mjs';
 import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema } from './capability-holds.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
   readPromotion, revalidatePromotion } from './promotion.mjs';
@@ -97,6 +98,7 @@ const legacyRunnerDiscovery = 'Discover the packaged `workloom_factory_draft_run
 const movementOverlay = /\r?\n<!-- workloom:base-movement:v1 -->/;
 const routingGuide = /\r?\n<!-- workloom:repository-routing:v1 -->/;
 const schedulingGuide = /\r?\n<!-- workloom:review-scheduling:v1 -->/;
+const terminalHoldGuide = /\r?\n<!-- workloom:terminal-hold-reporting -->/;
 const ownerVersion = (text, movement) => {
   if (movement) return text;
   const [base, overlay] = text.split(movementOverlay);
@@ -117,7 +119,8 @@ function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validati
     assert(file.isFile() && file.size <= (owner === 'ship' ? 49152 : 32768),
       `Bundled ${owner} instructions unavailable`);
     const text = readFileSync(path, 'utf8');
-    return [owner, owner === 'draft-runner' ? ownerVersion(text, baseMovement) :
+    // Terminal reporting is controller guidance, not part of a worker's pinned instructions.
+    return [owner, owner === 'draft-runner' ? ownerVersion(text.split(terminalHoldGuide)[0], baseMovement) :
       owner === 'review-panel' ? text.split(schedulingGuide)[0] : text];
   }));
 }
@@ -835,7 +838,7 @@ async function liveCandidateEvidence(scope, inputs, signal) {
 }
 
 export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.rpc?.model,
-  { observeDecisionRoute, candidateEvidence = liveCandidateEvidence, observeLens = observedLensReply } = {}) {
+  { observeDecisionRoute, candidateEvidence = liveCandidateEvidence, observeLens = observedLensReply, now = Date.now } = {}) {
   return {
     meta: {
       name: workflowName,
@@ -929,7 +932,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
       let resumed = false;
       let announce = true;
       try {
-        if (kickoff.binding.reportClock && journal.read(startedKey) === undefined) journal.claim(startedKey, Date.now());
+        if (kickoff.binding.reportClock && journal.read(startedKey) === undefined) journal.claim(startedKey, now());
       } catch { /* Reporting must not block delivery. */ }
       try { resumed = !journal.claim(entryKey, true); } catch { announce = false; }
       const profile = kickoff.binding.profile;
@@ -1377,47 +1380,74 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
         }
         result = await work();
       }
-      if (inputEnabled && result.status === 'blocked' && !result.coordinationHold) {
-        const decision = await escalateHold({ session: ctx.session, journal, runId: ctx.runId,
-          items: holds(result, 'blocked'), signal: ctx.signal });
-        if (decision === 'unavailable') result = { ...result, inputRequired: true };
-      }
+      const endedAt = now();
+      let report;
       try {
-        const items = (batch?.issues ?? [scope]).map((item, ordinal) => {
+        const items = await Promise.all((batch?.issues ?? [scope]).map(async (item, ordinal) => {
           const timeline = readTimeline({ binding: workflowBinding(kickoff, batch ? batchItemId(ctx.runId, ordinal) : ctx.runId, item),
           config, select, journal, history, promotion: promotionEvidence });
           const byPhase = new Map(timeline.map((entry) => [entry.phase.id, entry]));
-          return { scope: item, result: batch ? result.items[ordinal] : result,
+          const settled = batch ? result.items[ordinal] : result;
+          const checkout = shouldObserveCheckout(settled) ? await observeHoldCheckout(item) : undefined;
+          return { scope: item, result: settled, checkout,
+            ...(!batch && retryGuidance(ctx.runId, kickoff, journal, settled, timeline)),
             timeline: feedbackProtocol ? timeline : phasesFor(item, timeline[0]?.receipt?.validationMode === 'separate', critiqueRecovery, panelProtocol)
               .map((phase) => byPhase.get(phase.id) ?? { phase, status: 'skipped' }) };
-        });
+        }));
         const usage = await readUsage(ctx.session?.workflow, ctx.runId);
         let startedAt;
         try { startedAt = journal.read(startedKey); } catch { /* Elapsed is unavailable. */ }
-        const report = formatFinish(items, usage, modelNames, startedAt);
-        try { await ctx.session.log(report); }
-        catch { try { ctx.log(report); } catch { /* Return the report with the outcome. */ } }
-        return { report, ...result };
-      } catch { return result; } // Reporting must not change a verified workflow outcome.
+        report = formatFinish(items, usage, modelNames, startedAt, endedAt);
+      } catch {
+        const items = (batch?.issues ?? [scope]).map((item, index) =>
+          ({ scope: item, result: batch ? result.items[index] : result, timeline: [] }));
+        report = formatFinish(items, new Map(), modelNames, undefined, endedAt);
+      }
+      try { await ctx.session.log(report); }
+      catch { try { ctx.log(report); } catch { /* Return the report with the outcome. */ } }
+      return { report, ...result };
     },
   };
+}
+
+function shouldObserveCheckout(result) {
+  return result?.status === 'blocked' && phases.slice(phases.findIndex(({ id }) => id === 'implement'))
+    .some(({ id }) => id === result.phase);
+}
+
+const factoryCommand = (scope, option) => '`/factory ' + githubRepoArg(scope) + '#' + scope.issue + ' --runner ' + option + '`';
+
+function retryGuidance(runId, kickoff, journal, result, timeline) {
+  const { scope, retryOf, checkpoint, promotion } = kickoff.binding;
+  if (!scope || retryOf || checkpoint || promotion || result?.inputRequired ||
+    journal.read(`${issueKey(scope)}:retry`) ||
+    !settledTriageHold({ status: 'completed', result, runId }, journal, timeline[0])) return;
+  const option = '--retry' + (scope.endpoint === 'merge' ? ' --merge' : scope.endpoint === 'ready' ? ' --mode ready' :
+    scope.deliveryPolicy?.selection === 'explicit' ? ' --mode draft' : '');
+  return { followUp: 'After resolving the blocker and rechecking the original scope, use ' + factoryCommand(scope, option) + '.' };
 }
 
 function displayResult(result, current, batchItems) {
   if (!result) return result;
   // Old native reports are already rendered and may contain unfiltered prose.
-  const { reason, report, items, postMergeEvidence, diagnostic, coordinationHold, ...rest } = result;
-  const checked = result.status === 'blocked' && current?.status === 'blocked' &&
-    result.phase === current.phaseId && current.diagnostic;
+  const { reason, report, items, postMergeEvidence, diagnostic, coordinationHold, reportedHoldRef, reportedHold, ...rest } = result;
+  const sameHold = result.status === 'blocked' && current?.status === 'blocked' && result.phase === current.phaseId;
+  const checked = sameHold && current.diagnostic;
   const matched = checked && diagnostic && typeof diagnostic === 'object' &&
     Object.keys(diagnostic).length === Object.keys(checked).length &&
     Object.entries(checked).every(([key, value]) => Object.hasOwn(diagnostic, key) && diagnostic[key] === value);
-  return { ...rest, ...(reason !== undefined ? { reason: matched ? current.reason : displayHoldReason(result.phase, reason) } : {}),
+  const matchDetail = sameHold && reportedHoldRef && reportedHoldRef === current.reportedHoldRef;
+  return { ...rest, ...(reason !== undefined ? { reason: matched && !current.reportedHoldRef || matchDetail
+    ? current.reason : displayHoldReason(result.phase, reason) } : {}),
     ...(matched ? { diagnostic: checked } : {}),
     ...(Array.isArray(items) ? { items: items.map((item, index) => {
       const checkedItem = batchItems?.[index];
       return displayResult(item, checkedItem && checkedItem.current?.issue.number === item.issue &&
-        checkedItem.issue === checkedItem.current.issue.url ? checkedItem.current : undefined);
+        checkedItem.issue === checkedItem.current.issue.url &&
+        (item.host === undefined && item.repository === undefined && item.ordinal === undefined
+          ? new URL(checkedItem.issue).hostname === 'github.com'
+          : item.ordinal === index && checkedItem.issue === `https://${item.host}/${item.repository}/issues/${item.issue}`)
+        ? checkedItem.current : undefined);
     }) } : {}),
     ...(Array.isArray(postMergeEvidence) ? { postMergeEvidence: displayPostMergeEvidence(result) } : {}) };
 }
@@ -1432,16 +1462,28 @@ const deliveryEvidence = (promotion, receipt) => ({
   binding: receipt.binding,
 });
 
-function itemView(native, scope, profile, journal, usage, binding, history, promotion) {
+async function itemView(native, scope, profile, journal, usage, binding, history, promotion, kickoff) {
   const issue = `${githubRoot(scope)}/issues/${scope.issue}`;
   const summary = { issue, endpoint: scope.endpoint, ...(scope.deliveryPolicy ? { deliveryPolicy: scope.deliveryPolicy } : {}) };
   let timeline;
   const frontier = {};
   try {
-    timeline = readTimeline({
+    const entries = readTimeline({
       binding,
       config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal, history, promotion, frontier,
-    }).map((entry) => describeProgress(entry, scope, native.status, usage));
+    });
+    const active = entries.find((entry) => !['passed', 'skipped', 'retrying'].includes(entry.status));
+    const checkout = shouldObserveCheckout({ status: active?.status, phase: active?.phase.id })
+      ? await observeHoldCheckout(scope) : undefined;
+    const retry = kickoff && native.status === 'completed' && retryGuidance(native.runId, kickoff, journal, native.result, entries);
+    const recover = native.status === 'paused' && native.canResume !== false &&
+      native.terminal?.pauseInfo?.key === `recover-v1:${scope.issue}:${active?.phase.id}` &&
+      ['awaiting-evidence', 'started'].includes(active?.status);
+    timeline = entries.map((entry) => {
+      const item = describeProgress(entry, scope, native.status, usage, entry === active ? checkout : undefined);
+      return entry === active ? { ...item, ...retry, ...(recover ? { next: 'Reconcile the existing result read-only with ' +
+        factoryCommand(scope, '--resume') + '. Never replay an uncertain write.' } : {}) } : item;
+    });
   } catch {
     // A concurrent journal write can be incomplete at the instant of a read.
     return { ...summary, timelineStatus: 'unavailable; could not verify current journal receipts' };
@@ -1479,7 +1521,7 @@ async function statusView(native, kickoff, journal, workflow, usage) {
     if (promotion) {
       const history = readPromotion(journal, promotion);
       const receipt = promotionRecovery(journal, native.runId, kickoff);
-      const item = itemView(native, scope, profile, journal, usage, workflowBinding(kickoff, native.runId),
+      const item = await itemView(native, scope, profile, journal, usage, workflowBinding(kickoff, native.runId),
         history, receipt && deliveryEvidence(promotion, receipt));
       const shipId = `${native.runId}:ship`;
       const submission = readSubmission(journal, shipId);
@@ -1508,7 +1550,8 @@ async function statusView(native, kickoff, journal, workflow, usage) {
         movementRecovery ? movementPredecessor(journal, scope, movementRecovery).history : undefined;
     } catch { return { ...summary, timelineStatus: 'unavailable; could not verify the recovery predecessor' }; }
     const { checkpoint } = kickoff.binding;
-    const item = itemView(native, scope, profile, journal, usage, workflowBinding(kickoff, native.runId), privateHistory);
+    const item = await itemView(native, scope, profile, journal, usage, workflowBinding(kickoff, native.runId),
+      privateHistory, undefined, kickoff);
     if (checkpoint && (native.result?.phase === 'checkpoint' || native.status === 'running' &&
       journal.read(`${native.runId}:checkpoint-recovery:result`) === undefined)) {
       const blocked = native.result?.phase === 'checkpoint';
@@ -1520,8 +1563,8 @@ async function statusView(native, kickoff, journal, workflow, usage) {
     }
     return { ...summary, ...item, ...(native.status === 'completed' ? { result: displayResult(native.result, item.current) } : {}) };
   }
-  const items = batch.issues.map((item, ordinal) => itemView(
-    native, item, profile, journal, usage, workflowBinding(kickoff, batchItemId(native.runId, ordinal), item)));
+  const items = await Promise.all(batch.issues.map((item, ordinal) => itemView(
+    native, item, profile, journal, usage, workflowBinding(kickoff, batchItemId(native.runId, ordinal), item))));
   return { ...summary, mode: batch.mode, concurrency: batch.concurrency,
     items, ...(native.status === 'completed' ? { result: displayResult(native.result, undefined, items) } : {}) };
 }
@@ -1766,11 +1809,15 @@ function readinessReceipts(native, kickoff, journal, checkpoint, shipRetry = fal
   return receipts;
 }
 
-function canRetry(native, kickoff, journal) {
+function settledTriageHold(native, journal, triage) {
   if (native.status !== 'completed' || native.result?.status !== 'blocked' || native.result.phase !== 'triage' ||
     pendingInput(journal, native.runId)) return false;
-  const [triage] = checkpointTimeline(native, kickoff, journal);
   return triage?.phase.id === 'triage' && triage.status === 'blocked' && triage.reason === native.result.reason;
+}
+
+function canRetry(native, kickoff, journal) {
+  if (native.status !== 'completed' || native.result?.status !== 'blocked' || native.result.phase !== 'triage') return false;
+  return settledTriageHold(native, journal, checkpointTimeline(native, kickoff, journal)[0]);
 }
 
 function bindCritiqueRetry(native, kickoff, journal, scope) {

@@ -6,6 +6,7 @@ import { baseObservation } from './private-base.mjs';
 import { githubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { checkPhaseReply, phaseStartKey, usesPhaseStart, workerStartFailure } from './phase-start.mjs';
 import { bindWorkerDiagnostic, capabilityHold, unavailableHold } from './capability-holds.mjs';
+import { bindReportedHold, verifyReportedHold } from './reported-hold.mjs';
 
 export const handoffFailure = 'The private Plan Critique start handoff was unusable before evaluation.';
 export const privateCritiqueVersion = 2;
@@ -221,7 +222,7 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
         if (saved.agentId !== observed.agentId || saved.toolCallId !== observed.toolCallId ||
           saved.preReviewEventId !== observed.preReviewEventId || saved.eventHistoryVersion !== observed.eventHistoryVersion) return;
       }
-      return normalize(attempt, handoff, saved.response);
+      return savedOutcome(attempt, handoff, saved);
     }
     assert(journal.claim(`${key}:handoff`, handoff));
     checkedEntry(journal, `${key}:intent`, binding);
@@ -267,11 +268,11 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
     ...(checked.diagnostic ? { holdDiagnostic: Object.fromEntries(
       Object.entries(checked.diagnostic).filter(([key]) => !['disposition', 'reference'].includes(key))) } : {}),
     ...(checked.status === 'passed' || checked.receipt?.disposition === 'base-moved' ? { receipt: response.receipt } : {}),
-  }, ...native }), 'Private critique outcome already recorded');
+  }, ...(checked.reportedHold ? { reportedHold: checked.reportedHold } : {}), ...native }), 'Private critique outcome already recorded');
   return checked;
 }
 
-function normalize(attempt, handoff, response) {
+function normalize(attempt, handoff, response, live = true) {
   const hasDiagnostic = response && Object.hasOwn(response, 'holdDiagnostic');
   if (response?.attemptId !== attempt.attemptId || response.binding !== attempt.binding ||
     response.handoffFingerprint !== handoff.fingerprint ||
@@ -298,24 +299,37 @@ function normalize(attempt, handoff, response) {
       response.reason.length <= 1024 && !/[\x00-\x1f]/.test(response.reason)) {
       return { ...block(attempt, response.reason), receipt: movement };
     }
-    if (attempt.capabilityProtocol) {
-      const diagnostic = !response.receipt && ['gate-blocked', 'scope-changed', 'candidate-changed']
+    const diagnostic = attempt.capabilityProtocol && !response.receipt ? ['gate-blocked', 'scope-changed', 'candidate-changed']
         .map((disposition) => bindWorkerDiagnostic(attempt, handoff.fingerprint, response.holdDiagnostic, disposition))
-        .find(Boolean);
-      return diagnostic ? { ...block(attempt, capabilityHold), diagnostic } : block(attempt, unavailableHold);
-    }
-    return block(attempt, 'Private Plan Critique reported a blocker, not a verified handoff failure.');
+        .find(Boolean) : undefined;
+    const reason = diagnostic ? capabilityHold : attempt.capabilityProtocol ? unavailableHold
+      : 'Private Plan Critique reported a blocker, not a verified handoff failure.';
+    const detail = live && response.receipt === undefined && (!hasDiagnostic || diagnostic)
+      ? bindReportedHold(attempt, handoff.fingerprint, response.reason, diagnostic) : undefined;
+    return { ...block(attempt, reason), ...(diagnostic ? { diagnostic } : {}), ...(detail ? { reportedHold: detail } : {}) };
   }
   if (response.status === 'unknown') return { ...block(attempt, 'The original private critique outcome could not be verified.'), status: 'unknown' };
 }
 
-export function verifyPrivateOutcome(journal, attempt, result) {
+function savedOutcome(attempt, handoff, saved) {
+  const result = normalize(attempt, handoff, saved.response, false);
+  if (result?.status === 'blocked' && result.receipt === undefined &&
+    verifyReportedHold(attempt, saved.reportedHold, result.diagnostic, handoff.fingerprint)) {
+    return { ...result, reportedHold: saved.reportedHold };
+  }
+  return result;
+}
+
+export function verifyPrivateOutcome(journal, attempt, result, { displayOnly = false } = {}) {
   if (attempt.privateCritiqueProtocol === privateCritiqueVersion && result.receipt?.disposition === 'handoff-unusable') return;
   const key = attempt.attemptId;
   const handoff = journal.read(`${key}:handoff`);
   const saved = journal.read(`${key}:handoff-result`);
   const { fingerprint, ...payload } = handoff ?? {};
   const runId = key.slice(0, key.lastIndexOf(':')).replace(/:item-[1-9]\d*$/, '');
+  const observed = fingerprint && saved?.fingerprint === fingerprint ? savedOutcome(attempt, handoff, saved) : undefined;
+  const { reportedHold: _observed, ...observedControl } = observed ?? {};
+  const { reportedHold: _stored, ...storedControl } = result;
   assert(fingerprint && fingerprint === digest(payload) && handoff.version === 1 &&
     handoff.runId === runId && handoff.binding === attempt.binding &&
     handoff.attemptId === key && handoff.label === `${key}:execute` && handoff.mode === 'execute' &&
@@ -323,8 +337,10 @@ export function verifyPrivateOutcome(journal, attempt, result) {
     handoff.planFingerprint === attempt.inputs['draft-plan'].fingerprint && handoff.baseSha === attempt.scope.baseSha &&
     saved?.fingerprint === fingerprint &&
     (result.status === 'passed' || baseObservation(attempt, result.receipt) ||
-      result.diagnostic || saved.agentId && saved.toolCallId) &&
-    same(normalize(attempt, handoff, saved.response), result), 'The native private critique result does not match its controller-verified handoff.');
+      result.diagnostic || saved.agentId && saved.toolCallId ||
+      displayOnly && result.status === 'blocked' && result.receipt === undefined && observed?.reportedHold) &&
+    same(observedControl, storedControl), 'The native private critique result does not match its controller-verified handoff.');
+  if (displayOnly) return result.reportedHold && same(observed.reportedHold, result.reportedHold) ? result.reportedHold : undefined;
   if (result.status === 'blocked' && result.receipt?.disposition === 'handoff-unusable' &&
     (saved.eventHistoryVersion !== fullEventHistoryVersion || !hasEventId(saved.preReviewEventId))) return;
   return { attemptId: key, binding: attempt.binding, handoffFingerprint: fingerprint,

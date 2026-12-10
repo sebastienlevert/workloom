@@ -2,28 +2,11 @@ import { phases } from './runner.mjs';
 import { displayHoldReason } from './progress.mjs';
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
 
-const nextStep = {
-  triage: 'Resolve missing issue details, ownership, or dependencies on the original issue.',
-  plan: 'Verify access to the original issue and settle any open planning decision.',
-  critique: 'Resolve the reported design or coverage concern before implementation.',
-  'verify-recovered-plan': 'Reconcile the recovered plan and destination; do not start another attempt.',
-  implement: 'Resolve the reported permission, checkout, or validation problem. Keep any existing branch or draft.',
-  validate: 'Check the repository validator and its terminal receipt for this exact draft before continuing.',
-  correct: 'Resolve the reported correction or validation problem on the same draft.',
-  revalidate: 'Check the repository validator and its terminal receipt for the corrected head before continuing.',
-  review: 'Resolve the named review finding or recover the evidence for the exact candidate.',
-  're-review': 'Resolve the named remaining finding; this runner will not repeat a correction automatically.',
-  proof: 'Recover proof for this exact head or resolve the reported verification problem.',
-  assess: 'Verify the existing draft and reconcile the missing delivery evidence.',
-  'merge-check': 'Obtain the required review, policy decision, or passing checks on the current candidate.',
-  ship: 'Check the existing PR, required approvals, and queue. Do not submit another merge.',
-  'verify-merge': 'Check the existing PR merge commit and linked issue closure on GitHub.',
-};
 const requestKey = (runId, kind) => `${runId}:human-input:${kind}`;
 
 export async function chooseCoordinationAction(session, snapshot, reserve) {
-  if (session?.capabilities?.ui?.elicitation !== true || !await reserve()) return;
   const choices = snapshot.actions.filter(({ kind }) => ['repair', 'retry-lens'].includes(kind));
+  if (!choices.length || session?.capabilities?.ui?.elicitation !== true || !await reserve()) return;
   let answer;
   try {
     answer = await session.ui.elicitation({
@@ -53,6 +36,7 @@ export function pendingInput(journal, runId) {
 }
 
 async function ask(session, message, choices) {
+  if (new Set(choices.map(([value]) => value)).size < 2) return { decision: 'hold' };
   if (session?.capabilities?.ui?.elicitation !== true) return { decision: 'unavailable' };
   try {
     const answer = await session.ui.elicitation({
@@ -83,24 +67,18 @@ export async function executionModeHold(session) {
 
 export async function escalateHold({ session, journal, runId, items, signal }) {
   signal?.throwIfAborted();
-  const interrupted = items.some((item) => item.status === 'interrupted');
-  const key = requestKey(runId, interrupted ? 'reconcile' : 'blocked');
+  if (!items.length || !items.every((item) => item.status === 'interrupted')) return 'hold';
+  const key = requestKey(runId, 'reconcile');
   if (!journal.claim(key, { version: 1 })) return 'hold';
-  const details = items.map(({ scope, phase, reason, diagnostic }) => {
+  const details = items.map(({ scope, phase, reason }) => {
     const title = phases.find(({ id }) => id === phase)?.title ?? 'current phase';
     const issue = `${githubRoot(scope)}/issues/${scope.issue}`;
-    const explanation = !interrupted && diagnostic
-      ? `${diagnostic.message} Ref: ${diagnostic.reference.slice(0, 12)}.` : displayHoldReason(phase, reason);
-    const detail = `${scope.repository}#${scope.issue} (${issue}) — ${title}: ${explanation}`;
-    return interrupted ? detail : `${detail}\nNext: ${diagnostic?.action ?? nextStep[phase] ?? 'Verify the original run and its existing effects.'}`;
+    return `${scope.repository}#${scope.issue} (${issue}) — ${title}: ${displayHoldReason(phase, reason)}`;
   }).join('\n');
-  const action = interrupted
-    ? 'Check the existing result read-only now, or leave the run paused. Factory will never repeat a write whose outcome is unknown.'
-    : 'Keep the run on hold while you resolve the prerequisite. This form cannot clear the blocker, retry the phase, or grant approval.';
+  const action = 'Check the existing result read-only now, or leave the run paused. Factory will never repeat a write whose outcome is unknown.';
   const { decision, comment } = await ask(session, `Factory input required\n\n${details}\n\n${action}\n` +
     'An optional comment is queued as a follow-up in this Copilot CLI session; it does not retry the held phase.',
-    interrupted ? [['reconcile', 'Check the existing result (read-only)'], ['hold', 'Leave paused']]
-      : [['hold', 'Keep on hold']]);
+    [['reconcile', 'Check the existing result (read-only)'], ['hold', 'Leave paused']]);
   journal.claim(`${key}:settled`, { version: 1 });
   signal?.throwIfAborted();
   if (comment) {

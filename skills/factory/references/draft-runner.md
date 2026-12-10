@@ -231,3 +231,25 @@ Status, reconciliation and resume keep the original pin and attempt format.
 If the original selections are no longer available on the host, hold instead
 of selecting alternatives. Profile edits do not reset the correction budget
 or change delivery authority.
+
+<!-- workloom:terminal-hold-reporting -->
+## Terminal holds and interrupted decisions
+
+A settled blocker ends the run without asking for acknowledgement. Factory
+logs and returns the summary, including the held phase, the available reason
+and what to do next. Status can show the same controller-checked detail after
+reconnect. Worker-reported detail is attributed, limited to recognized facts
+and not independent evidence that a gate failed or passed. Unsupported or
+private detail is omitted. A classified capability hold retains its own
+prescribed action.
+
+The summary names the reserved branch and worktree identifier without
+exposing the local path. It distinguishes observed local changes, a missing
+checkout and unverified local state; the absence of a PR receipt does not
+establish that nothing was pushed. A failed full gate after implementation
+is not a no-effect preflight hold: keep the work, inspect the reserved checkout
+and obtain a passing full gate before seeking authorized continuation.
+Factory shows a retry command only for independently established eligibility;
+the command still requires fresh authority and normal live checks. An actual
+interruption can offer read-only reconciliation or leaving the run paused.
+Neither choice replays an uncertain write.

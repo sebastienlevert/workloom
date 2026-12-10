@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { digest } from './journal.mjs';
 import { baseObservation } from './private-base.mjs';
 import { bindWorkerDiagnostic, capabilityHold, unavailableHold } from './capability-holds.mjs';
+import { bindReportedHold } from './reported-hold.mjs';
 
 export const phaseStartFailure = 'phase-start-controller: The reserved phase or its producing evidence could not be verified.';
 export const phaseResultFailure = 'phase-start-result: The exact native phase outcome could not be verified.';
@@ -92,6 +93,7 @@ export function checkPhaseReply(attempt, packet, response) {
       result.status === 'unknown';
     const movement = packet.mode === 'execute' && result.status === 'blocked' && baseObservation(attempt, result.receipt);
     if (!shipSubmission && !movement && result.receipt !== undefined || typeof result.reason !== 'string') return;
+    const reportedReason = result.reason;
     result.reason = movement ? 'The target moved before any write; independently verify the new base.'
       : phaseHolds[disposition] ?? (result.status === 'unknown' ? phaseResultFailure : ownerHold);
     if (attempt.capabilityProtocol && result.status === 'blocked' && !movement) {
@@ -100,6 +102,12 @@ export function checkPhaseReply(attempt, packet, response) {
       if (diagnostic) Object.assign(result, { diagnostic, reason: capabilityHold });
       else if (disposition === 'gate-blocked' || disposition === 'access-unavailable' || Object.hasOwn(response, 'holdDiagnostic'))
         result.reason = unavailableHold;
+    }
+    if (result.status === 'blocked' && !movement && ['execute', 'reconcile', 'reread'].includes(packet.mode) &&
+      [undefined, 'gate-blocked', 'access-unavailable'].includes(disposition) &&
+      (!Object.hasOwn(response, 'holdDiagnostic') || result.diagnostic)) {
+      const detail = bindReportedHold(attempt, packet.fingerprint, reportedReason, result.diagnostic);
+      if (detail) result.reportedHold = detail;
     }
   } else if (Object.hasOwn(response, 'holdDiagnostic')) {
     return;
