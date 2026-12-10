@@ -238,10 +238,12 @@ or change delivery authority.
 A settled blocker ends the run without asking for acknowledgement. Factory
 logs and returns the summary, including the held phase, the available reason
 and what to do next. Status can show the same controller-checked detail after
-reconnect. Worker-reported detail is attributed, limited to recognized facts
-and not independent evidence that a gate failed or passed. Unsupported or
-private detail is omitted. A classified capability hold retains its own
-prescribed action.
+reconnect. Workers with a checked phase start can identify a current blocker
+using allowlisted fields, for example missing issue acceptance, denied issue
+access, or a failing validation command and suspected suite flake. Factory
+attributes that detail to the worker; it is not independent gate evidence.
+Unsupported detail, resolved failures, logs and private paths are not shown.
+A classified capability hold retains its own prescribed action.
 
 The summary names the reserved branch and worktree identifier without
 exposing the local path. It distinguishes a verified worktree registration,
@@ -254,4 +256,6 @@ and obtain a passing full gate before seeking authorized continuation.
 Factory shows a retry command only for independently established eligibility;
 the command still requires fresh authority and normal live checks. An actual
 interruption can offer read-only reconciliation or leaving the run paused.
-Neither choice replays an uncertain write.
+Neither choice replays an uncertain write. On restart or explicit retry,
+Factory can retire an old acknowledgement-only input claim after verifying the
+terminal hold. This does not answer or clear any reconciliation request.

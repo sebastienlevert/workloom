@@ -19,8 +19,9 @@ import { bindCheckpoint, checkpointAcceptance, privateRecoveryCheckpointVersion 
 import { describeProgress, displayHoldReason, displayPostMergeEvidence, formatFinish, formatOverview, formatStatus, localTimestamp,
   logEntry, logProgress, readUsage } from './progress.mjs';
 import { batchItemId, bindBatch, runBatch } from './batch.mjs';
-import { chooseCoordinationAction, escalateHold, executionModeHold, pendingInput } from './human-input.mjs';
+import { chooseCoordinationAction, escalateHold, executionModeHold, pendingInput, settleLegacyBlockedInput } from './human-input.mjs';
 import { observeHoldCheckout } from './hold-checkout.mjs';
+import { currentBlockerInstructions, currentBlockerSchema } from './reported-hold.mjs';
 import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema } from './capability-holds.mjs';
 import { findV2Record, handleV2Action } from './v2/controller.mjs';
 import { workflowV2Name } from './v2/workflow.mjs';
@@ -89,7 +90,7 @@ const replySchema = {
 };
 const phaseStartReplySchema = { ...replySchema, required: [...replySchema.required, 'phaseStartFingerprint'],
   properties: { ...replySchema.properties, phaseStartFingerprint: { type: 'string' },
-    disposition: { enum: phaseHoldKinds } } };
+    disposition: { enum: phaseHoldKinds }, currentBlocker: currentBlockerSchema } };
 const capabilitySchema = (schema, attempt) => attempt.capabilityProtocol ? {
   ...schema, properties: { ...schema.properties, holdDiagnostic: holdDiagnosticSchema },
 } : schema;
@@ -785,6 +786,7 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff, pa
         'A previously dispatched successor might have made effects. Only verify the existing draft and evidence; never create or change anything.',
     ] : []),
     'Return only structured JSON. Echo attemptId and binding exactly. Use status passed with a verified receipt, blocked with reason for a concrete hold, or unknown with reason for ambiguous side effects.',
+    ...(packet ? [currentBlockerInstructions] : []),
     `For passed, receipt fields are exactly baseSha: string and ${outputFields}${phase.id === 'plan' && readOnlyPlan ||
       phase.id === 'draft-critique' && privateRecovery ? ', acceptanceSha256: string (live issue-body SHA-256)' : ''}${proofFields}${validationFields}${verifyDeliveryPolicy ? ', deliveryPolicy: exact independently verified scope.deliveryPolicy' : ''}${verifyPanelPolicy ? ', panelPolicy: normalized trusted-base panel observation' : ''}${repairRoute ? ', finding: string only when clean is false' : ''}${loopFields}${capabilityFields}. Do not return raw logs, prompts or credentials.`,
     ...(attempt.capabilityProtocol ? [instructions['capability-holds']] : []),
@@ -1387,15 +1389,21 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
       try {
         const items = await Promise.all((batch?.issues ?? [scope]).map(async (item, ordinal) => {
           const timeline = readTimeline({ binding: workflowBinding(kickoff, batch ? batchItemId(ctx.runId, ordinal) : ctx.runId, item),
-          config, select, journal, history, promotion: promotionEvidence });
-          const byPhase = new Map(timeline.map((entry) => [entry.phase.id, entry]));
+            config, select, journal, history, promotion: promotionEvidence });
           const settled = batch ? result.items[ordinal] : result;
           const checkout = shouldObserveCheckout(settled) ? await observeHoldCheckout(item) : undefined;
-          return { scope: item, result: settled, checkout,
-            ...(!batch && retryGuidance(ctx.runId, kickoff, journal, settled, timeline)),
-            timeline: feedbackProtocol ? timeline : phasesFor(item, timeline[0]?.receipt?.validationMode === 'separate', critiqueRecovery, panelProtocol)
-              .map((phase) => byPhase.get(phase.id) ?? { phase, status: 'skipped' }) };
+          return { scope: item, result: settled, checkout, timeline };
         }));
+        if (inputEnabled && result.status === 'blocked') settleLegacyBlockedInput(journal, ctx.runId, () => {
+          const held = items.filter(({ result }) => result.status === 'blocked');
+          return held.length > 0 && held.every(({ result, timeline }) => matchesTerminalHold(result, timeline));
+        });
+        if (!batch) Object.assign(items[0], retryGuidance(ctx.runId, kickoff, journal, result, items[0].timeline));
+        if (!feedbackProtocol) for (const item of items) {
+          const byPhase = new Map(item.timeline.map((entry) => [entry.phase.id, entry]));
+          item.timeline = phasesFor(item.scope, item.timeline[0]?.receipt?.validationMode === 'separate', critiqueRecovery, panelProtocol)
+            .map((phase) => byPhase.get(phase.id) ?? { phase, status: 'skipped' });
+        }
         const usage = await readUsage(ctx.session?.workflow, ctx.runId);
         let startedAt;
         try { startedAt = journal.read(startedKey); } catch { /* Elapsed is unavailable. */ }
@@ -1415,6 +1423,13 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
 function shouldObserveCheckout(result) {
   return result?.status === 'blocked' && phases.slice(phases.findIndex(({ id }) => id === 'implement'))
     .some(({ id }) => id === result.phase);
+}
+
+function matchesTerminalHold(result, timeline) {
+  const current = timeline.find(({ status }) => !['passed', 'skipped', 'retrying'].includes(status));
+  return result?.status === 'blocked' && result.inputRequired !== true && current?.status === 'blocked' &&
+    current.phase.id === result.phase && current.reason === result.reason &&
+    current.reportedHold?.reference === result.reportedHoldRef;
 }
 
 const factoryCommand = (scope, option) => '`/factory ' + githubRepoArg(scope) + '#' + scope.issue + ' --runner ' + option + '`';
@@ -2359,6 +2374,11 @@ export function createController({ session, journal, workflow, workflowV2,
         }
         if (digest(original) !== digest(requested) || newAuthority === authorityRef) {
           return { status: 'blocked', reason: 'Retry requires a fresh invocation for the same single-issue scope.' };
+        }
+        // A previous runtime may have completed the hold without retiring its old acknowledgement.
+        if (native.status === 'completed' && native.result?.status === 'blocked' && existing.binding.humanInput) {
+          settleLegacyBlockedInput(journal, native.runId, () =>
+            matchesTerminalHold(native.result, checkpointTimeline(native, existing, journal)));
         }
         if (movementRequested) {
           try {

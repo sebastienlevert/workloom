@@ -35,6 +35,15 @@ export function pendingInput(journal, runId) {
   });
 }
 
+export function settleLegacyBlockedInput(journal, runId, verifyHold) {
+  const key = requestKey(runId, 'blocked');
+  const claim = journal.read(key);
+  if (claim?.version === 1 && Object.keys(claim).length === 1 &&
+    journal.read(`${key}:settled`) === undefined && verifyHold()) {
+    journal.claim(`${key}:settled`, { version: 1 });
+  }
+}
+
 async function ask(session, message, choices) {
   if (new Set(choices.map(([value]) => value)).size < 2) return { decision: 'hold' };
   if (session?.capabilities?.ui?.elicitation !== true) return { decision: 'unavailable' };

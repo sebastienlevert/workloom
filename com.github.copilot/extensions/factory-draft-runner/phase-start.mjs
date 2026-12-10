@@ -82,8 +82,10 @@ export function rememberProducer(producing, attempt, stored, receipt, mode, name
 export function checkPhaseReply(attempt, packet, response) {
   if (response?.phaseStartFingerprint !== packet.fingerprint ||
     response.attemptId !== attempt.attemptId || response.binding !== attempt.binding) return;
-  const { phaseStartFingerprint, disposition, holdDiagnostic, ...result } = response;
+  const { phaseStartFingerprint, disposition, holdDiagnostic, currentBlocker, ...result } = response;
   if (!attempt.capabilityProtocol && Object.hasOwn(response, 'holdDiagnostic')) return;
+  if (Object.hasOwn(response, 'currentBlocker') && (result.status !== 'blocked' ||
+    result.receipt !== undefined || ![undefined, 'gate-blocked', 'access-unavailable'].includes(disposition))) return;
   if (!Object.keys(result).every((key) => ['attemptId', 'binding', 'status', 'reason', 'receipt'].includes(key))) return;
   if (disposition !== undefined && (result.status !== 'blocked' || result.receipt !== undefined ||
     !Object.hasOwn(phaseHolds, disposition))) return;
@@ -106,7 +108,7 @@ export function checkPhaseReply(attempt, packet, response) {
     if (result.status === 'blocked' && !movement && ['execute', 'reconcile', 'reread'].includes(packet.mode) &&
       [undefined, 'gate-blocked', 'access-unavailable'].includes(disposition) &&
       (!Object.hasOwn(response, 'holdDiagnostic') || result.diagnostic)) {
-      const detail = bindReportedHold(attempt, packet.fingerprint, reportedReason, result.diagnostic);
+      const detail = bindReportedHold(attempt, packet.fingerprint, reportedReason, result.diagnostic, currentBlocker);
       if (detail) result.reportedHold = detail;
     }
   } else if (Object.hasOwn(response, 'holdDiagnostic')) {
