@@ -296,7 +296,7 @@ function observe(state, event) {
   } });
 }
 
-function settleOwner(state, event) {
+function settleOwner(state, event, retiresCheckpoint) {
   const current = state.prs[event.number];
   const attempt = state.attempt ?? current?.uncertain ?? current?.checkpointAttempt;
   assert(attempt && attempt.id === event.attempt && event.number === attempt.number,
@@ -317,7 +317,7 @@ function settleOwner(state, event) {
       cp.run === state.run && cp.revision === fingerprint(attempt.revision), 'Checkpoint is not for the exact attempt');
     current.checkpoint = { id: cp.id, worktree: cp.worktree, state: cp.state, run: cp.run, revision: cp.revision };
     current.checkpointAttempt = attempt;
-  } else if (event.outcome !== 'uncertain') {
+  } else if (retiresCheckpoint) {
     delete current.checkpoint;
     delete current.checkpointAttempt;
   }
@@ -418,9 +418,10 @@ export function advance(prior, event) {
   if (event.type === 'settle') {
     if (state.phase === 'scanning' && state.pass.id !== event.pass) return stepResult('ignore', prior);
     const pr = state.prs[event.number];
-    const retiredCheckpoint = pr?.checkpointAttempt && same(pr.checkpoint, event.retiredCheckpoint) &&
-      pr.checkpointAttempt.id === event.attempt && ['verified', 'no-effect'].includes(event.outcome) && !event.checkpoint;
-    if (state.attempt || pr?.uncertain || retiredCheckpoint) return settleOwner(state, event);
+    const retiresCheckpoint = pr?.checkpoint && same(pr.checkpoint, event.retiredCheckpoint) &&
+      ['verified', 'no-effect'].includes(event.outcome) && !event.checkpoint;
+    const reconcilesCheckpoint = retiresCheckpoint && pr.checkpointAttempt?.id === event.attempt;
+    if (state.attempt || pr?.uncertain || reconcilesCheckpoint) return settleOwner(state, event, retiresCheckpoint);
     return stepResult('ignore', prior);
   }
   if (state.phase !== 'scanning' || state.pass?.id !== event.pass) return stepResult('ignore', prior);

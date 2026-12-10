@@ -226,7 +226,7 @@ test('unchanged conflicts and blockers do not reset; an exact owned checkpoint c
   const h = harness();
   h.start();
   h.step('discover', { numbers: [8] });
-  h.inspect(8, { conflict: true });
+  const { request } = h.inspect(8, { conflict: true });
   const checkpoint = {
     id: 'checkpoint-1', worktree: fingerprint('worktree'), state: fingerprint('merge state'),
     run: h.state.run, revision: fingerprint(h.state.attempt.revision),
@@ -245,6 +245,8 @@ test('unchanged conflicts and blockers do not reset; an exact owned checkpoint c
   h.step('discover', { numbers: [8] });
   h.inspect(8, { conflict: true }, [], { worktree: { kind: 'owned-checkpoint', checkpoint } });
   h.settle();
+  assert.deepEqual(h.state.prs[8].checkpoint, checkpoint);
+  assert.equal(h.state.prs[8].checkpointAttempt.id, request.id);
   assert.equal(h.step('finish').actionable, false);
   assert.equal(h.activate(), '2h');
   assert.deepEqual(h.owners[1].worktree, { checkpoint });
@@ -325,7 +327,7 @@ test('a finished one-shot can recover its exact checkpoint and still scan unrela
   assert.deepEqual(recovered.request.worktree, { checkpoint });
   assert.equal(h.step('settle', { pass: 'new-pass', number: 8, attempt: recovered.request.id, outcome: 'no-effect' }).action,
     'ignore');
-  h.settle('verified', { handled: recovered.request.keys });
+  h.settle('verified', { handled: recovered.request.keys, retiredCheckpoint: checkpoint });
   assert.equal(h.step('finish').action, 'finished');
   assert.equal(h.state.prs[8].checkpoint, undefined);
   assert.deepEqual(h.mutations, []);
@@ -350,6 +352,32 @@ test('a one-shot checkpoint can only be retired with the matching attempt and re
   assert.equal(h.step('settle', { ...receipt, retiredCheckpoint: checkpoint }).action, 'owner-reconciled');
   assert.equal(h.step('status').status.blockers.length, 0);
   assert.deepEqual(h.mutations, []);
+});
+
+test('reconciling an uncertain resume cannot retire a checkpoint with a mismatched receipt', () => {
+  const h = harness(false);
+  h.start();
+  h.step('discover', { numbers: [8] });
+  const { request } = h.inspect(8, { conflict: true });
+  const checkpoint = {
+    id: 'checkpoint', worktree: fingerprint('worktree'), state: fingerprint('merge state'),
+    run: h.state.run, revision: fingerprint(request.revision),
+  };
+  h.settle('pending', { checkpoint });
+  h.step('finish');
+
+  h.start({ resumeAfter: h.state.lastPass, run: 'next-pass' });
+  h.step('discover', { numbers: [8] });
+  const resumed = h.inspect(8, { conflict: true }, [], { worktree: { kind: 'owned-checkpoint', checkpoint } });
+  h.settle('uncertain');
+  h.step('finish');
+  const receipt = { number: 8, outcome: 'no-effect' };
+  assert.equal(h.step('settle', { ...receipt, attempt: resumed.request.id,
+    retiredCheckpoint: { ...checkpoint, state: fingerprint('unmatched state') } }).action, 'owner-reconciled');
+  assert.equal(h.step('status').status.blockers[0].hold, 'owner-checkpoint');
+  assert.equal(h.step('settle', { ...receipt, attempt: request.id, retiredCheckpoint: checkpoint }).action,
+    'owner-reconciled');
+  assert.equal(h.step('status').status.blockers.length, 0);
 });
 
 test('scheduler reconciles uncertain stop/create, enforces stage/ID/generation and rejects early, stale or duplicate ticks', () => {

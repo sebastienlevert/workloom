@@ -174,9 +174,12 @@ advance that scan's watermark.
    receipts while other effects remain uncertain. Reconcile an interrupted
    attempt in-place by reading the remote plus the exact worktree/owner receipts
    before observing that PR again; if uncertainty remains, leave it held and
-   continue unrelated PRs. If readback proves a pending operation has ended,
-   after revalidating authority record its verified or no-effect outcome with
-   `settle`, the original attempt ID and the exact `retiredCheckpoint` receipt.
+   continue unrelated PRs. A `verified` or `no-effect` outcome alone does not
+   clear a checkpoint, even when settling a resumed attempt. Revalidate authority
+   and verify through readback that the checkpointed operation ended before
+   sending the exact recorded checkpoint as `retiredCheckpoint` with either
+   outcome. Use the current attempt ID when settling an active or uncertain
+   resume, or the checkpoint's recorded attempt ID when retiring it separately.
    Do not retire a dirty or independently owned worktree by assumption. Do not
    redispatch an unresolved intent. Unchanged unresolved repairs are not
    retried blindly; an exact owned checkpoint can resume only its original
