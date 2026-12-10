@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { isAbsolute, win32 } from 'node:path';
+import { isAbsolute, normalize, win32 } from 'node:path';
 import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../../skills/setup-repo/scripts/github-target.mjs';
-import { readFactoryConfig } from '../../../../skills/factory/scripts/phase-config.mjs';
+import { readFactoryConfig, resolveCorrectionBudget } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { digest } from '../journal.mjs';
 import { executionModeHold } from '../human-input.mjs';
 import { workflowV2Name } from './workflow.mjs';
 import { sanitizeText } from './sanitize.mjs';
+import { itemProgress, readItemEvidence } from './evidence.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
 // Strict Git ref check (leading alphanumeric, no control chars, no option-like leading '-', no '..' or '.lock').
@@ -60,24 +61,24 @@ function attemptNativeKey(baseKey, attempt) {
   return `${baseKey}:attempt-${attempt}:native`;
 }
 
-function readLatestV2Attempt(journal, baseKey) {
+function readV2Attempts(journal, baseKey) {
   const keys = journal.keysWithPrefix(`${baseKey}:attempt-`);
-  let maxAttempt = 0;
-  for (const key of keys) {
-    const match = /:attempt-(\d+):(?:reserve|native)$/.exec(key);
-    if (match) {
-      const n = Number(match[1]);
-      if (n > maxAttempt) maxAttempt = n;
-    }
-  }
-  if (maxAttempt > 0) {
-    const reservation = journal.read(attemptReservationKey(baseKey, maxAttempt));
-    const native = journal.read(attemptNativeKey(baseKey, maxAttempt));
-    return { attempt: maxAttempt, reservation, record: native ?? null };
-  }
+  const numbers = new Set(keys.flatMap((key) => {
+    const match = /:attempt-([1-9]\d*):(?:reserve|native)$/.exec(key);
+    return match ? [Number(match[1])] : [];
+  }));
+  const attempts = [...numbers].sort((a, b) => a - b).map((attempt) => ({
+    attempt,
+    reservation: journal.read(attemptReservationKey(baseKey, attempt)),
+    record: journal.read(attemptNativeKey(baseKey, attempt)) ?? null,
+  }));
   const legacy = journal.read(baseKey);
-  if (legacy) return { attempt: 1, reservation: legacy, record: legacy };
-  return { attempt: 0, reservation: null, record: null };
+  if (legacy) attempts.unshift({ attempt: 1, reservation: legacy, record: legacy });
+  return attempts;
+}
+
+function latestV2Attempt(attempts) {
+  return attempts.at(-1) ?? { attempt: 0, reservation: null, record: null };
 }
 
 function defaultModels() {
@@ -123,7 +124,7 @@ function normalizePhaseOverrides(raw) {
   return out;
 }
 
-export function formatV2Status(native, record) {
+export function formatV2Status(native, record, journal) {
   const scope = record.scope;
   const issueUrl = `${githubRoot(scope)}/issues/${scope.issue}`;
   const res = native.result ?? {};
@@ -134,7 +135,17 @@ export function formatV2Status(native, record) {
     native.phases?.findLast?.((p) => p.status === 'active' || p.status === 'running' || p.status === 'completed')?.title ??
     (native.status === 'completed' ? 'Settled' : 'Running');
   const statusLabel = native.status === 'completed' ? (res.status ?? 'completed') : native.status;
-  const iterInfo = Number.isSafeInteger(res.iterations) && res.iterations > 0 ? ` (${res.iterations} iter)` : '';
+  const progress = record.repairItem && journal
+    ? itemProgress(readItemEvidence(journal, record.repairItem.key), record.repairItem.maximum)
+    : res;
+  const repairs = progress.repairs;
+  const panels = progress.reviewPanels;
+  const accounting = repairs ? [
+    `Repairs: ${repairs.consumed} consumed, ${repairs.remaining} remaining (maximum ${repairs.maximum}).`,
+    `Candidate panels: ${panels.full} full, ${panels.delta} delta${panels.latest ? ` (latest ${panels.latest}${panels.reason ? `: ${panels.reason}` : ''})` : ''}.`,
+    ...(res.reviewScope?.reason && res.reviewScope.reason !== panels.reason ? [`Review scope: ${res.reviewScope.mode} — ${res.reviewScope.reason}.`] : []),
+  ] : [];
+  const iterInfo = !repairs && Number.isSafeInteger(res.iterations) && res.iterations > 0 ? ` (${res.iterations} iter)` : '';
   const detail = res.blocker
     ? sanitizeText(res.blocker).replace(/\r?\n/g, ' ').slice(0, 300)
     : res.mergeCommit
@@ -149,6 +160,7 @@ export function formatV2Status(native, record) {
     '| Issue | PR | Endpoint | Phase | Status | Summary |',
     '| --- | --- | --- | --- | --- | --- |',
     `| [Issue #${scope.issue}](${issueUrl}) | ${prCell} | ${scope.endpoint} | ${currentPhase} | ${statusLabel} | ${detail.replace(/\|/g, '&#124;')} |`,
+    ...accounting,
   ].join('\n');
 }
 
@@ -158,21 +170,27 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
 
   if (action === 'start') {
     const scope = bindV2Scope(args.scope);
+    assert(args.maxIterations === undefined || Number.isSafeInteger(args.maxIterations) &&
+      args.maxIterations > 0 && args.maxIterations <= 10, 'Factory v2 maxIterations must be between 1 and 10');
     const normalizedPhases = normalizePhaseOverrides(args.phases);
     const baseKey = v2IssueKey(scope);
-    const latest = readLatestV2Attempt(journal, baseKey);
+    const attempts = readV2Attempts(journal, baseKey);
+    const latest = latestV2Attempt(attempts);
+    let previousNative;
 
     if (latest.attempt > 0) {
-      if (!latest.record) {
+      const uncertain = attempts.findLast(({ record }) => !record);
+      if (uncertain) {
         return {
           engine: 'v2',
           status: 'admission-uncertain',
           issue: `${githubRoot(scope)}/issues/${scope.issue}`,
           endpoint: scope.endpoint,
-          report: `Factory v2 start attempt ${latest.attempt} was reserved without a verified native runId; inspect session runs before retrying.`,
+          report: `Factory v2 start attempt ${uncertain.attempt} was reserved without a verified native runId; inspect session runs before retrying.`,
         };
       }
-      const native = await session.workflow.getRun(latest.record.runId);
+      const native = previousNative = await session.workflow.getRun(latest.record.runId);
+      assert(native?.runId === latest.record.runId, 'Native run identity differs from the admission receipt');
       const isTerminal = ['completed', 'cancelled'].includes(native.status);
       const alreadyMerged = native.status === 'completed' && native.result?.status === 'merged';
       if (!isTerminal || alreadyMerged) {
@@ -183,7 +201,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
           issue: `${githubRoot(scope)}/issues/${scope.issue}`,
           endpoint: latest.record.scope.endpoint,
           result: native.result ?? null,
-          report: formatV2Status(native, latest.record),
+          report: formatV2Status(native, latest.record, journal),
         };
       }
     }
@@ -193,12 +211,88 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     invocation?.signal?.throwIfAborted();
 
     const nextAttempt = latest.attempt + 1;
+    const pathKey = (path) => {
+      if (win32.isAbsolute(path) && /^[a-z]:/i.test(path)) return win32.normalize(path).replace(/\\+$/, '').toLowerCase();
+      return normalize(path).replace(/\/+$/, '');
+    };
+    const sameDestination = (prior) => prior && prior.base === scope.base &&
+      prior.branch === scope.branch && pathKey(prior.worktree) === pathKey(scope.worktree);
+    const matching = attempts.filter(({ record }) => sameDestination(record.scope));
+    const predecessor = matching.at(-1)?.record;
+    const previousItem = predecessor?.repairItem ? predecessor : null;
+    const legacy = predecessor && !previousItem;
+    let legacyMaximum;
+    let predecessorRunIds;
+    let prior;
+    if (predecessor) {
+      assert(matching.every(({ record }) => ['actor', 'authorityRef', 'backend', 'worktree']
+        .every((key) => record.scope[key] === scope[key])),
+        'Same-item continuation must preserve the original actor, authority and execution owner.');
+      const readSettled = async (record) => {
+        const native = record.runId === previousNative?.runId ? previousNative : await session.workflow.getRun(record.runId);
+        assert(native?.runId === record.runId && ['completed', 'cancelled'].includes(native.status),
+          'Same-item predecessor is not verifiably settled.');
+        return native;
+      };
+      prior = await readSettled(predecessor);
+      if (prior.result?.status === 'merged') return {
+        engine: 'v2', runId: prior.runId, nativeStatus: prior.status, result: prior.result,
+        report: formatV2Status(prior, predecessor, journal),
+      };
+      const holdLegacy = (reason) => ({
+        engine: 'v2', status: 'blocked', runId: predecessor.runId, nativeStatus: prior.status,
+        issue: `${githubRoot(scope)}/issues/${scope.issue}`, endpoint: predecessor.scope.endpoint,
+        report: `Same-item continuation held: ${reason}.`,
+      });
+      if (matching.some(({ record }) => Boolean(record.repairItem) !== Boolean(previousItem))) {
+        return holdLegacy('retained legacy and repair-batch admissions disagree');
+      }
+      if (legacy) {
+        const maxima = new Set();
+        const runIds = new Set(matching.flatMap(({ record }) => [...(record.predecessorRunIds ?? []), record.runId]));
+        for (const { record, reservation } of matching) {
+          const native = record === predecessor ? prior : await readSettled(record);
+          if (native.result?.status === 'merged') return {
+            engine: 'v2', runId: native.runId, nativeStatus: native.status, result: native.result,
+            report: formatV2Status(native, record, journal),
+          };
+          const recorded = [record.legacyMaximum, reservation?.legacyMaximum,
+            native.result?.iterationMaximum, native.args?.maxIterations].filter((value) => value !== undefined);
+          if (!maxima.size && !recorded.length) {
+            return holdLegacy('the original legacy iteration maximum is missing, invalid, or inconsistent');
+          }
+          for (const maximum of recorded) maxima.add(maximum);
+        }
+        [legacyMaximum] = maxima;
+        if (maxima.size !== 1 || !Number.isSafeInteger(legacyMaximum) || legacyMaximum < 1 || legacyMaximum > 10) {
+          return holdLegacy('the original legacy iteration maximum is missing, invalid, or inconsistent');
+        }
+        predecessorRunIds = [...runIds];
+      }
+    } else {
+      assert(attempts.every(({ record: { scope: prior } }) => prior.authorityRef !== scope.authorityRef &&
+        prior.branch !== scope.branch && pathKey(prior.worktree) !== pathKey(scope.worktree)),
+      'Separate admission requires distinct authority, branch and worktree.');
+    }
+    const repairItem = previousItem
+      ? { ...previousItem.repairItem, predecessor: previousItem.runId, attempt: nextAttempt }
+      : legacy ? undefined : { key: `${baseKey}:item-${nextAttempt}`, maximum: resolveCorrectionBudget(readFactoryConfig(),
+        args.maxIterations === undefined ? {} : { maximum: args.maxIterations, consumed: 0 }).maximum,
+        admission: nextAttempt, attempt: nextAttempt };
+    const inheritedLenses = previousItem?.reviewLenses ?? (legacy ? prior.args?.reviewLenses : undefined);
+    const reviewLenses = args.reviewLenses ?? inheritedLenses;
+    if (reviewLenses !== undefined) {
+      assert(Array.isArray(reviewLenses) && reviewLenses.length > 0 && reviewLenses.length <= 8 &&
+        reviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
+        new Set(reviewLenses).size === reviewLenses.length, 'Review lenses must be distinct nonempty identifiers.');
+    }
     const reserveKey = attemptReservationKey(baseKey, nextAttempt);
     const reserved = journal.claim(reserveKey, {
       version: 2,
       engine: 'v2',
       attempt: nextAttempt,
       scope,
+      ...(repairItem ? { repairItem } : { legacyMaximum, predecessorRunIds }),
       reservedAt: Date.now(),
     });
     if (!reserved) {
@@ -215,9 +309,12 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       scope,
       ...(args.repoDir ? { repoDir: args.repoDir } : {}),
       publishPlan: args.publishPlan === true,
-      ...(args.maxIterations !== undefined ? { maxIterations: args.maxIterations } : {}),
+      ...(repairItem ? { repairItem } : {
+        maxIterations: legacyMaximum,
+        predecessorRunIds,
+      }),
       ...(args.maxPlanRounds !== undefined ? { maxPlanRounds: args.maxPlanRounds } : {}),
-      ...(args.reviewLenses !== undefined ? { reviewLenses: args.reviewLenses } : {}),
+      ...(reviewLenses !== undefined ? { reviewLenses } : {}),
       ...(args.planReviewLenses !== undefined ? { planReviewLenses: args.planReviewLenses } : {}),
       ...(normalizedPhases ? { phases: normalizedPhases } : {}),
       models: models ?? defaultModels(),
@@ -228,7 +325,8 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       logPhaseNames: true,
     });
     assert(typeof admitted?.runId === 'string' && admitted.runId, 'Workflow start did not return a verified runId');
-    const record = { version: 2, engine: 'v2', attempt: nextAttempt, runId: admitted.runId, scope, createdAt: Date.now() };
+    const record = { version: 2, engine: 'v2', attempt: nextAttempt, runId: admitted.runId, scope,
+      ...(repairItem ? { repairItem, ...(reviewLenses ? { reviewLenses } : {}) } : { legacyMaximum, predecessorRunIds }), createdAt: Date.now() };
     assert(journal.claim(attemptNativeKey(baseKey, nextAttempt), record), 'Native run receipt already claimed');
     return {
       engine: 'v2',
@@ -237,23 +335,25 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       issue: `${githubRoot(scope)}/issues/${scope.issue}`,
       endpoint: scope.endpoint,
       result: admitted.result ?? null,
-      report: formatV2Status(admitted, record),
+      report: formatV2Status(admitted, record, journal),
     };
   }
 
   const target = { repository: args.repository, issue: args.issue, host: storedGitHubHost(args.host) };
   assert(isCanonicalGitHubRepository(target.repository) && Number.isSafeInteger(target.issue) && target.issue > 0,
     'Exact repository and issue are required');
-  const latest = readLatestV2Attempt(journal, v2IssueKey(target));
+  const latest = latestV2Attempt(readV2Attempts(journal, v2IssueKey(target)));
   if (!latest.record) return null;
 
   const native = await session.workflow.getRun(latest.record.runId);
+  assert(native?.runId === latest.record.runId, 'Native run identity differs from the admission receipt');
   if (action === 'resume') {
     assert(['paused', 'halted', 'error'].includes(native.status), `Factory v2 run ${latest.record.runId} is ${native.status}, not resumable`);
     const hold = await executionModeHold(session);
     if (hold) return hold;
     invocation?.signal?.throwIfAborted();
     const resumed = await session.workflow.resume(latest.record.runId, { notifyOnComplete: true, logPhaseNames: true });
+    assert(resumed?.runId === latest.record.runId, 'Resumed native run differs from the admission receipt');
     return {
       engine: 'v2',
       runId: resumed.runId,
@@ -261,7 +361,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       issue: `${githubRoot(latest.record.scope)}/issues/${latest.record.scope.issue}`,
       endpoint: latest.record.scope.endpoint,
       result: resumed.result ?? null,
-      report: formatV2Status(resumed, latest.record),
+      report: formatV2Status(resumed, latest.record, journal),
     };
   }
 
@@ -272,7 +372,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     issue: `${githubRoot(latest.record.scope)}/issues/${latest.record.scope.issue}`,
     endpoint: latest.record.scope.endpoint,
     result: native.result ?? null,
-    report: formatV2Status(native, latest.record),
+    report: formatV2Status(native, latest.record, journal),
   };
 }
 
@@ -283,5 +383,5 @@ export function findV2Record(journal, target) {
     issue: target.issue,
     host: target.host ? githubHost(target.host) : undefined,
   });
-  return readLatestV2Attempt(journal, baseKey).record;
+  return latestV2Attempt(readV2Attempts(journal, baseKey)).record;
 }
