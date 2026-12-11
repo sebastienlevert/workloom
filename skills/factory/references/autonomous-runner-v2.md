@@ -141,9 +141,13 @@ published head before a repair can advance that head, and rechecks before proof
 and delivery. The scan includes trusted review bodies, still-active change
 requests, and trusted comments in unresolved threads, even when they reference
 an earlier revision or a self or untrusted author replied later. Quoted markers
-do not hide feedback. Factory journals the complete feedback it observes
-before checkout cleanup or repair, and restores it if a best-effort rescan
-fails. It holds rather than assessing a truncated finding.
+do not hide feedback. Factory journals active feedback before checkout cleanup
+or repair. Only a complete scan of the exact published head can retire a
+resolved thread, a dismissed or superseded review, or an earlier version of
+an edited comment. A partial or failed scan cannot retire feedback. Factory
+holds rather than assessing truncated feedback; a later complete scan can
+clear that hold when the oversized finding is no longer active or has been
+shortened enough for independent assessment.
 
 An independent read-only assessment routes open feedback to Address within the
 remaining allowance and records why handled or non-actionable feedback need not

@@ -5,7 +5,7 @@ import { sanitizeText } from './sanitize.mjs';
 const feedbackLimit = 48_000;
 
 export function createFeedbackLedger(journal, prefixes = []) {
-  const entries = new Map();
+  const projections = new Map();
   const assessments = new Map();
   const remember = (key, value) => {
     if (journal && prefixes.length && !journal.claim(`${prefixes.at(-1)}:${key}`, value)) {
@@ -14,42 +14,60 @@ export function createFeedbackLedger(journal, prefixes = []) {
     }
   };
   return {
-    observe(pr, feedback) {
-      if (!entries.has(pr)) {
-        const rows = new Map();
+    observe(pr, { entries, complete }) {
+      if (!projections.has(pr)) {
+        let rows = new Map();
+        let hold;
+        let sequence = 0;
         for (const prefix of prefixes) {
-          const hold = journal.read(`${prefix}:oversized:${pr}`);
-          assert(!hold, hold?.reason);
+          const snapshots = `${prefix}:snapshot:${pr}:`;
+          const revisions = journal.keysWithPrefix(snapshots).map((key) => Number(key.slice(snapshots.length)));
+          assert(revisions.every((revision) => Number.isSafeInteger(revision) && revision > 0),
+            'Trusted PR feedback snapshot revision is invalid.');
+          sequence = Math.max(0, ...revisions);
+          if (sequence) {
+            const latest = journal.read(`${snapshots}${sequence}`);
+            rows = new Map(latest.rows.map((row) => [row.version, row]));
+            hold = latest.hold;
+            continue;
+          }
+          hold = journal.read(`${prefix}:oversized:${pr}`)?.reason ?? hold;
           for (const key of journal.keysWithPrefix(`${prefix}:observed:${pr}:`)) {
             const entry = journal.read(key);
             rows.set(entry.version, entry);
           }
         }
-        entries.set(pr, rows);
+        projections.set(pr, { sequence, snapshot: { rows: [...rows.values()], hold } });
       }
-      const rows = entries.get(pr);
-      for (const entry of feedback) {
+      const { sequence, snapshot } = projections.get(pr);
+      // Only a complete exact-head scan can replace the active set. Partial reads add obligations.
+      const rows = new Map(complete ? [] : snapshot.rows.map((row) => [row.version, row]));
+      let hold = complete ? undefined : snapshot.hold;
+      for (const entry of entries) {
         assert((typeof entry?.id === 'string' && entry.id || Number.isSafeInteger(entry?.id)) &&
           typeof entry.author === 'string' && entry.author && typeof entry.body === 'string',
         'Trusted PR feedback identity or body is incomplete.');
         const { id, author, path, line, state, reviewedHead, outdated } = entry;
         const body = sanitizeText(entry.body);
         const version = digest([id, author, state, reviewedHead, digest(entry.body)]);
-        if (rows.has(version)) continue;
         const record = Object.fromEntries(Object.entries({ version, id, author, path, line, state, reviewedHead, outdated, body })
           .filter(([, value]) => value !== undefined));
-        if (Buffer.byteLength(JSON.stringify(record)) > feedbackLimit) {
-          const reason = `Trusted PR feedback ${id} exceeds the assessment bound; reconcile the full finding before proceeding.`;
-          remember(`oversized:${pr}`, { reason });
-          throw new Error(reason);
-        }
-        remember(`observed:${pr}:${version}`, record);
-        rows.set(version, record);
+        rows.set(version, Buffer.byteLength(JSON.stringify(record)) > feedbackLimit ? { version, id, oversized: true } : record);
       }
-      const observed = [...rows.values()];
-      assert(Buffer.byteLength(JSON.stringify(observed)) <= feedbackLimit,
-        'Retained trusted PR feedback exceeds the assessment bound; reconcile the full findings before proceeding.');
-      return observed;
+      let active = [...rows.values()].sort((a, b) => a.version.localeCompare(b.version));
+      const oversized = active.find((row) => row.oversized);
+      if (Buffer.byteLength(JSON.stringify(active)) > feedbackLimit) {
+        hold = 'Retained trusted PR feedback exceeds the assessment bound; reconcile the full findings before proceeding.';
+        active = [];
+      }
+      const next = { rows: active, hold };
+      if (digest(next) !== digest(snapshot)) {
+        remember(`snapshot:${pr}:${sequence + 1}`, next);
+        projections.set(pr, { sequence: sequence + 1, snapshot: next });
+      }
+      assert(!hold, hold);
+      assert(!oversized, `Trusted PR feedback ${oversized?.id} exceeds the assessment bound; reconcile the full finding before proceeding.`);
+      return active;
     },
     read(candidate, version) {
       const key = `assessed:${digest(candidate)}:${version}`;

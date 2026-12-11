@@ -451,13 +451,18 @@ export function createReality({
 
   async function readPrFeedback({ pr, headSha, requireComplete = false, signal }) {
     const items = [];
+    let complete = true;
+    const incomplete = (error) => {
+      if (requireComplete || signal?.aborted || error?.name === 'AbortError') throw error;
+      complete = false;
+    };
     const [repoOwner, repoName] = repository.split('/');
     const target = { owner: repoOwner, name: repoName, number: pr };
     const commentFields = 'pageInfo{ hasNextPage endCursor } nodes{ id databaseId body author{ login __typename } authorAssociation }';
     const exactPull = (data) => {
       const pull = data?.repository?.pullRequest;
-      if (requireComplete && (!isSha(headSha) || pull?.headRefOid !== headSha)) {
-        throw new Error('Review threads could not be verified on the exact PR head.');
+      if (!isSha(headSha) || pull?.headRefOid !== headSha) {
+        throw new Error('Review feedback could not be verified on the exact PR head.');
       }
       return pull;
     };
@@ -531,7 +536,9 @@ export function createReality({
         // The live thread state determines applicability, not the comment's original commit or latest reply.
         for await (const comment of readConnection((after) => readComments(thread.id, after), 'Review comment', thread.comments)) {
           const login = comment.author?.login;
-          if (!isTrustedReviewer(login, comment.author?.__typename, comment.authorAssociation) || !hasFeedbackBody(comment.body)) continue;
+          if (!isTrustedReviewer(login, comment.author?.__typename, comment.authorAssociation)) continue;
+          if (typeof comment.body !== 'string') throw new Error('Review comment body could not be verified.');
+          if (!hasFeedbackBody(comment.body)) continue;
           const id = comment.databaseId ?? comment.id;
           if (id == null) throw new Error('Review comment identity could not be verified.');
           items.push({
@@ -545,30 +552,37 @@ export function createReality({
         }
       }
     } catch (error) {
-      if (requireComplete || signal?.aborted) throw error;
-      // Ordinary feedback scans can still use review-level evidence.
+      incomplete(error);
     }
 
     const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal }).catch((error) => {
-      if (requireComplete || signal?.aborted) throw error;
+      incomplete(error);
       return [];
     });
-    if (requireComplete && !Array.isArray(reviews)) throw new Error('Review-level feedback could not be verified.');
-    const latestByUser = new Map();
+    if (!Array.isArray(reviews)) incomplete(new Error('Review-level feedback could not be verified.'));
+    const latestOpinionByUser = new Map();
     const commentedReviews = [];
+    const reviewIds = new Set();
     for (const r of Array.isArray(reviews) ? reviews : []) {
+      if (!Number.isSafeInteger(r?.id) || reviewIds.has(r.id) ||
+          !['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED', 'PENDING'].includes(r.state) ||
+          r.body !== null && typeof r.body !== 'string') {
+        incomplete(new Error('Review-level feedback identity, state or body could not be verified.'));
+        continue;
+      }
+      reviewIds.add(r.id);
       const login = r.user?.login;
       if (!isTrustedReviewer(login, r.user?.type, r.author_association)) continue;
-      if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) {
-        latestByUser.set(login.toLowerCase(), r);
+      // Dismissal retracts that review, not another active request from the same reviewer.
+      if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED') {
+        latestOpinionByUser.set(login.toLowerCase(), r);
       } else if (r.state === 'COMMENTED') {
         commentedReviews.push(r);
       }
     }
-    const activeRequests = [...latestByUser.values()].filter((review) => review.state === 'CHANGES_REQUESTED');
+    const activeRequests = [...latestOpinionByUser.values()].filter((review) => review.state === 'CHANGES_REQUESTED');
     for (const r of commentedReviews.concat(activeRequests)) {
       if (r.state !== 'CHANGES_REQUESTED' && !hasFeedbackBody(r.body)) continue;
-      if (!Number.isSafeInteger(r.id)) throw new Error('Review identity could not be verified.');
       items.push({
         id: `review:${r.id}`,
         author: r.user.login,
@@ -579,7 +593,16 @@ export function createReality({
         body: sanitizeText(r.body),
       });
     }
-    return items;
+    if (complete) {
+      try {
+        exactPull(await ghGraphql(
+          'query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ headRefOid } } }',
+          target, signal));
+      } catch (error) {
+        incomplete(error);
+      }
+    }
+    return { entries: items, complete };
   }
 
   function detectValidationCommands(worktree, baseSha, explicitCommands) {

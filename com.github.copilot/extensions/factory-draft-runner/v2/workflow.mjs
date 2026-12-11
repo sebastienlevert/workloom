@@ -856,7 +856,7 @@ export function defineAutonomousWorkflow({
       const readFreshFeedback = async () => {
         if (!pr) return [];
         return observed('Could not verify current PR feedback', async () => {
-          let feedback = [];
+          let feedback = { entries: [], complete: false };
           try {
             feedback = await reality.readPrFeedback({ pr: pr.number, headSha: pr.headSha ?? headSha,
               requireComplete: mustCheckFeedback, signal: ctx.signal });
@@ -864,12 +864,12 @@ export function defineAutonomousWorkflow({
             if (mustCheckFeedback || isHardAbort(error) || ctx.signal?.aborted) throw error;
             // A best-effort scan cannot erase feedback already observed on this PR.
           }
-          if (!Array.isArray(feedback)) candidateHold('Current PR feedback was incomplete.');
+          if (!Array.isArray(feedback?.entries) || typeof feedback.complete !== 'boolean' ||
+              mustCheckFeedback && !feedback.complete) candidateHold('Current PR feedback was incomplete.');
           return feedbackLedger.observe(pr.number, feedback);
         });
       };
       const assessFeedback = async (feedback, wt, expectedInputs) => {
-        if (!feedback.length || !isCleanCheckout(wt)) return feedback;
         return observed('Could not assess trusted PR feedback', async () => {
           if (wt.headSha !== headSha) candidateHold('Checkout changed before assessing hosted feedback.');
           const candidate = { pr: pr.number, headSha, baseSha, inputs: await readInputs() };
@@ -898,6 +898,19 @@ export function defineAutonomousWorkflow({
             return disposition.status === 'open' ? [{ ...entry, evidence: disposition.evidence }] : [];
           });
         });
+      };
+      const assessCurrentFeedback = async (feedback, wt, expectedInputs) => {
+        if (!isCleanCheckout(wt)) return feedback;
+        for (let pass = 0; feedback.length; pass++) {
+          if (pass === 3) candidateHold('Trusted PR feedback kept changing during assessment; recheck before proceeding.');
+          const actionable = await assessFeedback(feedback, wt, expectedInputs);
+          const current = await readFreshFeedback();
+          if (current.length === feedback.length && current.every((entry, i) => entry.version === feedback[i].version)) {
+            return actionable;
+          }
+          feedback = current;
+        }
+        return [];
       };
       const describeFeedback = (feedback) => feedback
         .map((c) => {
@@ -1025,7 +1038,7 @@ export function defineAutonomousWorkflow({
           return exhaust(priorIters, priorDecision.evidence);
         }
         const wt = await readCheckout(baseSha);
-        const feedback = await assessFeedback(await readFreshFeedback(), wt);
+        const feedback = await assessCurrentFeedback(await readFreshFeedback(), wt);
         if (feedback.length && isCleanCheckout(wt)) {
           lastBlocker = 'Trusted PR feedback remains after the last recorded iteration.';
           return exhaust(priorIters, { phase: 'Address', taskKind: 'fix-comments',
@@ -1076,18 +1089,14 @@ export function defineAutonomousWorkflow({
         ctx.signal?.throwIfAborted();
         const consumeIteration = (reason) => { if (!item) recordIterationConsumed(journal, ctx.runId, iter, headSha, reason); };
         const checkDeliveryFeedback = async (inputs) => {
-          let observedFeedback = await readFreshFeedback();
+          const observedFeedback = await readFreshFeedback();
           let feedback = [];
-          for (let pass = 0; observedFeedback.length; pass++) {
-            if (pass === 3) candidateHold('Trusted PR feedback kept changing during assessment; recheck before delivery.');
+          if (observedFeedback.length) {
             const wt = await readCheckout(baseSha);
             if (!isCleanCheckout(wt) || wt.headSha !== headSha || wt.branch !== scope.branch) {
               candidateHold('Checkout changed before verifying hosted feedback for delivery.');
             }
-            feedback = await assessFeedback(observedFeedback, wt, inputs);
-            const current = await readFreshFeedback();
-            if (current.length === observedFeedback.length) break;
-            observedFeedback = current;
+            feedback = await assessCurrentFeedback(observedFeedback, wt, inputs);
           }
           if ((mustCheckFeedback || observedFeedback.length) &&
               (await liveInputs(inputs, 'Could not verify candidate after checking hosted feedback')).baseMoved) {
@@ -1131,7 +1140,7 @@ export function defineAutonomousWorkflow({
 
         // 3c. Determine whether Build (initial implementation) or Address (repairs/comments/conflicts) is due
         let wt = item ? observedCheckout : await readCheckout(baseSha);
-        const feedback = await assessFeedback(observedFeedback, wt);
+        const feedback = await assessCurrentFeedback(observedFeedback, wt);
         if (nextTask === 'fix-comments') {
           nextTask = null; // Recompute after sync; checkout cleanup must precede hosted feedback repair.
           taskDetails = '';
