@@ -194,7 +194,13 @@ function lensResult(raw, lens, revision, review, open, contextHash) {
       ...(item.kind === 'decision' ? ['opposingRequirement', 'opposingSource'] : []),
       ...(item.kind === 'external' ? ['owner'] : [])];
     const evidence = Object.fromEntries(fields.map((field) => [field, planText(item[field])]));
-    const identity = digest([lens, item.section, item.kind, fields.filter((field) => field !== 'cause')
+    const prior = item.existingId === undefined ? null
+      : open.find(({ id, lens: owner }) => id === item.existingId && owner === lens);
+    if (item.existingId !== undefined) {
+      assert(prior?.kind === item.kind && prior.section === item.section && prior.requirement === evidence.requirement &&
+        prior.source === evidence.source, 'Reaffirmation must identify the same open obligation from this Plan lens.');
+    }
+    const identity = prior?.identity ?? digest([lens, item.section, item.kind, fields.filter((field) => field !== 'cause')
       .map((field) => item[field].trim())]);
     return { id: identity.slice(0, 16), identity, group: digest(evidence.cause.toLowerCase()).slice(0, 12),
       lens, origin: revision, kind: item.kind, section: item.section, severity: item.severity, ...evidence };
@@ -376,7 +382,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       const hold = read(`hold:${round}`) ?? (!assessment.complete && {
         kind: 'incomplete', next: 'Restore the missing or invalid independent Plan receipts. Returned blockers remain open.',
       });
-      if (revision === wantedRevision) return { prior, stopped: hold, baseSha: binding.baseSha };
+      if (revision === wantedRevision) return { prior, stopped: hold, baseSha: binding.baseSha, baseTree: binding.discovery.tree };
       if (hold && (round === maximum || !read(`round:${round + 1}`))) {
         return { prior, open, consumed, stopped: hold, lastBinding: intent.binding, lastRunId: intent.runId };
       }
@@ -443,9 +449,11 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
   return {
     get progress() { return progress; },
     get verifiedRevision() { return verifiedRevision; },
-    restore(revision, baseSha) {
-      const { prior, stopped, baseSha: reviewedBase } = recoverVerified(revision);
-      if (stopped || !prior?.assessment.accepted || prior.snapshot.revision !== revision || reviewedBase !== baseSha) {
+    restore(revision, baseSha, legacyBaseTree) {
+      const { prior, stopped, baseSha: reviewedBase, baseTree: reviewedTree } = recoverVerified(revision);
+      const matchesBase = baseSha !== undefined ? baseSha === reviewedBase
+        : exactTree.test(legacyBaseTree ?? '') && legacyBaseTree === reviewedTree;
+      if (stopped || !prior?.assessment.accepted || prior.snapshot.revision !== revision || !matchesBase) {
         stop('evidence', 'Restore the exact independently accepted Plan revision referenced by the source claim before candidate review.');
       }
       return prior.snapshot.plan;
@@ -468,6 +476,10 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       if (stopped && (stopped.kind === 'evidence' || lastBinding === bindingHash && !recovery)) {
         throw new PlanHold(stopped.kind, stopped.next ?? 'Reconcile the incomplete or unchanged private Plan evidence before continuing.',
           progress, stopped.finding, consumed);
+      }
+      if (stopped?.kind === 'incomplete' && consumed && !read(`snapshot:${consumed}`) && !read(`hold:${consumed}`)) {
+        if (!recovery) throw new PlanHold('incomplete', 'Verify settlement before continuing the interrupted Plan reservation.');
+        store(`hold:${consumed}`, { kind: 'incomplete', next: 'The previous run consumed this round before recording a Plan snapshot.' });
       }
       for (let round = consumed + 1; round <= maximum; round++) {
         store(`inputs:${bindingHash}`, binding);

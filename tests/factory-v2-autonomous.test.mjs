@@ -1619,6 +1619,56 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     });
   });
 
+  test('#204 reaffirming the same Plan obligation does not count as a new finding', async (t) => {
+    const { journal } = localJournal(t);
+    const fx = beginRepairScenario({ fixtureJournal: journal });
+    let firstId;
+    const result = await fx.run(await fx.start(), () => assert.fail('The reaffirmed blocker is still open'), {
+      planHandler(prompt, { label }) {
+        const second = label.includes(':r2:');
+        const [finding] = openIds(prompt);
+        const checks = 'Validate empty inputs at the public edge.';
+        if (label.startsWith('v2:plan:')) return second
+          ? planDraft(checks, { responses: [{ id: finding.id, kind: 'revision', section: 'checks', evidence: checks }] })
+          : planDraft();
+        if (!label.includes(':architecture:')) return { verdict: 'clean' };
+        if (!second) return { verdict: 'changes_requested', findings: [planFinding()] };
+        firstId = finding.id;
+        return { verdict: 'changes_requested', findings: [planFinding({ existingId: firstId,
+          evidence: 'The exact caller trace shows the same empty-input case is still omitted.', action: 'Exercise it at the caller.' })] };
+      },
+    });
+    assert.equal(result.planHold.kind, 'unchanged');
+    assert.deepEqual(result.planProgress.open, [firstId]);
+    assert.deepEqual(result.planProgress.new, []);
+    assert.equal(fx.state.validateCalls, 0);
+  });
+
+  test('#204 continuation consumes an interrupted Plan reservation without stranding accepted evidence', async (t) => {
+    const { journal } = localJournal(t);
+    const fx = beginRepairScenario({ fixtureJournal: journal });
+    const first = await fx.start({ maxPlanRounds: 2 });
+    const halt = Object.assign(new Error('Interrupted after reserving the first round'), { name: 'AbortError' });
+    await assert.rejects(() => fx.run(first, () => assert.fail('Unreviewed Plan'), {
+      planHandler: () => { throw halt; },
+    }), halt);
+    fx.runs.get(first.runId).status = 'cancelled';
+    const next = await fx.start({ maxPlanRounds: 2 });
+    let builds = 0;
+    const result = await fx.run(next, (_prompt, { label }) => {
+      if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state); }
+      return cleanReview();
+    }, {
+      planHandler(_prompt, { label }) {
+        assert.match(label, /:r2(?::|$)/, 'The consumed round cannot be replayed');
+        return label.startsWith('v2:plan:') ? planDraft() : { verdict: 'clean' };
+      },
+    });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(builds, 1);
+    assert.equal(result.planProgress.round, 2);
+  });
+
   test('#204 an unverified dependency boundary widens before accepting a revised Plan', async (t) => {
     const { journal } = localJournal(t);
     const fx = beginRepairScenario({ fixtureJournal: journal });
@@ -1696,6 +1746,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         afterContext(ctx) { ctx.log = (line) => logs.push(line); },
         planHandler: () => assert.fail('Do not replan a recovered candidate'),
       });
+
       if (mode === 'missing lens') {
         assert.equal(result.planHold.kind, 'evidence');
         assert.equal(fx.state.validateCalls, 0);
@@ -1708,6 +1759,48 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       assert.ok(JSON.stringify(journal.read(receipt)).includes(marker), 'Address still needs the private finding');
       assert.doesNotMatch(JSON.stringify({ result, logs, reviews: fx.state.reviews }), new RegExp(marker));
       assert.equal(fx.state.comments.some(({ body }) => body.includes(marker)), mode === 'published');
+    });
+  });
+
+  test('#204 legacy Build recovery uses its pinned Plan or a verified historical base tree', async (t) => {
+    for (const mode of ['pinned', 'historical', 'mismatched tree']) await t.test(mode, async (t) => {
+      const { journal } = localJournal(t);
+      const fixtureJournal = { ...journal, claim(key, value) {
+        if (mode === 'pinned' || !key.endsWith(':plan-v3:checkout:write:0')) return journal.claim(key, value);
+        const { baseSha, ...historical } = value;
+        assert.equal(baseSha, BASE_SHA);
+        if (mode === 'mismatched tree') historical.baseTree = 'f'.repeat(40);
+        return journal.claim(key, historical);
+      } };
+      const fx = beginRepairScenario({ fixtureJournal });
+      const admission = await fx.start();
+      const legacy = { repairItem: undefined, predecessorRunIds: [admission.runId] };
+      const halt = Object.assign(new Error('Interrupted before Test'), { name: 'AbortError' });
+      const plan = 'Verify the exact Plan on the legacy candidate path.';
+      await assert.rejects(() => fx.run(admission, (_prompt, { label }) => {
+        assert.match(label, /^v2:build:/);
+        return buildHead(fx.state);
+      }, {
+        ...legacy,
+        afterContext(ctx) { ctx.phase = (phase) => { if (phase === 'Test') throw halt; }; },
+        planHandler: (_prompt, { label }) => label.startsWith('v2:plan:') ? planDraft(plan) : { verdict: 'clean' },
+      }), halt);
+      const [write] = journal.keysWithPrefix(`${admission.runId}:plan-v3:checkout:write:`);
+      assert.equal(journal.read(write).baseSha, mode === 'pinned' ? BASE_SHA : undefined);
+      fx.runs.get(admission.runId).status = 'cancelled';
+      const result = await fx.run(await fx.start(), (prompt, { label }) => {
+        assert.match(label, /^v2:review:/);
+        assert.ok(prompt.includes(plan));
+        return cleanReview();
+      }, { ...legacy, planHandler: () => assert.fail('The exact retained Plan is sufficient without replanning') });
+      if (mode === 'mismatched tree') {
+        assert.equal(result.planHold.kind, 'evidence');
+        assert.equal(fx.state.validateCalls, 0);
+        assert.equal(fx.state.pr, null);
+      } else {
+        assert.equal(result.status, 'verified-draft', result.blocker);
+        assert.equal(fx.state.validateCalls, 1);
+      }
     });
   });
 

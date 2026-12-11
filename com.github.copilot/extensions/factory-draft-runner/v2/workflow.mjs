@@ -778,7 +778,7 @@ export function defineAutonomousWorkflow({
         }
       }
       if (sourcePlan) {
-        acceptedPlan = planReview.restore(sourcePlan.planRevision, sourcePlan.baseSha);
+        acceptedPlan = planReview.restore(sourcePlan.planRevision, sourcePlan.baseSha, !item ? sourcePlan.baseTree : undefined);
       } else if (item && existingPr?.state === 'open') {
         acceptedPlan = candidateRead('candidate-plan-input')?.plan ?? candidateRead('accepted-plan')?.plan ?? '';
       }
@@ -1288,7 +1288,7 @@ export function defineAutonomousWorkflow({
               ctx.signal?.throwIfAborted();
               legacyWrite = { ordinal: (legacyWrite?.ordinal ?? -1) + 1, label, headSha: wt.headSha,
                 headTree: wt.headTree, baseTree: wt.baseTree, authored, checkout: checkoutFingerprint(wt),
-                ...(needsPlan && { planRevision: planReview.verifiedRevision }) };
+                ...(needsPlan && { baseSha, planRevision: planReview.verifiedRevision }) };
               candidateClaim(`write:${legacyWrite.ordinal}`, legacyWrite);
               workerResult = await dispatch();
               await reality.verifyWorktree(checkout);
