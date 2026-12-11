@@ -68,6 +68,23 @@ and optional `guidance`):
   reported separately. Review and proof are bound to live acceptance, the
   candidate, review policy and verified publication.
   All endpoints hold when branch protection or effective rules cannot be verified.
+- **Sectioned candidate review:** Patches through 48,000 bytes for a delta or
+  160,000 bytes for a full review stay inline. Above those thresholds, the
+  controller measures and hashes the raw Git patch to successful EOF, then
+  verifies that contiguous UTF-8 byte ranges reconstruct it exactly. Each lens
+  receives the complete file inventory, every section's actual text, and a
+  final synthesis pass. A lens can request related sections and exact-revision
+  caller/callee line ranges together when isolated evidence is insufficient.
+  The controller retains compact dispatch receipts and open findings, not patch
+  bodies. It verifies all lens/section pairs, every final verdict, and current
+  patch and review inputs before dispositions can take effect.
+  Sectioning does not widen a delta, consume a repair, or change delivery gates.
+  The bounded path allows 384,000 patch bytes, up to 20 sections of at most
+  32,000 bytes each, 128,000 bytes per prompt, and 144 panel calls including
+  retries. If evidence cannot fit or be verified, the hold reports scope,
+  from/head/base, measured patch bytes, the limit and missing coverage.
+  Split the change or arrange complete independent review within the limits;
+  neither a truncated diff nor a sample can satisfy the gate.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`
   limit (or the explicit `maxIterations` override). Each dispatched corrective
   source batch, including conflicts or failed attempts, consumes one repair.

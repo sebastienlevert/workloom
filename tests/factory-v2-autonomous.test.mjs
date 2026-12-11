@@ -8,6 +8,7 @@ import { createController, defineDraftWorkflow } from '../com.github.copilot/ext
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { handleV2Action, v2IssueKey } from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
+import { byteHash, reviewLimits } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { defineAutonomousWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
 import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
 import manifest from '../com.github.copilot/extensions/factory-draft-runner/extension.json' with { type: 'json' };
@@ -134,6 +135,7 @@ function makeFakeReality(overrides = {}) {
       };
     },
     async readDiff(params) { return overrides.readDiff ? overrides.readDiff(state, params) : state.diff; },
+    async readReviewContext(params) { return overrides.readReviewContext(state, params); },
     async isAncestor(params) { return overrides.isAncestor ? overrides.isAncestor(state, params) : true; },
     async readReviewPolicy() { return state.policy ?? 'verified-policy'; },
     async readPrFeedback() {
@@ -181,9 +183,10 @@ function makeFakeReality(overrides = {}) {
       state.comments.push(comment);
       return comment;
     },
-    async postReviewIdempotent({ pr, headSha, marker, body }) {
+    async postReviewIdempotent({ pr, headSha, marker, body, reconcileOnly }) {
       const existing = state.reviews.find((r) => r.pr === pr && r.marker === marker);
       if (existing) return { ...existing, reused: true };
+      if (reconcileOnly) throw new Error('Review publication outcome unverified.');
       const review = {
         id: state.reviews.length + 1,
         pr,
@@ -196,6 +199,13 @@ function makeFakeReality(overrides = {}) {
       state.reviews.push(review);
       overrides.afterReview?.(state);
       return review;
+    },
+    async findPublishedReview({ pr, headSha, marker, bodyHash }) {
+      const matches = state.reviews.filter((r) =>
+        r.pr === pr && r.headSha === headSha && r.marker === marker && digest(r.body) === bodyHash);
+      if (matches.length !== 1) return null;
+      const { id, url, body } = matches[0];
+      return { id, url, hash: digest(`${marker}\n${body}`) };
     },
     async verifyPublication({ kind, number, headSha, ref }) {
       const rows = kind === 'review' ? state.reviews : state.comments;
@@ -1379,22 +1389,360 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     id, status: 'verified-resolved', evidence: 'Traced the affected caller and verified the resume sequence on this revision.',
   }));
 
-  function fixtureDiffReader(readFixture) {
-    return createReality({
-      ...makeScope(),
-      exec: async (file, args) => {
-        assert.equal(file, 'git');
-        const [baseSha, headSha] = args.slice(-3);
-        const { files, patch } = readFixture(baseSha, headSha);
-        const stdout = args.includes('--name-only') ? `${files.join('\0')}\0`
-          : args.includes('--stat') ? `${files.length} files changed\n` : patch;
-        return { stdout };
-      },
-    }).readDiff;
-  }
+  const measured = (text, limit) => {
+    const buffer = Buffer.isBuffer(text) ? text : Buffer.from(text);
+    return { bytes: buffer.length, hash: byteHash(buffer), buffer: buffer.length <= limit ? buffer : null };
+  };
+  const largeFile = (name, body) => `diff --git a/${name} b/${name}\nnew file mode 100644\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${body}\n`;
+  const largeDelta = largeFile('caller.mjs', `CALLS_NEW_CURSOR(${'🙂'.repeat(7_500)})`) +
+    largeFile('cursor.mjs', `NEW_CURSOR_CONTRACT(${'x'.repeat(28_750)})`);
+  const largeFull = largeFile('runtime.mjs', `PINNED_RUNTIME(${'🧭'.repeat(54_000)})`);
+  const sectionClean = (extra = {}) => cleanReview({ relatedSections: [], contextRanges: [], ...extra });
+  const measuredReality = (patchFor, { files = ['runtime.mjs'], execPatch } = {}) => createReality({
+    host: 'github.com', repository: 'octo/demo', actor: 'alice',
+    exec: async (file, args, options) => {
+      assert.equal(file, 'git');
+      if (args.includes('cat-file')) {
+        assert.equal(args.at(-1), `${HEAD_SHA_2}:cursor.mjs`);
+        return measured('export const checkpoint = true;\n', options.measureStdout);
+      }
+      if (args.includes('--binary')) return execPatch ? execPatch({ ...options, cwd: process.cwd() })
+        : measured(patchFor(args.at(-3), args.at(-2)), options.measureStdout);
+      if (args.includes('--name-only')) return measured(files.join('\0') + '\0', options.measureStdout);
+      assert.ok(args.includes('--stat'));
+      return { stdout: 'Fixture stat' };
+    },
+  });
 
-  const limitedRead = (params = { worktree: makeScope().worktree, baseSha: BASE_SHA, headSha: HEAD_SHA_1 }) =>
-    fixtureDiffReader(() => ({ files: ['watch.mjs'], patch: fullPatch }))({ ...params, maxBytes: 10 });
+  test('#195 reviews all bytes of an oversized repair delta without widening, including a pinned cross-file comparison', async () => {
+    const reads = [];
+    const source = measuredReality((from, head) => {
+      reads.push([from, head]);
+      return from === HEAD_SHA_1 ? largeDelta : head === HEAD_SHA_2 ? largeFull : fullPatch;
+    }, { files: ['caller.mjs', 'cursor.mjs'] });
+    const fx = beginRepairScenario({
+      readDiff: (_state, params) => source.readDiff(params),
+      readReviewContext: (_state, params) => source.readReviewContext(params),
+    });
+    const verified = new Map();
+    let joint = false;
+    const result = await fx.run(await fx.start(), async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+      const lens = label.split(':')[4];
+      if (label.includes('panel-1:')) {
+        assert.ok(prompt.includes(fullPatch));
+        return cleanReview(lens === 'architecture' ? { verdict: 'changes_requested', findings: [cadenceSymptoms] } : {});
+      }
+      assert.ok(Buffer.byteLength(prompt) <= reviewLimits.promptBytes);
+      assert.ok(prompt.includes(HEAD_SHA_1) && prompt.includes(HEAD_SHA_2) && prompt.includes(BASE_SHA));
+      assert.ok(prompt.includes('["caller.mjs","cursor.mjs"]'));
+      assert.match(prompt, /Review scope: affected repair delta/);
+      const id = /:section-(\d+):/.exec(label)?.[1];
+      if (id) {
+        const [header, start, end, hash] = /## Exact patch section \d+: \[(\d+), (\d+)\) sha256 ([a-f0-9]+)\n/.exec(prompt);
+        const text = Buffer.from(prompt.slice(prompt.indexOf(header) + header.length)).subarray(0, end - start);
+        assert.equal(byteHash(text), hash);
+        if (!verified.has(lens)) verified.set(lens, new Set());
+        verified.get(lens).add(Number(id));
+      }
+      if (lens === 'architecture' && id === '1') {
+        if (label.includes(':read-0:')) return sectionClean({
+          relatedSections: [2], contextRanges: [{ revision: 'head', path: 'cursor.mjs', start: 1, end: 1 }],
+        });
+        assert.match(prompt, /CALLS_NEW_CURSOR/);
+        assert.match(prompt, /NEW_CURSOR_CONTRACT/);
+        assert.ok(prompt.includes(`Pinned source ${HEAD_SHA_2}:"cursor.mjs"`));
+        assert.match(prompt, /export const checkpoint = true/);
+        joint = true;
+      }
+      if (!id && lens === 'architecture' && label.includes(':read-0:')) return sectionClean({ relatedSections: [1, 2] });
+      return sectionClean(!id && lens === 'architecture' ? { dispositions: resolvePrior(prompt) } : {});
+    });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(joint, true);
+    assert.equal(verified.size, 3);
+    assert.ok([...verified.values()].every((ids) => ids.size === 2));
+    assert.deepEqual(reads, [[BASE_SHA, HEAD_SHA_1], [HEAD_SHA_1, HEAD_SHA_2], [HEAD_SHA_1, HEAD_SHA_2]]);
+    assert.equal(result.repairs.consumed, 1);
+    assert.equal(result.reviewPanels.delta, 1);
+    assert.equal(result.reviewPanels.full, 1);
+  });
+
+  test('#195 full single-file patch reconstructs exactly and every lens covers each section', async () => {
+    const source = measuredReality(() => largeFull);
+    const fx = beginRepairScenario({ readDiff: (_state, params) => source.readDiff(params) });
+    const expected = await source.readDiff({ baseSha: BASE_SHA, headSha: HEAD_SHA_1, maxBytes: reviewLimits.fullInline });
+    assert.ok(expected.bytes > 216_000);
+    assert.equal(expected.hash, byteHash(Buffer.from(largeFull)));
+    assert.equal(expected.sections.map(({ text }) => text).join(''), largeFull);
+    assert.ok(expected.sections.some(({ context }) => context[0][1] > 0));
+    const calls = new Map();
+    const result = await fx.run(await fx.start(), async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      const [, lens, id] = /:(\w+):section-(\w+):/.exec(label);
+      assert.ok(Buffer.byteLength(prompt) <= reviewLimits.promptBytes);
+      if (id !== 'final') assert.ok(prompt.endsWith(expected.sections[Number(id) - 1].text));
+      calls.set(lens, [...calls.get(lens) ?? [], id]);
+      return sectionClean();
+    });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(calls.size, 3);
+    for (const ids of calls.values()) assert.deepEqual(ids, [...expected.sections.map(({ id }) => String(id)), 'final']);
+    assert.equal(result.repairs.consumed, 0);
+    assert.equal(result.reviewPanels.full, 1);
+    const reused = await fx.run(await fx.start(), async (_prompt, { label }) => assert.fail(`Unexpected dispatch: ${label}`));
+    assert.equal(reused.status, 'verified-draft', reused.blocker);
+    const read = fx.journal.read;
+    fx.journal.read = (key) => key.endsWith('section-review:1:engineering:final') ? undefined : read(key);
+    const reassessed = await fx.run(await fx.start(), async (_prompt, { label }) => {
+      assert.match(label, /panel-2:/);
+      return sectionClean();
+    });
+    assert.equal(reassessed.status, 'verified-draft', reassessed.blocker);
+    assert.equal(reassessed.reviewPanels.full, 2);
+    assert.equal(reassessed.repairs.consumed, 0);
+  });
+
+  test('#195 raw subprocess bytes survive chunk boundaries, invalid UTF-8 holds, and failures never claim an EOF measurement', async () => {
+    const start = largeFull.slice(0, largeFull.indexOf('🧭'));
+    const script = `const b = Buffer.from(${JSON.stringify(start)} + '🧭'.repeat(54000) + ')\\n');
+      const split = ${Buffer.byteLength(start) + 1};
+      process.stdout.write(b.subarray(0, split)); setTimeout(() => process.stdout.write(b.subarray(split)), 30);`;
+    const real = (script, options) => defaultExec(process.execPath, ['-e', script], options);
+    const valid = measuredReality(null, { execPatch: (options) => real(script, options) });
+    const request = { baseSha: BASE_SHA, headSha: HEAD_SHA_1, maxBytes: reviewLimits.fullInline };
+    const diff = await valid.readDiff(request);
+    assert.equal(diff.bytes, Buffer.byteLength(largeFull));
+    assert.equal(diff.hash, byteHash(Buffer.from(largeFull)));
+    assert.equal(diff.sections.map(({ text }) => text).join(''), largeFull);
+    const invalid = measuredReality(null, { execPatch: (options) => real('process.stdout.write(Buffer.from([0xf0, 0x9f, 0xa7]))', options) });
+    const bad = await invalid.readDiff(request);
+    assert.equal(bad.bytes, 3);
+    assert.match(bad.problem.limit, /strict UTF-8/);
+    assert.equal(bad.patch, undefined);
+    const failed = measuredReality(null, { execPatch: (options) => real('process.stdout.write("prefix"); process.exitCode = 4', options) });
+    await assert.rejects(failed.readDiff(request), (error) => error.code === 4 && !('bytes' in error) && !('hash' in error));
+  });
+
+  test('#195 a retained delta cannot bypass missing or rejected coverage from its full baseline', async (t) => {
+    for (const drift of ['receipt', 'patch', 'publication', 'interrupted full panel']) await t.test(drift, async () => {
+      let rejectOriginalPatch = false;
+      const source = measuredReality((base, head) => base === HEAD_SHA_1 ? repairPatch
+        : rejectOriginalPatch && head === HEAD_SHA_1 ? largeFull.replace('PINNED_RUNTIME', 'CHANGED_RUNTIME') : largeFull);
+      const fx = beginRepairScenario({ readDiff: (_state, params) => source.readDiff(params) });
+      const handler = async (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+        if (label.includes('panel-1:') && label.includes(':architecture:section-1:')) {
+          return sectionClean({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
+        }
+        if (label.includes('panel-2:') && label.includes(':architecture:')) return cleanReview({ dispositions: resolvePrior(prompt) });
+        return sectionClean();
+      };
+      const delivered = await fx.run(await fx.start(), handler);
+      assert.equal(delivered.status, 'verified-draft', delivered.blocker);
+      assert.equal(delivered.headSha, HEAD_SHA_2);
+      assert.equal(delivered.reviewPanels.delta, 1);
+      if (drift === 'receipt') {
+        const lookup = fx.journal.read;
+        fx.journal.read = (key) => key.endsWith('section-review:1:engineering:final') ? undefined : lookup(key);
+      } else if (drift === 'patch' || drift === 'interrupted full panel') rejectOriginalPatch = true;
+      else fx.state.reviews[0].body = 'Edited review';
+      if (drift === 'interrupted full panel') {
+        const interrupted = await fx.run(await fx.start(), async (prompt, { label }) => {
+          assert.match(label, /panel-3:/);
+          assert.ok(prompt.includes(cadenceSymptoms));
+          return label.includes(':engineering:section-final:') ? null : sectionClean();
+        });
+        assert.equal(interrupted.status, 'blocked');
+        assert.match(interrupted.blocker, /engineering final verdict/);
+        assert.equal(fx.state.reviews.length, 2);
+      }
+      const observed = [];
+      const recovered = await fx.run(await fx.start(), async (prompt, { label }) => {
+        observed.push({ label, retained: prompt.includes(cadenceSymptoms) });
+        return sectionClean();
+      });
+      const expectedPanel = drift === 'interrupted full panel' ? 'panel-4:' : 'panel-3:';
+      assert.ok(observed.length && observed.every(({ label, retained }) => label.includes(expectedPanel) && retained),
+        JSON.stringify({ observed, scope: recovered.reviewScope, panels: recovered.reviewPanels, blocker: recovered.blocker }));
+      assert.equal(recovered.status, 'blocked');
+      assert.equal(recovered.reviewPanels.latest, 'full');
+    });
+  });
+
+  test('#195 a review accepted before an interrupted response is never posted twice', async () => {
+    const source = measuredReality(() => largeFull);
+    let interrupt = true;
+    const fx = beginRepairScenario({
+      readDiff: (_state, params) => source.readDiff(params),
+      afterReview() {
+        if (interrupt) {
+          interrupt = false;
+          throw new Error('Response interrupted after publication');
+        }
+      },
+    });
+
+    const first = await fx.run(await fx.start(), async (_prompt, { label }) =>
+      label.startsWith('v2:build:') ? buildHead(fx.state) : sectionClean());
+    assert.equal(first.status, 'blocked');
+    assert.equal(fx.state.reviews.length, 1);
+    const second = await fx.run(await fx.start(), async () => sectionClean());
+    assert.equal(second.status, 'verified-draft', second.blocker);
+    assert.equal(fx.state.reviews.length, 1);
+  });
+
+  test('#195 a published but unsettled delta can be reconciled before a fresh full panel', async () => {
+    const source = measuredReality((base) => base === HEAD_SHA_1 ? repairPatch : largeFull);
+    const fx = beginRepairScenario({
+      readDiff: (_state, params) => source.readDiff(params),
+      afterReview(state) {
+        if (state.reviews.length === 2) throw new Error('Delta response interrupted after publication');
+      },
+    });
+    const first = await fx.run(await fx.start(), async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+      if (label.includes('panel-1:') && label.includes(':architecture:section-1:')) {
+        return sectionClean({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
+      }
+      if (label.includes('panel-2:') && label.includes(':architecture:')) return cleanReview({ dispositions: resolvePrior(prompt) });
+      return sectionClean();
+    });
+    assert.equal(first.status, 'blocked');
+    assert.equal(fx.state.reviews.length, 2);
+    const second = await fx.run(await fx.start(), async (prompt, { label }) => {
+      assert.match(label, /panel-3:/);
+      assert.ok(prompt.includes(cadenceSymptoms));
+      if (label.includes(':architecture:section-final:')) {
+        return label.includes(':read-0:') ? sectionClean({ relatedSections: [1] })
+          : sectionClean({ dispositions: resolvePrior(prompt) });
+      }
+      return sectionClean();
+    });
+    assert.equal(second.status, 'verified-draft', second.blocker);
+    assert.equal(fx.state.reviews.length, 3);
+    assert.equal(fx.state.reviews.filter(({ body }) => body.includes('Scope: delta.')).length, 1);
+  });
+
+  test('#195 preferred file boundaries still fit within the section bound', async () => {
+    const names = Array.from({ length: 21 }, (_, i) => `file-${i}.mjs`);
+    const patch = names.map((name) => largeFile(name, 'x'.repeat(16_500))).join('');
+    const d = await measuredReality(() => patch, { files: names })
+      .readDiff({ baseSha: BASE_SHA, headSha: HEAD_SHA_1 });
+    assert.ok(d.sections.length <= reviewLimits.sections);
+    assert.equal(d.sections.map(({ text }) => text).join(''), patch);
+    assert.equal(d.bytes, Buffer.byteLength(patch));
+  });
+
+  test('#195 a large inline inventory cannot publish an oversized journal receipt', async () => {
+    const files = Array.from({ length: 400 }, (_, i) => `src/${'x'.repeat(170)}-${i}.mjs`);
+    const fx = beginRepairScenario({ readDiff: () => ({ files, patch: fullPatch, truncated: false }) });
+    const result = await fx.run(await fx.start(), async (_prompt, { label }) =>
+      label.startsWith('v2:build:') ? buildHead(fx.state) : cleanReview());
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /receipt exceeds the journal limit/);
+    assert.equal(fx.state.reviews.length, 0);
+    assert.equal(fx.state.comments.length, 0);
+  });
+
+  test('#195 over-budget streamed repair holds at exact EOF size without stat or full fallback', async () => {
+    const total = 17 * 1024 * 1024 + 19;
+    const script = `const b = Buffer.alloc(65536, 120); for (let n = ${total}; n > 0; n -= b.length) process.stdout.write(b.subarray(0, n));`;
+    const large = measuredReality(null, { execPatch: (options) => defaultExec(process.execPath, ['-e', script], options) });
+    const reads = [];
+    const fx = beginRepairScenario({
+      readDiff(_state, params) {
+        reads.push(params.baseSha);
+        return params.baseSha === HEAD_SHA_1 ? large.readDiff(params) : { files: ['watch.mjs'], patch: fullPatch, stat: 'watch changed', truncated: false };
+      },
+    });
+    const result = await fx.run(await fx.start(), async (_prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+      assert.match(label, /panel-1:/);
+      return cleanReview(label.includes(':architecture:') ? { verdict: 'changes_requested', findings: [cadenceSymptoms] } : {});
+    });
+    assert.equal(result.status, 'blocked');
+    assert.deepEqual(reads, [BASE_SHA, HEAD_SHA_1]);
+    assert.match(result.blocker, new RegExp(`delta patch review held.*${total} measured patch bytes.*${reviewLimits.patchBytes} patch bytes.*Split the change`));
+    for (const sha of [BASE_SHA, HEAD_SHA_1, HEAD_SHA_2]) assert.ok(result.blocker.includes(sha));
+    assert.equal(result.repairs.consumed, 1);
+    assert.equal(fx.state.comments.length, 0);
+  });
+
+  test('#195 incomplete, mismatched and stale section evidence cannot publish a review or proof', async (t) => {
+    for (const mode of ['missing section', 'mismatched hash', 'missing receipt', 'mismatched receipt', 'missing lens',
+      'missing comparison', 'prompt bound', 'head', 'base', 'acceptance', 'policy', 'patch']) await t.test(mode, async () => {
+      const source = measuredReality(() => largeFull);
+      let changed = false;
+      const fx = beginRepairScenario({
+        async readDiff(_state, params) {
+          if (mode === 'base' && changed) return { files: [], patch: '', truncated: true };
+          const diff = await source.readDiff(params);
+          if (mode === 'missing section') diff.sections.pop();
+          if (mode === 'mismatched hash') diff.sections[0].text = 'wrong';
+          if (mode === 'patch' && changed) return measuredReality(() => largeFull.replace('PINNED_RUNTIME', 'ALTERED_RUNTIME')).readDiff(params);
+          return diff;
+        },
+      });
+      const originalClaim = fx.journal.claim;
+      fx.journal.claim = (key, value) => {
+        if (key.endsWith(':architecture:1') && key.includes(':section-review:')) {
+          if (mode === 'missing receipt') return true;
+          if (mode === 'mismatched receipt') return originalClaim(key, { ...value, binding: '0'.repeat(64) });
+        }
+        return originalClaim(key, value);
+      };
+      const result = await fx.run(await fx.start(), async (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        assert.notEqual(mode, 'prompt bound', 'An oversized prompt must not be sent.');
+        if (mode === 'missing lens' && label.includes(':security:section-final:')) return null;
+        if (mode === 'missing comparison' && label.includes(':architecture:section-1:')) return sectionClean({ relatedSections: [999] });
+        if (label.includes(':architecture:section-final:')) {
+          changed = true;
+          if (mode === 'head') fx.state.pr.headSha = HEAD_SHA_2;
+          if (mode === 'base') fx.state.baseSha = BASE_SHA_2;
+          if (mode === 'acceptance') fx.state.issue.body += ' Changed.';
+          if (mode === 'policy') fx.state.policy = 'changed-policy';
+        }
+        return sectionClean();
+      }, mode === 'prompt bound' ? { phases: { review: { guidance: 'x'.repeat(reviewLimits.promptBytes) } } } : {});
+      assert.equal(result.status, 'blocked', result.blocker);
+      if (mode === 'prompt bound') assert.match(result.blocker, new RegExp(`${reviewLimits.promptBytes} prompt bytes`));
+      assert.equal(fx.state.reviews.length, 0);
+      assert.equal(fx.state.comments.length, 0);
+      assert.equal(result.repairs.consumed, 0);
+    });
+  });
+
+  test('#195 a section blocker survives interruption and another lens cannot dispose it', async () => {
+    const source = measuredReality(() => largeFull);
+    const fx = beginRepairScenario({ readDiff: (_state, params) => source.readDiff(params) });
+    const admission = await fx.start();
+    await assert.rejects(fx.run(admission, async (_prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.includes(':architecture:section-1:')) return sectionClean({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
+      if (label.includes(':architecture:section-2:')) throw Object.assign(new Error('Interrupted'), { name: 'AbortError' });
+      return sectionClean();
+    }), { name: 'AbortError' });
+    fx.runs.get(admission.runId).status = 'cancelled';
+    const result = await fx.run(await fx.start(), async (prompt, { label }) => {
+      assert.ok(prompt.includes(cadenceSymptoms));
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+      return sectionClean(label.includes(':engineering:section-final:') ? { dispositions: resolvePrior(prompt) } : {});
+    });
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /Repair budget exhausted/);
+    assert.equal(result.repairs.consumed, 1);
+    assert.ok(fx.state.reviews.some(({ body }) => body.includes(cadenceSymptoms)));
+    assert.equal(fx.state.comments.length, 0);
+  });
+  const limitedRead = () => ({
+    files: ['watch.mjs'], patch: fullPatch.slice(0, 10) + '\n...[diff truncated at 10 bytes]', truncated: true,
+  });
 
   test('createReality.readPr projects the REST branch and both repositories for ownership checks', async () => {
     const scope = makeScope();
@@ -1781,7 +2129,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     const authored = patchFor('base', 'initial');
     const repaired = patchFor('initial', 'repaired');
     const reads = [];
-    const readDiff = fixtureDiffReader((baseSha) => ({ files, patch: baseSha === BASE_SHA ? authored : repaired }));
+    const readDiff = measuredReality((baseSha) => baseSha === BASE_SHA ? authored : repaired, { files }).readDiff;
     const fx = beginRepairScenario({
       readDiff(_state, params) {
         reads.push([params.baseSha, params.headSha]);
@@ -2203,8 +2551,8 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         if (file === 'git') {
           assert.deepEqual(args.slice(-3), [HEAD_SHA_1, HEAD_SHA_2, '--']);
           assert.ok(args.includes('--no-ext-diff') && args.includes('--no-textconv'));
-          if (args.includes('--name-only')) return { stdout: 'watch.mjs\0path\nwith-newline.mjs\0' };
-          return { stdout: args.includes('--stat') ? '2 files changed\n' : repairPatch };
+          if (args.includes('--name-only')) return measured('watch.mjs\0path\nwith-newline.mjs\0', options.measureStdout);
+          return args.includes('--stat') ? { stdout: '2 files changed\n' } : measured(repairPatch, options.measureStdout);
         }
         const reply = (value) => ({ stdout: JSON.stringify(value) });
         if (args.includes('repos/octo/demo/pulls/101/reviews?per_page=100')) {
@@ -2224,7 +2572,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     const diff = await reality.readDiff(request);
     assert.equal(diff.patch, repairPatch);
     assert.deepEqual(diff.files, ['watch.mjs', 'path\nwith-newline.mjs']);
-    assert.equal((await reality.readDiff({ ...request, maxBytes: 10 })).truncated, true);
+    assert.equal((await reality.readDiff({ ...request, maxBytes: 10 })).sections[0].text, repairPatch);
     const posted = await reality.postReviewIdempotent({ pr: 101, headSha: HEAD_SHA_2, marker, body, verify: true });
     assert.equal(posts, 1);
     assert.equal(posted.id, stored.id);
