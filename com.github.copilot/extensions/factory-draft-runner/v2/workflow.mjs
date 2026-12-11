@@ -846,6 +846,8 @@ export function defineAutonomousWorkflow({
         .map((key) => journal.read(key))).sort((a, b) => a.round.iter - b.round.iter) : [];
       if (!item) reviewHistory.push(...legacyReviews.slice(-8).map(({ round }) => round));
       const handledFeedbackIds = new Set();
+      // Best-effort scans cannot establish that previously observed feedback was cleared during checkout cleanup.
+      const pendingFeedback = new Map();
       let baseline = itemEvidence?.reviews.at(-1);
       let repairInputs;
       const candidateHold = (blocker) => {
@@ -1045,8 +1047,12 @@ export function defineAutonomousWorkflow({
 
         // Inspect the published head before local sync or a retained repair can advance it.
         const freshFeedback = !nextTask || mustCheckFeedback ? await readFreshFeedback() : [];
+        if (!mustCheckFeedback) {
+          for (const entry of freshFeedback) pendingFeedback.set(entry.id, entry);
+        }
+        const feedback = mustCheckFeedback ? freshFeedback : [...pendingFeedback.values()];
         if (mustCheckFeedback && nextTask === 'fix-comments') {
-          if (!freshFeedback.length) nextTask = null;
+          if (!feedback.length) nextTask = null;
           taskDetails = '';
         }
 
@@ -1080,7 +1086,7 @@ export function defineAutonomousWorkflow({
           } else if (wt.dirtyFiles.length) {
             nextTask = 'clean-dirty';
             taskDetails = `Uncommitted working-tree changes:\n${wt.dirtyFiles.join('\n')}`;
-          } else if (freshFeedback.length) {
+          } else if (feedback.length) {
             nextTask = 'fix-comments';
           } else if (wt.commitsAhead === 0) {
             nextTask = 'implement';
@@ -1088,7 +1094,7 @@ export function defineAutonomousWorkflow({
         }
 
         if (nextTask) {
-          const feedbackForRepair = ['resolve-conflicts', 'clean-dirty'].includes(nextTask) ? [] : freshFeedback;
+          const feedbackForRepair = ['resolve-conflicts', 'clean-dirty'].includes(nextTask) ? [] : feedback;
           const repairDetails = [taskDetails, feedbackForRepair.length && `Trusted PR feedback:\n${describeFeedback(feedbackForRepair)}`]
             .filter(Boolean).join('\n\n');
           const isBuild = nextTask === 'implement' && (!item || !pr && !itemEvidence.writes.some(({ ordinal }) => ordinal === 0));
@@ -1296,6 +1302,16 @@ export function defineAutonomousWorkflow({
             consumeIteration('dirty-worktree');
             continue;
           }
+          if (feedback.length && !feedbackForRepair.length) {
+            nextTask = 'fix-comments';
+            taskDetails = '';
+            lastBlocker = 'Trusted PR feedback remains after checkout cleanup.';
+            consumeIteration('pr-feedback-after-cleanup');
+            if (!budgetAt(iter).remaining) {
+              return exhaust(iter, { phase: 'Address', taskKind: nextTask, detail: boundedText(describeFeedback(feedback), 2_500) });
+            }
+            continue;
+          }
           if (wt.commitsAhead === 0) {
             nextTask = 'implement';
             taskDetails = 'No commits exist ahead of base. Implement the plan and commit your changes in the worktree.';
@@ -1305,13 +1321,11 @@ export function defineAutonomousWorkflow({
           }
           nextTask = null;
           taskDetails = '';
-          for (const { id } of feedbackForRepair) handledFeedbackIds.add(id);
-          if (mustCheckFeedback && freshFeedback.length && !feedbackForRepair.length) {
-            nextTask = 'fix-comments';
-            taskDetails = describeFeedback(freshFeedback);
-            lastBlocker = 'Trusted PR feedback remains after checkout cleanup.';
-            consumeIteration('pr-feedback-after-cleanup');
-            continue;
+          if (!mustCheckFeedback) {
+            for (const { id } of feedbackForRepair) {
+              pendingFeedback.delete(id);
+              handledFeedbackIds.add(id);
+            }
           }
         }
 

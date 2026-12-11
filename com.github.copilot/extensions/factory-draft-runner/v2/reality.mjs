@@ -443,11 +443,44 @@ export function createReality({
   }
 
   const trustedAssociations = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+  const isTrustedReviewer = (login, type, association) =>
+    typeof login === 'string' && login && type !== 'Bot' && login.toLowerCase() !== actor.toLowerCase() &&
+    trustedAssociations.has(association);
+  const hasFeedbackBody = (body) => typeof body === 'string' && body.trim() && !body.includes('<!-- workloom:v2-');
 
   async function readPrFeedback({ pr, headSha, requireComplete = false, signal }) {
     const items = [];
-    // 1. Query unresolved, non-outdated review threads via GraphQL; require trusted collaborator & exclude actor/bots.
     const [repoOwner, repoName] = repository.split('/');
+    const target = { owner: repoOwner, name: repoName, number: pr };
+    const commentFields = 'pageInfo{ hasNextPage endCursor } nodes{ id databaseId body author{ login __typename } authorAssociation }';
+    const exactPull = (data) => {
+      const pull = data?.repository?.pullRequest;
+      if (requireComplete && (!isSha(headSha) || pull?.headRefOid !== headSha)) {
+        throw new Error('Review threads could not be verified on the exact PR head.');
+      }
+      return pull;
+    };
+    let remainingPages = 20;
+    async function* readConnection(readPage, label, initialPage) {
+      const cursors = new Set();
+      let after = null;
+      let page = initialPage;
+      while (true) {
+        if (page === undefined) {
+          if (remainingPages-- <= 0) throw new Error(`${label} scan could not be completed within the page limit.`);
+          page = await readPage(after);
+        }
+        if (!Array.isArray(page?.nodes) || page.nodes.some((node) => !node) || typeof page.pageInfo?.hasNextPage !== 'boolean') {
+          throw new Error(`${label} page could not be verified.`);
+        }
+        yield* page.nodes;
+        if (!page.pageInfo.hasNextPage) return;
+        after = page.pageInfo.endCursor;
+        if (typeof after !== 'string' || !after || cursors.has(after)) throw new Error(`${label} cursor could not be verified.`);
+        cursors.add(after);
+        page = undefined;
+      }
+    }
     const readThreads = async (after) => {
       const data = await ghGraphql(
         `query($owner:String!,$name:String!,$number:Int!,$after:String){
@@ -457,95 +490,86 @@ export function createReality({
               reviewThreads(first:50, after:$after){
                 pageInfo{ hasNextPage endCursor }
                 nodes{
+                  id
                   isResolved
                   isOutdated
                   path
                   line
-                  comments(last:1){
-                    nodes{
-                      databaseId
-                      body
-                      author{ login __typename }
-                      authorAssociation
-                      commit{ oid }
-                    }
-                  }
+                  comments(first:20){ ${commentFields} }
                 }
               }
             }
           }
         }`,
-        { owner: repoOwner, name: repoName, number: pr, after },
+        { ...target, after },
         signal
       );
-      const pull = data?.repository?.pullRequest;
-      const page = pull?.reviewThreads;
-      if (requireComplete && (!isSha(headSha) || pull?.headRefOid !== headSha ||
-          !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== 'boolean')) {
-        throw new Error('Review threads could not be verified on the exact PR head.');
-      }
-      return page;
+      return exactPull(data)?.reviewThreads;
+    };
+    const readComments = async (thread, after) => {
+      if (!thread) throw new Error('Review thread identity could not be verified.');
+      const data = await ghGraphql(
+        `query($owner:String!,$name:String!,$number:Int!,$thread:ID!,$after:String!){
+          repository(owner:$owner,name:$name){ pullRequest(number:$number){ headRefOid } }
+          node(id:$thread){ ... on PullRequestReviewThread{ id comments(first:20, after:$after){ ${commentFields} } } }
+        }`,
+        { ...target, thread, after },
+        signal
+      );
+      exactPull(data);
+      if (data?.node?.id !== thread) throw new Error('Review comment page no longer matches the original thread.');
+      return data.node.comments;
     };
     try {
-      const threads = [];
-      const cursors = new Set();
-      let after = null;
-      do {
-        const page = await readThreads(after);
-        threads.push(...(page?.nodes ?? []));
-        if (!requireComplete || !page.pageInfo.hasNextPage) break;
-        after = page.pageInfo.endCursor;
-        if (typeof after !== 'string' || !after || cursors.has(after) || cursors.size >= 19) {
-          throw new Error('Review thread scan could not be completed within the page limit.');
+      for await (const thread of readConnection(readThreads, 'Review thread')) {
+        if (typeof thread.isResolved !== 'boolean' || typeof thread.isOutdated !== 'boolean') {
+          throw new Error('Review thread state could not be verified.');
         }
-        cursors.add(after);
-      } while (after);
-      for (const thread of threads) {
         if (thread.isResolved || thread.isOutdated) continue;
-        const comments = thread.comments?.nodes ?? [];
-        const latest = comments.at(-1);
-        if (!latest || typeof latest.body !== 'string' || !latest.body.trim()) continue;
-        if (latest.body.includes('<!-- workloom:v2-')) continue;
-        const login = latest.author?.login ?? '';
-        if (!login || latest.author?.__typename === 'Bot') continue;
-        if (login.toLowerCase() === actor.toLowerCase()) continue;
-        if (!trustedAssociations.has(latest.authorAssociation)) continue;
-        if (headSha && latest.commit?.oid && latest.commit.oid !== headSha) continue;
-        items.push({
-          id: `thread:${latest.databaseId ?? `${thread.path}:${thread.line}`}`,
-          author: login,
-          path: thread.path ?? null,
-          line: thread.line ?? null,
-          body: sanitizeText(latest.body).slice(0, 1200),
-        });
+        if (!thread.comments) throw new Error('Review thread comments could not be verified.');
+        // The live thread state determines applicability, not the comment's original commit or latest reply.
+        for await (const comment of readConnection((after) => readComments(thread.id, after), 'Review comment', thread.comments)) {
+          const login = comment.author?.login;
+          if (!isTrustedReviewer(login, comment.author?.__typename, comment.authorAssociation) || !hasFeedbackBody(comment.body)) continue;
+          const id = comment.databaseId ?? comment.id;
+          if (id == null) throw new Error('Review comment identity could not be verified.');
+          items.push({
+            id: `thread:${id}`,
+            author: login,
+            path: thread.path ?? null,
+            line: thread.line ?? null,
+            body: sanitizeText(comment.body).slice(0, 1200),
+          });
+        }
       }
     } catch (error) {
       if (requireComplete || signal?.aborted) throw error;
       // Ordinary feedback scans can still use review-level evidence.
     }
 
-    // 2. Include active CHANGES_REQUESTED reviews bound to headSha from trusted collaborators (excluding actor/bots).
     const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal }).catch((error) => {
       if (requireComplete || signal?.aborted) throw error;
       return [];
     });
     if (requireComplete && !Array.isArray(reviews)) throw new Error('Review-level feedback could not be verified.');
     const latestByUser = new Map();
+    const currentComments = [];
     for (const r of Array.isArray(reviews) ? reviews : []) {
-      const login = r.user?.login?.toLowerCase();
-      if (!login || r.user?.type === 'Bot' || login === actor.toLowerCase()) continue;
-      if (!trustedAssociations.has(r.author_association)) continue;
+      const login = r.user?.login;
+      if (!isTrustedReviewer(login, r.user?.type, r.author_association)) continue;
       if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) {
-        latestByUser.set(login, r);
+        latestByUser.set(login.toLowerCase(), r);
+      } else if (r.state === 'COMMENTED') {
+        currentComments.push(r);
       }
     }
-    for (const r of latestByUser.values()) {
-      if (r.state !== 'CHANGES_REQUESTED') continue;
+    const activeRequests = [...latestByUser.values()].filter((review) => review.state === 'CHANGES_REQUESTED');
+    for (const r of currentComments.concat(activeRequests)) {
       if (headSha && r.commit_id && r.commit_id !== headSha) continue;
-      if (typeof r.body !== 'string' || !r.body.trim() || r.body.includes('<!-- workloom:v2-')) continue;
+      if (!hasFeedbackBody(r.body)) continue;
       items.push({
         id: `review:${r.id}`,
-        author: r.user?.login ?? 'reviewer',
+        author: r.user.login,
         path: null,
         line: null,
         body: sanitizeText(r.body).slice(0, 1200),

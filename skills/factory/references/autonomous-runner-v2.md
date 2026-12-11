@@ -138,7 +138,12 @@ successor. The successor checks them again before effects, preserves the
 worktree, PR, endpoint and consumed allowance, and uses the ordinary Test,
 Review, Prove and Deliver gates. It scans for trusted feedback on the current
 published head before a repair can advance that head, and rechecks before proof
-and delivery. New feedback uses the remaining repair allowance; an incomplete
-scan holds delivery rather than treating feedback as absent. Changed or unverifiable candidates and
+and delivery. The scan includes trusted review bodies on that head and trusted
+comments in unresolved, non-outdated threads, even when the comment was written
+on an earlier revision or followed by a self or untrusted reply. New feedback
+uses the remaining repair allowance. Checkout cleanup does not consume or
+discard the feedback itself; Address must assess it before validation and
+publication proceed. An incomplete successor scan holds delivery rather than
+treating feedback as absent. Changed or unverifiable candidates and
 uncertain effects hold for reconciliation; neither a stale answer nor a
 previously granted unit can authorize another destination or a policy waiver.
