@@ -443,14 +443,15 @@ export function createReality({
   }
 
   const trustedAssociations = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+  const knownAssociations = new Set([...trustedAssociations, 'CONTRIBUTOR', 'FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR', 'MANNEQUIN', 'NONE']);
+  const hasReviewerIdentity = (login, type, association) =>
+    typeof login === 'string' && login.trim() && typeof type === 'string' && type.trim() && knownAssociations.has(association);
   const isTrustedReviewer = (login, type, association) =>
-    typeof login === 'string' && login && type !== 'Bot' && login.toLowerCase() !== actor.toLowerCase() &&
-    trustedAssociations.has(association);
+    type !== 'Bot' && login.toLowerCase() !== actor.toLowerCase() && trustedAssociations.has(association);
   const hasFeedbackBody = (body) => typeof body === 'string' && body.trim() &&
     !/^<!-- workloom:v2-[\w:-]+ -->$/.test(body.trim());
 
   async function readPrFeedback({ pr, headSha, requireComplete = false, signal }) {
-    const items = [];
     let complete = true;
     const incomplete = (error) => {
       if (requireComplete || signal?.aborted || error?.name === 'AbortError') throw error;
@@ -466,14 +467,13 @@ export function createReality({
       }
       return pull;
     };
-    let remainingPages = 20;
-    async function* readConnection(readPage, label, initialPage) {
+    async function* readConnection(budget, readPage, label, initialPage) {
       const cursors = new Set();
       let after = null;
       let page = initialPage;
       while (true) {
         if (page === undefined) {
-          if (remainingPages-- <= 0) throw new Error(`${label} scan could not be completed within the page limit.`);
+          if (budget.pages-- <= 0) throw new Error(`${label} scan could not be completed within the page limit.`);
           page = await readPage(after);
         }
         if (!Array.isArray(page?.nodes) || page.nodes.some((node) => !node) || typeof page.pageInfo?.hasNextPage !== 'boolean') {
@@ -526,72 +526,104 @@ export function createReality({
       if (data?.node?.id !== thread) throw new Error('Review comment page no longer matches the original thread.');
       return data.node.comments;
     };
-    try {
-      for await (const thread of readConnection(readThreads, 'Review thread')) {
-        if (typeof thread.isResolved !== 'boolean' || typeof thread.isOutdated !== 'boolean') {
-          throw new Error('Review thread state could not be verified.');
+    const readSnapshot = async () => {
+      const entries = [];
+      const fingerprint = createHash('sha256');
+      const record = (...fields) => fingerprint.update(digest(fields));
+      const budget = { pages: 20 };
+      const threadIds = new Set();
+      const commentIds = new Set();
+      try {
+        for await (const thread of readConnection(budget, readThreads, 'Review thread')) {
+          if (typeof thread.id !== 'string' || !thread.id ||
+              typeof thread.isResolved !== 'boolean' || typeof thread.isOutdated !== 'boolean') {
+            throw new Error('Review thread identity or state could not be verified.');
+          }
+          if (threadIds.has(thread.id)) incomplete(new Error('Review thread repeated during pagination.'));
+          threadIds.add(thread.id);
+          record('thread', thread.id, thread.isResolved, thread.isOutdated, thread.path, thread.line);
+          if (thread.isResolved) continue;
+          if (!thread.comments) throw new Error('Review thread comments could not be verified.');
+          // The live thread state determines applicability, not the comment's original commit or latest reply.
+          for await (const comment of readConnection(budget, (after) => readComments(thread.id, after), 'Review comment', thread.comments)) {
+            const id = comment.databaseId ?? comment.id;
+            const { login, __typename: type } = comment.author ?? {};
+            const association = comment.authorAssociation;
+            if (!(Number.isSafeInteger(id) || typeof id === 'string' && id) ||
+                !hasReviewerIdentity(login, type, association) || typeof comment.body !== 'string') {
+              incomplete(new Error('Review comment identity, reviewer identity or body could not be verified.'));
+              continue;
+            }
+            if (commentIds.has(String(id))) incomplete(new Error('Review comment repeated during pagination.'));
+            commentIds.add(String(id));
+            record('comment', id, login, type, association, comment.body);
+            if (!isTrustedReviewer(login, type, association) || !hasFeedbackBody(comment.body)) continue;
+            entries.push({
+              id: `thread:${id}`,
+              author: login,
+              path: thread.path ?? null,
+              line: thread.line ?? null,
+              ...(thread.isOutdated && { outdated: true }),
+              body: sanitizeText(comment.body),
+            });
+          }
         }
-        if (thread.isResolved) continue;
-        if (!thread.comments) throw new Error('Review thread comments could not be verified.');
-        // The live thread state determines applicability, not the comment's original commit or latest reply.
-        for await (const comment of readConnection((after) => readComments(thread.id, after), 'Review comment', thread.comments)) {
-          const login = comment.author?.login;
-          if (!isTrustedReviewer(login, comment.author?.__typename, comment.authorAssociation)) continue;
-          if (typeof comment.body !== 'string') throw new Error('Review comment body could not be verified.');
-          if (!hasFeedbackBody(comment.body)) continue;
-          const id = comment.databaseId ?? comment.id;
-          if (id == null) throw new Error('Review comment identity could not be verified.');
-          items.push({
-            id: `thread:${id}`,
-            author: login,
-            path: thread.path ?? null,
-            line: thread.line ?? null,
-            ...(thread.isOutdated && { outdated: true }),
-            body: sanitizeText(comment.body),
-          });
-        }
+      } catch (error) {
+        incomplete(error);
       }
-    } catch (error) {
-      incomplete(error);
-    }
 
-    const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal }).catch((error) => {
-      incomplete(error);
-      return [];
-    });
-    if (!Array.isArray(reviews)) incomplete(new Error('Review-level feedback could not be verified.'));
-    const latestOpinionByUser = new Map();
-    const commentedReviews = [];
-    const reviewIds = new Set();
-    for (const r of Array.isArray(reviews) ? reviews : []) {
-      if (!Number.isSafeInteger(r?.id) || reviewIds.has(r.id) ||
-          !['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED', 'PENDING'].includes(r.state) ||
-          r.body !== null && typeof r.body !== 'string') {
-        incomplete(new Error('Review-level feedback identity, state or body could not be verified.'));
-        continue;
-      }
-      reviewIds.add(r.id);
-      const login = r.user?.login;
-      if (!isTrustedReviewer(login, r.user?.type, r.author_association)) continue;
-      // Dismissal retracts that review, not another active request from the same reviewer.
-      if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED') {
-        latestOpinionByUser.set(login.toLowerCase(), r);
-      } else if (r.state === 'COMMENTED') {
-        commentedReviews.push(r);
-      }
-    }
-    const activeRequests = [...latestOpinionByUser.values()].filter((review) => review.state === 'CHANGES_REQUESTED');
-    for (const r of commentedReviews.concat(activeRequests)) {
-      if (r.state !== 'CHANGES_REQUESTED' && !hasFeedbackBody(r.body)) continue;
-      items.push({
-        id: `review:${r.id}`,
-        author: r.user.login,
-        path: null,
-        line: null,
-        state: r.state,
-        reviewedHead: isSha(r.commit_id) ? r.commit_id : null,
-        body: sanitizeText(r.body),
+      const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal }).catch((error) => {
+        incomplete(error);
+        return [];
       });
+      if (!Array.isArray(reviews)) incomplete(new Error('Review-level feedback could not be verified.'));
+      const latestOpinionByUser = new Map();
+      const commentedReviews = [];
+      const reviewIds = new Set();
+      for (const r of Array.isArray(reviews) ? reviews : []) {
+        const { login, type } = r?.user ?? {};
+        const association = r?.author_association;
+        if (!Number.isSafeInteger(r?.id) || reviewIds.has(r.id) ||
+            !hasReviewerIdentity(login, type, association) ||
+            !['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED', 'PENDING'].includes(r.state) ||
+            r.body !== null && typeof r.body !== 'string') {
+          incomplete(new Error('Review-level feedback identity, state, body or reviewer identity could not be verified.'));
+          continue;
+        }
+        reviewIds.add(r.id);
+        record('review', r.id, login, type, association, r.state, r.commit_id, r.body);
+        if (!isTrustedReviewer(login, type, association)) continue;
+        // Dismissal retracts that review, not another active request from the same reviewer.
+        if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED') {
+          latestOpinionByUser.set(login.toLowerCase(), r);
+        } else if (r.state === 'COMMENTED') {
+          commentedReviews.push(r);
+        }
+      }
+      const activeRequests = [...latestOpinionByUser.values()].filter((review) => review.state === 'CHANGES_REQUESTED');
+      for (const r of commentedReviews.concat(activeRequests)) {
+        if (r.state !== 'CHANGES_REQUESTED' && !hasFeedbackBody(r.body)) continue;
+        entries.push({
+          id: `review:${r.id}`,
+          author: r.user.login,
+          path: null,
+          line: null,
+          state: r.state,
+          reviewedHead: isSha(r.commit_id) ? r.commit_id : null,
+          body: sanitizeText(r.body),
+        });
+      }
+      return { entries, fingerprint: fingerprint.digest('hex') };
+    };
+    const first = await readSnapshot();
+    const entries = first.entries;
+    if (complete) {
+      // The exact head alone cannot detect thread resolutions or edits between pages.
+      const second = await readSnapshot();
+      if (!complete || first.fingerprint !== second.fingerprint) {
+        incomplete(new Error('PR feedback changed while verifying the paginated scan.'));
+        entries.push(...second.entries);
+      }
     }
     if (complete) {
       try {
@@ -602,7 +634,7 @@ export function createReality({
         incomplete(error);
       }
     }
-    return { entries: items, complete };
+    return { entries, complete };
   }
 
   function detectValidationCommands(worktree, baseSha, explicitCommands) {

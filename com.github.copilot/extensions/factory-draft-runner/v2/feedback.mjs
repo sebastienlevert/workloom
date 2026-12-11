@@ -4,6 +4,15 @@ import { sanitizeText } from './sanitize.mjs';
 
 const feedbackLimit = 48_000;
 
+function competingVersion(rows) {
+  const seen = new Set();
+  for (const { id } of rows) {
+    const key = String(id);
+    if (seen.has(key)) return key;
+    seen.add(key);
+  }
+}
+
 export function createFeedbackLedger(journal, prefixes = []) {
   const projections = new Map();
   const assessments = new Map();
@@ -40,9 +49,7 @@ export function createFeedbackLedger(journal, prefixes = []) {
         projections.set(pr, { sequence, snapshot: { rows: [...rows.values()], hold } });
       }
       const { sequence, snapshot } = projections.get(pr);
-      // Only a complete exact-head scan can replace the active set. Partial reads add obligations.
-      const rows = new Map(complete ? [] : snapshot.rows.map((row) => [row.version, row]));
-      let hold = complete ? undefined : snapshot.hold;
+      const observed = new Map();
       for (const entry of entries) {
         assert((typeof entry?.id === 'string' && entry.id || Number.isSafeInteger(entry?.id)) &&
           typeof entry.author === 'string' && entry.author && typeof entry.body === 'string',
@@ -52,8 +59,12 @@ export function createFeedbackLedger(journal, prefixes = []) {
         const version = digest([id, author, state, reviewedHead, digest(entry.body)]);
         const record = Object.fromEntries(Object.entries({ version, id, author, path, line, state, reviewedHead, outdated, body })
           .filter(([, value]) => value !== undefined));
-        rows.set(version, Buffer.byteLength(JSON.stringify(record)) > feedbackLimit ? { version, id, oversized: true } : record);
+        observed.set(version, Buffer.byteLength(JSON.stringify(record)) > feedbackLimit ? { version, id, oversized: true } : record);
       }
+      // Partial reads add obligations but cannot choose between versions of the same source.
+      const replace = complete && competingVersion(observed.values()) === undefined;
+      const rows = replace ? observed : new Map([...snapshot.rows.map((row) => [row.version, row]), ...observed]);
+      let hold = replace ? undefined : snapshot.hold;
       let active = [...rows.values()].sort((a, b) => a.version.localeCompare(b.version));
       const oversized = active.find((row) => row.oversized);
       if (Buffer.byteLength(JSON.stringify(active)) > feedbackLimit) {
@@ -67,6 +78,9 @@ export function createFeedbackLedger(journal, prefixes = []) {
       }
       assert(!hold, hold);
       assert(!oversized, `Trusted PR feedback ${oversized?.id} exceeds the assessment bound; reconcile the full finding before proceeding.`);
+      const competing = competingVersion(active);
+      assert(competing === undefined,
+        `Trusted PR feedback ${competing} has competing versions; reconcile with a complete scan before proceeding.`);
       return active;
     },
     read(candidate, version) {

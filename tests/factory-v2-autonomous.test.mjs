@@ -7,6 +7,7 @@ import test from 'node:test';
 import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { handleV2Action, v2IssueKey } from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
+import { createFeedbackLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/feedback.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
 import { defineAutonomousWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
 import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
@@ -1274,6 +1275,7 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
   let finalHead = HEAD_SHA_1;
   let repeatedCursor = false;
   let feedbackChanged = false;
+  let unknownIdentity;
   const page = (nodes, endCursor = null) => ({ nodes, pageInfo: { hasNextPage: Boolean(endCursor), endCursor } });
   const comment = (databaseId, body, login = 'bob', authorAssociation = 'COLLABORATOR', oid = HEAD_SHA_1, type = 'User') =>
     ({ databaseId, body, author: { login, __typename: type }, authorAssociation, commit: { oid } });
@@ -1306,8 +1308,10 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
         assert.match(query, /comments\(first:\d+\)/);
         const reviewThreads = after ? page([
           threadPage('thread-4', page([
-            comment(7, feedbackChanged ? 'Only guard against missing input.'
+            { ...comment(7, feedbackChanged ? 'Only guard against missing input.'
               : 'Guard against empty input; the quoted marker is `<!-- workloom:v2-review:example -->`.', 'bob', 'COLLABORATOR', BASE_SHA),
+              ...(unknownIdentity === 'comment author' && { author: null }),
+              ...(unknownIdentity === 'comment association' && { authorAssociation: null }) },
             comment(8, 'No change needed.', 'stranger', 'NONE'),
             comment(9, 'Acknowledged.', 'robot', 'MEMBER', HEAD_SHA_1, 'Bot'),
           ])),
@@ -1323,7 +1327,9 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
       }
       if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/reviews?per_page=100')) {
         return { stdout: JSON.stringify([
-          review(20, feedbackChanged ? 'DISMISSED' : 'CHANGES_REQUESTED', 'Still-active old request', { commit: BASE_SHA }),
+          { ...review(20, feedbackChanged ? 'DISMISSED' : 'CHANGES_REQUESTED', 'Still-active old request', { commit: BASE_SHA }),
+            ...(unknownIdentity === 'review author' && { user: null }),
+            ...(unknownIdentity === 'review association' && { author_association: undefined }) },
           review(21, 'COMMENTED', 'Handle recovery after cancellation.'),
           review(22, 'COMMENTED', 'Do not treat me as trusted.', { login: 'stranger', association: 'NONE' }),
           review(23, 'COMMENTED', 'Old comment', { commit: BASE_SHA }),
@@ -1357,7 +1363,20 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
   assert.equal(feedback[6].state, 'CHANGES_REQUESTED');
   assert.match(feedback[7].body, /Handle failed retries\.$/);
   assert.equal(feedback[8].body, '');
-  assert.deepEqual(cursors, [[null, null], ['thread-1', 'next-comment-page'], [null, 'next-thread-page']]);
+  const traversal = [[null, null], ['thread-1', 'next-comment-page'], [null, 'next-thread-page']];
+  assert.deepEqual(cursors, traversal.concat(traversal));
+  for (const kind of ['comment author', 'comment association', 'review author', 'review association']) {
+    unknownIdentity = kind;
+    const id = kind.startsWith('comment') ? 'thread:7' : 'review:20';
+    const ledger = createFeedbackLedger();
+    ledger.observe(101, { entries: feedback, complete });
+    const partial = await reality.readPrFeedback({ ...request, requireComplete: false });
+    assert.equal(partial.complete, false, kind);
+    assert.ok(!partial.entries.some((entry) => entry.id === id), kind);
+    assert.ok(ledger.observe(101, partial).some((entry) => entry.id === id), kind);
+    await assert.rejects(() => reality.readPrFeedback(request), /reviewer identity/);
+  }
+  unknownIdentity = undefined;
   feedbackChanged = true;
   const current = await reality.readPrFeedback({ ...request, requireComplete: false });
   assert.equal(current.complete, true);
@@ -1374,6 +1393,57 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
   commentPageHead = HEAD_SHA_1;
   repeatedCursor = true;
   await assert.rejects(() => reality.readPrFeedback(request), /Review comment cursor could not be verified/);
+});
+
+test('createReality.readPrFeedback cannot retire feedback from a mixed paginated snapshot', async (t) => {
+  for (const kind of ['thread swap between pages', 'review dismissal changed during verification']) await t.test(kind, async () => {
+    let active = 'both';
+    let move = false;
+    const reality = createReality({ repository: 'octo/demo', actor: 'alice', async exec(_file, args, { input }) {
+      if (args.includes('graphql')) {
+        const { query, variables: { after } } = JSON.parse(input);
+        const pullRequest = { headRefOid: HEAD_SHA_1 };
+        if (query.includes('reviewThreads(')) {
+          if (after && move && kind === 'thread swap between pages') {
+            active = 'first';
+            move = false;
+          }
+          const id = after ? 'second' : 'first';
+          pullRequest.reviewThreads = {
+            nodes: [{ id, isOutdated: false, isResolved: active !== 'both' && id !== active, comments: {
+              nodes: [{ id: `comment-${id}`, body: `Retain ${id} coverage.`,
+                author: { login: 'bob', __typename: 'User' }, authorAssociation: 'COLLABORATOR' }],
+              pageInfo: { hasNextPage: false },
+            } }],
+            pageInfo: { hasNextPage: !after, endCursor: 'second' },
+          };
+        }
+        return { stdout: JSON.stringify({ data: { repository: { pullRequest } } }) };
+      }
+      assert.ok(args.includes('repos/octo/demo/pulls/101/reviews?per_page=100'));
+      const state = move && kind === 'review dismissal changed during verification' ? 'DISMISSED' : 'CHANGES_REQUESTED';
+      if (state === 'DISMISSED') move = false;
+      return { stdout: JSON.stringify([{ id: 20, state, body: 'Keep the fallback.',
+        user: { login: 'bob', type: 'User' }, author_association: 'COLLABORATOR' }]) };
+    } });
+    const ledger = createFeedbackLedger();
+    const request = { pr: 101, headSha: HEAD_SHA_1 };
+    ledger.observe(101, await reality.readPrFeedback({ ...request, requireComplete: true }));
+    const enableChange = () => {
+      active = kind === 'thread swap between pages' ? 'second' : 'both';
+      move = true;
+    };
+    enableChange();
+    const partial = await reality.readPrFeedback(request);
+    assert.equal(partial.complete, false);
+    assert.equal(ledger.observe(101, partial).length, 3);
+    enableChange();
+    await assert.rejects(() => reality.readPrFeedback({ ...request, requireComplete: true }), /feedback changed/);
+    if (kind === 'thread swap between pages') {
+      const verified = await reality.readPrFeedback({ ...request, requireComplete: true });
+      assert.deepEqual(ledger.observe(101, verified).map(({ id }) => id).sort(), ['review:20', 'thread:comment-first']);
+    }
+  });
 });
 
   function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), workspace, ...realityOverrides } = {}) {
@@ -1932,6 +2002,18 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
             assert.equal(fx.state.pushCalls, 0);
             assert.equal(fx.state.readyCalls, 0);
 
+            if (mode === 'edited comment') {
+              for (const entries of [active, []]) {
+                fx.reopenJournal();
+                fx.state.prFeedback = entries;
+                let workers = 0;
+                const competing = await fx.run(run, async () => { workers++; return { assessments: [] }; });
+                assert.equal(competing.status, 'blocked', competing.blocker);
+                assert.match(competing.blocker, /thread:50 has competing versions/);
+                assert.equal(workers, 0, 'Competing versions must not reach assessment or a write worker.');
+                assert.equal(fx.state.validateCalls + fx.state.pushCalls + fx.state.readyCalls + fx.state.mergeCalls, 0);
+              }
+            }
             fx.reopenJournal();
             complete = true;
             fx.state.prFeedback = active;

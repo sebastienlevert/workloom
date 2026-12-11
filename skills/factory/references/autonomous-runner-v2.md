@@ -145,9 +145,12 @@ do not hide feedback. Factory journals active feedback before checkout cleanup
 or repair. Only a complete scan of the exact published head can retire a
 resolved thread, a dismissed or superseded review, or an earlier version of
 an edited comment. A partial or failed scan cannot retire feedback. Factory
-holds rather than assessing truncated feedback; a later complete scan can
-clear that hold when the oversized finding is no longer active or has been
-shortened enough for independent assessment.
+treats missing author identity or association as incomplete, not as evidence
+that feedback is untrusted. Before retiring feedback, Factory requires two
+bounded reads of the paginated threads and reviews to agree on the same
+published head. It holds rather than assessing competing versions of a source
+or truncated feedback. A later complete scan can reconcile edits or clear an
+oversized-feedback hold after the finding is shortened or no longer active.
 
 An independent read-only assessment routes open feedback to Address within the
 remaining allowance and records why handled or non-actionable feedback need not
