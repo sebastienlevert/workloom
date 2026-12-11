@@ -2,6 +2,20 @@ import assert from 'node:assert/strict';
 import { digest } from '../journal.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
+export function reviewDiffProblem(diff, { requireChanges = false } = {}) {
+  if (diff == null) return 'unavailable';
+  if (typeof diff.truncated !== 'boolean' || typeof diff.patch !== 'string' || !Array.isArray(diff.files)) {
+    return 'invalid';
+  }
+  for (const file of diff.files) {
+    if (typeof file !== 'string' || !file.length || file.includes('\0')) return 'invalid';
+  }
+  if (diff.truncated) return 'truncated';
+  const hasPatch = Boolean(diff.patch.trim());
+  if (hasPatch !== (diff.files.length > 0)) return 'invalid';
+  return requireChanges && !hasPatch ? 'empty' : null;
+}
+
 export const issueAcceptance = (issue, number) => {
   assert(issue?.number === number && typeof issue.title === 'string' && typeof issue.body === 'string',
     'Original issue acceptance could not be read completely.');

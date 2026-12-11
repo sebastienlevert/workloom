@@ -14,7 +14,7 @@ import { createV2Reporter } from './progress.mjs';
 import { createReality } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
-import { assessFindings, boundedText, completeDiff, issueAcceptance, itemProgress, readItemEvidence, touchesBroadContract } from './evidence.mjs';
+import { assessFindings, boundedText, issueAcceptance, itemProgress, readItemEvidence, reviewDiffProblem, touchesBroadContract } from './evidence.mjs';
 
 export const workflowV2Name = 'workloom-factory-v2';
 
@@ -1297,7 +1297,8 @@ export function defineAutonomousWorkflow({
               try {
                 diff = await reality.readDiff({ worktree: scope.worktree, baseSha: baseline.headSha, headSha, signal: ctx.signal });
               } catch (error) { if (isHardAbort(error)) throw error; }
-              if (!completeDiff(diff) || !diff.patch.trim()) wideningReason = 'repair delta unavailable, empty or truncated';
+              const problem = reviewDiffProblem(diff, { requireChanges: true });
+              if (problem) wideningReason = `repair delta ${problem}`;
               else if (diff.broadImpact || touchesBroadContract(diff.files)) wideningReason = 'repair touches broader contracts';
               else wideningReason = null;
             }
@@ -1323,8 +1324,9 @@ export function defineAutonomousWorkflow({
             diff = await observed(`Full authored patch unavailable (${wideningReason})`, () => reality.readDiff({
               worktree: scope.worktree, baseSha, headSha, maxBytes: fullPatchLimit, signal: ctx.signal,
             }));
+            const problem = reviewDiffProblem(diff);
+            if (problem) candidateHold(`Full authored patch ${problem} (${wideningReason}); complete evidence is required for independent review.`);
           }
-          if (!completeDiff(diff)) candidateHold(`Complete ${mode} patch required for independent review (${wideningReason ?? 'repair delta'}).`);
           panelScope = { mode, wideningReason, previousHead: baseline?.headSha, outstanding: outstandingFindings() };
           const readyForPanel = await liveInputs(inputs, 'Could not verify live inputs immediately before candidate panel');
           if (readyForPanel.baseMoved) {
