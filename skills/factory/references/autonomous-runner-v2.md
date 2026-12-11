@@ -138,12 +138,20 @@ successor. The successor checks them again before effects, preserves the
 worktree, PR, endpoint and consumed allowance, and uses the ordinary Test,
 Review, Prove and Deliver gates. It scans for trusted feedback on the current
 published head before a repair can advance that head, and rechecks before proof
-and delivery. The scan includes trusted review bodies on that head and trusted
-comments in unresolved, non-outdated threads, even when the comment was written
-on an earlier revision or followed by a self or untrusted reply. New feedback
-uses the remaining repair allowance. Checkout cleanup does not consume or
-discard the feedback itself; Address must assess it before validation and
-publication proceed. An incomplete successor scan holds delivery rather than
-treating feedback as absent. Changed or unverifiable candidates and
+and delivery. The scan includes trusted review bodies, still-active change
+requests, and trusted comments in unresolved threads, even when they reference
+an earlier revision or a self or untrusted author replied later. Quoted markers
+do not hide feedback. Factory journals the complete feedback it observes
+before checkout cleanup or repair, and restores it if a best-effort rescan
+fails. It holds rather than assessing a truncated finding.
+
+An independent read-only assessment routes open feedback to Address within the
+remaining allowance and records why handled or non-actionable feedback need not
+be repaired again on that exact head, base and review inputs. A clean panel or
+an Address report alone does not close hosted feedback. Factory does not resolve
+threads or dismiss GitHub reviews, and a recorded assessment cannot waive a
+native rule. New or edited feedback requires its own assessment, and an
+incomplete successor scan holds even when earlier assessments were clean.
+Changed or unverifiable candidates and
 uncertain effects hold for reconciliation; neither a stale answer nor a
 previously granted unit can authorize another destination or a policy waiver.

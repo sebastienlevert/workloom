@@ -1301,7 +1301,7 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
         assert.match(query, /comments\(first:\d+\)/);
         const reviewThreads = after ? page([
           threadPage('thread-4', page([
-            comment(7, 'Guard against empty input.', 'bob', 'COLLABORATOR', BASE_SHA),
+            comment(7, 'Guard against empty input; the quoted marker is `<!-- workloom:v2-review:example -->`.', 'bob', 'COLLABORATOR', BASE_SHA),
             comment(8, 'No change needed.', 'stranger', 'NONE'),
             comment(9, 'Acknowledged.', 'robot', 'MEMBER', HEAD_SHA_1, 'Bot'),
           ])),
@@ -1317,14 +1317,19 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
       }
       if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/reviews?per_page=100')) {
         return { stdout: JSON.stringify([
-          review(20, 'CHANGES_REQUESTED', 'Old request', { commit: BASE_SHA }),
+          review(20, 'CHANGES_REQUESTED', 'Still-active old request', { commit: BASE_SHA }),
           review(21, 'COMMENTED', 'Handle recovery after cancellation.'),
           review(22, 'COMMENTED', 'Do not treat me as trusted.', { login: 'stranger', association: 'NONE' }),
           review(23, 'COMMENTED', 'Old comment', { commit: BASE_SHA }),
-          review(24, 'CHANGES_REQUESTED', 'Unresolved changes requested.', { login: 'charlie' }),
+          review(24, 'CHANGES_REQUESTED', `${'Context. '.repeat(190)}\nHandle failed retries.`, { login: 'charlie' }),
           review(25, 'COMMENTED', 'Self review', { login: 'alice' }),
           review(26, 'COMMENTED', '<!-- workloom:v2-review:marker -->'),
           review(27, 'COMMENTED', ''),
+          review(28, 'CHANGES_REQUESTED', 'Superseded request', { login: 'dana', commit: BASE_SHA }),
+          review(29, 'APPROVED', '', { login: 'dana' }),
+          review(30, 'CHANGES_REQUESTED', 'Dismissed request', { login: 'erin', commit: BASE_SHA }),
+          review(31, 'DISMISSED', '', { login: 'erin' }),
+          review(32, 'CHANGES_REQUESTED', '', { login: 'frank', commit: BASE_SHA }),
         ]) };
       }
       throw new Error(`Unexpected exec: ${file} ${args.join(' ')}`);
@@ -1333,10 +1338,17 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
 
   const request = { pr: 101, headSha: HEAD_SHA_1, requireComplete: true };
   const feedback = await reality.readPrFeedback(request);
-  assert.deepEqual(feedback.map(({ id }) => id), ['thread:1', 'thread:3', 'thread:7', 'review:21', 'review:24']);
+  assert.deepEqual(feedback.map(({ id }) => id),
+    ['thread:1', 'thread:3', 'thread:5', 'thread:7', 'review:21', 'review:23', 'review:20', 'review:24', 'review:32']);
   assert.deepEqual(feedback[0], { id: 'thread:1', author: 'bob', path: 'src/index.mjs', line: 10,
     body: 'Guard against stale checkpoint retirement.' });
-  assert.equal(feedback[3].body, 'Handle recovery after cancellation.');
+  assert.equal(feedback[2].outdated, true);
+  assert.match(feedback[3].body, /Guard against empty input.*<!-- workloom:v2-review:example -->/);
+  assert.equal(feedback[4].body, 'Handle recovery after cancellation.');
+  assert.equal(feedback[6].reviewedHead, BASE_SHA);
+  assert.equal(feedback[6].state, 'CHANGES_REQUESTED');
+  assert.match(feedback[7].body, /Handle failed retries\.$/);
+  assert.equal(feedback[8].body, '');
   assert.deepEqual(cursors, [[null, null], ['thread-1', 'next-comment-page'], [null, 'next-thread-page']]);
   await assert.rejects(() => reality.readPrFeedback({ ...request, headSha: HEAD_SHA_2 }), /exact PR head/);
   commentPageHead = HEAD_SHA_2;
@@ -1450,13 +1462,43 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
   };
   const select = (decision) => ({ action: 'accept', content: { decision } });
 
+  function assessHostedFeedback(prompt, assess) {
+    return { assessments: JSON.parse(prompt.split('\n').at(-1)).map((entry) => ({
+      version: entry.version, ...assess(entry),
+    })) };
+  }
+  const feedbackOpen = { status: 'open', evidence: 'The current candidate does not cover the reported case.' };
+  const feedbackResolved = { status: 'verified-resolved', evidence: 'The regression check exercises the reported case on this checkout.' };
+
   test('#182 legacy checkout cleanup retains trusted feedback before validation or push', async (t) => {
-    for (const maximum of [1, 2]) await t.test(`with ${maximum} legacy iteration(s)`, async (t) => {
+    for (const mode of ['last iteration', 'restart after cleanup', 'restart before last-iteration settlement']) await t.test(mode, async (t) => {
+      const maximum = mode === 'restart after cleanup' ? 2 : 1;
+      let interrupted = false;
       const fx = decisionScenario(t, { scope: makeScope({ issue: 182, endpoint: 'ready' }),
         initial: { pr: openCandidate(), headSha: HEAD_SHA_1, commitsAhead: 1, dirtyFiles: [' M watch.mjs'],
-          prFeedback: [{ id: 'thread:50', author: 'bob', body: 'Keep the callback on restart.' }] } });
+          prFeedback: [{ id: 'thread:50', author: 'bob', body: 'Keep the callback on restart.' }] },
+        verifyWorktree(state) {
+          if (mode === 'restart before last-iteration settlement' && state.headSha === HEAD_SHA_2 && !interrupted) {
+            interrupted = true;
+            throw Object.assign(new Error('Stopped after checkout cleanup'), { name: 'AbortError' });
+          }
+        },
+        readPrFeedback(state) {
+          if (mode === 'restart after cleanup' && state.headSha === HEAD_SHA_2 && !interrupted) {
+            interrupted = true;
+            throw Object.assign(new Error('Stopped after checkout cleanup'), { name: 'AbortError' });
+          }
+          if (interrupted) throw new Error('Best-effort feedback transport unavailable on resume');
+          return state.prFeedback;
+        },
+      });
       const writes = [];
-      const result = await fx.run(fx.seedLegacy(maximum), async (prompt, { label }) => {
+      const run = fx.seedLegacy(maximum);
+      const handler = async (prompt, { label }) => {
+        if (label.startsWith('v2:feedback:')) return assessHostedFeedback(prompt, ({ body }) => {
+          assert.equal(body, 'Keep the callback on restart.');
+          return fx.state.headSha === INPUT_SHA ? feedbackResolved : feedbackOpen;
+        });
         if (!label.startsWith('v2:address:')) {
           assert.equal(writes.length, 2, 'Independent review must follow both cleanup and feedback repair.');
           return cleanReview();
@@ -1473,7 +1515,14 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
         assert.match(label, /fix-comments$/);
         assert.match(prompt, /Keep the callback on restart/);
         return buildHead(fx.state, INPUT_SHA);
-      });
+      };
+      if (mode !== 'last iteration') {
+        await assert.rejects(() => fx.run(run, handler), /Stopped after checkout cleanup/);
+        assert.equal(fx.state.validateCalls, 0);
+        assert.equal(fx.state.pushCalls, 0);
+        fx.reopenJournal();
+      }
+      const result = await fx.run(run, handler);
       assert.equal(writes[0], 'v2:address:iter-1:clean-dirty');
       assert.equal(fx.state.mergeCalls, 0);
       if (maximum === 1) {
@@ -1561,6 +1610,8 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
         fx.state.prFeedback = [{ id: 'review:78', author: 'bob', body: 'Check the watcher after a retry.' }];
         const writes = [];
         const out = await fx.run(admission, async (prompt, { label }) => {
+          if (label.startsWith('v2:feedback:')) return assessHostedFeedback(prompt, () =>
+            fx.state.headSha === HEAD_SHA_2 ? feedbackResolved : feedbackOpen);
           if (label.startsWith('v2:address:')) {
             writes.push(label);
             assert.ok(prompt.includes(checkpoint.finding));
@@ -1729,9 +1780,11 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
   });
 
   test('#182 the decision successor checks hosted feedback before repair, proof and readiness', async (t) => {
-    for (const mode of ['incomplete scan', 'unresolved thread', 'late review']) await t.test(mode, async (t) => {
+    for (const mode of ['incomplete scan', 'unresolved thread', 'unchanged handled thread', 'late review', 'edited thread']) await t.test(mode, async (t) => {
       const reads = [];
       let continued = false;
+      let verifiedRepair = false;
+      let interrupted = false;
       const fx = decisionScenario(t, {
         scope: makeScope({ issue: 182, endpoint: 'ready' }),
         readPrFeedback(state, params) {
@@ -1740,10 +1793,15 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
           assert.equal(params.pr, 101);
           reads.push(params.headSha);
           if (mode === 'incomplete scan') throw new Error('Review threads unavailable');
+          if (mode === 'unchanged handled thread' && verifiedRepair && !interrupted) {
+            interrupted = true;
+            throw Object.assign(new Error('Stopped after retaining independent feedback assessments'), { name: 'AbortError' });
+          }
           return state.prFeedback;
         },
         inspectCi(state) {
-          state.prFeedback.push({ id: 'review:90', author: 'bob', body: 'Check the manual recovery path.' });
+          if (mode === 'late review') state.prFeedback.push({ id: 'review:90', author: 'bob', body: 'Check the manual recovery path.' });
+          if (mode === 'edited thread') state.prFeedback[0].body += ' Also check the manual recovery path.';
           return { status: 'passed', failedChecks: [] };
         },
       });
@@ -1756,33 +1814,85 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
       const admitted = await fx.action(continueRequest(first));
       fx.reopenJournal();
       continued = true;
-      fx.state.prFeedback = [{ id: 'thread:89', author: 'bob', body: 'Cover recovery on restart.' }];
-      const result = await fx.run(admitted, async (prompt, { label }) => {
+      fx.state.prFeedback = [
+        { id: 'thread:89', author: 'bob', body: 'Cover recovery on restart.' },
+        { id: 'review:88', author: 'bob', state: 'COMMENTED', body: 'LGTM' },
+      ];
+      const handler = async (prompt, { label }) => {
         assert.notEqual(mode, 'incomplete scan', 'An unverifiable scan must hold before any worker dispatch.');
+        if (label.startsWith('v2:feedback:')) return assessHostedFeedback(prompt, ({ body }) => {
+          assert.ok(!interrupted, 'Restart should reuse the assessments for identical evidence on the same candidate.');
+          if (body === 'LGTM') return { status: 'not-actionable', evidence: 'An acknowledgement with no requested change.' };
+          if (body === 'Cover recovery on restart.' && fx.state.headSha === INPUT_SHA && mode !== 'unresolved thread') {
+            assert.equal(fx.state.reviews.length, 3, 'A verified repair must still pass the independent panel.');
+            verifiedRepair = true;
+            return feedbackResolved;
+          }
+          return feedbackOpen;
+        });
         if (label.startsWith('v2:address:')) {
           assert.match(label, /fix-comments$/);
           assert.match(prompt, /Cover recovery on restart/);
+          assert.doesNotMatch(prompt, /LGTM/);
           assert.equal(fx.state.pushCalls, 2, 'Feedback must be read before pushing past the commented head.');
-          if (mode === 'late review') fx.state.prFeedback = [];
           return buildHead(fx.state, INPUT_SHA);
         }
         return cleanReview({ dispositions: label.includes(':architecture:') ? resolvePrior(prompt) : [] });
-      });
-      assert.equal(result.status, 'blocked', result.blocker);
+      };
+      if (mode === 'unchanged handled thread') {
+        await assert.rejects(() => fx.run(admitted, handler), /Stopped after retaining independent feedback assessments/);
+        assert.equal(fx.state.comments.length, 0);
+        assert.equal(fx.state.readyCalls, 0);
+        fx.reopenJournal();
+      }
+      const result = await fx.run(admitted, handler);
+      assert.equal(result.status, mode === 'unchanged handled thread' ? 'verified-ready' : 'blocked', result.blocker);
       assert.equal(reads[0], HEAD_SHA_2);
-      assert.equal(fx.state.readyCalls, 0);
+      assert.equal(fx.state.readyCalls, mode === 'unchanged handled thread' ? 1 : 0);
       assert.equal(fx.state.mergeCalls, 0);
       if (mode === 'incomplete scan') {
         assert.match(result.blocker, /Could not verify current PR feedback.*Review threads unavailable/);
         assert.equal(fx.state.pushCalls, 2);
-      } else {
+      } else if (mode !== 'unchanged handled thread') {
         assert.equal(reads.at(-1), INPUT_SHA);
-        assert.match(result.decision.evidence.detail, mode === 'unresolved thread' ? /Cover recovery on restart/ : /Check the manual recovery path/);
+        assert.match(result.decision.evidence.detail, mode === 'unresolved thread' ? /Cover recovery on restart/ : /check the manual recovery path/i);
         assert.equal(result.decision.budget.remaining, 0);
         assert.equal(fx.state.pushCalls, 3);
       }
-      assert.equal(fx.state.comments.length, mode === 'late review' ? 1 : 0);
+      assert.equal(fx.state.comments.length, ['late review', 'edited thread', 'unchanged handled thread'].includes(mode) ? 1 : 0);
     });
+  });
+
+  test('#182 unresolved assessment or oversized feedback holds before corrective writes', async (t) => {
+    for (const [mode, body] of [['no disposition', 'Guard against empty input.'], ['oversized', 'x'.repeat(50_000)]]) {
+      await t.test(mode, async (t) => {
+        const fx = decisionScenario(t, { scope: makeScope({ issue: 182, endpoint: 'ready' }),
+          initial: { pr: openCandidate(), headSha: HEAD_SHA_1, commitsAhead: 1,
+            prFeedback: [{ id: 'review:92', author: 'bob', state: 'CHANGES_REQUESTED', body }] },
+        });
+        const run = fx.seedLegacy(2);
+        let workers = 0;
+        const handler = async (_prompt, { label }) => {
+          workers++;
+          assert.match(label, /^v2:feedback:/);
+          return { assessments: [] };
+        };
+        const result = await fx.run(run, handler);
+        assert.equal(result.status, 'blocked', result.blocker);
+        assert.match(result.blocker, mode === 'no disposition' ? /assessment was incomplete/ : /exceeds the assessment bound/);
+        assert.equal(workers, mode === 'no disposition' ? 1 : 0);
+        if (mode === 'oversized') {
+          fx.reopenJournal();
+          fx.state.prFeedback = [];
+          const restarted = await fx.run(run, handler);
+          assert.match(restarted.blocker, /exceeds the assessment bound/);
+          assert.equal(workers, 0);
+        }
+        assert.equal(fx.state.validateCalls, 0);
+        assert.equal(fx.state.pushCalls, 0);
+        assert.equal(fx.state.readyCalls, 0);
+      });
+    }
   });
 
   test('#182 failed last repair records unpublished Test evidence without a push or older review', async (t) => {
@@ -1798,8 +1908,9 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
       });
       let prompted = 0;
       setElicitation(fx, async () => { prompted++; return select('grant-one'); });
-      const out = await fx.run(await fx.start(), async (_prompt, { label }) => {
+      const out = await fx.run(await fx.start(), async (prompt, { label }) => {
         if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.startsWith('v2:feedback:')) return assessHostedFeedback(prompt, () => feedbackOpen);
         if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
         throw new Error('Review must not run on a locally failing revision');
       });
@@ -1819,8 +1930,11 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
       fx.reopenJournal();
       const successor = await fx.action(continueRequest(out));
       assert.equal(prompted, 1, 'restart must not re-ask a verified answer');
-      const next = await fx.run(successor, async (_prompt, { label }) =>
-        label.startsWith('v2:address:') ? buildHead(fx.state, INPUT_SHA) : cleanReview());
+      const next = await fx.run(successor, async (prompt, { label }) => {
+        if (label.startsWith('v2:feedback:')) return assessHostedFeedback(prompt, () =>
+          fx.state.headSha === INPUT_SHA ? feedbackResolved : feedbackOpen);
+        return label.startsWith('v2:address:') ? buildHead(fx.state, INPUT_SHA) : cleanReview();
+      });
       assert.equal(next.status, 'verified-draft', next.blocker);
       assert.equal(fx.state.pushCalls, 1);
       assert.equal(fx.state.comments.length, 1);
@@ -2642,7 +2756,8 @@ test('#174 per-phase overrides, reusable plan review, live PR comments via Addre
       headSha: HEAD_SHA_1,
       commitsAhead: 1,
       pr: { number: 101, nodeId: 'PR_101', url: 'https://github.com/octo/demo/pull/101', state: 'open', isDraft: true, headSha: HEAD_SHA_1, baseSha: BASE_SHA },
-      prFeedback: [{ id: 9, author: 'reviewer1', path: 'src/index.mjs', line: 4, body: 'Please handle null input safely.' }],
+      prFeedback: [{ id: 9, author: 'reviewer1', path: 'src/index.mjs', line: 4,
+        body: `${'Context. '.repeat(190)}\nPlease handle null input safely.` }],
     },
   });
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
@@ -2658,7 +2773,10 @@ test('#174 per-phase overrides, reusable plan review, live PR comments via Addre
     },
     async (prompt, options) => {
       observedOptions.push({ ...options, prompt });
+      if (options.label.startsWith('v2:feedback:')) return assessHostedFeedback(prompt, () =>
+        state.headSha === HEAD_SHA_2 ? feedbackResolved : feedbackOpen);
       if (options.label.startsWith('v2:address:iter-1:fix-comments')) {
+        assert.match(prompt, /Please handle null input safely\./);
         state.headSha = HEAD_SHA_2;
         state.commitsAhead = 2;
         state.prFeedback = [];

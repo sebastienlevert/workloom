@@ -446,7 +446,8 @@ export function createReality({
   const isTrustedReviewer = (login, type, association) =>
     typeof login === 'string' && login && type !== 'Bot' && login.toLowerCase() !== actor.toLowerCase() &&
     trustedAssociations.has(association);
-  const hasFeedbackBody = (body) => typeof body === 'string' && body.trim() && !body.includes('<!-- workloom:v2-');
+  const hasFeedbackBody = (body) => typeof body === 'string' && body.trim() &&
+    !/^<!-- workloom:v2-[\w:-]+ -->$/.test(body.trim());
 
   async function readPrFeedback({ pr, headSha, requireComplete = false, signal }) {
     const items = [];
@@ -525,7 +526,7 @@ export function createReality({
         if (typeof thread.isResolved !== 'boolean' || typeof thread.isOutdated !== 'boolean') {
           throw new Error('Review thread state could not be verified.');
         }
-        if (thread.isResolved || thread.isOutdated) continue;
+        if (thread.isResolved) continue;
         if (!thread.comments) throw new Error('Review thread comments could not be verified.');
         // The live thread state determines applicability, not the comment's original commit or latest reply.
         for await (const comment of readConnection((after) => readComments(thread.id, after), 'Review comment', thread.comments)) {
@@ -538,7 +539,8 @@ export function createReality({
             author: login,
             path: thread.path ?? null,
             line: thread.line ?? null,
-            body: sanitizeText(comment.body).slice(0, 1200),
+            ...(thread.isOutdated && { outdated: true }),
+            body: sanitizeText(comment.body),
           });
         }
       }
@@ -553,26 +555,28 @@ export function createReality({
     });
     if (requireComplete && !Array.isArray(reviews)) throw new Error('Review-level feedback could not be verified.');
     const latestByUser = new Map();
-    const currentComments = [];
+    const commentedReviews = [];
     for (const r of Array.isArray(reviews) ? reviews : []) {
       const login = r.user?.login;
       if (!isTrustedReviewer(login, r.user?.type, r.author_association)) continue;
       if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) {
         latestByUser.set(login.toLowerCase(), r);
       } else if (r.state === 'COMMENTED') {
-        currentComments.push(r);
+        commentedReviews.push(r);
       }
     }
     const activeRequests = [...latestByUser.values()].filter((review) => review.state === 'CHANGES_REQUESTED');
-    for (const r of currentComments.concat(activeRequests)) {
-      if (headSha && r.commit_id && r.commit_id !== headSha) continue;
-      if (!hasFeedbackBody(r.body)) continue;
+    for (const r of commentedReviews.concat(activeRequests)) {
+      if (r.state !== 'CHANGES_REQUESTED' && !hasFeedbackBody(r.body)) continue;
+      if (!Number.isSafeInteger(r.id)) throw new Error('Review identity could not be verified.');
       items.push({
         id: `review:${r.id}`,
         author: r.user.login,
         path: null,
         line: null,
-        body: sanitizeText(r.body).slice(0, 1200),
+        state: r.state,
+        reviewedHead: isSha(r.commit_id) ? r.commit_id : null,
+        body: sanitizeText(r.body),
       });
     }
     return items;
