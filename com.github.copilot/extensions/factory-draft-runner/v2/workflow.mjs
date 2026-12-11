@@ -5,8 +5,6 @@ import {
   builderPrompt,
   builderSchema,
   candidateReviewerSchema,
-  plannerPrompt,
-  plannerSchema,
   reviewPrompt,
   reviewerSchema,
 } from './prompts.mjs';
@@ -14,13 +12,17 @@ import { createV2Reporter } from './progress.mjs';
 import { createReality } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
-import { assessFindings, boundedText, completeDiff, issueAcceptance, itemProgress, readItemEvidence, touchesBroadContract } from './evidence.mjs';
+import { assessFindings, boundedText, completeDiff, issueAcceptance, itemProgress, planContext, planDefaults,
+  planJournalKey, readItemEvidence, readPlanEvidence, touchesBroadContract, validAcceptedPlan, validPlanLenses } from './evidence.mjs';
+import { planHold, putPlanEvidence, reviewPlan } from './plan.mjs';
 
 export const workflowV2Name = 'workloom-factory-v2';
 
-const defaultLenses = ['architecture', 'engineering', 'security'];
 const maxTransitions = 64;
 class CandidateHold extends Error {}
+class PlanDispatchHold extends CandidateHold {
+  constructor(hold) { super(hold.next); this.hold = hold; }
+}
 function checkoutFingerprint(wt) {
   const state = [wt.headSha, wt.dirtyFiles, wt.conflictFiles, wt.mergeHead ?? null];
   if (wt.dirtyFiles.length) {
@@ -73,7 +75,7 @@ function isHardAbort(error) {
     error?.data?.code === 'workflow_cancelled';
 }
 
-async function callReadOnlyAgent(ctx, labelBase, prompt, options, maxRetries = 2) {
+async function callReadOnlyAgent(ctx, labelBase, prompt, options, maxRetries = 2, privateOutput = false) {
   let lastError;
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
     ctx.signal?.throwIfAborted();
@@ -84,7 +86,8 @@ async function callReadOnlyAgent(ctx, labelBase, prompt, options, maxRetries = 2
     } catch (error) {
       if (isHardAbort(error)) throw error;
       lastError = error;
-      ctx.log(`[v2] ${labelBase} failed transiently (attempt ${attempt}/${maxRetries + 1}): ${sanitizeText(error.message ?? String(error))}`);
+      ctx.log(`[v2] ${labelBase} failed transiently (attempt ${attempt}/${maxRetries + 1}).` +
+        (privateOutput ? '' : ` ${sanitizeText(error.message ?? String(error))}`));
     }
   }
   if (lastError) {
@@ -305,10 +308,10 @@ export function defineAutonomousWorkflow({
         live.headRepoFullName?.toLowerCase() === scope.repository.toLowerCase() &&
         live.baseRepoFullName?.toLowerCase() === scope.repository.toLowerCase();
       const hasMergeConsent = endpoint === 'merge' && scope.mergeConsent === '--runner --merge';
-      const maxPlanRounds = Number.isSafeInteger(args.maxPlanRounds) && args.maxPlanRounds > 0 ? args.maxPlanRounds : 3;
+      const maxPlanRounds = args.maxPlanRounds ?? 3;
       const maxIterations = Number.isSafeInteger(args.maxIterations) && args.maxIterations > 0 ? args.maxIterations : 5;
-      const reviewLenses = Array.isArray(args.reviewLenses) && args.reviewLenses.length ? args.reviewLenses : defaultLenses;
-      const planReviewLenses = Array.isArray(args.planReviewLenses) && args.planReviewLenses.length ? args.planReviewLenses : reviewLenses;
+      const reviewLenses = Array.isArray(args.reviewLenses) && args.reviewLenses.length ? args.reviewLenses : planDefaults;
+      const planReviewLenses = args.planReviewLenses ?? reviewLenses;
       const ciPollMs = Number.isSafeInteger(args.ciPollMs) && args.ciPollMs >= 0 ? args.ciPollMs : 15_000;
       const ciMaxPolls = Number.isSafeInteger(args.ciMaxPolls) && args.ciMaxPolls > 0 ? args.ciMaxPolls : 20;
       const maxCiPauses = Number.isSafeInteger(args.maxCiPauses) && args.maxCiPauses > 0 ? args.maxCiPauses : 3;
@@ -343,6 +346,8 @@ export function defineAutonomousWorkflow({
       };
       let lastCandidate = {};
       let latestPanelScope;
+      let acceptedPlan = '';
+      let latestPlanProgress;
 
       const reality = realityFactory({
         host: scope.host,
@@ -362,6 +367,7 @@ export function defineAutonomousWorkflow({
           ...(!item ? { iterationMaximum: maxIterations } : {}),
                 ...(itemEvidence ? itemProgress(itemEvidence, item.maximum) : {}),
           ...(latestPanelScope ? { reviewScope: latestPanelScope } : {}),
+          ...(latestPlanProgress ? { planProgress: latestPlanProgress } : {}),
           ...(fields.blocker ? { blocker: sanitizeText(fields.blocker) } : {}),
         };
         outcome.report = reporter.formatFinishTable(outcome, mergeRepository);
@@ -372,10 +378,13 @@ export function defineAutonomousWorkflow({
       return execute().catch((error) => {
         if (isHardAbort(error) || ctx.signal?.aborted) throw error;
         if (!item && !(error instanceof CandidateHold)) throw error;
-        return finish({ ...lastCandidate, status: 'blocked', blocker: error.message ?? String(error) });
+        return finish({ ...lastCandidate, status: 'blocked', blocker: error.message ?? String(error),
+          ...(error instanceof PlanDispatchHold && { planHold: error.hold }) });
       });
 
       async function execute() {
+      assert(Number.isSafeInteger(maxPlanRounds) && maxPlanRounds >= 1 && maxPlanRounds <= 5 && validPlanLenses(planReviewLenses),
+        'Plan requires bounded rounds and distinct independent lenses.');
       if (item) {
         const reserveKey = item.key.replace(/:item-(\d+)$/, ':attempt-$1:reserve');
         const admission = journal.read(reserveKey);
@@ -422,7 +431,7 @@ export function defineAutonomousWorkflow({
       const readInputs = async () => {
         const policy = await reality.readReviewPolicy({ base: scope.base, endpoint });
         if (typeof policy !== 'string' || !policy) throw new CandidateHold('Applicable review policy could not be read.');
-        const implementationPlan = item ? journal.read(`${item.key}:accepted-plan`)?.plan ?? '' : '';
+        const implementationPlan = acceptedPlan;
         const inputs = digest({
           acceptance,
           lenses: reviewLenses,
@@ -585,14 +594,13 @@ export function defineAutonomousWorkflow({
         { pr: existingPr, headSha: initialWt.headSha, elapsedMs: now() - discoverStart }
       );
 
-      // Reusable multi-lens Review helper (shared by Plan review AND Candidate code review)
-      async function runReviewPanel({ subject, labelPrefix, plan, prObj, headSha, baseSha, diff, lenses, history, reviewScope }) {
+      async function runReviewPanel({ labelPrefix, plan, prObj, headSha, baseSha, diff, lenses, history, reviewScope }) {
         ctx.phase('Review');
         const cfg = phaseCfg('review');
         const started = now();
-        const sequence = item && subject === 'candidate' ? itemEvidence.panels.at(-1).sequence : null;
+        const sequence = item ? itemEvidence.panels.at(-1).sequence : null;
         reporter.logPhase(
-          subject === 'plan' ? 'Review (plan)' : 'Review',
+          'Review',
           'started',
           `Launching ${lenses.length} independent lens(es): ${lenses.join(', ')}.`,
           { pr: prObj, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, record: false }
@@ -605,7 +613,6 @@ export function defineAutonomousWorkflow({
               ctx,
               `${labelPrefix}:${lens}`,
               reviewPrompt({
-                subject,
                 lens,
                 issue,
                 repository: scope.repository,
@@ -621,11 +628,11 @@ export function defineAutonomousWorkflow({
                 guidance: cfg.guidance,
                 ...reviewScope,
               }),
-              { schema: item && subject === 'candidate' ? candidateReviewerSchema : reviewerSchema, ...cfg.modelOpts }
+              { schema: item ? candidateReviewerSchema : reviewerSchema, ...cfg.modelOpts }
             );
-            let normalized = normalizeReviewResult(item && subject === 'candidate' && raw?.findings?.length &&
+            let normalized = normalizeReviewResult(item && raw?.findings?.length &&
               raw.verdict === 'changes_requested' ? { ...raw, blockingFindings: raw.findings.join('\n') } : raw);
-            if (item && subject === 'candidate') normalized = boundCandidateResult(raw, normalized);
+            if (item) normalized = boundCandidateResult(raw, normalized);
             if (sequence !== null && normalized?.verdict === 'changes_requested') {
               let receipt;
               try {
@@ -639,7 +646,7 @@ export function defineAutonomousWorkflow({
             }
             if (normalized && !normalized.__failed) {
               reporter.logPhase(
-                subject === 'plan' ? `Review (plan: ${lens})` : `Review (${lens})`,
+                `Review (${lens})`,
                 normalized.verdict === 'clean' ? 'passed' : normalized.verdict,
                 normalized.summary,
                 { pr: prObj, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, elapsedMs: now() - lensStart }
@@ -661,132 +668,72 @@ export function defineAutonomousWorkflow({
         };
       }
 
-      // 2. Plan & Reusable Plan Review (durable via ctx.step; skipped on resume if PR already exists with commits)
-      let acceptedPlan = '';
+      // 2. Accept only the complete private draft reviewed at the synchronized base.
       let planUrl = null;
-
-      const savedPlan = item && journal.read(`${item.key}:accepted-plan`);
-      if (savedPlan) {
-        acceptedPlan = savedPlan.plan;
-      } else if (!(existingPr && existingPr.state === 'open' && initialWt.commitsAhead > 0)) {
-        const planResult = await ctx.step('accepted-plan-v2', async () => {
-          const planCfg = phaseCfg('plan');
-          let priorPlan = '';
-          let reviewFeedback = '';
-          const planHistory = [];
-
-          for (let round = 1; round <= maxPlanRounds; round++) {
-            ctx.phase('Plan');
-            const planStart = now();
-            reporter.logPhase('Plan', 'started', `Drafting plan (round ${round}/${maxPlanRounds}).`, {
-              model: planCfg.model,
-              reasoningEffort: planCfg.reasoningEffort,
-              record: false,
-            });
-            const draft = await callReadOnlyAgent(
-              ctx,
-              `v2:plan:r${round}`,
-              plannerPrompt({
-                issue,
-                repository: scope.repository,
-                base: scope.base,
-                baseSha: initialSync.baseSha,
-                worktree: scope.worktree,
-                priorPlan,
-                reviewFeedback,
-                reviewHistory: planHistory,
-                round,
-                guidance: planCfg.guidance,
-              }),
-              { schema: plannerSchema, ...planCfg.modelOpts }
-            );
-            if (!draft || draft.__failed) {
-              return { accepted: false, reason: `Planner failed to produce a usable plan after retries: ${draft?.reason ?? 'empty response'}` };
-            }
-            if (draft.blocked) {
-              reporter.logPhase('Plan', 'blocked', draft.reason || 'Planner reported an external blocker.', {
-                model: planCfg.model,
-                reasoningEffort: planCfg.reasoningEffort,
-                elapsedMs: now() - planStart,
-              });
-              return { accepted: false, reason: sanitizeText(draft.reason || 'Planner reported an external blocker.') };
-            }
-            priorPlan = draft.plan;
-            reporter.logPhase('Plan', 'passed', `Plan draft round ${round} ready for independent review.`, {
-              model: planCfg.model,
-              reasoningEffort: planCfg.reasoningEffort,
-              elapsedMs: now() - planStart,
-            });
-
-            // Reuse the unified Review engine for plan review
-            const panel = await runReviewPanel({
-              subject: 'plan',
-              labelPrefix: `v2:plan-review:r${round}`,
-              plan: priorPlan,
-              prObj: null,
-              headSha: initialWt.headSha,
-              baseSha: initialSync.baseSha,
-              diff: null,
-              lenses: planReviewLenses,
-              history: planHistory,
-            });
-            if (!panel.ok) {
-              return { accepted: false, reason: `Plan reviewer (${panel.missingLens}) failed to respond after retries.` };
-            }
-
-            planHistory.push({ round, lenses: panel.results });
-            const conflictEntry = panel.results.find((r) => r.verdict === 'conflict');
-            if (conflictEntry) {
-              return { accepted: false, reason: `Plan review flagged a requirement conflict (${conflictEntry.lens}): ${conflictEntry.conflictDetail}` };
-            }
-            const blockedEntry = panel.results.find((r) => r.verdict === 'blocked');
-            if (blockedEntry) {
-              return { accepted: false, reason: sanitizeText(blockedEntry.blockingFindings || blockedEntry.summary || 'Plan reviewer reported a blocker.') };
-            }
-            const revisions = panel.results.filter((r) => r.verdict === 'changes_requested');
-            if (!revisions.length) {
-              return { accepted: true, plan: priorPlan, rounds: round };
-            }
-            reviewFeedback = revisions
-              .map((r) => `### ${r.lens} plan findings\n${r.blockingFindings || r.summary}`)
-              .join('\n\n');
-          }
-          return {
-            accepted: false,
-            reason: `Plan did not reach independent acceptance within ${maxPlanRounds} rounds. Latest review feedback:\n${sanitizeText(reviewFeedback)}`,
-          };
-        });
-
-        if (!planResult?.accepted) {
-          return finish({
-            status: 'blocked',
-            issueUrl: issue.url,
-            baseSha: initialSync.baseSha,
-            blocker: planResult?.reason ?? 'Planning did not complete.',
-          });
-        }
-        acceptedPlan = planResult.plan;
-        if (item) {
-          await ensureAcceptance();
-          if (Buffer.byteLength(acceptedPlan) > 36_000) throw new CandidateHold('Accepted plan exceeds the durable evidence bound.');
-          claim('accepted-plan', { plan: sanitizeText(acceptedPlan) });
-        }
-
-        if (!item && publishPlan) {
-          const posted = await reality.postCommentIdempotent({
-            number: scope.issue,
-            marker: `<!-- workloom:v2-plan:${scope.issue} -->`,
-            body: `## Implementation plan\n\n${acceptedPlan}`,
-            signal: ctx.signal,
-          });
-          planUrl = posted.url;
-          reporter.logPhase('Plan', 'passed', 'Published accepted implementation plan.', {
-            links: [{ label: 'Plan comment', url: planUrl }],
-          });
-        }
+      const context = planContext(scope, acceptance, initialSync.baseSha);
+      const planKey = planJournalKey(item?.key, ctx.runId);
+      const store = (suffix, value) => putPlanEvidence(journal, `${planKey}:${suffix}`, value);
+      const recovery = args.planRecovery;
+      const recoveryAdmission = recovery && journal?.read(recovery.reservationKey);
+      if (recovery) {
+        assert(recoveryAdmission?.planRecovery && recoveryAdmission.sessionId &&
+          digest(recoveryAdmission.scope) === digest(scope) &&
+          digest(recoveryAdmission.planRecovery) === digest(recovery) &&
+          (!ctx.session?.sessionId || recoveryAdmission.sessionId === ctx.session.sessionId),
+        'Private Plan continuation did not match the admitted session and scope.');
       }
-      if (item && publishPlan && acceptedPlan) {
-        await ensureAcceptance();
+      const history = recovery && readPlanEvidence(journal, recovery.key);
+      const assessmentFor = (receipt) => journal?.read(`${planKey}:assessment:${receipt?.round}`);
+      const validatesPlan = (receipt, binding) => {
+        const assessment = assessmentFor(receipt);
+        return (!journal || assessment) && validAcceptedPlan(receipt, binding, planReviewLenses, assessment);
+      };
+      let acceptedReceipt;
+      const stopBeforeBuild = (kind = 'stale', finding) => {
+        const hold = planHold(kind, latestPlanProgress, finding);
+        store('settled', { kind, context, outstanding: assessmentFor(acceptedReceipt)?.outstanding ?? history?.outstanding ?? [],
+          ...(finding && { finding }) });
+        ctx.phase('Plan');
+        reporter.logPhase('Plan', 'blocked', hold.next);
+        throw new PlanDispatchHold(hold);
+      };
+      const recoveredSource = itemEvidence?.writes.find(({ ordinal }) => ordinal === 0);
+      if (recoveredSource || existingPr?.state === 'open' && initialWt.commitsAhead > 0) {
+        const prior = recoveredSource && journal.read(`${planJournalKey(item.key, recoveredSource.runId)}:accepted`);
+        acceptedPlan = prior?.plan ?? (item && journal.read(`${item.key}:accepted-plan`)?.plan) ?? '';
+      } else {
+        const clarification = recovery?.replyKey && journal?.read(recovery.replyKey);
+        if (recovery && (!history?.context || digest(history) !== recovery.historyDigest)) stopBeforeBuild('invalid');
+        const stopStaleReply = () => history?.finding?.kind === 'decision'
+          ? stopBeforeBuild('decision', history.finding) : stopBeforeBuild();
+        if (recovery && (!recovery.context || digest(recovery.context) !== digest(context))) stopStaleReply();
+        if (recovery?.replyKey &&
+            (!clarification?.context || digest(clarification.context) !== digest(context) ||
+             clarification.predecessor !== recovery.predecessor || clarification.attempt !== recovery.attempt ||
+             clarification.sessionId !== recoveryAdmission.sessionId || clarification.actor !== scope.actor ||
+             clarification.itemKey !== (item?.key ?? null) || clarification.id !== (history?.finding?.id ?? null) ||
+             clarification.question !== (history?.finding ? digest(history.finding) : null) ||
+             typeof clarification.answer !== 'string' || !clarification.answer.trim() ||
+             Buffer.byteLength(clarification.answer) > 4_000)) stopStaleReply();
+        acceptedReceipt = journal?.read(`${planKey}:accepted`) ??
+          await ctx.step('accepted-plan-v2', () => reviewPlan({
+            ctx, issue, scope, context, lenses: planReviewLenses, maximum: maxPlanRounds,
+            planner: phaseCfg('plan'), reviewer: phaseCfg('review'), reporter, readAgent: callReadOnlyAgent,
+            store, inherited: history, clarification: clarification && { id: clarification.id,
+              question: history?.finding?.action, answer: clarification.answer },
+          }));
+        if (acceptedReceipt?.accepted === false && acceptedReceipt.hold) {
+          const hold = acceptedReceipt.hold;
+          latestPlanProgress = hold.new ? hold : undefined;
+          return finish({ status: 'blocked', issueUrl: issue.url, baseSha: initialSync.baseSha, planHold: hold, blocker: hold.next });
+        }
+        if (!validatesPlan(acceptedReceipt, context)) stopBeforeBuild();
+        latestPlanProgress = acceptedReceipt.progress;
+        acceptedPlan = acceptedReceipt.plan;
+        store('accepted', acceptedReceipt);
+      }
+      const publishAcceptedPlan = async () => {
+        if (!publishPlan || planUrl) return;
         const posted = await reality.postCommentIdempotent({
           number: scope.issue, marker: `<!-- workloom:v2-plan:${scope.issue} -->`,
           body: `## Implementation plan\n\n${acceptedPlan}`, signal: ctx.signal,
@@ -795,7 +742,26 @@ export function defineAutonomousWorkflow({
         reporter.logPhase('Plan', 'passed', 'Published accepted implementation plan.', {
           links: [{ label: 'Plan comment', url: planUrl }],
         });
-      }
+      };
+      const guardFirstSource = async (baseSha, wt, isBuild) => {
+        let matches;
+        try {
+          const current = await reality.readIssue(scope.issue, ctx.signal);
+          const liveBase = await reality.readRemoteRef(scope.base, ctx.signal);
+          matches = current?.state === 'open' && issueAcceptance(current, scope.issue) === acceptance &&
+            liveBase === baseSha && validatesPlan(acceptedReceipt, planContext(scope, acceptance, baseSha)) &&
+            acceptedReceipt.plan === acceptedPlan;
+        } catch (error) { if (isHardAbort(error) || ctx.signal?.aborted) throw error; }
+        if (!matches) stopBeforeBuild();
+        if (!isBuild || !isCleanCheckout(wt)) stopBeforeBuild('checkout');
+      };
+      const prepareFirstSource = async (baseSha, wt, isBuild) => {
+        await guardFirstSource(baseSha, wt, isBuild);
+        if (!publishPlan || planUrl) return;
+        await publishAcceptedPlan();
+        await requireUnchangedCheckout(wt, baseSha, 'source dispatch after publishing the accepted Plan');
+        await guardFirstSource(baseSha, wt, isBuild);
+      };
 
       // 3. Convergent Build -> Test -> Review -> Address -> Prove -> Deliver Loop
       let nextTask = initialSync.status === 'conflicts' ? 'resolve-conflicts' : null;
@@ -882,6 +848,7 @@ export function defineAutonomousWorkflow({
       const logIntegratedBase = () => reporter.logPhase('Address (sync)', 'passed',
         `Merged latest ${scope.base} (${baseCommit(baseSha)}) cleanly into ${scope.branch}.`, { pr, headSha });
       const transitionLimit = item ? maxTransitions : maxIterations;
+      let legacySourceStarted = false;
       converge: for (let iter = priorIters + 1; iter <= transitionLimit; iter++) {
         ctx.signal?.throwIfAborted();
         const consumeIteration = (reason) => { if (!item) recordIterationConsumed(journal, ctx.runId, iter, headSha, reason); };
@@ -919,7 +886,9 @@ export function defineAutonomousWorkflow({
           } else if (sync.status === 'conflicts') {
             nextTask = 'resolve-conflicts';
             taskDetails = `Conflicted files after merging ${scope.base} (${baseSha.slice(0, 12)}):\n${sync.conflictFiles.join('\n')}`;
-            reporter.logPhase('Address (sync)', 'blocked', `Merge conflicts in: ${sync.conflictFiles.join(', ')}.`, { pr, headSha });
+            if (pr || itemEvidence?.writes.length || legacySourceStarted) {
+              reporter.logPhase('Address (sync)', 'blocked', `Merge conflicts in: ${sync.conflictFiles.join(', ')}.`, { pr, headSha });
+            }
           }
         }
 
@@ -943,17 +912,20 @@ export function defineAutonomousWorkflow({
         }
 
         if (nextTask) {
-          const isBuild = nextTask === 'implement' && (!item || !pr && !itemEvidence.writes.some(({ ordinal }) => ordinal === 0));
+          const firstSource = !pr && !itemEvidence?.writes.length && !legacySourceStarted;
+          const isBuild = nextTask === 'implement' && !pr && (!item || firstSource);
           const phaseName = isBuild ? 'Build' : 'Address';
           const cfg = phaseCfg(isBuild ? 'build' : 'address');
-          ctx.phase(phaseName);
           const workStart = now();
-          reporter.logPhase(
-            isBuild ? 'Build' : `Address (${nextTask})`,
-            'started',
-            isBuild ? 'Implementing accepted plan in isolated worktree.' : `Addressing ${nextTask}.`,
-            { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, record: false }
-          );
+          const startWorker = () => {
+            ctx.phase(phaseName);
+            reporter.logPhase(
+              isBuild ? 'Build' : `Address (${nextTask})`,
+              'started',
+              isBuild ? 'Implementing accepted plan in isolated worktree.' : `Addressing ${nextTask}.`,
+              { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, record: false }
+            );
+          };
 
           const label = item
             ? `v2:${isBuild ? 'build' : 'address'}:batch-${isBuild ? 0 : itemProgress(itemEvidence, item.maximum).repairs.consumed + 1}:${nextTask}`
@@ -991,14 +963,18 @@ export function defineAutonomousWorkflow({
           if (item) {
             lastCandidate = { issueUrl: issue.url, pr: pr?.number, prUrl: pr?.url, headSha, baseSha, planUrl, reviewUrl };
             const { repairs } = itemProgress(itemEvidence, item.maximum);
-            const dispatchInputs = await observed('Could not verify authority before source dispatch', readInputs);
+            const dispatchInputs = await observed('Could not verify authority before source dispatch', async () => {
+              if (!firstSource) return readInputs();
+              const policy = await reality.readReviewPolicy({ base: scope.base, endpoint });
+              assert(typeof policy === 'string' && policy, 'Applicable review policy could not be read.');
+            });
             if (nextTask === 'fix-review' && repairInputs && dispatchInputs !== repairInputs.inputs) {
               reporter.logPhase('Review', 'pending', 'Policy changed before repair; reassessing without a source dispatch.', { pr, headSha });
               nextTask = null;
               taskDetails = '';
               continue;
             }
-            if (!isBuild && repairs.remaining === 0) {
+            if (!firstSource && !isBuild && repairs.remaining === 0) {
               candidateHold(`Repair budget exhausted (${repairs.consumed}/${repairs.maximum}); no corrective write dispatched. ${lastBlocker || taskDetails}`);
             }
             if (pr) {
@@ -1007,7 +983,7 @@ export function defineAutonomousWorkflow({
                 candidateHold('Published candidate changed before corrective source dispatch.');
               }
             }
-            if (await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha) {
+            if (!firstSource && await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha) {
               if (nextTask === 'resolve-conflicts') candidateHold('Target base changed during conflict resolution; reconcile the pending merge before a repair.');
               lastBlocker = 'Target base changed before source dispatch; syncing before deciding on corrections.';
               continue;
@@ -1015,12 +991,14 @@ export function defineAutonomousWorkflow({
             const ordinal = isBuild ? 0 : repairs.consumed + 1;
             await reality.verifyWorktree(checkout);
             await requireUnchangedCheckout(wt, baseSha, 'source dispatch');
+            if (firstSource) await prepareFirstSource(baseSha, wt, isBuild);
             ctx.signal?.throwIfAborted();
             const sourceClaim = { ordinal, label, runId: ctx.runId, claimedAt: now(), headSha: wt.headSha, baseSha,
               checkout: checkoutFingerprint(wt),
-              prHead: pr?.headSha ?? null };
+              prHead: pr?.headSha ?? null, ...(firstSource && { planRevision: acceptedReceipt.revision }) };
             claim(`write:${ordinal}`, sourceClaim);
             itemEvidence.writes.push(sourceClaim);
+            startWorker();
             let dispatchError;
             try { workerResult = await dispatch(); }
             catch (error) {
@@ -1056,6 +1034,10 @@ export function defineAutonomousWorkflow({
             refreshEvidence();
           } else {
             await reality.verifyWorktree(checkout);
+            if (firstSource || isBuild) await prepareFirstSource(baseSha, wt, isBuild);
+            ctx.signal?.throwIfAborted();
+            startWorker();
+            legacySourceStarted = true;
             workerResult = await dispatch();
           }
 
@@ -1341,7 +1323,6 @@ export function defineAutonomousWorkflow({
           reporter.logPhase('Review', 'started', mode === 'full'
             ? `Full candidate panel: ${wideningReason}.` : `Delta candidate panel from ${prCommit(pr.number, baseline.headSha)}.`, { pr, headSha });
           panel = await runReviewPanel({
-            subject: 'candidate',
             labelPrefix: item ? `v2:review:panel-${itemEvidence.panels.at(-1).sequence}:${headSha}` : `v2:review:iter-${iter}`,
             plan: acceptedPlan, prObj: pr, headSha, baseSha, diff, lenses: reviewLenses, history: reviewHistory,
             reviewScope: panelScope,

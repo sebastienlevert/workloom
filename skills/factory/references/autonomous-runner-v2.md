@@ -9,10 +9,10 @@ a fresh start with `engine: "v2"` (or `/factory owner/repo#123 --runner --v2`).
 | Layer | Owns |
 |---|---|
 | **Deterministic controller (`v2/reality.mjs`, `v2/workflow.mjs`)** | Live Git and GitHub facts, worktree creation/reuse, `origin/<base>` merging and conflict detection, local validation (`git diff --check`, `npm run validate`, `npm test`), idempotent PR/comment/review creation, CI polling and failed-log extraction, trusted `APPROVALS.yml` and native branch-rule enforcement, and exact-`HEAD` guarded squash merge. |
-| **Agent workers (`v2/prompts.mjs`)** | High-latitude engineering judgment in four focused roles (**Planner**, **Critic**, **Builder**, **Reviewer**) using short 2–5 KB prompts and unconstrained Markdown prose. |
+| **Agent workers (`v2/prompts.mjs`)** | Read-only planning and independent review, plus scoped Build and Address work. Plan text is Markdown; findings and dispositions use bounded structured evidence. |
 
-Workers never echo SHA-256 phase tokens, parse internal `events.jsonl` logs, or
-fit findings into 160-character presentation caps. Outbound sanitization
+Plan reviewers identify the exact draft revision they evaluated. Workers do not
+parse internal `events.jsonl` logs or fit findings into 160-character presentation caps. Outbound sanitization
 (`v2/sanitize.mjs`) redacts recognizable credentials at GitHub/log boundaries
 without discarding valid findings.
 
@@ -26,11 +26,12 @@ and optional `guidance`):
 1. **Discover:** Inspects live Git/GitHub state, worktree, base SHA, and existing PR.
    An already-merged PR completes immediately; an existing open PR with commits
    skips planning and enters validation/review directly.
-2. **Plan:** Drafts a private (or `publishPlan: true` published) implementation
-   plan.
-3. **Review (reusable):** Unified multi-lens independent review engine
-   (`reviewLenses`, or `planReviewLenses` for plan review) reused across **Plan**
-   review, **Build** review, and post-**Address** re-review.
+2. **Plan:** Drafts a private implementation plan against the exact original
+   issue acceptance, synchronized base, and endpoint. Only an independently
+   accepted plan can be published with `publishPlan: true`.
+3. **Review:** Independent lenses inspect the Plan before Build and the candidate
+   after Build or Address. `planReviewLenses` defaults to `reviewLenses`; only
+   candidate review uses the full-patch/delta protocol.
 4. **Build:** Initial greenfield implementation of the accepted plan in the
    isolated task worktree.
 5. **Test:** Deterministic local validation (`git diff --check`, `npm run validate`,
@@ -43,7 +44,47 @@ and optional `guidance`):
    freshness, evaluates trusted `APPROVALS.yml` and native branch rules, marks
    ready, and submits exact-`HEAD` squash merge.
 
-## Anti-oscillation & host-session visibility
+## Plan holds and continuation
+
+The planner and lenses read applicable instructions, policies and affected
+delivery paths at the trusted base. A check that can run only on a future PR is
+a delivery gate, not evidence already obtained or automatically a Plan blocker.
+Plan revision and read-only fact verification use the configured round limit
+(three by default). A repeated draft stops rather than consuming another panel.
+
+The private item journal records each consequential finding by ID, owning lens,
+originating draft and requirement. A shared correction does not replace distinct
+IDs. Each next draft must answer every open ID; only its owning lens can verify
+resolution on the exact revised draft in a complete panel. Silence, partial
+panels, malformed or stale responses, and planner assertions cannot clear a
+finding. Evidence overflow holds rather than dropping findings. Logs and ordinary
+status show round, lenses, IDs and next steps, not draft or critique text.
+
+For a completed Plan hold, use an explicit v2 `start`, not native `resume`.
+Use v2 `status` with `planPredecessor: "<held run ID>"` in the original root
+session to read the private question or prerequisite. For a developer decision,
+use Clarify and confirm the answer in the host prompt on same-item `start`.
+The reply is private and bound to the predecessor, question, actor, issue
+acceptance and base; the fresh planner and panel both receive it. Comments and
+phase guidance are not answers. For an external prerequisite, contact the
+named owner and confirm what changed; the panel still verifies that evidence.
+Missing or stale input holds. The continuation does not raise round limits,
+remove lenses, or grant any new authority.
+
+Changed issue title or body holds the original item. To review revised
+acceptance, explicitly authorize a separate v2 `start` with distinct authority,
+branch and worktree, naming the held run in `planPredecessor`. This brings
+forward its open findings for reassessment, not the old acceptance or Build
+authority. An already open PR continues through candidate validation without
+starting another initial Build.
+
+Immediately before the first source dispatch, after syncing the checkout, the
+runner checks the open issue and live base against the accepted plan receipt.
+Changed inputs require fresh Plan review; a pre-Build checkout conflict does
+not start Address. An oversized or truncated authored patch **after** Build
+holds candidate **Review**, not Plan.
+
+## Candidate convergence and host-session visibility
 
 - **Severity-gated convergence:** Reviewers separate concrete P0/P1
   `blockingFindings` from non-blocking P2 `advisoryNotes`. Both are published in

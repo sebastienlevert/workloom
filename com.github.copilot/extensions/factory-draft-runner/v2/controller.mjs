@@ -3,10 +3,13 @@ import { isAbsolute, normalize, win32 } from 'node:path';
 import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readFactoryConfig, resolveCorrectionBudget } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { digest } from '../journal.mjs';
-import { executionModeHold } from '../human-input.mjs';
+import { confirmPlanContinuation, executionModeHold } from '../human-input.mjs';
 import { workflowV2Name } from './workflow.mjs';
 import { sanitizeText } from './sanitize.mjs';
-import { itemProgress, readItemEvidence } from './evidence.mjs';
+import { issueAcceptance, itemProgress, planContext, planDefaults, planJournalKey, readItemEvidence, readPlanEvidence,
+  validPlanLenses } from './evidence.mjs';
+import { planProgress, planProgressText } from './plan.mjs';
+import { createReality } from './reality.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
 // Strict Git ref check (leading alphanumeric, no control chars, no option-like leading '-', no '..' or '.lock').
@@ -131,7 +134,7 @@ export function formatV2Status(native, record, journal) {
   const prCell = res.prUrl
     ? `[PR #${res.pr}](${res.prUrl})${res.headSha ? ` (\`${res.headSha.slice(0, 7)}\`)` : ''}`
     : '—';
-  const currentPhase = native.currentPhase?.title ??
+  const currentPhase = res.planHold ? 'Plan' : native.currentPhase?.title ??
     native.phases?.findLast?.((p) => p.status === 'active' || p.status === 'running' || p.status === 'completed')?.title ??
     (native.status === 'completed' ? 'Settled' : 'Running');
   const statusLabel = native.status === 'completed' ? (res.status ?? 'completed') : native.status;
@@ -140,6 +143,8 @@ export function formatV2Status(native, record, journal) {
     : res;
   const repairs = progress.repairs;
   const panels = progress.reviewPanels;
+  const planEvidence = readPlanEvidence(journal, planJournalKey(record.repairItem?.key, record.runId));
+  const plan = res.planProgress ?? (planEvidence.panel && planProgress(planEvidence.round, planEvidence));
   const accounting = repairs ? [
     `Repairs: ${repairs.consumed} consumed, ${repairs.remaining} remaining (maximum ${repairs.maximum}).`,
     `Candidate panels: ${panels.full} full, ${panels.delta} delta${panels.latest ? ` (latest ${panels.latest}${panels.reason ? `: ${panels.reason}` : ''})` : ''}.`,
@@ -161,18 +166,25 @@ export function formatV2Status(native, record, journal) {
     '| --- | --- | --- | --- | --- | --- |',
     `| [Issue #${scope.issue}](${issueUrl}) | ${prCell} | ${scope.endpoint} | ${currentPhase} | ${statusLabel} | ${detail.replace(/\|/g, '&#124;')} |`,
     ...accounting,
+    ...(plan ? [planProgressText(plan), `Plan lenses: ${plan.lenses.map(({ lens, verdict }) => `${lens}: ${verdict}`).join(', ')}.`] : []),
+    ...(res.planHold ? [`Plan hold: ${res.planHold.kind}${res.planHold.finding ? ` (${res.planHold.lens}: ${res.planHold.finding})` : ''}.`] : []),
   ].join('\n');
 }
 
-export async function handleV2Action({ session, journal, workflowV2, args, invocation, models }) {
+export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality }) {
   const action = args.action;
   assert(['start', 'status', 'resume'].includes(action), `Factory v2 supports start, status, and resume (got "${action}")`);
+  assert(args.planPredecessor === undefined || action !== 'resume' &&
+    typeof args.planPredecessor === 'string' && /^[\w-]{1,160}$/.test(args.planPredecessor),
+  'Plan predecessor requires an exact run ID on start or status.');
 
   if (action === 'start') {
     const scope = bindV2Scope(args.scope);
     assert(args.maxIterations === undefined || Number.isSafeInteger(args.maxIterations) &&
       args.maxIterations > 0 && args.maxIterations <= 10, 'Factory v2 maxIterations must be between 1 and 10');
     const normalizedPhases = normalizePhaseOverrides(args.phases);
+    assert(args.maxPlanRounds === undefined || Number.isSafeInteger(args.maxPlanRounds) &&
+      args.maxPlanRounds >= 1 && args.maxPlanRounds <= 5, 'Factory v2 maxPlanRounds must be between 1 and 5');
     const baseKey = v2IssueKey(scope);
     const attempts = readV2Attempts(journal, baseKey);
     const latest = latestV2Attempt(attempts);
@@ -273,6 +285,10 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       assert(attempts.every(({ record: { scope: prior } }) => prior.authorityRef !== scope.authorityRef &&
         prior.branch !== scope.branch && pathKey(prior.worktree) !== pathKey(scope.worktree)),
       'Separate admission requires distinct authority, branch and worktree.');
+      if (previousNative?.result?.planHold && args.planPredecessor === undefined) {
+        return { engine: 'v2', status: 'blocked', runId: latest.record.runId, nativeStatus: previousNative.status,
+          report: 'Separate admission after a Plan hold must name the exact held run in planPredecessor.' };
+      }
     }
     const repairItem = previousItem
       ? { ...previousItem.repairItem, predecessor: previousItem.runId, attempt: nextAttempt }
@@ -286,12 +302,98 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         reviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
         new Set(reviewLenses).size === reviewLenses.length, 'Review lenses must be distinct nonempty identifiers.');
     }
+    const heldRecord = args.planPredecessor === undefined ? predecessor
+      : attempts.find(({ record }) => record.runId === args.planPredecessor)?.record;
+    assert(args.planPredecessor === undefined || heldRecord && (!predecessor || heldRecord === predecessor) &&
+      githubRoot(heldRecord.scope) === githubRoot(scope) && heldRecord.scope.issue === scope.issue,
+      'Named Plan predecessor does not match this host, repo, issue or same-item destination.');
+    const planKey = heldRecord && planJournalKey(heldRecord.repairItem?.key, heldRecord.runId);
+    const held = readPlanEvidence(journal, planKey);
+    const accepted = planKey && journal.read(`${planKey}:accepted`);
+    const recoveringPlan = Boolean(held.context && !accepted || held.kind || args.planPredecessor !== undefined);
+    let planLenses = args.planReviewLenses ?? predecessor?.planReviewLenses ?? reviewLenses ?? planDefaults;
+    let planRounds = args.maxPlanRounds ?? predecessor?.maxPlanRounds ?? 3;
+    let planRecovery;
+    let planReply;
+    const boundRoot = heldRecord?.sessionId && heldRecord.sessionId === session.sessionId &&
+      invocation?.sessionId === session.sessionId && !invocation.agentId;
+    const holdPlan = (detail) => ({
+      engine: 'v2', status: 'blocked', runId: heldRecord.runId, nativeStatus: 'completed',
+      issue: `${githubRoot(scope)}/issues/${scope.issue}`, endpoint: scope.endpoint,
+      report: `Plan continuation held${held.finding ? ` (${held.finding.lens}: ${held.finding.id})` : ''}: ${detail}`,
+    });
+    if (recoveringPlan) {
+      const observed = prior?.runId === heldRecord.runId ? prior :
+        previousNative?.runId === heldRecord.runId ? previousNative : await session.workflow.getRun(heldRecord.runId);
+      if (!held.context || observed?.runId !== heldRecord.runId ||
+          !['completed', 'cancelled'].includes(observed.status) || !boundRoot) {
+        return holdPlan('The original parent session, private held question or settled predecessor is unverified.');
+      }
+      if (!predecessor && (observed.status !== 'completed' || !observed.result?.planHold)) {
+        return holdPlan('Separate admission must name a completed Plan hold.');
+      }
+      const priorLenses = heldRecord.planReviewLenses ?? observed.args?.planReviewLenses ?? observed.args?.reviewLenses ?? planDefaults;
+      const priorRounds = heldRecord.maxPlanRounds ?? observed.args?.maxPlanRounds ?? 3;
+      assert((args.planReviewLenses === undefined || digest(args.planReviewLenses) === digest(priorLenses)) &&
+        (args.maxPlanRounds === undefined || args.maxPlanRounds === priorRounds),
+      'Plan continuation cannot change independent lenses or the planning limit.');
+      planLenses = priorLenses;
+      planRounds = priorRounds;
+      if (predecessor && scope.endpoint !== predecessor.scope.endpoint) return holdPlan('The selected endpoint changed.');
+      const reality = realityFactory({ ...scope, repoDir: args.repoDir });
+      let context;
+      try {
+        const policy = await reality.readReviewPolicy({ base: scope.base, endpoint: scope.endpoint });
+        assert(typeof policy === 'string' && policy);
+        const current = await reality.readIssue(scope.issue, invocation.signal);
+        const liveBase = await reality.readRemoteRef(scope.base, invocation.signal);
+        assert(current?.state === 'open' && liveBase === scope.baseSha);
+        context = planContext(scope, issueAcceptance(current, scope.issue), liveBase);
+      } catch {
+        invocation?.signal?.throwIfAborted();
+        return holdPlan('Reverify the actor, open issue and live base before continuing.');
+      }
+      if (predecessor && context.acceptance !== held.context.acceptance) {
+        return holdPlan('Original issue acceptance changed; explicitly authorize a separate admission for the revised issue with a distinct authority, branch and worktree.');
+      }
+      if (!predecessor && context.acceptance === held.context.acceptance) {
+        return holdPlan('The named predecessor has unchanged acceptance; continue its existing item.');
+      }
+      if (held.kind === 'overflow') return holdPlan('The predecessor exceeded the bounded evidence store. Reconcile all consequential findings manually before starting a fresh independent review.');
+      planRecovery = { key: planKey, predecessor: heldRecord.runId, historyDigest: digest(held), context, attempt: nextAttempt,
+        reservationKey: attemptReservationKey(baseKey, nextAttempt) };
+      if (predecessor && (held.finding?.kind === 'decision' ||
+          held.finding?.kind === 'external' && digest(context) === digest(held.context) ||
+          digest(context) === digest(held.context) && !['incomplete', 'stale', 'checkout'].includes(held.kind))) {
+        const finding = held.finding;
+        const message = finding
+          ? `Factory Plan hold for ${scope.repository}#${scope.issue}, run ${heldRecord.runId} / ${finding.id}.\n` +
+            `${finding.requirement} (${finding.source})\n` +
+            (finding.kind === 'decision' ? `${finding.opposingRequirement} (${finding.opposingSource})\n${finding.action}`
+              : `Prerequisite owner: ${finding.owner}. ${finding.action}\nWhat verified change supplied this prerequisite?`)
+          : `Factory Plan hold for ${scope.repository}#${scope.issue}, run ${heldRecord.runId}.\n` +
+            `${held.reason ?? 'The previous Plan did not converge.'}\nWhat concrete correction or newly verified evidence should the panel reassess?`;
+        const answer = await confirmPlanContinuation(session, `${message}\nPinned base: ${context.baseSha}.`);
+        invocation?.signal?.throwIfAborted();
+        if (!answer) return holdPlan(finding?.kind === 'decision'
+          ? 'Missing the host-confirmed answer to the bound developer question. A comment or phase guidance is not an answer.'
+          : 'Missing host-confirmed changed evidence for this hold.');
+        planRecovery.replyKey = `${planKey}:reply:${nextAttempt}`;
+        planReply = { context, predecessor: heldRecord.runId, id: finding?.id ?? null,
+          question: finding ? digest(finding) : null, itemKey: repairItem?.key ?? null,
+          attempt: nextAttempt, actor: scope.actor, sessionId: session.sessionId, answer };
+      }
+    }
+
+    assert(validPlanLenses(planLenses), 'Plan review lenses must be distinct nonempty identifiers.');
     const reserveKey = attemptReservationKey(baseKey, nextAttempt);
     const reserved = journal.claim(reserveKey, {
       version: 2,
       engine: 'v2',
       attempt: nextAttempt,
       scope,
+      sessionId: session.sessionId,
+      ...(planRecovery && { planRecovery }),
       ...(repairItem ? { repairItem } : { legacyMaximum, predecessorRunIds }),
       reservedAt: Date.now(),
     });
@@ -304,6 +406,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         report: `A concurrent Factory v2 start already reserved attempt ${nextAttempt}; inspect status instead of starting another run.`,
       };
     }
+    if (planReply) assert(journal.claim(planRecovery.replyKey, planReply), 'Private Plan reply receipt already exists.');
 
     const workflowArgs = {
       scope,
@@ -313,9 +416,10 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         maxIterations: legacyMaximum,
         predecessorRunIds,
       }),
-      ...(args.maxPlanRounds !== undefined ? { maxPlanRounds: args.maxPlanRounds } : {}),
+      maxPlanRounds: planRounds,
       ...(reviewLenses !== undefined ? { reviewLenses } : {}),
-      ...(args.planReviewLenses !== undefined ? { planReviewLenses: args.planReviewLenses } : {}),
+      planReviewLenses: planLenses,
+      ...(planRecovery && { planRecovery }),
       ...(normalizedPhases ? { phases: normalizedPhases } : {}),
       models: models ?? defaultModels(),
     };
@@ -326,6 +430,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     });
     assert(typeof admitted?.runId === 'string' && admitted.runId, 'Workflow start did not return a verified runId');
     const record = { version: 2, engine: 'v2', attempt: nextAttempt, runId: admitted.runId, scope,
+      sessionId: session.sessionId, planReviewLenses: planLenses, maxPlanRounds: planRounds,
       ...(repairItem ? { repairItem, ...(reviewLenses ? { reviewLenses } : {}) } : { legacyMaximum, predecessorRunIds }), createdAt: Date.now() };
     assert(journal.claim(attemptNativeKey(baseKey, nextAttempt), record), 'Native run receipt already claimed');
     return {
@@ -342,13 +447,27 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   const target = { repository: args.repository, issue: args.issue, host: storedGitHubHost(args.host) };
   assert(isCanonicalGitHubRepository(target.repository) && Number.isSafeInteger(target.issue) && target.issue > 0,
     'Exact repository and issue are required');
-  const latest = latestV2Attempt(readV2Attempts(journal, v2IssueKey(target)));
-  if (!latest.record) return null;
+  const attempts = readV2Attempts(journal, v2IssueKey(target));
+  const latest = args.planPredecessor ? attempts.find(({ record }) => record?.runId === args.planPredecessor)
+    : latestV2Attempt(attempts);
+  if (!latest?.record) return null;
 
   const native = await session.workflow.getRun(latest.record.runId);
   assert(native?.runId === latest.record.runId, 'Native run identity differs from the admission receipt');
+  if (args.planPredecessor) {
+    assert(latest.record.sessionId && latest.record.sessionId === session.sessionId &&
+      invocation?.sessionId === session.sessionId && !invocation.agentId, 'Private Plan holds require the original root session.');
+    const held = readPlanEvidence(journal, planJournalKey(latest.record.repairItem?.key, native.runId));
+    const { finding, reason } = held;
+    const detail = finding?.kind === 'decision' ? `${finding.action}\n${finding.requirement} (${finding.source})\n` +
+      `${finding.opposingRequirement} (${finding.opposingSource})`
+      : finding?.kind === 'external' ? `${finding.owner}: ${finding.action}\n${finding.requirement} (${finding.source})` : reason;
+    return { engine: 'v2', runId: native.runId, nativeStatus: native.status,
+      report: [formatV2Status(native, latest.record, journal), detail && `Private Plan hold detail: ${detail}`].filter(Boolean).join('\n') };
+  }
   if (action === 'resume') {
-    assert(['paused', 'halted', 'error'].includes(native.status), `Factory v2 run ${latest.record.runId} is ${native.status}, not resumable`);
+    assert(['paused', 'halted', 'error'].includes(native.status), `Factory v2 run ${latest.record.runId} is ${native.status}, not resumable` +
+      (native.result?.planHold ? '; explicitly start a Plan continuation' : ''));
     const hold = await executionModeHold(session);
     if (hold) return hold;
     invocation?.signal?.throwIfAborted();

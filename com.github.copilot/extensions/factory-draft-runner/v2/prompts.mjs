@@ -2,11 +2,47 @@ import { sanitizeText } from './sanitize.mjs';
 
 export const plannerSchema = {
   type: 'object',
-  required: ['plan', 'blocked', 'reason'],
+  required: ['plan', 'blocked', 'reason', 'responses'],
   properties: {
     plan: { type: 'string' },
     blocked: { type: 'boolean' },
     reason: { type: 'string' },
+    responses: { type: 'array', items: {
+      type: 'object', required: ['id', 'kind', 'evidence', 'source'],
+      properties: {
+        id: { type: 'string' },
+        kind: { type: 'string', enum: ['revision', 'fact', 'impediment'] },
+        evidence: { type: 'string' },
+        source: { type: 'string' },
+      },
+    } },
+  },
+};
+
+export const planReviewerSchema = {
+  type: 'object',
+  required: ['revision', 'verdict', 'advisoryNotes', 'findings', 'dispositions'],
+  properties: {
+    revision: { type: 'string' },
+    verdict: { type: 'string', enum: ['clean', 'changes_requested', 'conflict', 'blocked'] },
+    advisoryNotes: { type: 'string' },
+    findings: { type: 'array', items: {
+      type: 'object',
+      required: ['kind', 'requirement', 'source', 'correction', 'action', 'opposingRequirement', 'opposingSource', 'owner'],
+      properties: {
+        kind: { type: 'string', enum: ['revision', 'fact', 'decision', 'external'] },
+        ...Object.fromEntries(['requirement', 'source', 'correction', 'action', 'opposingRequirement', 'opposingSource', 'owner']
+          .map((key) => [key, { type: 'string' }])),
+      },
+    } },
+    dispositions: { type: 'array', items: {
+      type: 'object', required: ['id', 'status', 'evidence'],
+      properties: {
+        id: { type: 'string' },
+        status: { type: 'string', enum: ['verified-resolved', 'open'] },
+        evidence: { type: 'string' },
+      },
+    } },
   },
 };
 
@@ -93,7 +129,24 @@ export function formatReviewHistory(history) {
   return lines.join('\n');
 }
 
-export function plannerPrompt({ issue, repository, base, baseSha, worktree, priorPlan, reviewFeedback, criticFeedback, reviewHistory, round, guidance }) {
+function planGrounding({ baseSha, acceptance, endpoint, outstanding, responses, clarification }) {
+  const grouped = Map.groupBy(outstanding ?? [], (finding) => finding.correction);
+  return [
+    `Exact trusted base: ${baseSha}; issue acceptance: ${acceptance}; selected endpoint: ${endpoint}.`,
+    'Inspect applicable AGENTS.md, trusted APPROVALS.md/YAML and affected implementation and delivery paths at that commit (e.g. git show <SHA>:<path>, not the candidate checkout). Account for existing behavior the change would expose.',
+    'Separate sourced requirements and existing behavior from non-goals, hypotheses and verified evidence. Distinguish prerequisites you can verify now (such as policy or evaluator availability) from future-PR-only checks (such as current-head packaging or native reviews). Future checks are required delivery gates, not evidence already obtained or automatically Plan blockers.',
+    ...(clarification ? ['## Private host-confirmed continuation (not additional authority)',
+      JSON.stringify(clarification)] : []),
+    ...(grouped.size ? ['## Outstanding consequential Plan findings (unclipped)',
+      ...[...grouped].flatMap(([correction, findings]) => [
+        `### Shared correction: ${correction}`,
+        ...findings.map((finding) => `- [${finding.id}] ${finding.lens}: ${JSON.stringify(finding)}`),
+      ])] : []),
+    ...(responses?.length ? ['## Proposed responses (not independent evidence)', JSON.stringify(responses)] : []),
+  ];
+}
+
+export function plannerPrompt({ issue, repository, base, baseSha, worktree, priorPlan, reviewFeedback, criticFeedback, reviewHistory, round, guidance, ...grounding }) {
   const feedback = reviewFeedback || criticFeedback || '';
   const historyBlock = formatReviewHistory(reviewHistory);
   return [
@@ -101,12 +154,14 @@ export function plannerPrompt({ issue, repository, base, baseSha, worktree, prio
     'Inspect the repository read-only (do NOT edit files, commit, push, or post to GitHub).',
     'Produce a concise, actionable Markdown implementation plan covering: scope, files to edit, key invariants, edge cases, and verification tests.',
     'Follow the codebase architecture as written; do NOT invent unnecessary rigid allowlists, opaque blocker codes, or ceremony unless the issue explicitly requires them.',
-    'Set blocked=true ONLY if a genuine missing requirement, permission, or external contradiction prevents any safe plan; explain clearly in reason.',
+    'Verify discoverable facts read-only and revise fixable gaps. Include the relevant evidence and decisions in the complete plan. Respond once to every open ID in responses: revision with an exact changed passage in the new plan, fact with the verified evidence and source, or impediment with what prevents resolution. Use an empty list when there are no open IDs.',
+    'Bring unresolved decisions or prerequisites to the panel as impediments in the draft; set blocked=true with a specific reason only if no safe draft can be written at all.',
     `Worktree/checkout to inspect: ${worktree}`,
     ...guidanceBlock(guidance),
     '',
     `## Issue #${issue.number}: ${issue.title}`,
     issue.body || '(no description)',
+    ...planGrounding({ baseSha, ...grounding }),
     ...(priorPlan ? ['', `## Previous plan draft (round ${round - 1})`, priorPlan] : []),
     ...(feedback ? ['', '## Independent review feedback to address completely', feedback] : []),
     ...(historyBlock ? ['', historyBlock] : []),
@@ -196,6 +251,11 @@ export function reviewPrompt({
   outstanding,
   reviewHistory,
   guidance,
+  acceptance,
+  endpoint,
+  revision,
+  responses,
+  clarification,
 }) {
   const isPlan = subject === 'plan';
   const historyBlock = formatReviewHistory(reviewHistory);
@@ -207,11 +267,20 @@ export function reviewPrompt({
     header,
     lensScopes[lens] ?? 'Review thoroughly for consequential defects and regressions.',
     'Do NOT edit files, run destructive commands, or post to GitHub.',
+    ...(isPlan ? [
+      `Reviewed revision (echo exactly in revision): ${revision}`,
+      'Put only concrete P0/P1 findings in findings; P2 advice belongs in advisoryNotes. For each new blocker, cite the requirement and source, use a short stable correction group for a common cause, and name the next action.',
+      'Use revision for an in-scope change, or fact for evidence the planner can verify read-only. Use decision only for a conflict a developer must resolve (cite opposingRequirement and opposingSource; action is the exact question). Use external only for an unavailable prerequisite (name owner and action). Use empty strings for inapplicable fields.',
+      'Set verdict to conflict for any decision, blocked for an external prerequisite otherwise, changes_requested for other findings, or clean for no findings. Do not refile an open finding; explicitly dispose of its ID instead.',
+      'For each open ID from your lens, report open or verified-resolved in dispositions with independent, concrete evidence on this exact revised draft. Do not dispose of another lens’s findings. Silence or a planner assertion is not resolution.',
+      ...planGrounding({ baseSha, acceptance, endpoint, outstanding, responses, clarification }),
+    ] : [
     'Severity rules:',
     '- Put ONLY concrete P0/P1 defects (broken requirements, real bugs, data loss, exploitable security flaws, broken compatibility, or missing critical coverage) in blockingFindings and set verdict="changes_requested".',
     '- Put P2 suggestions, speculative hardening ideas, or style improvements in advisoryNotes; if no P0/P1 defects exist, set verdict="clean" and blockingFindings="".',
     '- Respect constraints already requested and resolved by other lenses in prior rounds. Do NOT silently demand reverting another lens’s settled fix; if two requirements genuinely contradict each other, set verdict="conflict" and explain both sides in conflictDetail.',
     '- Set verdict="blocked" ONLY for an unresolvable external prerequisite or product contradiction.',
+    ]),
     `Worktree/checkout for read-only inspection: ${worktree}`,
     ...guidanceBlock(guidance),
     '',
@@ -220,6 +289,7 @@ export function reviewPrompt({
     ...(plan ? ['', isPlan ? '## Proposed plan to review' : '## Accepted plan', plan] : []),
     ...(!isPlan ? [
       '',
+      'Do not quote the private plan in publication-bound review findings or summaries.',
       `Exact revisions: head ${headSha}, base ${baseSha}${previousHead ? `, last reviewed head ${previousHead}` : ''}.`,
       ...(mode === 'delta' ? [
         'Review scope: affected repair delta. Verify each targeted fix, trace newly affected callers and invariants, and report regressions introduced or exposed by the delta. Do not re-audit unchanged, unrelated areas.',

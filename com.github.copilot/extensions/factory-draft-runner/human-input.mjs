@@ -1,8 +1,24 @@
 import { phases } from './runner.mjs';
 import { displayHoldReason } from './progress.mjs';
 import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs';
+import { sanitizeText } from './v2/sanitize.mjs';
 
 const requestKey = (runId, kind) => `${runId}:human-input:${kind}`;
+
+export async function confirmPlanContinuation(session, message) {
+  if (session?.capabilities?.ui?.elicitation !== true) return;
+  try {
+    const reply = await session.ui.elicitation({
+      message: `${message}\n\nConfirm only this Plan input. It does not change issue acceptance or grant delivery authority.`,
+      requestedSchema: { type: 'object', required: ['answer'], properties: {
+        answer: { type: 'string', title: 'Confirmed private Plan input', maxLength: 4_000 },
+      } },
+    });
+    const answer = sanitizeText(reply?.content?.answer).trim();
+    if (reply?.action === 'accept' && Object.keys(reply.content ?? {}).length === 1 &&
+        answer && Buffer.byteLength(answer) <= 4_000) return answer;
+  } catch { /* No reply is not a decision. */ }
+}
 
 export async function chooseCoordinationAction(session, snapshot, reserve) {
   const choices = snapshot.actions.filter(({ kind }) => ['repair', 'retry-lens'].includes(kind));
