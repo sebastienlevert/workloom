@@ -1441,6 +1441,23 @@ export function defineAutonomousWorkflow({
           continue;
         }
         const { inputs } = beforePanel;
+        const reviewIntentPrefix = item && `review-intent:${digest([pr.number, headSha, baseSha, inputs])}:`;
+        if (item) {
+          for (const key of journal.keysWithPrefix(`${item.key}:${reviewIntentPrefix}`)) {
+            if (key.endsWith(':published') || journal.read(`${key}:published`)) continue;
+            const intent = journal.read(key);
+            if (!/^<!-- workloom:v2-review:[a-f0-9]{64} -->$/.test(intent?.marker ?? '') ||
+                !/^[a-f0-9]{64}$/.test(intent?.bodyHash ?? '')) {
+              candidateHold('An earlier review publication intent is invalid; no review write was replayed.');
+            }
+            const ref = await observed('Could not reconcile an earlier review publication', () => reality.findPublishedReview({
+              pr: pr.number, headSha, marker: intent.marker, bodyHash: intent.bodyHash, signal: ctx.signal,
+            }));
+            if (!ref) candidateHold('An earlier review publication on this candidate is unverified; no review write was replayed.');
+            await verifyPublication('review', ref);
+            claim(`${key.slice(item.key.length + 1)}:published`, ref);
+          }
+        }
         let panelScope;
         let diff;
         let panel;
@@ -1459,31 +1476,24 @@ export function defineAutonomousWorkflow({
           sameLenses(baseline.round.lenses.map(({ lens }) => lens), reviewLenses) &&
           Array.isArray(baseline.outstanding);
         const heldBaseline = sameReviewInputs && baseline.round.lenses.some(isReviewHold);
-        let verifiedBaseline = sameReviewInputs && !heldBaseline && await validateRetainedReview(baseline);
-        if (verifiedBaseline && savedPanel.manifest) {
-          try { verifiedBaseline = await matchesSectionedPatch(savedPanel); }
-          catch (error) {
-            if (isHardAbort(error) || ctx.signal?.aborted) throw error;
-            verifiedBaseline = false;
-          }
-        }
-        if (verifiedBaseline && savedPanel.mode === 'delta') {
-          const chain = retainedReviewChain(savedPanel, (key) => journal.read(`${item.key}:${key}`), itemEvidence.panels);
-          verifiedBaseline = Boolean(chain);
-          for (const { panel: priorPanel, review: priorReview } of chain?.slice(1) ?? []) {
+        const rejectedReviews = new Set();
+        const chain = sameReviewInputs && !heldBaseline
+          ? retainedReviewChain(savedPanel, (key) => journal.read(`${item.key}:${key}`), itemEvidence.panels) : null;
+        for (const { panel: retainedPanel, review: retainedReview } of chain ?? []) {
+          if (retainedReview.pr === pr.number && !retainedReview.round.lenses.some(isReviewHold)) {
             try {
-              if (!await validateRetainedReview(priorReview) ||
-                  priorPanel.manifest && !await matchesSectionedPatch(priorPanel)) {
-                verifiedBaseline = false;
-                break;
-              }
+              if (await validateRetainedReview(retainedReview) &&
+                  (!retainedPanel.manifest || await matchesSectionedPatch(retainedPanel))) continue;
             } catch (error) {
               if (isHardAbort(error) || ctx.signal?.aborted) throw error;
-              verifiedBaseline = false;
-              break;
             }
           }
+          rejectedReviews.add(retainedPanel.sequence);
         }
+        const verifiedBaseline = Boolean(chain) && rejectedReviews.size === 0;
+        const recoveredFindings = rejectedReviews.size
+          ? readItemEvidence(journal, item.key, rejectedReviews).assessments.at(-1) : null;
+        if (recoveredFindings?.blocker) candidateHold(recoveredFindings.blocker);
         if (verifiedBaseline && baseline.headSha === headSha) {
           reused = true;
           panel = { ok: true, results: baseline.round.lenses };
@@ -1523,7 +1533,10 @@ export function defineAutonomousWorkflow({
             }
           }
         }
-        const outstandingFindings = () => itemEvidence?.assessments.at(-1)?.outstanding ?? baseline?.outstanding ?? legacyOutstanding;
+        const outstandingFindings = () => [...new Map([
+          ...(itemEvidence?.assessments.at(-1)?.outstanding ?? baseline?.outstanding ?? legacyOutstanding),
+          ...(recoveredFindings?.outstanding ?? []),
+        ].map((finding) => [finding.id, finding])).values()];
         const retainOpenFindings = (results, prior) => {
           const sequence = itemEvidence.panels.at(-1).sequence;
           let observation;
@@ -1720,10 +1733,9 @@ export function defineAutonomousWorkflow({
             if (!journalRecordFits(reviewKey, { ...retained, publication: {
               id: Number.MAX_SAFE_INTEGER, url: `${pr.url}#pullrequestreview-${Number.MAX_SAFE_INTEGER}`, hash: digest(body),
             } })) candidateHold('Complete independent review receipt exceeds the journal limit; no review published.');
-            const prefix = `review-intent:${digest([pr.number, headSha, baseSha, inputs])}:`;
-            intentKey = `${prefix}${digest(marker)}`;
+            intentKey = `${reviewIntentPrefix}${digest(marker)}`;
             const prior = journal.read(`${item.key}:${intentKey}`);
-            if (journal.keysWithPrefix(`${item.key}:${prefix}`).some((key) =>
+            if (journal.keysWithPrefix(`${item.key}:${reviewIntentPrefix}`).some((key) =>
               !key.endsWith(':published') && key !== `${item.key}:${intentKey}` && !journal.read(`${key}:published`))) {
               candidateHold('A different review publication on this candidate is unverified; reconcile before posting.');
             }

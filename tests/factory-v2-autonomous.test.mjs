@@ -200,6 +200,13 @@ function makeFakeReality(overrides = {}) {
       overrides.afterReview?.(state);
       return review;
     },
+    async findPublishedReview({ pr, headSha, marker, bodyHash }) {
+      const matches = state.reviews.filter((r) =>
+        r.pr === pr && r.headSha === headSha && r.marker === marker && digest(r.body) === bodyHash);
+      if (matches.length !== 1) return null;
+      const { id, url, body } = matches[0];
+      return { id, url, hash: digest(`${marker}\n${body}`) };
+    },
     async verifyPublication({ kind, number, headSha, ref }) {
       const rows = kind === 'review' ? state.reviews : state.comments;
       return rows.some((row) => row.id === ref.id && row.url === ref.url &&
@@ -1518,33 +1525,40 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     await assert.rejects(failed.readDiff(request), (error) => error.code === 4 && !('bytes' in error) && !('hash' in error));
   });
 
-  test('#195 a retained delta cannot bypass missing coverage from its full baseline', async () => {
-    const source = measuredReality((base) => base === HEAD_SHA_1 ? repairPatch : largeFull);
-    const fx = beginRepairScenario({ readDiff: (_state, params) => source.readDiff(params) });
-    const handler = async (prompt, { label }) => {
-      if (label.startsWith('v2:build:')) return buildHead(fx.state);
-      if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
-      if (label.includes('panel-1:') && label.includes(':architecture:section-1:')) {
-        return sectionClean({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
-      }
-      if (label.includes('panel-2:') && label.includes(':architecture:')) return cleanReview({ dispositions: resolvePrior(prompt) });
-      return sectionClean();
-    };
-    const delivered = await fx.run(await fx.start(), handler);
-    assert.equal(delivered.status, 'verified-draft', delivered.blocker);
-    assert.equal(delivered.headSha, HEAD_SHA_2);
-    assert.equal(delivered.reviewPanels.delta, 1);
-    const lookup = fx.journal.read;
-    fx.journal.read = (key) => key.endsWith('section-review:1:engineering:final') ? undefined : lookup(key);
-    const observed = [];
-    const recovered = await fx.run(await fx.start(), async (prompt, { label }) => {
-      observed.push({ label, retained: prompt.includes(cadenceSymptoms) });
-      return sectionClean();
+  test('#195 a retained delta cannot bypass missing or rejected coverage from its full baseline', async (t) => {
+    for (const drift of ['receipt', 'patch', 'publication']) await t.test(drift, async () => {
+      let rejectOriginalPatch = false;
+      const source = measuredReality((base, head) => base === HEAD_SHA_1 ? repairPatch
+        : rejectOriginalPatch && head === HEAD_SHA_1 ? largeFull.replace('PINNED_RUNTIME', 'CHANGED_RUNTIME') : largeFull);
+      const fx = beginRepairScenario({ readDiff: (_state, params) => source.readDiff(params) });
+      const handler = async (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+        if (label.includes('panel-1:') && label.includes(':architecture:section-1:')) {
+          return sectionClean({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
+        }
+        if (label.includes('panel-2:') && label.includes(':architecture:')) return cleanReview({ dispositions: resolvePrior(prompt) });
+        return sectionClean();
+      };
+      const delivered = await fx.run(await fx.start(), handler);
+      assert.equal(delivered.status, 'verified-draft', delivered.blocker);
+      assert.equal(delivered.headSha, HEAD_SHA_2);
+      assert.equal(delivered.reviewPanels.delta, 1);
+      if (drift === 'receipt') {
+        const lookup = fx.journal.read;
+        fx.journal.read = (key) => key.endsWith('section-review:1:engineering:final') ? undefined : lookup(key);
+      } else if (drift === 'patch') rejectOriginalPatch = true;
+      else fx.state.reviews[0].body = 'Edited review';
+      const observed = [];
+      const recovered = await fx.run(await fx.start(), async (prompt, { label }) => {
+        observed.push({ label, retained: prompt.includes(cadenceSymptoms) });
+        return sectionClean();
+      });
+      assert.ok(observed.length && observed.every(({ label, retained }) => label.includes('panel-3:') && retained),
+        JSON.stringify({ observed, scope: recovered.reviewScope, panels: recovered.reviewPanels, blocker: recovered.blocker }));
+      assert.equal(recovered.status, 'blocked');
+      assert.equal(recovered.reviewPanels.latest, 'full');
     });
-    assert.ok(observed.length && observed.every(({ label, retained }) => label.includes('panel-3:') && retained),
-      JSON.stringify({ observed, scope: recovered.reviewScope, panels: recovered.reviewPanels, blocker: recovered.blocker }));
-    assert.equal(recovered.status, 'blocked');
-    assert.equal(recovered.reviewPanels.latest, 'full');
   });
 
   test('#195 a review accepted before an interrupted response is never posted twice', async () => {
@@ -1559,6 +1573,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         }
       },
     });
+
     const first = await fx.run(await fx.start(), async (_prompt, { label }) =>
       label.startsWith('v2:build:') ? buildHead(fx.state) : sectionClean());
     assert.equal(first.status, 'blocked');
@@ -1566,6 +1581,39 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     const second = await fx.run(await fx.start(), async () => sectionClean());
     assert.equal(second.status, 'verified-draft', second.blocker);
     assert.equal(fx.state.reviews.length, 1);
+  });
+
+  test('#195 a published but unsettled delta can be reconciled before a fresh full panel', async () => {
+    const source = measuredReality((base) => base === HEAD_SHA_1 ? repairPatch : largeFull);
+    const fx = beginRepairScenario({
+      readDiff: (_state, params) => source.readDiff(params),
+      afterReview(state) {
+        if (state.reviews.length === 2) throw new Error('Delta response interrupted after publication');
+      },
+    });
+    const first = await fx.run(await fx.start(), async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+      if (label.includes('panel-1:') && label.includes(':architecture:section-1:')) {
+        return sectionClean({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
+      }
+      if (label.includes('panel-2:') && label.includes(':architecture:')) return cleanReview({ dispositions: resolvePrior(prompt) });
+      return sectionClean();
+    });
+    assert.equal(first.status, 'blocked');
+    assert.equal(fx.state.reviews.length, 2);
+    const second = await fx.run(await fx.start(), async (prompt, { label }) => {
+      assert.match(label, /panel-3:/);
+      assert.ok(prompt.includes(cadenceSymptoms));
+      if (label.includes(':architecture:section-final:')) {
+        return label.includes(':read-0:') ? sectionClean({ relatedSections: [1] })
+          : sectionClean({ dispositions: resolvePrior(prompt) });
+      }
+      return sectionClean();
+    });
+    assert.equal(second.status, 'verified-draft', second.blocker);
+    assert.equal(fx.state.reviews.length, 3);
+    assert.equal(fx.state.reviews.filter(({ body }) => body.includes('Scope: delta.')).length, 1);
   });
 
   test('#195 preferred file boundaries still fit within the section bound', async () => {

@@ -678,6 +678,16 @@ export function createReality({
     return { id: posted.id, url: posted.html_url, reused: false };
   }
 
+  async function findPublishedReview({ pr, headSha, marker, bodyHash, signal }) {
+    const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal });
+    const matching = reviews.filter((entry) => typeof entry.body === 'string' &&
+      entry.body.startsWith(`${marker}\n`) && digest(entry.body.slice(marker.length + 1)) === bodyHash &&
+      entry.commit_id === headSha && entry.state === 'COMMENTED' && matchesPublication(entry, entry.body));
+    if (matching.length !== 1) return null;
+    const { id, html_url: url, body } = matching[0];
+    return { id, url, hash: digest(body) };
+  }
+
   async function postReviewIdempotent({ pr, headSha, marker, body, verify = false, reconcileOnly = false, signal }) {
     const safeBody = `${marker}\n${sanitizeText(body)}`;
     const matchesReview = (review) => review?.commit_id === headSha &&
@@ -1088,6 +1098,7 @@ export function createReality({
     ensureDraftPr,
     postCommentIdempotent,
     postReviewIdempotent,
+    findPublishedReview,
     verifyPublication,
     inspectCi,
     evaluateMergeGate,

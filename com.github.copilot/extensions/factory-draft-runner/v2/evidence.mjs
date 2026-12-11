@@ -173,7 +173,7 @@ export function retainedReviewChain(panel, read, panels) {
   return null;
 }
 
-export function readItemEvidence(journal, itemKey) {
+export function readItemEvidence(journal, itemKey, rejectedReviews = new Set()) {
   const prefix = `${itemKey}:`;
   const entries = journal.keysWithPrefix(prefix).map((key) => [key.slice(prefix.length), journal.read(key)]);
   const writes = entries.filter(([key]) => /^write:\d+$/.test(key)).map(([, value]) => value)
@@ -194,8 +194,10 @@ export function readItemEvidence(journal, itemKey) {
     const { sequence, lenses } = panel;
     const review = byKey.get(`review:${sequence}`);
     const completeChain = retainedReviewChain(panel, (key) => byKey.get(key), panels);
+    const verifiedChain = completeChain && !completeChain.some(({ panel }) => rejectedReviews.has(panel.sequence));
     const assessment = byKey.get(`assessment:${sequence}`) ?? byKey.get(`observed-findings:${sequence}`);
-    const settled = completeChain ? review : !panel.manifest && panel.mode === 'full' ? assessment : null;
+    const settled = verifiedChain ? review
+      : !rejectedReviews.has(sequence) && !panel.manifest && panel.mode === 'full' ? assessment : null;
     if (settled) {
       assessments.push(settled);
       continue;
