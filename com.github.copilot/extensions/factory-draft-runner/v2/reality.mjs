@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { lstat, open, readlink } from 'node:fs/promises';
@@ -7,12 +8,14 @@ import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/se
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
+import { byteHash, exactUtf8, reviewLimits, sectionPatch } from './evidence.mjs';
 
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
 
 export function defaultExec(file, args, options = {}) {
-  const { cwd, input, timeout = 60_000, signal, env } = options;
+  const { cwd, input, timeout = 60_000, signal, env, measureStdout } = options;
+  const hash = measureStdout === undefined ? null : createHash('sha256');
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       return reject(signal.reason ?? new Error('Aborted'));
@@ -26,6 +29,8 @@ export function defaultExec(file, args, options = {}) {
     const stdoutChunks = [];
     const stderrChunks = [];
     let totalBytes = 0;
+    let stdoutBytes = 0;
+    let retainedBytes = 0;
     let settled = false;
     let timer;
 
@@ -38,7 +43,7 @@ export function defaultExec(file, args, options = {}) {
       settled = true;
       cleanup();
       try { child.kill(); } catch { /* Best-effort kill. */ }
-      err.stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      if (!hash) err.stdout = Buffer.concat(stdoutChunks).toString('utf8');
       err.stderr = Buffer.concat(stderrChunks).toString('utf8');
       reject(err);
     };
@@ -54,6 +59,14 @@ export function defaultExec(file, args, options = {}) {
     }
 
     child.stdout.on('data', (chunk) => {
+      if (hash) {
+        stdoutBytes += chunk.length;
+        hash.update(chunk);
+        const keep = Math.min(chunk.length, measureStdout - retainedBytes);
+        if (keep > 0) stdoutChunks.push(Buffer.from(chunk.subarray(0, keep)));
+        retainedBytes += keep;
+        return;
+      }
       totalBytes += chunk.length;
       if (totalBytes > MAX_BUFFER_BYTES) return fail(new Error(`Output exceeded maxBuffer (${MAX_BUFFER_BYTES} bytes)`));
       stdoutChunks.push(chunk);
@@ -69,12 +82,15 @@ export function defaultExec(file, args, options = {}) {
       if (settled) return;
       settled = true;
       cleanup();
-      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8');
-      if (code === 0) return resolve({ stdout, stderr });
+      if (code === 0) {
+        if (hash) return resolve({ bytes: stdoutBytes, hash: hash.digest('hex'),
+          buffer: stdoutBytes <= measureStdout ? Buffer.concat(stdoutChunks, retainedBytes) : null, stderr });
+        return resolve({ stdout: Buffer.concat(stdoutChunks).toString('utf8'), stderr });
+      }
       const err = new Error(`Command failed with exit code ${code}: ${file} ${args.join(' ')}`);
       err.code = code;
-      err.stdout = stdout;
+      if (!hash) err.stdout = Buffer.concat(stdoutChunks).toString('utf8');
       err.stderr = stderr;
       reject(err);
     });
@@ -94,6 +110,12 @@ function parseJson(raw, label) {
 
 function isSha(value) {
   return typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+}
+
+function assertMeasurement({ bytes, hash, buffer }, limit) {
+  assert(Number.isSafeInteger(bytes) && bytes >= 0 && /^[a-f0-9]{64}$/.test(hash ?? '') &&
+    (bytes > limit ? buffer === null : Buffer.isBuffer(buffer) && buffer.length === bytes && byteHash(buffer) === hash),
+  'Git output was not measured completely.');
 }
 
 /**
@@ -385,20 +407,70 @@ export function createReality({
     });
   }
 
-  async function readDiff({ worktree, baseSha, headSha, maxBytes = 48_000, signal }) {
+  async function readDiff({ worktree, baseSha, headSha, maxBytes = reviewLimits.deltaInline, signal }) {
     if (!isSha(baseSha) || !isSha(headSha)) throw new Error('Review diff requires exact revisions.');
-    const gitDiff = (flags) => exec('git', ['--no-pager', 'diff', '--no-ext-diff', '--no-textconv',
-      '--no-color', '--no-renames', '--ignore-submodules=none', '--submodule=short', ...flags, baseSha, headSha, '--'], { cwd: worktree, signal });
-    const [{ stdout: stat }, { stdout: filesRaw }, { stdout: rawPatch }] = await Promise.all([
-      gitDiff(['--stat']), gitDiff(['--name-only', '-z']), gitDiff(['--binary', '--full-index']),
-    ]);
-    const files = filesRaw.split('\0').filter(Boolean);
-    const broadImpact = /^(?:GIT binary patch|(?:(?:new|deleted) file |old |new )mode (?:120000|160000)|index .* (?:120000|160000)\r?$|Submodule )/m.test(rawPatch);
-    const truncated = Buffer.byteLength(rawPatch, 'utf8') > maxBytes;
-    const patch = truncated
-      ? `${Buffer.from(rawPatch, 'utf8').subarray(0, maxBytes).toString('utf8')}\n...[diff truncated at ${maxBytes} bytes; inspect files directly in worktree]`
-      : rawPatch;
-    return { stat, files, patch, truncated, broadImpact };
+    const gitDiff = (flags, measureStdout) => exec('git', ['--no-pager', 'diff', '--no-ext-diff', '--no-textconv',
+      '--no-color', '--no-renames', '--ignore-submodules=none', '--submodule=short', ...flags, baseSha, headSha, '--'],
+    { cwd: worktree, signal, measureStdout });
+    const measured = await gitDiff(['--binary', '--full-index'], reviewLimits.patchBytes);
+    const { bytes, hash, buffer } = measured;
+    assertMeasurement(measured, reviewLimits.patchBytes);
+    const evidence = { bytes, hash, fromSha: baseSha, headSha };
+    if (!buffer) return { ...evidence, problem: { missing: 'entire patch', limit: `${reviewLimits.patchBytes} patch bytes` } };
+    let patch;
+    let files;
+    try { patch = exactUtf8(buffer); }
+    catch { return { ...evidence, problem: { missing: 'exact patch text', limit: 'strict UTF-8 round-trip' } }; }
+    let inventory;
+    try {
+      inventory = await gitDiff(['--name-only', '-z'], reviewLimits.inventoryBytes);
+      assertMeasurement(inventory, reviewLimits.inventoryBytes);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return { ...evidence, problem: { missing: 'complete file inventory', limit: 'successful Git inventory read' } };
+    }
+    if (!inventory.buffer) return { ...evidence, problem: {
+      missing: `file inventory (${inventory.bytes} bytes)`, limit: `${reviewLimits.inventoryBytes} inventory bytes`,
+    } };
+    try {
+      const raw = exactUtf8(inventory.buffer);
+      if (raw && !raw.endsWith('\0')) throw new Error('Expected NUL-terminated paths.');
+      files = raw ? raw.slice(0, -1).split('\0') : [];
+      if (files.some((file) => !file)) throw new Error('Empty path in Git inventory.');
+    } catch { return { ...evidence, problem: { missing: 'exact NUL-delimited file inventory', limit: 'strict UTF-8 round-trip' } }; }
+    const broadImpact = /^(?:GIT binary patch|(?:(?:new|deleted) file |old |new )mode (?:120000|160000)|index .* (?:120000|160000)\r?$|Submodule )/m.test(patch);
+    const common = { ...evidence, files, broadImpact };
+    if (bytes <= maxBytes) {
+      let stat;
+      try { ({ stdout: stat } = await gitDiff(['--stat'])); }
+      catch (error) {
+        if (signal?.aborted) throw error;
+        // The stat is display-only; the exact patch and path inventory are already complete.
+        stat = `${files.length} changed file(s); summary unavailable.`;
+      }
+      return { ...common, stat, patch, truncated: false };
+    }
+    const sections = sectionPatch(buffer, hash);
+    return sections ? { ...common, sections, truncated: false } : { ...evidence, problem: {
+      missing: 'complete section inventory', limit: `${reviewLimits.sections} review sections`,
+    } };
+  }
+
+  async function readReviewContext({ worktree, revision, path, start, end, signal }) {
+    if (!isSha(revision) || typeof path !== 'string' || Buffer.byteLength(path) > 1024 ||
+        /[\0\\]/.test(path) || path.split('/').some((part) => !part || part === '.' || part === '..') ||
+        !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 ||
+        end < start || end - start >= reviewLimits.contextLines) throw new Error('Invalid pinned blob range.');
+    const blob = await exec('git', ['--no-pager', 'cat-file', 'blob', `${revision}:${path}`],
+      { cwd: worktree, signal, measureStdout: reviewLimits.blobBytes });
+    assertMeasurement(blob, reviewLimits.blobBytes);
+    if (!blob.buffer) throw new Error(`Pinned blob is ${blob.bytes} bytes (limit ${reviewLimits.blobBytes}).`);
+    const raw = exactUtf8(blob.buffer);
+    const lines = raw.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+    if (end > lines.length) throw new Error(`Pinned blob has only ${lines.length} lines.`);
+    const text = lines.slice(start - 1, end).join('');
+    if (Buffer.byteLength(text) > reviewLimits.contextBytes) throw new Error(`Pinned range exceeds ${reviewLimits.contextBytes} context bytes.`);
+    return { revision, path, start, end, blobHash: blob.hash, text };
   }
 
   async function isAncestor({ worktree, fromSha, toSha, signal }) {
@@ -606,7 +678,17 @@ export function createReality({
     return { id: posted.id, url: posted.html_url, reused: false };
   }
 
-  async function postReviewIdempotent({ pr, headSha, marker, body, verify = false, signal }) {
+  async function findPublishedReview({ pr, headSha, marker, bodyHash, signal }) {
+    const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal });
+    const matching = reviews.filter((entry) => typeof entry.body === 'string' &&
+      entry.body.startsWith(`${marker}\n`) && digest(entry.body.slice(marker.length + 1)) === bodyHash &&
+      entry.commit_id === headSha && entry.state === 'COMMENTED' && matchesPublication(entry, entry.body));
+    if (matching.length !== 1) return null;
+    const { id, html_url: url, body } = matching[0];
+    return { id, url, hash: digest(body) };
+  }
+
+  async function postReviewIdempotent({ pr, headSha, marker, body, verify = false, reconcileOnly = false, signal }) {
     const safeBody = `${marker}\n${sanitizeText(body)}`;
     const matchesReview = (review) => review?.commit_id === headSha &&
       review.state === 'COMMENTED' && matchesPublication(review, safeBody);
@@ -616,6 +698,7 @@ export function createReality({
     if (existing) {
       return { id: existing.id, url: existing.html_url, reused: true };
     }
+    if (reconcileOnly) throw new Error('Review publication outcome is unverified; no write was replayed.');
     const posted = await ghApi(`${repoRoot}/pulls/${pr}/reviews`, {
       method: 'POST',
       body: { commit_id: headSha, event: 'COMMENT', body: safeBody },
@@ -1005,6 +1088,7 @@ export function createReality({
     syncBase,
     worktreeState,
     readDiff,
+    readReviewContext,
     isAncestor,
     readReviewPolicy,
     readChangedFiles,
@@ -1014,6 +1098,7 @@ export function createReality({
     ensureDraftPr,
     postCommentIdempotent,
     postReviewIdempotent,
+    findPublishedReview,
     verifyPublication,
     inspectCi,
     evaluateMergeGate,
