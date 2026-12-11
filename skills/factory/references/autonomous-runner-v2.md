@@ -63,8 +63,10 @@ and optional `guidance`):
   Blocked or conflicted panels are reassessed on follow-up, even on the same
   head. Changed base/review inputs, broader contracts, missing evidence, or
   unverifiable ancestry or delta widen review; an incomplete full patch holds
-  delivery. Review and proof are bound to live acceptance, the candidate,
-  review policy and verified publication.
+  delivery. Completeness comes from the diff reader's result, not diagnostic
+  text quoted in the patch. Truncated, invalid, and unavailable reads are
+  reported separately. Review and proof are bound to live acceptance, the
+  candidate, review policy and verified publication.
   All endpoints hold when branch protection or effective rules cannot be verified.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`
   limit (or the explicit `maxIterations` override). Each dispatched corrective
