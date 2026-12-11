@@ -450,7 +450,10 @@ export function createReality({
       }
       return { ...common, stat, patch, truncated: false };
     }
-    return { ...common, sections: sectionPatch(buffer, hash), truncated: false };
+    const sections = sectionPatch(buffer, hash);
+    return sections ? { ...common, sections, truncated: false } : { ...evidence, problem: {
+      missing: 'complete section inventory', limit: `${reviewLimits.sections} review sections`,
+    } };
   }
 
   async function readReviewContext({ worktree, revision, path, start, end, signal }) {
@@ -675,7 +678,7 @@ export function createReality({
     return { id: posted.id, url: posted.html_url, reused: false };
   }
 
-  async function postReviewIdempotent({ pr, headSha, marker, body, verify = false, signal }) {
+  async function postReviewIdempotent({ pr, headSha, marker, body, verify = false, reconcileOnly = false, signal }) {
     const safeBody = `${marker}\n${sanitizeText(body)}`;
     const matchesReview = (review) => review?.commit_id === headSha &&
       review.state === 'COMMENTED' && matchesPublication(review, safeBody);
@@ -685,6 +688,7 @@ export function createReality({
     if (existing) {
       return { id: existing.id, url: existing.html_url, reused: true };
     }
+    if (reconcileOnly) throw new Error('Review publication outcome is unverified; no write was replayed.');
     const posted = await ghApi(`${repoRoot}/pulls/${pr}/reviews`, {
       method: 'POST',
       body: { commit_id: headSha, event: 'COMMENT', body: safeBody },

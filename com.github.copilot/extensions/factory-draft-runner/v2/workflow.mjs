@@ -14,10 +14,10 @@ import {
 import { createV2Reporter } from './progress.mjs';
 import { createReality } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
-import { digest } from '../journal.mjs';
+import { digest, journalRecordFits } from '../journal.mjs';
 import {
   assessFindings, boundedText, byteHash, completeDiff, issueAcceptance, itemProgress, patchManifest,
-  readItemEvidence, reviewCoverage, reviewDiffProblem, reviewDispatchBinding, reviewLimits, sectionReceiptKey,
+  readItemEvidence, retainedReviewChain, reviewCoverage, reviewDiffProblem, reviewDispatchBinding, reviewLimits, sectionReceiptKey,
   touchesBroadContract,
 } from './evidence.mjs';
 
@@ -1467,6 +1467,23 @@ export function defineAutonomousWorkflow({
             verifiedBaseline = false;
           }
         }
+        if (verifiedBaseline && savedPanel.mode === 'delta') {
+          const chain = retainedReviewChain(savedPanel, (key) => journal.read(`${item.key}:${key}`), itemEvidence.panels);
+          verifiedBaseline = Boolean(chain);
+          for (const { panel: priorPanel, review: priorReview } of chain?.slice(1) ?? []) {
+            try {
+              if (!await validateRetainedReview(priorReview) ||
+                  priorPanel.manifest && !await matchesSectionedPatch(priorPanel)) {
+                verifiedBaseline = false;
+                break;
+              }
+            } catch (error) {
+              if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+              verifiedBaseline = false;
+              break;
+            }
+          }
+        }
         if (verifiedBaseline && baseline.headSha === headSha) {
           reused = true;
           panel = { ok: true, results: baseline.round.lenses };
@@ -1547,6 +1564,7 @@ export function defineAutonomousWorkflow({
           }
           const sequence = item ? (itemEvidence.panels.at(-1)?.sequence ?? 0) + 1 : iter;
           currentPanel = { sequence, ...range, inputs, reason: wideningReason, patchHash: patchHash(diff), lenses: reviewLenses,
+            ...(mode === 'delta' && { predecessor: baseline.sequence }),
             ...(diff.sections && { manifest: patchManifest(diff) }) };
           if (item) {
             claim(`panel:${sequence}`, currentPanel);
@@ -1627,7 +1645,7 @@ export function defineAutonomousWorkflow({
         if (!item && findings) legacyOutstanding = findings.outstanding;
         const reviewLines = [
           `## Factory v2 Independent Review (head \`${headSha}\`, base \`${baseSha}\`)`,
-          ...(item ? [`Scope: ${panelScope?.mode ?? baseline?.mode}${panelScope?.wideningReason ? ` (${panelScope.wideningReason})` : ''}.`] : []),
+          ...(item ? [`Scope: ${panelScope?.mode ?? baseline?.mode}.`] : []),
           '',
           ...panel.results.map((r) => `- **${r.lens}**: ${r.verdict} — ${r.summary}`),
         ];
@@ -1679,12 +1697,7 @@ export function defineAutonomousWorkflow({
           }
           const body = reviewLines.join('\n');
           const marker = `<!-- workloom:v2-review:${digest([headSha, baseSha, inputs, body,
-            ...(currentPanel.manifest ? [currentPanel.patchHash, panel.coverage] : [])])} -->`;
-          const postedReview = await observed('Independent review publication could not be verified', () => reality.postReviewIdempotent({
-            pr: pr.number, headSha, marker, body, verify: true, signal: ctx.signal,
-          }));
-          reviewUrl = postedReview.url;
-          reviewRef = publicationRef(postedReview, marker, body);
+            ...(currentPanel.manifest ? [currentPanel.mode, currentPanel.fromSha, currentPanel.patchHash] : [])])} -->`;
           const prevRound = reviewHistory.at(-1) ?? null;
           const deltaFiles = panelScope.mode !== 'delta' && prevRound?.headSha && typeof reality.readChangedFiles === 'function'
             ? await reality.readChangedFiles({ worktree: scope.worktree, fromSha: prevRound.headSha, toSha: headSha, signal: ctx.signal }).catch(() => diff.files)
@@ -1695,11 +1708,43 @@ export function defineAutonomousWorkflow({
           })) : panel.results;
           const effectiveLenses = lenses.map((result) => item && result.verdict === 'clean' &&
             blockingSections.some(({ lens }) => lens === result.lens) ? { ...result, verdict: 'changes_requested' } : result);
-          const currentRound = { iter, headSha, files: diff.files, deltaFiles, lenses };
+          const currentRound = { iter, headSha, files: diff.files, ...(!sameLenses(deltaFiles, diff.files) && { deltaFiles }), lenses };
+          const sequence = currentPanel.sequence;
+          const retained = { sequence, pr: pr.number, baseSha, headSha, inputs, mode: panelScope.mode,
+            reason: panelScope.wideningReason, ...findings, round: currentRound,
+            ...(currentPanel.manifest && { coverage: panel.coverage }) };
+          let reconcileOnly = false;
+          let intentKey;
+          if (item) {
+            const reviewKey = `${item.key}:review:${sequence}`;
+            if (!journalRecordFits(reviewKey, { ...retained, publication: {
+              id: Number.MAX_SAFE_INTEGER, url: `${pr.url}#pullrequestreview-${Number.MAX_SAFE_INTEGER}`, hash: digest(body),
+            } })) candidateHold('Complete independent review receipt exceeds the journal limit; no review published.');
+            const prefix = `review-intent:${digest([pr.number, headSha, baseSha, inputs])}:`;
+            intentKey = `${prefix}${digest(marker)}`;
+            const prior = journal.read(`${item.key}:${intentKey}`);
+            if (journal.keysWithPrefix(`${item.key}:${prefix}`).some((key) =>
+              !key.endsWith(':published') && key !== `${item.key}:${intentKey}` && !journal.read(`${key}:published`))) {
+              candidateHold('A different review publication on this candidate is unverified; reconcile before posting.');
+            }
+            if (prior) {
+              if (prior.marker !== marker || prior.bodyHash !== digest(sanitizeText(body))) {
+                candidateHold('The original review publication intent no longer matches.');
+              }
+              reconcileOnly = true;
+            } else {
+              claim(intentKey, { marker, bodyHash: digest(sanitizeText(body)) });
+            }
+          }
+          const postedReview = await observed('Independent review publication could not be verified', () => reality.postReviewIdempotent({
+            pr: pr.number, headSha, marker, body, verify: true, reconcileOnly, signal: ctx.signal,
+          }));
+          reviewUrl = postedReview.url;
+          reviewRef = publicationRef(postedReview, marker, body);
           reviewHistory.push({ ...currentRound, lenses: effectiveLenses });
           if (item) {
             await verifyPublication('review', reviewRef);
-            const sequence = itemEvidence.panels.at(-1).sequence;
+            if (!journal.read(`${item.key}:${intentKey}:published`)) claim(`${intentKey}:published`, reviewRef);
             if (currentPanel.manifest) {
               const published = await liveInputs(inputs, 'Could not verify live inputs after sectioned review publication');
               if (published.baseMoved) {
@@ -1707,9 +1752,7 @@ export function defineAutonomousWorkflow({
                 continue converge;
               }
             }
-            baseline = { sequence, pr: pr.number, baseSha, headSha, inputs, mode: panelScope.mode,
-              reason: panelScope.wideningReason, ...findings, publication: reviewRef, round: currentRound,
-              ...(currentPanel.manifest && { coverage: panel.coverage }) };
+            baseline = { ...retained, publication: reviewRef };
             await observed('Could not retain complete independent review', async () => claim(`review:${sequence}`, baseline));
             refreshEvidence();
           }

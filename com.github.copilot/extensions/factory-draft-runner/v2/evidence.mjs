@@ -68,6 +68,13 @@ export function sectionPatch(bytes, hash) {
       end = boundary?.start ?? (lineEnd >= start + reviewLimits.sectionBytes / 2 ? lineEnd : end);
       while ((bytes[end] & 0xc0) === 0x80) end--;
     }
+    // Reserve room for the rest even when preferred boundaries are close together.
+    const remaining = reviewLimits.sections - sections.length - 1;
+    if (bytes.length - end > remaining * (reviewLimits.sectionBytes - 3)) {
+      end = Math.min(start + reviewLimits.sectionBytes, bytes.length);
+      while ((bytes[end] & 0xc0) === 0x80) end--;
+    }
+    if (sections.length >= reviewLimits.sections || end <= start) return null;
     const at = (offset) => {
       const context = boundaries.findLast((entry) => entry.start <= offset);
       return context ? [context.fileStart, context.hunkStart] : [null, null];
@@ -140,6 +147,32 @@ export function reviewCoverage(panel, read) {
   return digest(receipts);
 }
 
+export function retainedReviewChain(panel, read, panels) {
+  const chain = [];
+  for (let current = panel; current;) {
+    const { sequence, mode, baseSha, headSha, inputs, lenses, fromSha } = current;
+    const review = read(`review:${sequence}`);
+    if (review?.sequence !== sequence || review.mode !== mode || review.baseSha !== baseSha ||
+        review.headSha !== headSha || review.inputs !== inputs || !Array.isArray(review.outstanding) ||
+        !Array.isArray(review.round?.lenses) || digest(lenses) !== digest(review.round.lenses.map(({ lens }) => lens)) ||
+        typeof current.patchHash !== 'string') return null;
+    if (current.manifest || review.coverage) {
+      const coverage = reviewCoverage(current, read);
+      if (!coverage || review.coverage !== coverage) return null;
+    }
+    chain.push({ panel: current, review });
+    if (mode === 'full') return fromSha === baseSha ? chain : null;
+    if (mode !== 'delta') return null;
+    const prior = current.predecessor === undefined
+      ? panels.findLast((entry) => entry.sequence < sequence)
+      : panels.find((entry) => entry.sequence === current.predecessor);
+    if (!prior || prior.sequence >= sequence || prior.headSha !== fromSha || prior.baseSha !== baseSha ||
+        prior.inputs !== inputs || digest(prior.lenses) !== digest(lenses)) return null;
+    current = prior;
+  }
+  return null;
+}
+
 export function readItemEvidence(journal, itemKey) {
   const prefix = `${itemKey}:`;
   const entries = journal.keysWithPrefix(prefix).map((key) => [key.slice(prefix.length), journal.read(key)]);
@@ -160,19 +193,20 @@ export function readItemEvidence(journal, itemKey) {
   for (const panel of panels) {
     const { sequence, lenses } = panel;
     const review = byKey.get(`review:${sequence}`);
-    const settled = panel.manifest
-      ? review?.coverage && review.coverage === reviewCoverage(panel, (key) => byKey.get(key)) && review
-      : byKey.get(`assessment:${sequence}`) ?? byKey.get(`observed-findings:${sequence}`);
+    const completeChain = retainedReviewChain(panel, (key) => byKey.get(key), panels);
+    const assessment = byKey.get(`assessment:${sequence}`) ?? byKey.get(`observed-findings:${sequence}`);
+    const settled = completeChain ? review : !panel.manifest && panel.mode === 'full' ? assessment : null;
     if (settled) {
       assessments.push(settled);
       continue;
     }
     const partial = [
+      ...[assessment, review].filter(Boolean),
       ...(lenses ?? []).map((lens) => byKey.get(`lens-findings:${sequence}:${lens}`)).filter(Boolean),
       ...(sectionFindings.get(sequence) ?? []),
     ];
-    if (!partial.length) continue;
     const previous = assessments.at(-1);
+    if (!partial.length && !(panel.mode === 'delta' && previous?.outstanding?.length)) continue;
     const open = new Map((previous?.outstanding ?? []).map((finding) => [finding.id, finding]));
     for (const receipt of partial) {
       for (const finding of receipt.outstanding ?? []) open.set(finding.id, finding);

@@ -5,6 +5,8 @@ import { join } from 'node:path';
 
 export const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const limit = 64 * 1024;
+const encodedRecord = (key, value) => JSON.stringify({ version: 1, key, hash: digest(value), value });
+export const journalRecordFits = (key, value) => Buffer.byteLength(encodedRecord(key, value)) <= limit;
 
 export function openJournal(workspacePath) {
   return { ...openRecords(workspacePath, 'workloom-draft-runner-v1'),
@@ -83,7 +85,7 @@ function openRecords(workspacePath, name) {
       return { entries, incomplete };
     },
     claim(key, value) {
-      const bytes = JSON.stringify({ version: 1, key, hash: digest(value), value });
+      const bytes = encodedRecord(key, value);
       assert(Buffer.byteLength(bytes) <= limit, 'Journal entry exceeds its bound');
       checkDirectory(true);
       let fd;

@@ -183,9 +183,10 @@ function makeFakeReality(overrides = {}) {
       state.comments.push(comment);
       return comment;
     },
-    async postReviewIdempotent({ pr, headSha, marker, body }) {
+    async postReviewIdempotent({ pr, headSha, marker, body, reconcileOnly }) {
       const existing = state.reviews.find((r) => r.pr === pr && r.marker === marker);
       if (existing) return { ...existing, reused: true };
+      if (reconcileOnly) throw new Error('Review publication outcome unverified.');
       const review = {
         id: state.reviews.length + 1,
         pr,
@@ -1515,6 +1516,77 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.equal(bad.patch, undefined);
     const failed = measuredReality(null, { execPatch: (options) => real('process.stdout.write("prefix"); process.exitCode = 4', options) });
     await assert.rejects(failed.readDiff(request), (error) => error.code === 4 && !('bytes' in error) && !('hash' in error));
+  });
+
+  test('#195 a retained delta cannot bypass missing coverage from its full baseline', async () => {
+    const source = measuredReality((base) => base === HEAD_SHA_1 ? repairPatch : largeFull);
+    const fx = beginRepairScenario({ readDiff: (_state, params) => source.readDiff(params) });
+    const handler = async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+      if (label.includes('panel-1:') && label.includes(':architecture:section-1:')) {
+        return sectionClean({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
+      }
+      if (label.includes('panel-2:') && label.includes(':architecture:')) return cleanReview({ dispositions: resolvePrior(prompt) });
+      return sectionClean();
+    };
+    const delivered = await fx.run(await fx.start(), handler);
+    assert.equal(delivered.status, 'verified-draft', delivered.blocker);
+    assert.equal(delivered.headSha, HEAD_SHA_2);
+    assert.equal(delivered.reviewPanels.delta, 1);
+    const lookup = fx.journal.read;
+    fx.journal.read = (key) => key.endsWith('section-review:1:engineering:final') ? undefined : lookup(key);
+    const observed = [];
+    const recovered = await fx.run(await fx.start(), async (prompt, { label }) => {
+      observed.push({ label, retained: prompt.includes(cadenceSymptoms) });
+      return sectionClean();
+    });
+    assert.ok(observed.length && observed.every(({ label, retained }) => label.includes('panel-3:') && retained),
+      JSON.stringify({ observed, scope: recovered.reviewScope, panels: recovered.reviewPanels, blocker: recovered.blocker }));
+    assert.equal(recovered.status, 'blocked');
+    assert.equal(recovered.reviewPanels.latest, 'full');
+  });
+
+  test('#195 a review accepted before an interrupted response is never posted twice', async () => {
+    const source = measuredReality(() => largeFull);
+    let interrupt = true;
+    const fx = beginRepairScenario({
+      readDiff: (_state, params) => source.readDiff(params),
+      afterReview() {
+        if (interrupt) {
+          interrupt = false;
+          throw new Error('Response interrupted after publication');
+        }
+      },
+    });
+    const first = await fx.run(await fx.start(), async (_prompt, { label }) =>
+      label.startsWith('v2:build:') ? buildHead(fx.state) : sectionClean());
+    assert.equal(first.status, 'blocked');
+    assert.equal(fx.state.reviews.length, 1);
+    const second = await fx.run(await fx.start(), async () => sectionClean());
+    assert.equal(second.status, 'verified-draft', second.blocker);
+    assert.equal(fx.state.reviews.length, 1);
+  });
+
+  test('#195 preferred file boundaries still fit within the section bound', async () => {
+    const names = Array.from({ length: 21 }, (_, i) => `file-${i}.mjs`);
+    const patch = names.map((name) => largeFile(name, 'x'.repeat(16_500))).join('');
+    const d = await measuredReality(() => patch, { files: names })
+      .readDiff({ baseSha: BASE_SHA, headSha: HEAD_SHA_1 });
+    assert.ok(d.sections.length <= reviewLimits.sections);
+    assert.equal(d.sections.map(({ text }) => text).join(''), patch);
+    assert.equal(d.bytes, Buffer.byteLength(patch));
+  });
+
+  test('#195 a large inline inventory cannot publish an oversized journal receipt', async () => {
+    const files = Array.from({ length: 400 }, (_, i) => `src/${'x'.repeat(170)}-${i}.mjs`);
+    const fx = beginRepairScenario({ readDiff: () => ({ files, patch: fullPatch, truncated: false }) });
+    const result = await fx.run(await fx.start(), async (_prompt, { label }) =>
+      label.startsWith('v2:build:') ? buildHead(fx.state) : cleanReview());
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /receipt exceeds the journal limit/);
+    assert.equal(fx.state.reviews.length, 0);
+    assert.equal(fx.state.comments.length, 0);
   });
 
   test('#195 over-budget streamed repair holds at exact EOF size without stat or full fallback', async () => {
