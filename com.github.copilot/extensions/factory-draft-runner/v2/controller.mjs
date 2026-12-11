@@ -6,7 +6,7 @@ import { digest } from '../journal.mjs';
 import { executionModeHold } from '../human-input.mjs';
 import { workflowV2Name } from './workflow.mjs';
 import { sanitizeText } from './sanitize.mjs';
-import { itemProgress, readItemEvidence } from './evidence.mjs';
+import { defaultReviewLenses, itemProgress, readItemEvidence } from './evidence.mjs';
 import { canContinuePlanHold, planProgressText } from './plan.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
@@ -302,8 +302,21 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       : legacy ? undefined : { key: `${baseKey}:item-${nextAttempt}`, maximum: resolveCorrectionBudget(readFactoryConfig(),
         args.maxIterations === undefined ? {} : { maximum: args.maxIterations, consumed: 0 }).maximum,
         admission: nextAttempt, attempt: nextAttempt };
+    assert(args.reviewTopology === undefined || ['consolidated', 'separate'].includes(args.reviewTopology),
+      'Review topology must be consolidated or separate.');
+    const reviewTopology = predecessor ? predecessor.reviewTopology : args.reviewTopology ?? 'consolidated';
+    assert(!predecessor || matching.every(({ reservation, record }) =>
+      reservation?.reviewTopology === reviewTopology && record.reviewTopology === reviewTopology &&
+      (!reviewTopology || Array.isArray(predecessor.reviewLenses) && Array.isArray(reservation.reviewLenses) &&
+        Array.isArray(record.reviewLenses) && digest(reservation.reviewLenses) === digest(predecessor.reviewLenses) &&
+        digest(record.reviewLenses) === digest(predecessor.reviewLenses))),
+    'Retained review topology or candidate lenses disagree with the original admission.');
+    assert(!predecessor || args.reviewTopology === undefined || args.reviewTopology === (reviewTopology ?? 'separate'),
+      'Same-item continuation must preserve the admitted review topology.');
     const inheritedLenses = previousItem?.reviewLenses ?? (legacy ? prior.args?.reviewLenses : undefined);
-    const reviewLenses = args.reviewLenses ?? inheritedLenses;
+    const reviewLenses = args.reviewLenses ?? inheritedLenses ?? (reviewTopology ? defaultReviewLenses : undefined);
+    assert(!predecessor || !reviewTopology || digest(reviewLenses) === digest(inheritedLenses),
+      'Same-item continuation must preserve the admitted candidate lenses.');
     if (reviewLenses !== undefined) {
       assert(Array.isArray(reviewLenses) && reviewLenses.length > 0 && reviewLenses.length <= 8 &&
         reviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
@@ -311,11 +324,11 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     }
     const inheritedPlan = predecessor?.planSettings ?? (predecessor ? {
         maximum: prior.args?.maxPlanRounds ?? 3,
-        lenses: prior.args?.planReviewLenses ?? prior.args?.reviewLenses ?? ['architecture', 'engineering', 'security'],
+        lenses: prior.args?.planReviewLenses ?? prior.args?.reviewLenses ?? defaultReviewLenses,
     } : undefined);
     const planSettings = {
         maximum: args.maxPlanRounds ?? inheritedPlan?.maximum ?? 3,
-        lenses: args.planReviewLenses ?? inheritedPlan?.lenses ?? reviewLenses ?? ['architecture', 'engineering', 'security'],
+        lenses: args.planReviewLenses ?? inheritedPlan?.lenses ?? reviewLenses ?? defaultReviewLenses,
     };
     assert(Number.isSafeInteger(planSettings.maximum) && planSettings.maximum >= 1 && planSettings.maximum <= 5,
         'Plan rounds must be between 1 and 5.');
@@ -331,6 +344,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       attempt: nextAttempt,
       scope,
       planSettings,
+      ...(reviewTopology && { reviewTopology, reviewLenses }),
       ...(repairItem ? { repairItem } : { legacyMaximum, predecessorRunIds }),
       reservedAt: Date.now(),
     });
@@ -353,6 +367,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         predecessorRunIds,
       }),
       maxPlanRounds: planSettings.maximum,
+      ...(reviewTopology && { reviewTopology }),
       ...(reviewLenses !== undefined ? { reviewLenses } : {}),
       planReviewLenses: planSettings.lenses,
       ...(normalizedPhases ? { phases: normalizedPhases } : {}),
@@ -365,6 +380,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     });
     assert(typeof admitted?.runId === 'string' && admitted.runId, 'Workflow start did not return a verified runId');
     const record = { version: 2, engine: 'v2', attempt: nextAttempt, runId: admitted.runId, scope, planSettings,
+      ...(reviewTopology && { reviewTopology }),
       ...(repairItem ? { repairItem, ...(reviewLenses ? { reviewLenses } : {}) } : { legacyMaximum, predecessorRunIds }), createdAt: Date.now() };
     assert(journal.claim(attemptNativeKey(baseKey, nextAttempt), record), 'Native run receipt already claimed');
     return {

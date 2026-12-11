@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { digest, journalRecordFits } from '../journal.mjs';
-import { plannerPrompt, plannerSchema, planReviewPrompt, planReviewerSchema } from './prompts.mjs';
+import { consolidatedPlanReviewerSchema, plannerPrompt, plannerSchema, planReviewPrompt, planReviewerSchema } from './prompts.mjs';
+import { exactLensCoverage, findingLensLabel, mergeLensLabels, reviewUnitLabel, reviewUnits, validFindingLenses } from './evidence.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value));
@@ -17,7 +18,7 @@ export const canContinuePlanHold = (kind, round, maximum) => recoverableHolds.ha
 export class PlanHold extends Error {
   constructor(kind, next, progress, finding, round) {
     super(next);
-    this.details = { kind, ...(progress ?? {}), ...(round && { round }), ...(finding && { finding: finding.id, lens: finding.lens }) };
+    this.details = { kind, ...(progress ?? {}), ...(round && { round }), ...(finding && { finding: finding.id, lens: findingLensLabel(finding) }) };
   }
 }
 
@@ -184,13 +185,14 @@ function reviewScope(current, prior, open, forced) {
     sections: impactSections.map(({ id }) => id), invariants: [...new Set(impactSections.flatMap(({ invariants }) => invariants))], patch };
 }
 
-function lensResult(raw, lens, revision, review, open, contextHash) {
+function lensResult(raw, lens, revision, review, open, contextHash, dimensions) {
   assert(raw?.revision === revision && bytes(raw) <= 24_000 && ['clean', 'changes_requested', 'conflict', 'blocked'].includes(raw.verdict) &&
     Array.isArray(raw.coverage) && Array.isArray(raw.findings) && Array.isArray(raw.dispositions) &&
     typeof raw.broaderImpact === 'string' && typeof raw.advisoryNotes === 'string', 'Missing, stale, or unbounded Plan lens response.');
   const findings = raw.findings.map((item) => {
     assert(['P0', 'P1'].includes(item.severity) && ['revision', 'fact', 'decision', 'external'].includes(item.kind) &&
-      (item.section === '*' || review.sections.includes(item.section)), 'Plan finding is missing its severity, category, or affected section.');
+      (item.section === '*' || review.sections.includes(item.section)) &&
+      (!dimensions || validFindingLenses(item.lenses, dimensions)), 'Plan finding is missing its severity, category, section or lens attribution.');
     const fields = ['requirement', 'source', 'impact', 'evidence', 'cause', 'action',
       ...(item.kind === 'decision' ? ['opposingRequirement', 'opposingSource'] : []),
       ...(item.kind === 'external' ? ['owner'] : [])];
@@ -198,14 +200,18 @@ function lensResult(raw, lens, revision, review, open, contextHash) {
     const identity = digest([lens, item.section, item.kind, fields.filter((field) => field !== 'cause')
       .map((field) => item[field].trim())]);
     return { id: identity.slice(0, 16), identity, group: digest(evidence.cause.toLowerCase()).slice(0, 12),
-      lens, origin: revision, kind: item.kind, section: item.section, severity: item.severity, ...evidence };
+      lens, origin: revision, kind: item.kind, section: item.section, severity: item.severity, ...evidence,
+      ...(dimensions && { lenses: [...item.lenses].sort() }) };
   });
   const unique = [...mergeFindings(new Map(), findings).values()];
   const expected = unique.some(({ kind }) => kind === 'decision') ? 'conflict'
     : unique.some(({ kind }) => kind === 'external') ? 'blocked' : unique.length ? 'changes_requested' : 'clean';
   const owned = new Set(open.filter((finding) => finding.lens === lens).map(({ id }) => id));
   const dispositions = [];
-  let valid = expected === raw.verdict && equal([...new Set(raw.coverage)].sort(), [...review.sections].sort());
+  const lensCoverage = dimensions && exactLensCoverage(raw.lensCoverage, dimensions) ? dimensions : null;
+  const sectionsCovered = dimensions ? exactLensCoverage(raw.coverage, review.sections)
+    : equal([...new Set(raw.coverage)].sort(), [...review.sections].sort());
+  let valid = expected === raw.verdict && sectionsCovered && (!dimensions || Boolean(lensCoverage));
   for (const disposition of raw.dispositions) {
     if (!owned.delete(disposition.id) || !['verified-resolved', 'open'].includes(disposition.status) ||
         typeof disposition.evidence !== 'string' || !disposition.evidence.trim() || bytes(disposition.evidence) > 2_000) {
@@ -216,14 +222,16 @@ function lensResult(raw, lens, revision, review, open, contextHash) {
   }
   return { lens, revision, verdict: expected, valid, findings: unique, dispositions,
     coverage: review.sections, boundaryVerified: raw.boundaryVerified === true,
-    broader: raw.broaderImpact.trim() !== '', ...(contextHash && { contextHash }) };
+    broader: raw.broaderImpact.trim() !== '', ...(contextHash && { contextHash }),
+    ...(dimensions && { lensCoverage }) };
 }
 
 function mergeFindings(ledger, findings) {
   for (const finding of findings) {
     const prior = ledger.get(finding.id);
     assert(!prior || prior.identity === finding.identity, 'Distinct Plan finding identities collided.');
-    ledger.set(finding.id, prior ? { ...prior, severity: prior.severity === 'P0' ? 'P0' : finding.severity } : finding);
+    ledger.set(finding.id, prior ? { ...prior, severity: prior.severity === 'P0' ? 'P0' : finding.severity,
+      ...(finding.lenses && { lenses: mergeLensLabels(prior.lenses, finding.lenses) }) } : finding);
   }
   return ledger;
 }
@@ -256,9 +264,10 @@ function assess(snapshot, open, results, complete, mode) {
     accepted: complete && !(mode === 'delta' && broader) && !outstanding.length && results.every(({ verdict }) => verdict === 'clean') };
 }
 
-const panelDispatch = (snapshot, review, lenses, open, versioned = true) => ({
+const panelDispatch = (snapshot, review, lenses, open, versioned, dimensions) => ({
   revision: snapshot.revision, runId: snapshot.runId, binding: snapshot.binding, review, lenses, openHash: digest(open),
   ...(versioned && { semanticsVersion: panelSemanticsVersion }),
+  ...(dimensions && { reviewTopology: 'consolidated' }),
 });
 
 const widenedAssessment = (delta, full) => ({
@@ -266,7 +275,9 @@ const widenedAssessment = (delta, full) => ({
 });
 
 export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, lenses, maximum, planner, reviewer, reporter,
-  readAgent, readContext }) {
+  readAgent, readContext, reviewTopology, reviewerRole }) {
+  const dimensions = reviewTopology === 'consolidated' ? lenses : undefined;
+  const units = reviewUnits(lenses, reviewTopology);
   const mem = new Map();
   const read = (suffix) => journal ? journal.read(`${key}:${suffix}`) : mem.get(suffix);
   const store = (suffix, value) => {
@@ -277,7 +288,8 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       throw new PlanHold('evidence', 'Immutable Plan receipts disagree. Reconcile the private snapshot and panel receipts before any source dispatch.');
     }
   };
-  const settings = { lenses, maximum, planner: digest(planner), reviewer: digest(reviewer) };
+  const settings = { lenses, maximum, planner: digest(planner), reviewer: digest(reviewer),
+    ...(dimensions && { reviewTopology }) };
   const targetFor = (endpoint) => digest([scope.host, scope.repository, scope.issue, scope.base, endpoint, scope.actor, scope.authorityRef]);
   const bind = ({ baseSha, discovery, policy }) => {
     if (discovery?.complete !== true || discovery.revision !== baseSha || discovery.endpoint !== (scope.endpoint ?? 'draft') ||
@@ -301,9 +313,9 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     const dispatch = read(`panel:${round}:${stage}`);
     const versioned = dispatch && Object.hasOwn(dispatch, 'semanticsVersion');
     assert(!versioned || dispatch.semanticsVersion === panelSemanticsVersion, 'Unsupported Plan panel receipt semantics.');
-    const wanted = panelDispatch(snapshot, review, lenses, open, versioned);
+    const wanted = panelDispatch(snapshot, review, lenses, open, versioned, dimensions);
     assert(dispatch && equal(dispatch, wanted), 'Plan dispatch binding or verified delta is missing or stale.');
-    const results = lenses.flatMap((lens) => {
+    const results = units.flatMap((lens) => {
       const receipt = read(`lens:${round}:${stage}:${lens}`);
       const provisional = read(`provisional:${round}:${stage}:${lens}`);
       const validate = (value) => {
@@ -324,7 +336,8 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       }
       return provisional ? [{ ...validate(provisional), valid: false, dispositions: [] }] : [];
     });
-    const allReceiptsValid = results.length === lenses.length && results.every(({ valid }) => valid);
+    const allReceiptsValid = results.length === units.length && results.every(({ valid, lensCoverage }) =>
+      valid && (!dimensions || exactLensCoverage(lensCoverage, dimensions)));
     // Unversioned dispatches retain their original completeness rule so stored assessments still match.
     const complete = allReceiptsValid && (versioned || review.mode !== 'full' || results.every(({ broader }) => !broader));
     return { results, assessment: assess(snapshot, open, results, complete, review.mode) };
@@ -350,7 +363,8 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       const snapshot = read(`snapshot:${round}`);
       assert(binding && digest(binding) === intent.binding && binding.acceptance === acceptance &&
         binding.target === targetFor(binding.discovery?.endpoint) && binding.baseSha === binding.discovery?.revision &&
-        equal(binding.settings.lenses, lenses) && binding.settings.maximum === maximum,
+        equal(binding.settings.lenses, lenses) && binding.settings.maximum === maximum &&
+        binding.settings.reviewTopology === (dimensions && reviewTopology),
       'Exact Plan input binding is missing or differs from the admission.');
       if (!snapshot) {
         assert(!read(`panel:${round}:initial`) && !read(`assessment:${round}`), 'Reviewed Plan snapshot is missing.');
@@ -406,23 +420,24 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
   };
 
   async function runStage({ round, stage, snapshot, review, open, binding }) {
-    const dispatch = panelDispatch(snapshot, review, lenses, open);
+    const dispatch = panelDispatch(snapshot, review, lenses, open, true, dimensions);
     const params = { issue, repository: scope.repository, endpoint: scope.endpoint ?? 'draft', baseSha: binding.baseSha,
-      discovery: binding.discovery, revision: snapshot.revision, review, snapshot, open, guidance: reviewer.guidance };
-    for (const lens of lenses) checkPrompt(planReviewPrompt({ ...params, lens }));
+      discovery: binding.discovery, revision: snapshot.revision, review, snapshot, open, guidance: reviewer.guidance, dimensions };
+    for (const lens of units) checkPrompt(planReviewPrompt({ ...params, lens }));
     store(`panel:${round}:${stage}`, dispatch);
     ctx.phase('Review');
-    reporter.logPhase('Review (plan)', 'started', `${review.mode} panel: ${review.reason}; lenses ${lenses.join(', ')}.`, { record: false });
-    await ctx.parallel(lenses.map((lens) => async () => {
+    reporter.logPhase('Review (plan)', 'started', `${review.mode} panel: ${review.reason}; ${dimensions ? 'one reviewer for ' : ''}lenses ${lenses.join(', ')}.`, { record: false });
+    await ctx.parallel(units.map((lens) => async () => {
       const label = `v2:plan-review:r${round}:${lens}${stage === 'wide' ? ':wide' : ''}`;
       const ask = (suffix, context) => readAgent(ctx, `${label}${suffix}`, checkPrompt(planReviewPrompt({ ...params, lens, context })),
-        { schema: planReviewerSchema, ...reviewer.modelOpts }, 2, undefined, true);
+        { schema: dimensions ? consolidatedPlanReviewerSchema : planReviewerSchema, ...reviewer.modelOpts,
+          ...(reviewerRole && { agent: reviewerRole }) }, 2, undefined, true);
       let raw = await ask('');
       let contextHash;
       try {
         assert(typeof raw?.fullPlan === 'boolean' && Array.isArray(raw.contextRanges) && raw.contextRanges.length <= contextLimit);
         if (raw.fullPlan || raw.contextRanges.length) {
-          const provisional = lensResult(raw, lens, snapshot.revision, review, open);
+          const provisional = lensResult(raw, lens, snapshot.revision, review, open, undefined, dimensions);
           store(`provisional:${round}:${stage}:${lens}`, { dispatch: digest(dispatch), result: provisional });
           const ranges = [];
           for (const { path, start, end } of raw.contextRanges) {
@@ -436,19 +451,21 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
           store(`context:${round}:${stage}:${lens}`, context);
           contextHash = digest(context);
           raw = await ask(':context', [
+            ...(dimensions && provisional.findings.length ? ['Retained provisional findings (these cannot be silently closed):',
+              JSON.stringify(provisional.findings)] : []),
             ...(raw.fullPlan ? ['Full current plan:', snapshot.plan] : []),
             ...ranges.map(({ path, start, end, text }) => `${path}:${start}-${end}\n${sanitizeText(text)}`),
           ]);
         }
         assert(raw?.fullPlan === false && Array.isArray(raw.contextRanges) && raw.contextRanges.length === 0);
-        const result = lensResult(raw, lens, snapshot.revision, review, open, contextHash);
+        const result = lensResult(raw, lens, snapshot.revision, review, open, contextHash, dimensions);
         store(`lens:${round}:${stage}:${lens}`, { dispatch: digest(dispatch), result });
-        reporter.logPhase(`Review (plan: ${lens})`, result.valid ? result.verdict : 'blocked',
+        reporter.logPhase(`Review (plan: ${reviewUnitLabel(lens)})`, result.valid ? result.verdict : 'blocked',
           `Round ${round}: ${result.valid ? result.verdict : 'invalid coverage or disposition'}.`);
       } catch (error) {
         if (ctx.signal?.aborted || ['AbortError', 'WorkflowLimitError'].includes(error?.name) ||
             ['workflow_limit_reached', 'workflow_cancelled'].includes(error?.data?.code)) throw error;
-        reporter.logPhase(`Review (plan: ${lens})`, 'blocked', `Round ${round}: no complete verified response within the private evidence bounds.`);
+        reporter.logPhase(`Review (plan: ${reviewUnitLabel(lens)})`, 'blocked', `Round ${round}: no complete verified response within the private evidence bounds.`);
       }
     }));
     return readStage(round, stage, snapshot, review, open, binding).assessment;

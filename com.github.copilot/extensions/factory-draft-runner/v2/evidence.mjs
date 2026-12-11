@@ -28,6 +28,17 @@ export const issueAcceptance = (issue, number) => {
 };
 
 export const boundedText = (value, limit = 1_500) => sanitizeText(value).slice(0, limit);
+export const defaultReviewLenses = Object.freeze(['architecture', 'engineering', 'security']);
+export const consolidatedUnit = '@consolidated';
+export const reviewUnitLabel = (unit) => unit === consolidatedUnit ? 'Consolidated' : unit;
+export const reviewUnits = (lenses, topology) => topology === 'consolidated' ? [consolidatedUnit] : lenses;
+export const exactLensCoverage = (actual, expected) => Array.isArray(actual) && actual.length === expected.length &&
+  new Set(actual).size === expected.length && actual.every((lens) => expected.includes(lens));
+export const validFindingLenses = (actual, expected) => Array.isArray(actual) && actual.length > 0 &&
+  exactLensCoverage(actual, expected.filter((lens) => actual.includes(lens)));
+export const mergeLensLabels = (first, second) => [...new Set([...first, ...second])].sort();
+export const findingLensLabel = ({ lens, lenses }) => lenses?.join(', ') ?? reviewUnitLabel(lens);
+export const formatFinding = (finding) => `- [${finding.id}] ${finding.lenses ? `[${findingLensLabel(finding)}] ` : ''}${finding.text}`;
 
 export const reviewLimits = Object.freeze({
   deltaInline: 48_000, fullInline: 160_000, patchBytes: 384_000, sectionBytes: 32_000,
@@ -117,16 +128,26 @@ export const patchManifest = (diff) => ({
 export const reviewDispatchBinding = (panel, lens, section) => digest([
   panel.sequence, panel.mode, panel.fromSha, panel.headSha, panel.baseSha, panel.inputs,
   panel.patchHash, panel.manifest, panel.lenses, lens, section,
+  ...(panel.reviewTopology === 'consolidated' ? [panel.reviewTopology] : []),
 ]);
 
 export const sectionReceiptKey = (sequence, lens, id) => `section-review:${sequence}:${lens}:${id}`;
+export const inlineReviewReceiptKey = (sequence) => `inline-review:${sequence}`;
 export function reviewCoverage(panel, read) {
   const manifest = panel?.manifest;
+  const consolidated = panel?.reviewTopology === 'consolidated';
+  if (!Array.isArray(panel?.lenses) || !panel.lenses.length || new Set(panel.lenses).size !== panel.lenses.length) return null;
+  const hash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  const matches = (receipt, lens, section) => receipt?.binding === reviewDispatchBinding(panel, lens, section) &&
+    hash(receipt.promptHash) && hash(receipt.resultHash) &&
+    (!consolidated || exactLensCoverage(receipt.lensCoverage, panel.lenses));
+  if (!manifest && consolidated) {
+    const receipt = read(inlineReviewReceiptKey(panel.sequence));
+    return hash(panel.patchHash) && matches(receipt, consolidatedUnit, null) ? digest([receipt]) : null;
+  }
   if (!manifest || !Array.isArray(manifest.sections) || !manifest.sections.length ||
       manifest.sections.length > reviewLimits.sections || !Number.isSafeInteger(manifest.bytes) ||
-      manifest.bytes > reviewLimits.patchBytes || !Array.isArray(panel.lenses) ||
-      !panel.lenses.length || new Set(panel.lenses).size !== panel.lenses.length) return null;
-  const hash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+      manifest.bytes > reviewLimits.patchBytes) return null;
   if (!hash(panel.patchHash) || !hash(manifest.filesHash)) return null;
   let end = 0;
   for (const [index, section] of manifest.sections.entries()) {
@@ -136,11 +157,10 @@ export function reviewCoverage(panel, read) {
   }
   if (end !== manifest.bytes) return null;
   const receipts = [];
-  for (const lens of panel.lenses) {
+  for (const lens of reviewUnits(panel.lenses, panel.reviewTopology)) {
     for (const section of [...manifest.sections, null]) {
       const receipt = read(sectionReceiptKey(panel.sequence, lens, section?.id ?? 'final'));
-      if (receipt?.binding !== reviewDispatchBinding(panel, lens, section) ||
-          !hash(receipt.promptHash) || !hash(receipt.resultHash)) return null;
+      if (!matches(receipt, lens, section)) return null;
       receipts.push(receipt);
     }
   }
@@ -150,13 +170,15 @@ export function reviewCoverage(panel, read) {
 export function retainedReviewChain(panel, read, panels) {
   const chain = [];
   for (let current = panel; current;) {
-    const { sequence, mode, baseSha, headSha, inputs, lenses, fromSha } = current;
+    const { sequence, mode, baseSha, headSha, inputs, lenses, fromSha, reviewTopology } = current;
     const review = read(`review:${sequence}`);
     if (review?.sequence !== sequence || review.mode !== mode || review.baseSha !== baseSha ||
         review.headSha !== headSha || review.inputs !== inputs || !Array.isArray(review.outstanding) ||
-        !Array.isArray(review.round?.lenses) || digest(lenses) !== digest(review.round.lenses.map(({ lens }) => lens)) ||
+        !Array.isArray(lenses) || !Array.isArray(review.round?.lenses) ||
+        digest(reviewUnits(lenses, reviewTopology)) !== digest(review.round.lenses.map(({ lens }) => lens)) ||
+        reviewTopology === 'consolidated' && !exactLensCoverage(review.round.lenses[0]?.lensCoverage, lenses) ||
         typeof current.patchHash !== 'string') return null;
-    if (current.manifest || review.coverage) {
+    if (current.manifest || review.coverage || reviewTopology === 'consolidated') {
       const coverage = reviewCoverage(current, read);
       if (!coverage || review.coverage !== coverage) return null;
     }
@@ -167,7 +189,7 @@ export function retainedReviewChain(panel, read, panels) {
       ? panels.findLast((entry) => entry.sequence < sequence)
       : panels.find((entry) => entry.sequence === current.predecessor);
     if (!prior || prior.sequence >= sequence || prior.headSha !== fromSha || prior.baseSha !== baseSha ||
-        prior.inputs !== inputs || digest(prior.lenses) !== digest(lenses)) return null;
+        prior.inputs !== inputs || prior.reviewTopology !== reviewTopology || digest(prior.lenses) !== digest(lenses)) return null;
     current = prior;
   }
   return null;
@@ -201,27 +223,27 @@ export function readItemEvidence(journal, itemKey) {
   }
   const assessments = [];
   for (const panel of panels) {
-    const { sequence, lenses } = panel;
+    const { sequence, lenses, reviewTopology } = panel;
     const review = byKey.get(`review:${sequence}`);
     const completeChain = retainedReviewChain(panel, (key) => byKey.get(key), panels);
     const verifiedChain = completeChain && !completeChain.some(({ panel }) => rejectedReviews.has(panel.sequence));
     const assessment = byKey.get(`assessment:${sequence}`) ?? byKey.get(`observed-findings:${sequence}`);
     const settled = verifiedChain ? review
-      : !rejectedReviews.has(sequence) && !panel.manifest && panel.mode === 'full' ? assessment : null;
+      : !rejectedReviews.has(sequence) && !panel.manifest && reviewTopology !== 'consolidated' && panel.mode === 'full' ? assessment : null;
     if (settled) {
       assessments.push(settled);
       continue;
     }
     const partial = [
       ...[assessment, review].filter(Boolean),
-      ...(lenses ?? []).map((lens) => byKey.get(`lens-findings:${sequence}:${lens}`)).filter(Boolean),
+      ...reviewUnits(lenses ?? [], reviewTopology).map((lens) => byKey.get(`lens-findings:${sequence}:${lens}`)).filter(Boolean),
       ...(sectionFindings.get(sequence) ?? []),
     ];
     const previous = assessments.at(-1);
     if (!partial.length && !(panel.mode === 'delta' && previous?.outstanding?.length)) continue;
     const open = new Map((previous?.outstanding ?? []).map((finding) => [finding.id, finding]));
     for (const receipt of partial) {
-      for (const finding of receipt.outstanding ?? []) open.set(finding.id, finding);
+      for (const finding of receipt.outstanding ?? []) mergeCandidateFinding(open, finding);
     }
     const outstanding = [...open.values()];
     const blocker = previous?.blocker ?? partial.find((receipt) => receipt.blocker)?.blocker ??
@@ -250,11 +272,22 @@ export function itemProgress(item, maximum) {
   };
 }
 
-function addFindings(open, lens, text) {
+export function mergeCandidateFinding(open, finding) {
+  const prior = open.get(finding.id);
+  if (prior && (prior.lenses || finding.lenses)) {
+    assert(prior.identity && prior.identity === finding.identity, 'Distinct candidate finding identities collided.');
+    finding = { ...finding, lenses: mergeLensLabels(prior.lenses, finding.lenses) };
+  }
+  open.set(finding.id, finding);
+  return finding;
+}
+
+function addFindings(open, lens, text, lenses) {
   const clean = sanitizeText(text);
   assert(clean && clean.length <= 4_000, 'Independent blocking findings are absent or exceed the evidence bound.');
-  const id = digest([lens, clean]).slice(0, 16);
-  open.set(id, { id, lens, text: clean });
+  const identity = digest([lens, lenses ? text.trim() : clean]);
+  const id = identity.slice(0, 16);
+  mergeCandidateFinding(open, { id, lens, text: clean, ...(lenses && { identity, lenses: [...lenses].sort() }) });
 }
 
 export function assessFindings(results, previous) {
@@ -267,13 +300,17 @@ export function assessFindings(results, previous) {
           ['clean', 'changes_requested'].includes(result.verdict) &&
           typeof disposition.evidence === 'string' && disposition.evidence.trim()) {
         open.delete(finding.id);
-        resolved.push({ id: finding.id, lens: finding.lens, evidence: boundedText(disposition.evidence, 400) });
+        resolved.push({ id: finding.id, lens: finding.lens, ...(finding.lenses && { lenses: finding.lenses }),
+          evidence: boundedText(disposition.evidence, 400) });
       }
     }
-    if (result.verdict === 'changes_requested') {
+    if (result.verdict === 'changes_requested' || result.lens === consolidatedUnit && result.findings?.length) {
       const individual = Array.isArray(result.findings) ? result.findings : [];
       const findings = individual.length ? individual : [result.blockingFindings || result.summary];
-      for (const text of findings) addFindings(open, result.lens, text);
+      for (const entry of findings) {
+        if (result.lens === consolidatedUnit) addFindings(open, result.lens, entry.text, entry.lenses);
+        else addFindings(open, result.lens, entry);
+      }
     }
   }
   const outstanding = [...open.values()];
