@@ -10,6 +10,39 @@ export const issueAcceptance = (issue, number) => {
 
 export const boundedText = (value, limit = 1_500) => sanitizeText(value).slice(0, limit);
 
+export const outstandingDelivery = (rows) => rows.find(({ intent, outcome }) =>
+  (!outcome || outcome.intent !== digest(intent)) &&
+  !(intent.operation === 'withdraw' && rows.some((row) => row.intent.operation === 'enqueue' &&
+    row.outcome?.entry?.id === intent.entryId && row.settlement?.entryId === intent.entryId &&
+    row.settlement.intent === digest(row.intent) && ['merged', 'ejected'].includes(row.settlement.status))));
+
+export function deliveryLedger(journal, scope) {
+  const prefix = 'v2:delivery:' + digest([(scope.host ?? 'github.com').toLowerCase(),
+    scope.repository.toLowerCase(), scope.issue]) + ':';
+  return {
+    read() {
+      return journal.keysWithPrefix(prefix).filter((key) => key.endsWith(':intent'))
+        .map((key) => ({ intent: journal.read(key), outcome: journal.read(key.replace(/:intent$/, ':outcome')),
+          settlement: journal.read(key.replace(/:intent$/, ':settlement')) }));
+    },
+    settleQueue(intent, settlement) {
+      const key = prefix + digest([intent.nodeId, 'enqueue', null, intent.authority]) + ':settlement';
+      const value = { ...settlement, intent: digest(intent) };
+      assert(journal.claim(key, value) || digest(journal.read(key)) === digest(value),
+        'Queue settlement differs from durable evidence.');
+    },
+    reserve(intent) {
+      const key = prefix + digest([intent.nodeId, intent.operation, intent.entryId ?? null,
+        intent.operation === 'enqueue' ? intent.authority : null]);
+      assert(journal.claim(key + ':intent', intent), 'Native delivery was already reserved; reconcile without replaying.');
+      return (outcome) => {
+        assert(journal.claim(key + ':outcome', { ...outcome, intent: digest(intent) }),
+          'Native delivery outcome already exists; reconcile before another effect.');
+      };
+    },
+  };
+}
+
 export function readItemEvidence(journal, itemKey) {
   const prefix = `${itemKey}:`;
   const entries = journal.keysWithPrefix(prefix).map((key) => [key.slice(prefix.length), journal.read(key)]);
