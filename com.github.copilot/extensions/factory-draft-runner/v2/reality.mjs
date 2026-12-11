@@ -444,22 +444,24 @@ export function createReality({
 
   const trustedAssociations = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
-  async function readPrFeedback({ pr, headSha, signal }) {
+  async function readPrFeedback({ pr, headSha, requireComplete = false, signal }) {
     const items = [];
     // 1. Query unresolved, non-outdated review threads via GraphQL; require trusted collaborator & exclude actor/bots.
-    try {
-      const [repoOwner, repoName] = repository.split('/');
+    const [repoOwner, repoName] = repository.split('/');
+    const readThreads = async (after) => {
       const data = await ghGraphql(
-        `query($owner:String!,$name:String!,$number:Int!){
+        `query($owner:String!,$name:String!,$number:Int!,$after:String){
           repository(owner:$owner,name:$name){
             pullRequest(number:$number){
-              reviewThreads(first:50){
+              headRefOid
+              reviewThreads(first:50, after:$after){
+                pageInfo{ hasNextPage endCursor }
                 nodes{
                   isResolved
                   isOutdated
                   path
                   line
-                  comments(last:10){
+                  comments(last:1){
                     nodes{
                       databaseId
                       body
@@ -473,10 +475,31 @@ export function createReality({
             }
           }
         }`,
-        { owner: repoOwner, name: repoName, number: pr },
+        { owner: repoOwner, name: repoName, number: pr, after },
         signal
       );
-      const threads = data?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
+      const pull = data?.repository?.pullRequest;
+      const page = pull?.reviewThreads;
+      if (requireComplete && (!isSha(headSha) || pull?.headRefOid !== headSha ||
+          !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== 'boolean')) {
+        throw new Error('Review threads could not be verified on the exact PR head.');
+      }
+      return page;
+    };
+    try {
+      const threads = [];
+      const cursors = new Set();
+      let after = null;
+      do {
+        const page = await readThreads(after);
+        threads.push(...(page?.nodes ?? []));
+        if (!requireComplete || !page.pageInfo.hasNextPage) break;
+        after = page.pageInfo.endCursor;
+        if (typeof after !== 'string' || !after || cursors.has(after) || cursors.size >= 19) {
+          throw new Error('Review thread scan could not be completed within the page limit.');
+        }
+        cursors.add(after);
+      } while (after);
       for (const thread of threads) {
         if (thread.isResolved || thread.isOutdated) continue;
         const comments = thread.comments?.nodes ?? [];
@@ -496,10 +519,17 @@ export function createReality({
           body: sanitizeText(latest.body).slice(0, 1200),
         });
       }
-    } catch { /* Fall through to review-level check if GraphQL threads are unavailable. */ }
+    } catch (error) {
+      if (requireComplete || signal?.aborted) throw error;
+      // Ordinary feedback scans can still use review-level evidence.
+    }
 
     // 2. Include active CHANGES_REQUESTED reviews bound to headSha from trusted collaborators (excluding actor/bots).
-    const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal }).catch(() => []);
+    const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal }).catch((error) => {
+      if (requireComplete || signal?.aborted) throw error;
+      return [];
+    });
+    if (requireComplete && !Array.isArray(reviews)) throw new Error('Review-level feedback could not be verified.');
     const latestByUser = new Map();
     for (const r of Array.isArray(reviews) ? reviews : []) {
       const login = r.user?.login?.toLowerCase();

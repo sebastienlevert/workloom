@@ -327,9 +327,10 @@ export function defineAutonomousWorkflow({
       const successorKey = successor && `${baseKey}:attempt-${successor.attempt}`;
       let decisionBoundaryKey;
       let passedDecisionBoundary = false;
-      const priorNativeReceipts = (prefix) => journal.keysWithPrefix(`${baseKey}:attempt-`)
+      const nativeReceipts = () => journal.keysWithPrefix(`${baseKey}:attempt-`)
         .filter((key) => key.endsWith(':native')).map((key) => journal.read(key))
-        .concat(journal.read(baseKey) ?? []).filter((record) => record.runId === prefix);
+        .concat(journal.read(baseKey) ?? []);
+      const priorNativeReceipts = (runId) => nativeReceipts().filter((record) => record.runId === runId);
       if (successor) {
         priorDecision = readDecision(journal, successor.fromRunId);
         const answer = priorDecision && readDecisionAnswer(journal, priorDecision);
@@ -393,6 +394,9 @@ export function defineAutonomousWorkflow({
       const priorIters = item ? 0 : Math.max(0, ...[ctx.runId, ...(args.predecessorRunIds ?? [])]
         .map((runId) => readConsumedIterationCount(journal, runId)));
       const legacyRuns = [...new Set([...(args.predecessorRunIds ?? []), ctx.runId])];
+      const mustCheckFeedback = Boolean(priorDecision || (item
+        ? item.predecessor && nativeReceipts().some((record) => record.repairItem?.key === item.key && record.decisionSuccessor)
+        : legacyRuns.some((runId) => readDecision(journal, runId))));
       const legacyPlan = !item && journal
         ? legacyRuns.map((runId) => journal.read(`v2:run:${runId}:accepted-plan`)).filter(Boolean).at(-1)
         : null;
@@ -847,6 +851,18 @@ export function defineAutonomousWorkflow({
       const candidateHold = (blocker) => {
         throw new CandidateHold(blocker);
       };
+      const readFreshFeedback = async () => {
+        if (!pr || !mustCheckFeedback && typeof reality.readPrFeedback !== 'function') return [];
+        return observed('Could not verify current PR feedback', async () => {
+          const feedback = await reality.readPrFeedback({ pr: pr.number, headSha: pr.headSha ?? headSha,
+            requireComplete: mustCheckFeedback, signal: ctx.signal });
+          if (!Array.isArray(feedback)) candidateHold('Current PR feedback was incomplete.');
+          return mustCheckFeedback ? feedback : feedback.filter(({ id }) => !handledFeedbackIds.has(id));
+        });
+      };
+      const describeFeedback = (feedback) => feedback
+        .map((c) => `- **${c.author}**${c.path ? ` (${c.path}${c.line ? `:${c.line}` : ''})` : ''}: ${c.body}`)
+        .join('\n');
       const publicationRef = (posted, marker, body) => {
         if (!Number.isSafeInteger(posted?.id) || typeof posted.url !== 'string' || !posted.url) {
           candidateHold('Publication has no verified reference.');
@@ -1007,6 +1023,18 @@ export function defineAutonomousWorkflow({
       converge: for (let iter = priorIters + 1; iter <= transitionLimit; iter++) {
         ctx.signal?.throwIfAborted();
         const consumeIteration = (reason) => { if (!item) recordIterationConsumed(journal, ctx.runId, iter, headSha, reason); };
+        const checkDeliveryFeedback = async () => {
+          if (!mustCheckFeedback) return null;
+          const feedback = await readFreshFeedback();
+          if (!feedback.length) return null;
+          nextTask = 'fix-comments';
+          taskDetails = '';
+          lastBlocker = 'New trusted PR feedback must be addressed before delivery.';
+          consumeIteration('pr-feedback-before-delivery');
+          const outcome = !budgetAt(iter).remaining ? await exhaust(iter, { phase: 'Address', taskKind: nextTask,
+            detail: boundedText(describeFeedback(feedback), 2_500), review: reviewRef }) : null;
+          return { outcome };
+        };
         reporter.logPhase(
           'Iteration',
           'started',
@@ -1015,18 +1043,11 @@ export function defineAutonomousWorkflow({
           { pr, headSha, record: false }
         );
 
-        // 3a. Inspect live PR comments against remote PR head BEFORE local syncBase advances HEAD
-        if (!nextTask && pr && typeof reality.readPrFeedback === 'function' && !(priorDecision && iter === priorIters + 1)) {
-          const remotePrHead = pr.headSha ?? headSha;
-          const feedback = await reality.readPrFeedback({ pr: pr.number, headSha: remotePrHead, signal: ctx.signal });
-          const freshFeedback = feedback.filter((item) => !handledFeedbackIds.has(item.id));
-          if (freshFeedback.length) {
-            for (const item of freshFeedback) handledFeedbackIds.add(item.id);
-            nextTask = 'fix-comments';
-            taskDetails = freshFeedback
-              .map((c) => `- **${c.author}**${c.path ? ` (${c.path}${c.line ? `:${c.line}` : ''})` : ''}: ${c.body}`)
-              .join('\n');
-          }
+        // Inspect the published head before local sync or a retained repair can advance it.
+        const freshFeedback = !nextTask || mustCheckFeedback ? await readFreshFeedback() : [];
+        if (mustCheckFeedback && nextTask === 'fix-comments') {
+          if (!freshFeedback.length) nextTask = null;
+          taskDetails = '';
         }
 
         // 3b. Sync with latest target branch (skip if MERGE_HEAD conflicts are already pending resolution)
@@ -1059,12 +1080,17 @@ export function defineAutonomousWorkflow({
           } else if (wt.dirtyFiles.length) {
             nextTask = 'clean-dirty';
             taskDetails = `Uncommitted working-tree changes:\n${wt.dirtyFiles.join('\n')}`;
+          } else if (freshFeedback.length) {
+            nextTask = 'fix-comments';
           } else if (wt.commitsAhead === 0) {
             nextTask = 'implement';
           }
         }
 
         if (nextTask) {
+          const feedbackForRepair = ['resolve-conflicts', 'clean-dirty'].includes(nextTask) ? [] : freshFeedback;
+          const repairDetails = [taskDetails, feedbackForRepair.length && `Trusted PR feedback:\n${describeFeedback(feedbackForRepair)}`]
+            .filter(Boolean).join('\n\n');
           const isBuild = nextTask === 'implement' && (!item || !pr && !itemEvidence.writes.some(({ ordinal }) => ordinal === 0));
           const phaseName = isBuild ? 'Build' : 'Address';
           const cfg = phaseCfg(isBuild ? 'build' : 'address');
@@ -1103,7 +1129,7 @@ export function defineAutonomousWorkflow({
                 branch: scope.branch,
                 base: scope.base,
                 taskKind: nextTask,
-                details: [productChoice && `Verified developer product choice: ${productChoice}. This does not waive any gate.`, taskDetails].filter(Boolean).join('\n\n'),
+                details: [productChoice && `Verified developer product choice: ${productChoice}. This does not waive any gate.`, repairDetails].filter(Boolean).join('\n\n'),
                 reviewHistory,
                 guidance: cfg.guidance,
               }),
@@ -1124,7 +1150,7 @@ export function defineAutonomousWorkflow({
               continue;
             }
             if (!isBuild && repairs.remaining === 0) {
-              return exhaust(iter, { phase: 'Address', detail: boundedText(lastBlocker || taskDetails, 1_500) });
+              return exhaust(iter, { phase: 'Address', taskKind: nextTask, detail: boundedText(repairDetails || lastBlocker, 2_500) });
             }
             if (pr) {
               const live = await reality.readPr(pr.number, ctx.signal);
@@ -1279,6 +1305,14 @@ export function defineAutonomousWorkflow({
           }
           nextTask = null;
           taskDetails = '';
+          for (const { id } of feedbackForRepair) handledFeedbackIds.add(id);
+          if (mustCheckFeedback && freshFeedback.length && !feedbackForRepair.length) {
+            nextTask = 'fix-comments';
+            taskDetails = describeFeedback(freshFeedback);
+            lastBlocker = 'Trusted PR feedback remains after checkout cleanup.';
+            consumeIteration('pr-feedback-after-cleanup');
+            continue;
+          }
         }
 
         // 3c. Dedicated Test phase (deterministic local validation)
@@ -1478,7 +1512,7 @@ export function defineAutonomousWorkflow({
           }
         }
         const outstandingFindings = () => itemEvidence?.assessments.at(-1)?.outstanding ?? baseline?.outstanding ??
-          legacyReviews.at(-1)?.outstanding?.filter(({ behavioral }) => behavioral) ?? [];
+          legacyReviews.at(-1)?.outstanding ?? [];
         const retainOpenFindings = (results, prior, candidate) => {
           const sequence = itemEvidence.panels.at(-1).sequence;
           let observation;
@@ -1728,6 +1762,11 @@ export function defineAutonomousWorkflow({
           consumeIteration('base-moved-before-proof');
           continue;
         }
+        const beforeProofFeedback = await checkDeliveryFeedback();
+        if (beforeProofFeedback) {
+          if (beforeProofFeedback.outcome) return beforeProofFeedback.outcome;
+          continue;
+        }
         if (decisionBoundary) {
           await verifyDecisionCandidate(priorDecision, { reality, scope, signal: ctx.signal });
           releaseDecisionBoundary();
@@ -1759,6 +1798,11 @@ export function defineAutonomousWorkflow({
           if ((await verifiedInputs(inputs, 'Could not verify live inputs before draft completion', { verifyProof: proofRef })).baseMoved) {
             lastBlocker = 'Target base changed before draft completion.';
             consumeIteration('base-moved-before-draft');
+            continue;
+          }
+          const draftFeedback = await checkDeliveryFeedback();
+          if (draftFeedback) {
+            if (draftFeedback.outcome) return draftFeedback.outcome;
             continue;
           }
           return finish({
@@ -1841,7 +1885,12 @@ export function defineAutonomousWorkflow({
         }
 
         if (endpoint === 'ready') {
-            await reality.markReady({ pr: pr.number, nodeId: pr.nodeId, headSha, base: scope.base, baseSha, signal: ctx.signal });
+          const readyFeedback = await checkDeliveryFeedback();
+          if (readyFeedback) {
+            if (readyFeedback.outcome) return readyFeedback.outcome;
+            continue;
+          }
+          await reality.markReady({ pr: pr.number, nodeId: pr.nodeId, headSha, base: scope.base, baseSha, signal: ctx.signal });
           reporter.logPhase('Deliver', 'passed', `Marked PR #${pr.number} ready for review.`, {
             pr,
             headSha,
@@ -1902,10 +1951,20 @@ export function defineAutonomousWorkflow({
           consumeIteration('base-moved-before-ready');
           continue;
         }
+        const preReadyFeedback = await checkDeliveryFeedback();
+        if (preReadyFeedback) {
+          if (preReadyFeedback.outcome) return preReadyFeedback.outcome;
+          continue;
+        }
         await reality.markReady({ pr: pr.number, nodeId: pr.nodeId, headSha, base: scope.base, baseSha, signal: ctx.signal });
         if ((await verifiedInputs(inputs, 'Could not verify live inputs immediately before merge', { verifyProof: proofRef })).baseMoved) {
           lastBlocker = 'Target base changed before merge.';
           consumeIteration('base-moved-before-merge');
+          continue;
+        }
+        const mergeFeedback = await checkDeliveryFeedback();
+        if (mergeFeedback) {
+          if (mergeFeedback.outcome) return mergeFeedback.outcome;
           continue;
         }
         const mergeOutcome = await reality.squashMerge({

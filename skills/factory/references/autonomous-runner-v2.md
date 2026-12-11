@@ -105,6 +105,10 @@ command and bounded redacted output. It names the independently observed
 published PR and head separately, or says no PR exists. Factory does not push a
 failed candidate to create a link.
 
+Open findings without behavioral metadata still require an evidence-backed
+resolution from the lens that reported them. They are not evidence of a
+reopened invariant, but a clean verdict alone does not close them.
+
 The original parent session presents the question through native developer
 input if available. A product selection chooses a behavior; it grants no
 additional allowance. An exhaustion question offers one additional unit in
@@ -132,6 +136,9 @@ The controller rechecks the settled run, ownership, local and published
 revisions, acceptance, and policy before admitting at most one same-item
 successor. The successor checks them again before effects, preserves the
 worktree, PR, endpoint and consumed allowance, and uses the ordinary Test,
-Review, Prove and Deliver gates. Changed or unverifiable candidates and
+Review, Prove and Deliver gates. It scans for trusted feedback on the current
+published head before a repair can advance that head, and rechecks before proof
+and delivery. New feedback uses the remaining repair allowance; an incomplete
+scan holds delivery rather than treating feedback as absent. Changed or unverifiable candidates and
 uncertain effects hold for reconciliation; neither a stale answer nor a
 previously granted unit can authorize another destination or a policy waiver.
