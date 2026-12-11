@@ -1,4 +1,4 @@
-import { githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
+import { githubRoot, isCanonicalGitHubRepository } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { localTimestamp } from '../progress.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
@@ -15,6 +15,18 @@ const thinkingLabels = {
 const mdLink = (label, url) => `[${label}](${url})`;
 const escapeCell = (value) => String(value ?? '').replace(/\r?\n/g, ' ').replace(/\|/g, '&#124;').trim();
 const capitalize = (value) => value ? value.charAt(0).toUpperCase() + value.slice(1) : '';
+
+function clipSummary(value, limit = 260) {
+  const cell = escapeCell(value);
+  let end = 0;
+  for (const link of cell.matchAll(/\[([^\[\]]*)\]\([^()]*\)/g)) {
+    const width = link.index - end + link[1].length;
+    if (width > limit) return cell.slice(0, Math.min(end + limit, link.index)).trimEnd();
+    limit -= width;
+    end = link.index + link[0].length;
+  }
+  return cell.slice(0, end + limit);
+}
 
 export function formatDuration(ms) {
   if (!Number.isFinite(ms) || ms < 0) return '—';
@@ -45,24 +57,32 @@ function formatCreditsTag(aiCredits) {
   return ` Usage: ${Number(aiCredits.toFixed(4))} AI Credits.`;
 }
 
-function formatPrPart(root, pr, headSha) {
-  if (!pr) return 'PR not yet published';
-  const prUrl = typeof pr === 'object' ? pr.url : `${root}/pull/${pr}`;
-  const prNum = typeof pr === 'object' ? pr.number : pr;
-  const shaPart = headSha ? ` (\`${headSha.slice(0, 7)}\`)` : '';
-  return `${mdLink(`PR #${prNum}`, prUrl)}${shaPart}`;
-}
-
 /**
  * Best-effort, secret-redacted host-session progress reporter for Factory v2.
  * Never throws or alters control flow when logging is unavailable.
  */
-export function createV2Reporter({ ctx, scope, now = Date.now }) {
+export function createV2Reporter({ ctx, scope, headRepository, now = Date.now }) {
   const startedAt = now();
   const root = githubRoot(scope);
   const issueUrl = `${root}/issues/${scope.issue}`;
   const issueLink = mdLink(`Issue #${scope.issue}`, issueUrl);
   const records = [];
+
+  function formatCommit(sha, repository) {
+    if (typeof sha !== 'string' || !sha) return '—';
+    const label = `\`${sha.slice(0, 7)}\``;
+    if (sha.length !== 40 || !/^[a-f0-9]+$/i.test(sha) || typeof repository !== 'string' ||
+        repository.trim() !== repository || !isCanonicalGitHubRepository(repository.toLowerCase())) return label;
+    return mdLink(label, `${githubRoot({ host: scope.host, repository })}/commit/${sha}`);
+  }
+
+  function formatPrPart(pr, headSha) {
+    if (!pr) return 'PR not yet published';
+    const prUrl = typeof pr === 'object' ? pr.url : `${root}/pull/${pr}`;
+    const prNum = typeof pr === 'object' ? pr.number : pr;
+    const shaPart = headSha ? ` (${formatCommit(headSha, headRepository?.(prNum, headSha))})` : '';
+    return `${mdLink(`PR #${prNum}`, prUrl)}${shaPart}`;
+  }
 
   function emit(line) {
     try {
@@ -74,7 +94,7 @@ export function createV2Reporter({ ctx, scope, now = Date.now }) {
 
   function logEntry(action, detail = '', pr = null, headSha = null) {
     const cleanDetail = sanitizeText(detail).trim();
-    const prPart = formatPrPart(root, pr, headSha);
+    const prPart = formatPrPart(pr, headSha);
     emit(
       `${logStamp(now())} ${issueLink} | ${prPart} | Factory v2: ${capitalize(action)}. ` +
       `Endpoint: ${scope.endpoint}.${cleanDetail ? ` ${cleanDetail}` : ''}`
@@ -93,7 +113,7 @@ export function createV2Reporter({ ctx, scope, now = Date.now }) {
       record = true,
     } = opts;
     const cleanDetail = sanitizeText(detail).trim();
-    const prPart = formatPrPart(root, pr, headSha);
+    const prPart = formatPrPart(pr, headSha);
     const modelTag = formatModelTag(model, reasoningEffort);
     const elapsedTag = Number.isFinite(elapsedMs) ? ` Elapsed: ${formatDuration(elapsedMs)}.` : '';
     const creditsTag = formatCreditsTag(aiCredits);
@@ -120,7 +140,7 @@ export function createV2Reporter({ ctx, scope, now = Date.now }) {
     }
   }
 
-  function formatFinishTable(outcome) {
+  function formatFinishTable(outcome, mergeRepository) {
     const totalMs = Math.max(0, now() - startedAt);
     const measuredCredits = records.filter((r) => r.aiCredits !== null).reduce((sum, r) => sum + r.aiCredits, 0);
     const hasCredits = records.some((r) => r.aiCredits !== null);
@@ -137,8 +157,8 @@ export function createV2Reporter({ ctx, scope, now = Date.now }) {
         ...(outcome.reviewScope?.reason && outcome.reviewScope.reason !== outcome.reviewPanels.reason
           ? [`Review scope: ${outcome.reviewScope.mode} — ${outcome.reviewScope.reason}.`] : []),
       ] : []),
-      ...(outcome.prUrl ? [mdLink(`PR #${outcome.pr}`, outcome.prUrl) + (outcome.headSha ? ` (\`${outcome.headSha.slice(0, 7)}\`)` : '')] : []),
-      ...(outcome.mergeCommit ? [`Merge commit: \`${outcome.mergeCommit.slice(0, 12)}\``] : []),
+      ...(outcome.prUrl ? [formatPrPart({ number: outcome.pr, url: outcome.prUrl }, outcome.headSha)] : []),
+      ...(outcome.mergeCommit ? [`Merge commit: ${formatCommit(outcome.mergeCommit, mergeRepository)}`] : []),
       ...(outcome.planUrl ? [`Plan comment: ${mdLink('Plan', outcome.planUrl)}`] : []),
       ...(outcome.reviewUrl ? [`Latest review: ${mdLink('Review', outcome.reviewUrl)}`] : []),
       ...(outcome.proofUrl ? [`Delivery proof: ${mdLink('Proof', outcome.proofUrl)}`] : []),
@@ -150,7 +170,7 @@ export function createV2Reporter({ ctx, scope, now = Date.now }) {
       '| --- | --- | --- | ---: | ---: | --- | --- |',
       ...records.map((r) => {
         const linkSuffix = r.links?.length ? ` ${r.links.map(({ label, url }) => mdLink(label, url)).join(' ')}` : '';
-        const summary = escapeCell(`${r.summary}${linkSuffix}`).slice(0, 260);
+        const summary = clipSummary(`${r.summary}${linkSuffix}`);
         return `| ${escapeCell(r.phase)} | ${escapeCell(r.status)} | ${summary || '—'} | ` +
           `${r.elapsedMs !== null ? formatDuration(r.elapsedMs) : '—'} | ` +
           `${r.aiCredits !== null ? Number(r.aiCredits.toFixed(4)) : '—'} | ` +
@@ -170,6 +190,7 @@ export function createV2Reporter({ ctx, scope, now = Date.now }) {
     records,
     logEntry,
     logPhase,
+    formatCommit,
     formatFinishTable,
   };
 }

@@ -17,6 +17,11 @@ const BASE_SHA_2 = '2222222222222222222222222222222222222222';
 const HEAD_SHA_1 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const HEAD_SHA_2 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const MERGE_SHA = 'cccccccccccccccccccccccccccccccccccccccc';
+const INPUT_SHA = 'dddddddddddddddddddddddddddddddddddddddd';
+const PUBLIC_ROOT = 'https://github.com/octo/demo';
+const ENTERPRISE_ROOT = 'https://git.example.test/octo/demo';
+const FORK_ROOT = 'https://git.example.test/Outside/demo-fork';
+const commitLink = (root, sha) => `[\`${sha.slice(0, 7)}\`](${root}/commit/${sha})`;
 
 function makeScope(overrides = {}) {
   return {
@@ -107,7 +112,7 @@ function makeFakeReality(overrides = {}) {
     async readRemoteRef() { return state.baseSha; },
     async findPrByBranch() { return state.pr; },
     async readPr() {
-      return state.pr && { baseRef: 'main', headRef: 'feat/42-autonomous', headRepoFullName: 'octo/demo',
+      return state.pr && { baseRef: state.pr.baseRef ?? 'main', headRef: 'feat/42-autonomous', headRepoFullName: 'octo/demo',
         baseRepoFullName: 'octo/demo', ...state.pr, baseSha: state.baseSha };
     },
     async ensureWorktree() { return { worktree: 'E:\\octo\\42-autonomous', branch: 'feat/42-autonomous', created: false }; },
@@ -220,7 +225,7 @@ function makeFakeReality(overrides = {}) {
       if (overrides.squashMerge) return overrides.squashMerge(state, { headSha, baseSha });
       if (state.baseSha !== baseSha) return { merged: false, baseMoved: true, liveBase: state.baseSha };
       if (state.pr) state.pr = { ...state.pr, state: 'merged', isDraft: false, mergeCommitSha: MERGE_SHA };
-      return { merged: true, mergeCommitSha: MERGE_SHA, issueClosed: true };
+      return { merged: true, mergeCommitSha: MERGE_SHA, baseRepoFullName: 'octo/demo', issueClosed: true };
     },
   };
 
@@ -253,13 +258,13 @@ test('sanitize redacts recognizable secrets without mangling prose', () => {
 test('v2 happy path: draft mode keeps plan private by default and settles verified-draft', async () => {
   const { state, realityFactory } = makeFakeReality();
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
-  const { ctx, getInputCalls, phases, logs } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }) }, async (_prompt, { label }) => {
+  const { ctx, getInputCalls, phases, logs } = makeFakeContext({ scope: makeScope({ endpoint: 'draft', baseSha: INPUT_SHA }) }, async (_prompt, { label }) => {
     if (label.startsWith('v2:plan:')) return { plan: '## Plan\nEdit `src/index.mjs` and add tests.', blocked: false, reason: '' };
     if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Clear, minimal, and complete.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
     if (label.startsWith('v2:build:')) {
       state.headSha = HEAD_SHA_1;
       state.commitsAhead = 1;
-      return { done: true, summary: 'Implemented change and committed.', blocked: false, reason: '' };
+      return { done: true, summary: `Implemented change and committed. Local scratch hash: ${INPUT_SHA}.`, blocked: false, reason: '' };
     }
     if (label.startsWith('v2:review:')) return { verdict: 'clean', summary: 'Looks solid.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
     throw new Error(`Unexpected label: ${label}`);
@@ -281,7 +286,15 @@ test('v2 happy path: draft mode keeps plan private by default and settles verifi
     phases.map((p) => p.name),
     ['Discover', 'Plan', 'Review', 'Build', 'Test', 'Review', 'Prove'],
   );
-  assert.ok(logs.some((l) => l.includes('Factory v2: Started.')));
+  const start = logs.find((line) => line.includes('Factory v2: Started.'));
+  assert.ok(start.includes(`Base main (${INPUT_SHA.slice(0, 7)}).`));
+  assert.ok(!start.includes('/commit/'));
+  const workerLog = logs.find((line) => line.includes(`Local scratch hash: ${INPUT_SHA}`));
+  assert.ok(workerLog && !workerLog.includes('/commit/'));
+  assert.ok(logs.some((line) => line.includes(`Pushed ${commitLink(PUBLIC_ROOT, HEAD_SHA_1)}`)));
+  assert.ok(logs.includes(out.report));
+  assert.ok(out.report.includes(`[PR #101](${PUBLIC_ROOT}/pull/101) (${commitLink(PUBLIC_ROOT, HEAD_SHA_1)})`));
+  assert.ok(out.report.includes(`main @ ${commitLink(PUBLIC_ROOT, BASE_SHA)}`));
   assert.match(out.report, /\| Phase \| Status \| Summary \| Elapsed \| AIC \| Model \| Thinking \|/);
   assert.match(out.report, /\| \*\*Total\*\* \|/);
 });
@@ -289,7 +302,7 @@ test('v2 happy path: draft mode keeps plan private by default and settles verifi
 test('v2 happy path: publishPlan=true publishes plan comment and merge mode merges exact HEAD', async () => {
   const { state, realityFactory } = makeFakeReality();
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
-  const { ctx } = makeFakeContext(
+  const { ctx, logs } = makeFakeContext(
     { scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }), publishPlan: true },
     async (_prompt, { label }) => {
       if (label.startsWith('v2:plan:')) return { plan: '## Plan\nShip cleanly.', blocked: false, reason: '' };
@@ -308,6 +321,8 @@ test('v2 happy path: publishPlan=true publishes plan comment and merge mode merg
   assert.equal(out.status, 'merged');
   assert.equal(out.endpoint, 'merge');
   assert.equal(out.mergeCommit, MERGE_SHA);
+  assert.ok(logs.some((line) => line.includes(`Merged PR #101 as ${commitLink(PUBLIC_ROOT, MERGE_SHA)}.`)));
+  assert.ok(out.report.includes(`Merge commit: ${commitLink(PUBLIC_ROOT, MERGE_SHA)}`));
   assert.equal(out.issueClosed, true);
   assert.ok(out.planUrl);
   assert.equal(state.comments.length, 2); // plan comment + proof comment
@@ -445,17 +460,19 @@ test('v2 self-heals base merge conflicts, local test failures, long-prose review
   assert.ok(state.reviews.every((r) => !r.body.includes('ghp_123456')));
 });
 
-test('v2 reality-first resume: already-merged PR completes immediately without spawning agents', async () => {
+test('v2 reality-first resume: already-merged Enterprise PR links the fork head and target merge', async () => {
   const { realityFactory } = makeFakeReality({
     initial: {
       headSha: HEAD_SHA_1,
       commitsAhead: 1,
       pr: {
         number: 101,
-        url: 'https://github.com/octo/demo/pull/101',
+        url: `${ENTERPRISE_ROOT}/pull/101`,
         state: 'merged',
         isDraft: false,
         headSha: HEAD_SHA_1,
+        headRepoFullName: 'Outside/demo-fork',
+        baseRepoFullName: 'octo/demo',
         baseSha: BASE_SHA,
         mergeCommitSha: MERGE_SHA,
       },
@@ -463,15 +480,67 @@ test('v2 reality-first resume: already-merged PR completes immediately without s
   });
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
   let agentCalls = 0;
-  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }) }, async () => {
+  const { ctx, logs } = makeFakeContext({ scope: makeScope({ host: 'git.example.test', endpoint: 'merge', mergeConsent: '--runner --merge' }) }, async () => {
     agentCalls++;
     throw new Error('Should not invoke any agent when PR is already merged');
+  });
+
+  test('createReality retains Enterprise fork and target repositories during PR discovery', async () => {
+    const reality = createReality({
+      ...makeScope({ host: 'git.example.test' }),
+      exec: async (file, args) => {
+        assert.equal(file, 'gh');
+        assert.ok(args.includes('--hostname') && args.includes('git.example.test'));
+        assert.ok(args.includes('repos/octo/demo/pulls?state=all&head=octo%3Afeat%2F42-autonomous&per_page=10'));
+        return { stdout: JSON.stringify([{ number: 101, state: 'closed', merged_at: '2026-01-01', merge_commit_sha: MERGE_SHA,
+          head: { sha: HEAD_SHA_1, repo: { full_name: 'Outside/demo-fork' } },
+          base: { sha: BASE_SHA, repo: { full_name: 'octo/demo' } } }]) };
+      },
+    });
+    const pr = await reality.findPrByBranch(makeScope().branch);
+    assert.equal(pr.state, 'merged');
+    assert.equal(pr.headRepoFullName, 'Outside/demo-fork');
+    assert.equal(pr.baseRepoFullName, 'octo/demo');
+  });
+
+  test('v2 never links an unpublished successor or an ambiguous PR revision', async (t) => {
+    for (const [name, headSha, headRepoFullName, baseRepoFullName] of [
+      ['unpublished local successor', HEAD_SHA_2, 'outside/demo-fork', 'octo/demo'],
+      ['missing head repository', HEAD_SHA_1, null, 'octo/demo'],
+      ['malformed head repository', HEAD_SHA_1, 'outside/demo-fork/extra', 'octo/demo'],
+      ['mismatched target repository', HEAD_SHA_1, 'outside/demo-fork', 'wrong/demo'],
+    ]) await t.test(name, async () => {
+      const { realityFactory } = makeFakeReality({
+        initial: {
+          headSha,
+          commitsAhead: 1,
+          pr: { number: 101, url: `${PUBLIC_ROOT}/pull/101`, state: 'open', headSha: HEAD_SHA_1,
+            headRepoFullName, baseRepoFullName },
+        },
+        runValidation: () => ({ ok: false, failedCommand: 'npm test', outputTail: `Unverified hash: ${INPUT_SHA}`, passed: [] }),
+      });
+      const { ctx, logs } = makeFakeContext({ scope: makeScope(), maxIterations: 1 }, async () => {
+        assert.fail('Should settle before spawning a worker or pushing');
+      });
+      const out = await defineAutonomousWorkflow({ realityFactory }).run(ctx);
+      assert.equal(out.status, 'blocked');
+      const testLog = logs.find((line) => line.includes('Test: Failed.'));
+      assert.ok(testLog.includes(`(\`${headSha.slice(0, 7)}\`)`));
+      assert.ok(!testLog.includes('/commit/'));
+      assert.ok(!out.report.includes(`/commit/${headSha}`));
+      assert.ok(out.report.includes(`Unverified hash: ${INPUT_SHA}`));
+      assert.ok(!out.report.includes(`/commit/${INPUT_SHA}`));
+    });
   });
 
   const out = await wf.run(ctx);
   assert.equal(out.status, 'merged');
   assert.equal(out.mergeCommit, MERGE_SHA);
   assert.equal(agentCalls, 0);
+  assert.ok(logs.some((line) => line.includes(`is already merged as ${commitLink(ENTERPRISE_ROOT, MERGE_SHA)}.`)));
+  assert.ok(out.report.includes(`[PR #101](${ENTERPRISE_ROOT}/pull/101) (${commitLink(FORK_ROOT, HEAD_SHA_1)})`));
+  assert.ok(out.report.includes(`Merge commit: ${commitLink(ENTERPRISE_ROOT, MERGE_SHA)}`));
+  assert.ok(out.report.includes(`| Discover | Passed | PR #101 is already merged as ${commitLink(ENTERPRISE_ROOT, MERGE_SHA)}. |`));
 });
 
 test('v2 reality-first resume: existing open PR with commits skips planning and reuses PR', async () => {
@@ -538,6 +607,7 @@ test('v2 hard merge gates: blocks without consent, on APPROVALS.yml denial, and 
 });
 
 test('v2 detects base movement right before merge and syncs/re-verifies before merging', async () => {
+  const base = `release/${'x'.repeat(175)}`;
   let movedOnce = false;
   const { state, realityFactory } = makeFakeReality({
     squashMerge(s, { baseSha }) {
@@ -547,7 +617,7 @@ test('v2 detects base movement right before merge and syncs/re-verifies before m
         return { merged: false, baseMoved: true, liveBase: BASE_SHA_2 };
       }
       assert.equal(baseSha, BASE_SHA_2);
-      return { merged: true, mergeCommitSha: MERGE_SHA, issueClosed: true };
+      return { merged: true, mergeCommitSha: MERGE_SHA, baseRepoFullName: 'octo/demo', issueClosed: true };
     },
     syncBase(s) {
       if (movedOnce && s.headSha === HEAD_SHA_1) {
@@ -558,7 +628,7 @@ test('v2 detects base movement right before merge and syncs/re-verifies before m
     },
   });
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
-  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }) }, async (_prompt, { label }) => {
+  const { ctx, logs } = makeFakeContext({ scope: makeScope({ host: 'git.example.test', base, endpoint: 'merge', mergeConsent: '--runner --merge' }) }, async (_prompt, { label }) => {
     if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
     if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Ok', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
     if (label.startsWith('v2:build:')) {
@@ -574,6 +644,11 @@ test('v2 detects base movement right before merge and syncs/re-verifies before m
   assert.equal(out.status, 'merged');
   assert.equal(out.headSha, HEAD_SHA_2);
   assert.equal(out.baseSha, BASE_SHA_2);
+  const integrated = `Merged latest ${base} (${commitLink(ENTERPRISE_ROOT, BASE_SHA_2)}) cleanly`;
+  assert.ok(logs.some((line) => line.includes(integrated)));
+  assert.ok(out.report.includes(integrated));
+  assert.ok(logs.some((line) => line.includes(`Pushed ${commitLink(ENTERPRISE_ROOT, HEAD_SHA_2)}`)));
+  assert.ok(out.report.includes(`Merge commit: ${commitLink(ENTERPRISE_ROOT, MERGE_SHA)}`));
   assert.equal(state.mergeCalls, 2);
   // Proof posted for HEAD_SHA_1, then again for HEAD_SHA_2 after base sync
   assert.equal(state.comments.length, 2);
@@ -729,6 +804,7 @@ test('controller routes engine=v2 start/status/resume/overview while preserving 
     const journal = openJournal(workspace);
     const runStore = new Map();
     let seq = 0;
+    const nativeOptions = [];
 
     const workflowV2 = { name: workflowV2Name };
     const workflowV1 = defineDraftWorkflow(journal, () => null);
@@ -737,8 +813,9 @@ test('controller routes engine=v2 start/status/resume/overview while preserving 
       workspacePath: workspace,
       rpc: { mode: { async get() { return 'autopilot'; } } },
       workflow: {
-        async start(wf, { args }) {
+        async start(wf, { args, ...options }) {
           assert.equal(wf, workflowV2);
+          nativeOptions.push(options);
           const runId = `v2-run-${++seq}`;
           const run = {
             runId,
@@ -753,9 +830,11 @@ test('controller routes engine=v2 start/status/resume/overview while preserving 
           runStore.set(runId, run);
           return run;
         },
-        async resume(runId) {
+        async resume(runId, options) {
+          nativeOptions.push(options);
           const existing = runStore.get(runId);
           existing.status = 'running';
+          existing.phases = [{ title: 'Review', status: 'running' }];
           existing.revision++;
           return existing;
         },
@@ -783,7 +862,7 @@ test('controller routes engine=v2 start/status/resume/overview while preserving 
     const status = await handle({ action: 'status', repository: 'octo/demo', issue: 42 }, inv);
     assert.equal(status.engine, 'v2');
     assert.equal(status.runId, 'v2-run-1');
-    assert.match(status.report, /Factory v2/);
+    assert.match(status.report, /Active phase: Build and Self-Heal\./);
 
     // Overview lists active v2 workflow cleanly
     const ov = await handle({ action: 'overview' }, inv);
@@ -798,6 +877,12 @@ test('controller routes engine=v2 start/status/resume/overview while preserving 
     assert.equal(resumed.engine, 'v2');
     assert.equal(resumed.nativeStatus, 'running');
     assert.equal(resumed.runId, 'v2-run-1');
+    assert.match(resumed.report, /Active phase: Review\./);
+    assert.match((await handle({ action: 'overview' }, inv)).report, /Review v2/);
+    assert.deepEqual(nativeOptions, [
+      { notifyOnComplete: true, logPhaseNames: false },
+      { notifyOnComplete: true, logPhaseNames: false },
+    ]);
 
     // Pending/unstarted v2 run never shows final declared phase "Deliver v2"
     runStore.get('v2-run-1').status = 'running';
@@ -2068,7 +2153,7 @@ test('#174 per-phase overrides, reusable plan review, live PR comments via Addre
         state.headSha = HEAD_SHA_2;
         state.commitsAhead = 2;
         state.prFeedback = [];
-        return { done: true, summary: 'Handled null input safely.', blocked: false, conflict: false, reason: '' };
+        return { done: true, summary: 'Handled null input safely. Token: ghp_1234567890abcdefghijklmnopqrstuvwx', blocked: false, conflict: false, reason: '' };
       }
       if (options.label.startsWith('v2:review:')) {
         return { verdict: 'clean', summary: 'Verified.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
@@ -2093,4 +2178,7 @@ test('#174 per-phase overrides, reusable plan review, live PR comments via Addre
   assert.equal(revCall.reasoningEffort, 'medium');
   assert.match(revCall.prompt, /Focus on null safety/);
   assert.match(out.report, /\| Phase \| Status \| Summary \| Elapsed \| AIC \| Model \| Thinking \|/);
+  assert.match(out.report, /Handled null input safely\. Token: \[REDACTED/);
+  assert.doesNotMatch(out.report, /ghp_123456/);
+  assert.ok(out.report.includes(commitLink(PUBLIC_ROOT, HEAD_SHA_2)));
 });

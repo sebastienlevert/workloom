@@ -81,8 +81,9 @@ and optional `guidance`):
   Legacy items keep their original iteration accounting across other admissions;
   a follow-up holds if the original maximum cannot be verified. Status reports repair
   usage, full and delta panels, and reasons for widening separately.
-- **Rich host-session progress logs (`v2/progress.mjs`):** Emits timestamped,
-  clickable, secret-redacted Markdown milestones at entry and every phase
-  transition, ending with a v1-style summary table (`Phase | Status | Summary |
-  Elapsed | AIC | Model | Thinking`). Logging errors are swallowed so
-  observability never blocks delivery.
+- **Rich host-session progress logs (`v2/progress.mjs`):** Start and resume
+  suppress standalone phase names; the active phase remains visible in
+  `status` and `overview`. Timestamped, secret-redacted milestones and the final
+  phase summary table link verified commits to their exact revisions on GitHub,
+  using the fork repository for a verified fork head. Local or otherwise
+  unverified hashes remain plain text. Logging errors never block delivery.
