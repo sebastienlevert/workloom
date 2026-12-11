@@ -95,6 +95,7 @@ function makeFakeReality(overrides = {}) {
     reviews: [],
     syncCalls: 0,
     validateCalls: 0,
+    pushCalls: 0,
     ciCalls: 0,
     readyCalls: 0,
     mergeCalls: 0,
@@ -110,6 +111,7 @@ function makeFakeReality(overrides = {}) {
     actor: 'alice',
     async readIssue() { return state.issue; },
     async readRemoteRef() { return state.baseSha; },
+    async readPublishedBranch() { return state.publishedBranchHead ?? state.pr?.headSha ?? null; },
     async findPrByBranch() { return state.pr; },
     async readPr() {
       return state.pr && { baseRef: state.pr.baseRef ?? 'main', headRef: 'feat/42-autonomous', headRepoFullName: 'octo/demo',
@@ -146,6 +148,9 @@ function makeFakeReality(overrides = {}) {
       return { ok: true, passed: ['git diff --check', 'npm test'] };
     },
     async pushBranch() {
+      state.pushCalls++;
+      await overrides.beforePush?.(state);
+      state.publishedBranchHead = state.headSha;
       if (state.pr) state.pr = { ...state.pr, headSha: state.headSha };
       return state.headSha;
     },
@@ -1123,57 +1128,56 @@ test('#177 severity gating: advisoryNotes are published without triggering anoth
   assert.match(state.reviews[0].body, /Consider renaming helper foo/);
 });
 
-test('#177 oscillation detection: allows normal 2-round handoff and stops on A->B->A reversal cycle (PR #172 pattern)', async () => {
+test('#182 legacy rounds 2–4 repair checkpoint, stack safety and cadence findings in the same files', async () => {
+  const heads = [
+    '0000000000000000000000000000000000000001',
+    '50e201a000000000000000000000000000000000',
+    'ce5a22b000000000000000000000000000000000',
+    '9aacdc4000000000000000000000000000000000',
+    '0000000000000000000000000000000000000005',
+  ];
   const { state, realityFactory } = makeFakeReality({
     initial: {
-      diff: { stat: '1 file changed', files: ['reported-hold.mjs'], patch: '+export function project() {}\n' },
+      diff: { stat: '2 files changed', files: ['skills/address/references/watch-contract.md', 'tests/address-watch.test.mjs'],
+        patch: '+record actionable feedback before holding writes\n' },
     },
   });
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
-  let iterReviewPrompt2 = '';
-  let buildCount = 0;
+  const repairs = [];
+  let head = 0;
+  const findings = {
+    2: ['architecture', 'Keep an owned recovery checkpoint until verified retirement.'],
+    3: ['engineering', 'Do not dispatch writes against a PR covered by stack auto-merge.'],
+    4: ['architecture', 'Reset the watch to one hour on new actionable feedback even when writes are held.'],
+  };
 
-  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }), maxIterations: 5 }, async (prompt, { label }) => {
-    if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
-    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Ok', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
+  const { ctx, getInputCalls } = makeFakeContext({ scope: makeScope({ endpoint: 'ready' }), maxIterations: 5 }, async (prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: 'Keep ownership, dispatch and cadence guards.', blocked: false };
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted.' };
     if (label.startsWith('v2:build:') || label.startsWith('v2:address:')) {
-      buildCount++;
-      state.headSha = `000000000000000000000000000000000000000${buildCount}`;
-      state.commitsAhead = buildCount;
-      return { done: true, summary: `Changed reported-hold.mjs (#${buildCount})`, blocked: false, conflict: false, reason: '' };
+      if (label.startsWith('v2:address:')) repairs.push({ label, prompt });
+      state.headSha = heads[head++];
+      state.commitsAhead = head;
+      return { done: true, summary: 'Committed focused repair.' };
     }
-    if (label.startsWith('v2:review:iter-1:')) {
-      // Round 1: security blocks free-form text; architecture & engineering clean
-      if (label.includes(':security:')) {
-        return { verdict: 'changes_requested', summary: 'Forbid free-form text; use strict allowlist.', blockingFindings: 'Remove free-form text.', advisoryNotes: '', conflictDetail: '' };
-      }
-      return { verdict: 'clean', summary: 'Clean.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
-    }
-    if (label.startsWith('v2:review:iter-2:')) {
-      // Round 2: normal handoff to architecture (NOT oscillation yet — Address gets a chance to satisfy both)
-      if (label.includes(':architecture:')) {
-        iterReviewPrompt2 = prompt;
-        return { verdict: 'changes_requested', summary: 'Strict allowlist drops valid blockers; restore free-form text.', blockingFindings: 'Preserve arbitrary sanitized text.', advisoryNotes: '', conflictDetail: '' };
-      }
-      return { verdict: 'clean', summary: 'Clean.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
-    }
-    if (label.startsWith('v2:review:iter-3:')) {
-      // Round 3: security re-blocks as architecture turns clean -> genuine A->B->A oscillation cycle!
-      if (label.includes(':security:')) {
-        return { verdict: 'changes_requested', summary: 'Free-form text re-introduced; forbid it again.', blockingFindings: 'Remove free-form text.', advisoryNotes: '', conflictDetail: '' };
-      }
-      return { verdict: 'clean', summary: 'Clean.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
-    }
-    throw new Error(`Should have stopped on oscillation before ${label}`);
+    const [, iteration, lens] = /^v2:review:iter-(\d+):([^:]+)/.exec(label) ?? [];
+    if (iteration === '1' && lens === 'security') return { verdict: 'changes_requested', blockingFindings: 'Check the entry guard.' };
+    const [owner, finding] = findings[iteration] ?? [];
+    return lens === owner ? { verdict: 'changes_requested', blockingFindings: finding } : { verdict: 'clean' };
   });
 
   const out = await wf.run(ctx);
-  assert.equal(out.status, 'blocked');
-  assert.equal(out.iterations, 3);
-  assert.match(out.blocker, /Cross-lens review oscillation detected on reported-hold\.mjs/);
-  // Verify round 2 reviewer received round 1 review memory
-  assert.match(iterReviewPrompt2, /Prior review rounds & settled constraints/);
-  assert.match(iterReviewPrompt2, /Forbid free-form text/);
+  assert.equal(out.status, 'verified-ready', out.blocker);
+  assert.equal(out.iterations, 5);
+  assert.equal(repairs.length, 4);
+  assert.equal(repairs.at(-1).label, 'v2:address:iter-5:fix-review');
+  assert.ok(repairs.at(-1).prompt.includes(findings[4][1]));
+  assert.match(repairs.at(-1).prompt, /checkpoint until verified retirement/);
+  assert.match(repairs.at(-1).prompt, /covered by stack auto-merge/);
+  assert.doesNotMatch(repairs.at(-1).prompt, /Decisive checks for reopened invariants/);
+  assert.deepEqual(state.reviews.map(({ headSha }) => headSha), heads);
+  assert.equal(getInputCalls(), 0);
+  assert.equal(out.decision, undefined);
 });
 
 test('#177 durable iteration budget: preserves remaining budget across crash and allows ctx.pause replay on final iteration', async () => {
@@ -1312,9 +1316,9 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.match(feedback[0].body, /Guard against empty input/);
   });
 
-  function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), ...realityOverrides } = {}) {
+  function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), workspace, ...realityOverrides } = {}) {
     const receipts = new Map();
-    const journal = {
+    let journal = workspace ? openJournal(workspace) : {
       read: (key) => receipts.get(key),
       keysWithPrefix: (prefix) => [...receipts.keys()].filter((key) => key.startsWith(prefix)),
       claim(key, value) {
@@ -1329,9 +1333,9 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         body: 'Original acceptance: keep dispatch and coverage guards and observe bounded cadence.', state: 'open',
         url: `https://github.com/octo/demo/issues/${scope.issue}` } },
     });
-    const workflow = defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {} });
     const runs = new Map();
     const session = {
+      sessionId: 'original-factory-parent',
       rpc: { mode: { async get() { return 'autopilot'; } } },
       workflow: {
         async start(_wf, { args }) {
@@ -1344,7 +1348,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         async resume(runId) { const run = runs.get(runId); run.status = 'running'; return run; },
       },
     };
-    const action = (args) => handleV2Action({ session, journal, args });
+    const action = (args, invocation = { sessionId: session.sessionId }) => handleV2Action({ session, journal, args, invocation, realityFactory });
     const start = (options = {}) => action({ action: 'start', scope, maxIterations: maximum, ...options });
     const run = async (admission, handler, { pause, ...args } = {}) => {
       const native = runs.get(admission.runId);
@@ -1354,12 +1358,21 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         return handler(prompt, opts);
       });
       Object.assign(ctx, { runId: native.runId, session, pause });
-      const result = await workflow.run(ctx);
+      const result = await defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {} }).run(ctx);
       native.status = 'completed';
       native.result = result;
       return result;
     };
-    return { state, runs, journal, start, run, action };
+    const seedLegacy = (maxIterations) => {
+      const { host: _host, ...legacyScope } = scope;
+      const args = { scope: legacyScope, maxIterations };
+      const run = { runId: 'legacy-candidate-1', args, status: 'running', liveAgentCount: 0 };
+      assert.equal(journal.claim(v2IssueKey(legacyScope), { runId: run.runId, scope: legacyScope, workflowArgs: args }), true);
+      runs.set(run.runId, run);
+      return run;
+    };
+    return { state, runs, journal, start, run, action, session, seedLegacy,
+      reopenJournal() { journal = openJournal(workspace); return journal; } };
   }
 
   const cleanReview = (extra = {}) => ({
@@ -1378,6 +1391,348 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
   const resolvePrior = (prompt) => [...prompt.matchAll(/^- \[([a-f0-9]{16})\] architecture:/gm)].map(([, id]) => ({
     id, status: 'verified-resolved', evidence: 'Traced the affected caller and verified the resume sequence on this revision.',
   }));
+
+  const checkpoint = {
+    finding: 'Retire only after verifying the owned checkpoint.',
+    invariant: 'verified-checkpoint-retirement', trigger: 'Retirement without independent verification',
+    expected: 'Keep the owned checkpoint', observed: 'Checkpoint removed',
+    evidence: 'The retire test observes an empty checkpoint store.',
+  };
+  const reportFinding = (row) => cleanReview({
+    verdict: 'changes_requested', findings: [row.finding], observations: [row],
+  });
+  const openCandidate = (headSha = HEAD_SHA_1) => ({
+    number: 101, url: `${PUBLIC_ROOT}/pull/101`, nodeId: 'PR_101', state: 'open',
+    isDraft: true, headSha, baseRef: 'main', baseSha: BASE_SHA,
+  });
+  const decisionScenario = (t, options) => {
+    const workspace = mkdtempSync(join(process.cwd(), '.factory-decision-test-'));
+    t.after(() => rmSync(workspace, { recursive: true, force: true }));
+    return beginRepairScenario({ workspace, ...options });
+  };
+  const continueRequest = (result) => ({
+    action: 'continue', engine: 'v2', host: 'github.com', repository: 'octo/demo',
+    issue: result.issue, requestId: result.decision.id,
+  });
+  const setElicitation = (fx, handler) => {
+    fx.session.capabilities = { ui: { elicitation: true } };
+    fx.session.ui = { elicitation: handler };
+  };
+  const select = (decision) => ({ action: 'accept', content: { decision } });
+
+  test('#182 a proven reopened invariant across lenses is routed to Address with the decisive check', async () => {
+    const fx = beginRepairScenario({ maximum: 3, readDiff: () => ({ files: ['watch.mjs'], patch: repairPatch }) });
+    const heads = [HEAD_SHA_1, HEAD_SHA_2, INPUT_SHA, MERGE_SHA];
+    let index = 0;
+    const out = await fx.run(await fx.start(), async (prompt, { label }) => {
+      if (label.startsWith('v2:build:') || label.startsWith('v2:address:')) {
+        if (index === 3) {
+          assert.match(prompt, /Decisive checks for reopened invariants/);
+          assert.match(prompt, /verified-checkpoint-retirement.*Checkpoint removed/);
+          assert.ok(prompt.includes(HEAD_SHA_2));
+        }
+        return buildHead(fx.state, heads[index++]);
+      }
+      if (label.includes('panel-1:') && label.includes(':architecture:')) return reportFinding(checkpoint);
+      if (label.includes('panel-2:') && label.includes(':architecture:')) {
+        return cleanReview({ dispositions: resolvePrior(prompt) });
+      }
+      if (label.includes('panel-2:') && label.includes(':engineering:')) return reportFinding({
+        ...checkpoint, finding: 'Do not write while auto-merge is queued.', invariant: 'stack-write-guard',
+        trigger: 'Queued stack', expected: 'Hold writes', observed: 'Write dispatched', evidence: 'Stack fixture sees a dispatch.',
+      });
+
+      test('#182 an Address conflict report independently shown compatible uses the remaining repair without a question', async () => {
+        const fx = beginRepairScenario({ maximum: 2 });
+        const out = await fx.run(await fx.start(), async (prompt, { label }) => {
+          if (label.startsWith('v2:build:')) return buildHead(fx.state);
+          if (label.startsWith('v2:address:batch-1:')) {
+            return { done: false, blocked: true, conflict: true, reason: 'Checkpoint retention and stack safety look incompatible.' };
+          }
+          if (label.startsWith('v2:tradeoff:')) {
+            assert.match(prompt, /Checkpoint retention and stack safety/);
+            return { verdict: 'compatible', trigger: 'Stack auto-merge is queued',
+              check: 'Verification stops dispatch independently of releasing the checkpoint.',
+              explanation: 'A read-only retirement check need not write to the queued PR.' };
+          }
+          if (label.startsWith('v2:address:batch-2:')) {
+            assert.match(prompt, /A read-only retirement check need not write to the queued PR/);
+            return buildHead(fx.state, HEAD_SHA_2);
+          }
+          if (label.includes(':architecture:')) {
+            return fx.state.headSha === HEAD_SHA_1 ? reportFinding(checkpoint) : cleanReview({ dispositions: resolvePrior(prompt) });
+          }
+          return cleanReview();
+        });
+        assert.equal(out.status, 'verified-draft', out.blocker);
+        assert.deepEqual(out.repairs, { consumed: 2, maximum: 2, remaining: 0 });
+        assert.equal(out.decision, undefined);
+      });
+
+      test('#182 the original legacy budget is carried across the verified decision successor', async (t) => {
+        const scope = makeScope({ issue: 182, endpoint: 'ready' });
+        const fx = decisionScenario(t, { scope });
+        const first = await fx.run(fx.seedLegacy(1), async (_prompt, { label }) => {
+          if (label.startsWith('v2:build:')) return buildHead(fx.state);
+          return label.includes(':architecture:') ? reportFinding(checkpoint) : cleanReview();
+        });
+        assert.equal(first.status, 'blocked', first.blocker);
+        assert.deepEqual(first.decision.budget, { maximum: 1, consumed: 1, remaining: 0, units: 'legacy iterations' });
+        assert.equal(first.decision.evidence.review.url, fx.state.reviews[0].url);
+        assert.equal(fx.state.readyCalls, 0);
+        fx.reopenJournal();
+        setElicitation(fx, async () => select('grant-one'));
+        const admission = await fx.action(continueRequest(first));
+        const writes = [];
+        const out = await fx.run(admission, async (prompt, { label }) => {
+          if (label.startsWith('v2:address:')) {
+            writes.push(label);
+            return buildHead(fx.state, HEAD_SHA_2);
+          }
+          if (fx.state.headSha === HEAD_SHA_1 && label.includes(':architecture:')) return reportFinding(checkpoint);
+          return cleanReview({ dispositions: label.includes(':architecture:') ? resolvePrior(prompt) : [] });
+        });
+        assert.equal(out.status, 'verified-ready', out.blocker);
+        assert.deepEqual(writes, ['v2:address:iter-2:fix-review']);
+        assert.equal(out.iterations, 2);
+        assert.equal(out.iterationMaximum, 2);
+        assert.equal(fx.state.readyCalls, 1);
+        assert.equal(fx.state.mergeCalls, 0);
+      });
+
+      test('#182 a verified answer cannot be applied after drift at native successor startup', async (t) => {
+        const fx = decisionScenario(t, { scope: makeScope({ issue: 182, endpoint: 'ready' }) });
+        const first = await fx.run(await fx.start(), async (_prompt, { label }) => {
+          if (label.startsWith('v2:build:')) return buildHead(fx.state);
+          if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+          return label.includes(':architecture:') ? reportFinding(checkpoint) : cleanReview();
+        });
+
+        test('#182 an uncertain successor push cannot be replayed by start or resume', async (t) => {
+          const fx = decisionScenario(t, {
+            scope: makeScope({ issue: 182, endpoint: 'ready' }),
+            beforePush(state) {
+              if (state.headSha === INPUT_SHA) {
+                state.publishedBranchHead = INPUT_SHA;
+                throw Object.assign(new Error('Lost publication acknowledgement'), { name: 'AbortError' });
+              }
+            },
+          });
+          const first = await fx.run(await fx.start(), async (_prompt, { label }) => {
+            if (label.startsWith('v2:build:')) return buildHead(fx.state);
+            if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+            return label.includes(':architecture:') ? reportFinding(checkpoint) : cleanReview();
+          });
+          setElicitation(fx, async () => select('grant-one'));
+          const admitted = await fx.action(continueRequest(first));
+          await assert.rejects(() => fx.run(admitted, async (_prompt, { label }) => {
+            if (label.startsWith('v2:address:')) return buildHead(fx.state, INPUT_SHA);
+            return cleanReview();
+          }), { name: 'AbortError' });
+          const native = fx.runs.get(admitted.runId);
+          native.status = 'error';
+          const pushes = fx.state.pushCalls;
+          fx.reopenJournal();
+          await fx.action({ action: 'resume', repository: 'octo/demo', issue: first.issue });
+          const result = await fx.run(admitted, async () => assert.fail('Do not use a worker after an uncertain push.'));
+          assert.equal(result.status, 'blocked');
+          assert.match(result.blocker, /publication attempt is uncertain/);
+          assert.equal(fx.state.pushCalls, pushes);
+          assert.equal(fx.state.readyCalls, 0);
+          assert.equal((await fx.start()).runId, admitted.runId);
+          assert.equal(fx.runs.size, 2);
+        });
+        setElicitation(fx, async () => select('grant-one'));
+        const admitted = await fx.action(continueRequest(first));
+        fx.state.baseSha = BASE_SHA_2;
+        const { pushCalls, syncCalls, validateCalls } = fx.state;
+        const result = await fx.run(admitted, async () => assert.fail('Changed candidate must not run a worker.'));
+        assert.equal(result.status, 'blocked');
+        assert.match(result.blocker, /Decision is stale|no longer matches/);
+        assert.equal(fx.state.readyCalls, 0);
+        assert.deepEqual([fx.state.pushCalls, fx.state.syncCalls, fx.state.validateCalls], [pushCalls, syncCalls, validateCalls]);
+        assert.equal((await fx.start()).runId, admitted.runId, 'ordinary start must not bypass reconciliation');
+      });
+      if (label.includes('panel-3:') && label.includes(':security:')) {
+        return reportFinding({ ...checkpoint, finding: 'Premature checkpoint retirement recurred.' });
+      }
+      const dispositions = [...prompt.matchAll(/^- \[([a-f0-9]{16})\] (\w+):/gm)]
+        .filter(([, , lens]) => label.includes(`:${lens}:`))
+        .map(([, id]) => ({ id, status: 'verified-resolved', evidence: 'Repeated the independent reproduction on this exact revision.' }));
+      return cleanReview({ dispositions });
+    });
+    assert.equal(out.status, 'verified-draft', out.blocker);
+    assert.equal(out.decision, undefined);
+    assert.equal(out.repairs.consumed, 3);
+    assert.match(fx.state.reviews[2].body, /Reopened invariants/);
+    assert.equal(fx.state.comments.length, 1);
+  });
+
+  test('#182 reviewed exhaustion reopens across restart, accepts only native input and reserves one successor', async (t) => {
+    const fx = decisionScenario(t, { scope: makeScope({ issue: 182, endpoint: 'ready' }) });
+    const admitted = await fx.start();
+    const out = await fx.run(admitted, async (_prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+      return label.includes(':architecture:') ? reportFinding(checkpoint) : cleanReview();
+    });
+    assert.equal(out.status, 'blocked');
+    assert.equal(out.decision.state, 'unavailable');
+    assert.equal(out.decision.evidence.phase, 'Review');
+    assert.equal(out.decision.evidence.review.url, fx.state.reviews.at(-1).url);
+    assert.equal(out.decision.candidate.pr.headSha, HEAD_SHA_2);
+    assert.deepEqual(out.decision.budget, { maximum: 1, consumed: 1, remaining: 0, units: 'corrective source batches' });
+    assert.equal(fx.state.comments.length, 0);
+    assert.equal(fx.state.readyCalls, 0);
+    assert.equal(fx.state.mergeCalls, 0);
+    const request = continueRequest(out);
+    assert.match(out.report, /Trusted native developer input is unavailable/);
+    assert.ok(out.report.includes(JSON.stringify(request)));
+    fx.reopenJournal();
+    assert.equal((await fx.start({ maxIterations: 10 })).runId, admitted.runId);
+    assert.equal((await fx.action({ ...request, action: 'resume', requestId: undefined })).runId, admitted.runId);
+    await assert.rejects(() => fx.action({ ...request, answer: 'grant-one', actor: 'alice', authorityRef: 'turn:1' }), /never an answer/);
+    await assert.rejects(() => fx.action(request, { sessionId: 'foreign-parent' }), /not owned/);
+    await assert.rejects(() => fx.action({ ...request, requestId: '0'.repeat(64) }), /mismatched/);
+    let prompts = 0;
+    setElicitation(fx, async () => { prompts++; return { action: 'cancel' }; });
+    assert.equal((await fx.action(request)).decision.state, 'cancelled');
+    let respond;
+    const answer = new Promise((resolve) => { respond = resolve; });
+    let shown;
+    const showing = new Promise((resolve) => { shown = resolve; });
+    setElicitation(fx, async ({ message, requestedSchema }) => {
+      prompts++;
+      assert.ok(message.includes(HEAD_SHA_2) && message.includes(out.decision.evidence.review.url));
+      assert.deepEqual(requestedSchema.properties.decision.oneOf.map(({ const: id }) => id), ['grant-one', 'hold']);
+      shown();
+      return answer;
+    });
+    const first = fx.action(request);
+    await showing;
+    assert.equal((await fx.action(request)).runId, admitted.runId);
+    respond(select('grant-one'));
+    const successor = await first;
+    assert.equal(prompts, 2);
+    assert.equal(fx.runs.size, 2);
+    assert.equal(fx.runs.get(successor.runId).args.repairItem.maximum, 2);
+    fx.reopenJournal();
+    await assert.rejects(() => fx.action(request), /already continued/);
+    const ready = await fx.run(successor, async (prompt, { label }) => {
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, INPUT_SHA);
+      return cleanReview({ dispositions: label.includes(':architecture:') ? resolvePrior(prompt) : [] });
+    });
+    assert.equal(ready.status, 'verified-ready', ready.blocker);
+    assert.equal(ready.pr, out.pr);
+    assert.equal(ready.repairs.consumed, 2);
+    assert.equal(fx.state.validateCalls, 4);
+    assert.equal(fx.state.reviews.length, 3);
+    assert.equal(fx.state.comments.length, 1);
+    assert.equal(fx.state.readyCalls, 1);
+    assert.equal(fx.state.mergeCalls, 0);
+  });
+
+  test('#182 failed last repair records unpublished Test evidence without a push or older review', async (t) => {
+    for (const published of [false, true]) await t.test(published ? 'existing published head' : 'no PR', async (t) => {
+      const scope = makeScope({ issue: 182 });
+      const fx = decisionScenario(t, {
+        scope, initial: published ? { pr: openCandidate(), headSha: HEAD_SHA_1, commitsAhead: 1,
+          prFeedback: [{ id: 'existing', author: 'bob', body: 'Fix coverage.' }] } : undefined,
+        runValidation: (state) => state.headSha === INPUT_SHA
+          ? { ok: true, passed: ['npm test'] }
+          : { ok: false, failedCommand: 'npm test', outputTail: `secret ghp_1234567890abcdefghijklmnopqrstuvwx ${'x'.repeat(4_000)}`, passed: [] },
+      });
+      let prompted = 0;
+      setElicitation(fx, async () => { prompted++; return select('grant-one'); });
+      const out = await fx.run(await fx.start(), async (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+        throw new Error('Review must not run on a locally failing revision');
+      });
+      assert.equal(out.status, 'blocked', out.blocker);
+      assert.equal(out.decision.state, 'answered');
+      assert.equal(out.decision.candidate.headSha, HEAD_SHA_2);
+      assert.equal(out.decision.candidate.baseSha, BASE_SHA);
+      assert.equal(out.decision.candidate.pr?.headSha ?? null, published ? HEAD_SHA_1 : null);
+      assert.equal(out.decision.evidence.phase, 'Test');
+      assert.equal(out.decision.evidence.failedCommand, 'npm test');
+      assert.equal(out.decision.evidence.review, undefined);
+      assert.ok(out.decision.evidence.outputTail.length <= 2_500);
+      assert.doesNotMatch(out.report, /ghp_123456|\/commit\/bbbb/);
+      assert.equal(fx.state.pushCalls, 0);
+      assert.equal(fx.state.reviews.length, 0);
+      assert.equal(fx.runs.size, 1);
+      fx.reopenJournal();
+      const successor = await fx.action(continueRequest(out));
+      assert.equal(prompted, 1, 'restart must not re-ask a verified answer');
+      const next = await fx.run(successor, async (_prompt, { label }) =>
+        label.startsWith('v2:address:') ? buildHead(fx.state, INPUT_SHA) : cleanReview());
+      assert.equal(next.status, 'verified-draft', next.blocker);
+      assert.equal(fx.state.pushCalls, 1);
+      assert.equal(fx.state.comments.length, 1);
+    });
+  });
+
+  test('#182 continuation rejects changed local head, hosted head, base and policy before accepting a selection', async (t) => {
+    for (const [label, change] of [
+      ['local head', (s) => { s.headSha = INPUT_SHA; }],
+      ['PR head', (s) => { s.pr.headSha = INPUT_SHA; }],
+      ['target base', (s) => { s.baseSha = BASE_SHA_2; }],
+      ['policy', (s) => { s.policy = 'new-policy'; }],
+    ]) await t.test(label, async (t) => {
+      const fx = decisionScenario(t, { scope: makeScope({ issue: 182 }) });
+      const out = await fx.run(await fx.start(), async (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+        return label.includes(':architecture:') ? reportFinding(checkpoint) : cleanReview();
+      });
+      setElicitation(fx, async () => { change(fx.state); return select('grant-one'); });
+      const held = await fx.action(continueRequest(out));
+      assert.equal(held.decision.state, 'stale');
+      assert.equal(held.decision.selection, undefined);
+      assert.equal(fx.runs.size, 1);
+      assert.equal(fx.state.pushCalls, 2);
+      assert.equal(fx.state.comments.length, 0);
+      assert.equal(fx.state.readyCalls, 0);
+    });
+  });
+
+  test('#182 a corroborated product tradeoff does not grant repairs or waive merge policy', async (t) => {
+    const scope = makeScope({ issue: 182, endpoint: 'merge', mergeConsent: '--runner --merge' });
+    const fx = decisionScenario(t, { scope, initial: { mergeGate: { eligible: false, reason: 'Policy requires independent approval.' } } });
+    const options = [
+      { constraint: 'Use schedule A', consequence: 'Schedule B is unavailable for this exclusive slot.' },
+      { constraint: 'Use schedule B', consequence: 'Schedule A is unavailable for this exclusive slot.' },
+    ];
+    const work = async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:tradeoff:')) return { verdict: 'incompatible', trigger: 'Both schedules claim the same exclusive slot',
+        check: 'Verified in the slot allocator test that the slot has exactly one owner.',
+        explanation: 'A and B require exclusive ownership of the same slot at the same time.', options, recommendation: 'option-1' };
+      if (label.startsWith('v2:address:')) {
+        assert.match(prompt, /Verified developer product choice: Use schedule B/);
+        return buildHead(fx.state, HEAD_SHA_2);
+      }
+      if (fx.state.headSha === HEAD_SHA_1 && label.includes(':architecture:')) {
+        return cleanReview({ verdict: 'conflict', conflictDetail: 'Both schedules ask for an exclusive slot.' });
+      }
+      return cleanReview();
+    };
+    const first = await fx.run(await fx.start(), work);
+    assert.equal(first.decision.kind, 'tradeoff');
+    assert.equal(first.decision.budget.remaining, 1);
+    assert.deepEqual(first.decision.options.map(({ id }) => id), ['option-1', 'option-2', 'hold']);
+    assert.equal(fx.state.comments.length, 0);
+    setElicitation(fx, async () => select('option-2'));
+    const successor = await fx.action(continueRequest(first));
+    const result = await fx.run(successor, work);
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /Policy requires independent approval/);
+    assert.deepEqual(result.repairs, { maximum: 1, consumed: 1, remaining: 0 });
+    assert.equal(fx.state.comments.length, 1);
+    assert.equal(fx.state.readyCalls, 0);
+    assert.equal(fx.state.mergeCalls, 0);
+  });
 
   test('createReality.readPr projects the REST branch and both repositories for ownership checks', async () => {
     const scope = makeScope();

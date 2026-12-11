@@ -161,6 +161,15 @@ export function createReality({
     return sha;
   }
 
+  async function readPublishedBranch({ worktree, branch, signal }) {
+    const ref = `refs/heads/${branch}`;
+    const output = await git(worktree, ['ls-remote', '--refs', 'origin', ref], { signal });
+    if (!output) return null;
+    const [sha, observed, extra] = output.split('\t');
+    if (!isSha(sha) || observed !== ref || extra !== undefined) throw new Error('Published branch could not be verified.');
+    return sha;
+  }
+
   async function findPrByBranch(branch, signal) {
     const list = await ghApi(`${repoRoot}/pulls?state=all&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=10`, { signal });
     if (!Array.isArray(list) || !list.length) return null;
@@ -263,12 +272,13 @@ export function createReality({
     return { worktree, reused: false };
   }
 
-  async function syncBase({ worktree, branch, base, expectedHead, signal }) {
+  async function syncBase({ worktree, branch, base, expectedHead, expectedBase, signal }) {
     await verifyWorktree({ worktree, branch, signal });
     await git(worktree, ['fetch', 'origin', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
     const baseSha = await git(worktree, ['rev-parse', `refs/remotes/origin/${base}`], { signal });
     let headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
     if (expectedHead && headSha !== expectedHead) throw new Error('Checkout head changed before base sync.');
+    if (expectedBase && baseSha !== expectedBase) throw new Error('Target base changed before decision continuation.');
     const mergeHead = await readMergeHead(worktree, signal);
     if (mergeHead) {
       if (mergeHead !== baseSha) throw new Error('Unfinished merge targets an earlier base; reconcile it before continuing.');
@@ -998,6 +1008,7 @@ export function createReality({
     actor,
     readIssue,
     readRemoteRef,
+    readPublishedBranch,
     findPrByBranch,
     readPr,
     ensureWorktree,

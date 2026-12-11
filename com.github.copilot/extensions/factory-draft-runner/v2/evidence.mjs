@@ -20,7 +20,7 @@ export function readItemEvidence(journal, itemKey) {
   const byKey = new Map(entries);
   const assessments = [];
   for (const { sequence, lenses } of panels) {
-    const settled = byKey.get(`assessment:${sequence}`) ?? byKey.get(`observed-findings:${sequence}`);
+    const settled = byKey.get(`assessment:${sequence}`) ?? byKey.get(`review:${sequence}`) ?? byKey.get(`observed-findings:${sequence}`);
     if (settled) {
       assessments.push(settled);
       continue;
@@ -58,14 +58,25 @@ export function itemProgress(item, maximum) {
   };
 }
 
-function addFindings(open, lens, text) {
+function addFindings(open, result, text, candidate) {
+  const { lens } = result;
   const clean = sanitizeText(text);
   assert(clean && clean.length <= 4_000, 'Independent blocking findings are absent or exceed the evidence bound.');
   const id = digest([lens, clean]).slice(0, 16);
-  open.set(id, { id, lens, text: clean });
+  const observations = Array.isArray(result.observations) ? result.observations : [];
+  const matches = observations.filter((row) => row?.finding === text);
+  const row = matches.length === 1 ? matches[0] : null;
+  const fields = ['invariant', 'trigger', 'expected', 'observed', 'evidence'];
+  const behavioral = row && fields.every((key) => typeof row[key] === 'string' && row[key].trim() &&
+    row[key].length <= 400) && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(row.invariant) &&
+    row.expected !== row.observed
+    ? Object.fromEntries(fields.map((key) => [key, boundedText(row[key], 400).trim()])) : null;
+  if (!open.has(id) || behavioral) {
+    open.set(id, { id, lens, text: clean, ...(candidate && { candidate }), ...(behavioral && { behavioral }) });
+  }
 }
 
-export function assessFindings(results, previous) {
+export function assessFindings(results, previous, candidate) {
   const open = new Map(previous.map((finding) => [finding.id, finding]));
   const resolved = [];
   for (const result of results) {
@@ -75,19 +86,37 @@ export function assessFindings(results, previous) {
           ['clean', 'changes_requested'].includes(result.verdict) &&
           typeof disposition.evidence === 'string' && disposition.evidence.trim()) {
         open.delete(finding.id);
-        resolved.push({ id: finding.id, lens: finding.lens, evidence: boundedText(disposition.evidence, 400) });
+        resolved.push({ id: finding.id, lens: finding.lens, evidence: boundedText(disposition.evidence, 400),
+          ...(finding.behavioral && { behavioral: finding.behavioral, candidate, failedOn: finding.candidate }) });
       }
     }
-    if (result.verdict === 'changes_requested') {
+    if (result.verdict === 'changes_requested' || result.verdict === 'conflict') {
       const individual = Array.isArray(result.findings) ? result.findings : [];
-      const findings = individual.length ? individual : [result.blockingFindings || result.summary];
-      for (const text of findings) addFindings(open, result.lens, text);
+      const findings = individual.length ? individual : result.verdict === 'conflict'
+        ? (result.blockingFindings ? [result.blockingFindings] : []) : [result.blockingFindings || result.summary];
+      for (const text of findings) addFindings(open, result, text, candidate);
     }
   }
   const outstanding = [...open.values()];
   assert(Buffer.byteLength(JSON.stringify({ outstanding, resolved })) <= 24_000,
     'Independent findings exceed the bounded review evidence; manual reconciliation is required.');
   return { outstanding, resolved: resolved.filter(({ id }) => !open.has(id)) };
+}
+
+export function reopenedInvariants(outstanding, verifiedReviews, candidate) {
+  return outstanding.flatMap((finding) => {
+    const behavior = finding.behavioral;
+    if (!behavior || finding.candidate?.headSha !== candidate.headSha ||
+        finding.candidate?.patchHash !== candidate.patchHash) return [];
+    for (const review of verifiedReviews.toReversed()) {
+      if (review.headSha === candidate.headSha || review.baseSha !== candidate.baseSha || review.inputs !== candidate.inputs) continue;
+      const fix = review.resolved?.find((row) => row.candidate?.headSha === review.headSha &&
+        row.failedOn?.headSha !== review.headSha && row.failedOn?.patchHash &&
+        ['invariant', 'trigger', 'expected'].every((key) => row.behavioral?.[key] === behavior[key]));
+      if (fix) return [{ finding, fix, verifiedAt: review.headSha, url: review.publication.url }];
+    }
+    return [];
+  });
 }
 
 export function completeDiff(diff) {

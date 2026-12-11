@@ -43,16 +43,22 @@ and optional `guidance`):
    freshness, evaluates trusted `APPROVALS.yml` and native branch rules, marks
    ready, and submits exact-`HEAD` squash merge.
 
-## Anti-oscillation & host-session visibility
+## Review convergence and host-session visibility
 
 - **Severity-gated convergence:** Reviewers separate concrete P0/P1
   `blockingFindings` from non-blocking P2 `advisoryNotes`. Both are published in
   the PR `COMMENT` review, but only `blockingFindings` trigger another `Address`
   iteration.
-- **Cross-round review memory & oscillation detection:** Prior round verdicts and
-  fixes are passed to subsequent `Review` and `Address` turns. Explicit
-  `conflict` verdicts or alternating cross-lens reversals on overlapping files
-  settle immediately as `blocked` with both competing constraints summarized.
+- **Behavioral review history:** Findings retain their own IDs and responsible
+  lenses. Each new behavioral observation names the invariant, trigger,
+  expected and observed behavior, and evidence on the exact candidate. A lens
+  change or shared file does not establish a reversal. A current failure of
+  the same behavior after an independently verified fix supplies a decisive
+  check for Address, not an automatic stop. Older findings without that
+  evidence cannot establish a reversal. A reviewer or Address conflict
+  report starts an independent read-only reassessment. Compatible
+  requirements go back to Address if allowance remains; unverified claims,
+  external blockers, and incomplete panels do not authorize delivery.
 - **Independent candidate review:** The first panel sees the complete authored
   patch and original issue acceptance. A verified successor of a complete panel
   can use the exact repair delta, checking fixes, affected callers and
@@ -71,7 +77,8 @@ and optional `guidance`):
   source batch, including conflicts or failed attempts, consumes one repair.
   Initial Build, clean syncs, independent panels, and CI waits do not spend it.
   The last repair can still be reviewed, proved, and delivered. Same-item
-  resumes and follow-ups keep the original allowance and bounded evidence.
+  resumes and follow-ups keep the original allowance and bounded evidence,
+  except for finite increments explicitly selected through native input.
   An interrupted worker without an attributable checkout outcome holds even
   if the worker is settled and the checkout has advanced. Recovery requires
   an exact match to retained checkout evidence, including any observed clean
@@ -87,3 +94,44 @@ and optional `guidance`):
   phase summary table link verified commits to their exact revisions on GitHub,
   using the fork repository for a verified fork head. Local or otherwise
   unverified hashes remain plain text. Logging errors never block delivery.
+
+## Developer decisions
+
+Factory journals one request before a further corrective write when it
+confirms a product tradeoff or exhausts the allowance with actionable work.
+A Review request links the verified review on the current PR head. A local
+Test request records the owned checkout, exact local head and base, failed
+command and bounded redacted output. It names the independently observed
+published PR and head separately, or says no PR exists. Factory does not push a
+failed candidate to create a link.
+
+The original parent session presents the question through native developer
+input if available. A product selection chooses a behavior; it grants no
+additional allowance. An exhaustion question offers one additional unit in
+the original budget (a corrective batch or legacy iteration), or leaving the
+work held. Cancellation or unavailable input does not imply consent. To
+inspect the exact issue and request, then reopen or continue it in the
+original parent session, use:
+
+```json
+{"action":"status","engine":"v2","host":"github.com","repository":"owner/repo","issue":123}
+```
+
+```json
+{"action":"continue","engine":"v2","host":"github.com","repository":"owner/repo","issue":123,"requestId":"<exact ID from status>"}
+```
+
+Send these to `workloom_factory_runner`. Substitute the verified host for
+GitHub Enterprise. `continue` accepts a request ID, **not an answer**. Only the
+host-returned selection settles the request. If input is not available, status
+shows the limitation and the exact reopen invocation; the request stays
+pending. Do not copy a chat answer into tool arguments or use `start` or
+`resume` to replace the request.
+
+The controller rechecks the settled run, ownership, local and published
+revisions, acceptance, and policy before admitting at most one same-item
+successor. The successor checks them again before effects, preserves the
+worktree, PR, endpoint and consumed allowance, and uses the ordinary Test,
+Review, Prove and Deliver gates. Changed or unverifiable candidates and
+uncertain effects hold for reconciliation; neither a stale answer nor a
+previously granted unit can authorize another destination or a policy waiver.
