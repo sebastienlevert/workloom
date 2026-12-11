@@ -149,7 +149,7 @@ export function createReality({
     }
     const { stdout } = await exec('gh', args, { input, signal });
     const parsed = parseJson(stdout, `gh api ${endpoint}`);
-    return paginate && Array.isArray(parsed) ? parsed.flat() : parsed;
+    return paginate === true && Array.isArray(parsed) ? parsed.flat() : parsed;
   }
 
   async function ghGraphql(query, variables = {}, signal) {
@@ -454,6 +454,47 @@ export function createReality({
     return sections ? { ...common, sections, truncated: false } : { ...evidence, problem: {
       missing: 'complete section inventory', limit: `${reviewLimits.sections} review sections`,
     } };
+  }
+
+  async function readReviewInventory({ pr, base, baseSha, headSha, mode, files, signal }) {
+    const endpoint = `${repoRoot}/pulls/${pr}`;
+    const snapshot = async () => {
+      const live = await ghApi(endpoint, { signal });
+      assert(live?.number === pr && live.state === 'open' && live.head?.sha === headSha &&
+        live.base?.ref === base && live.base?.sha === baseSha &&
+        live.base?.repo?.full_name?.toLowerCase() === repository.toLowerCase(),
+      'PR head, target base, or repository moved; reconcile the candidate before reading evidence.');
+      assert(Number.isSafeInteger(live.changed_files) && live.changed_files >= 0 && live.changed_files <= 3000,
+        'GitHub PR changed-file count is unavailable or exceeds its 3,000-file pagination limit.');
+      return live.changed_files;
+    };
+    const expected = await snapshot();
+    const pages = await ghApi(`${endpoint}/files?per_page=100`, { paginate: 'pages', signal });
+    assert(await snapshot() === expected, 'PR changed-file count moved during discovery; retry on a stable candidate.');
+    assert(Array.isArray(pages) && pages.length === Math.max(1, Math.ceil(expected / 100)) &&
+      pages.every((page, i) => Array.isArray(page) && page.length === Math.min(100, expected - i * 100)),
+    `Incomplete GitHub PR file pagination (expected ${expected} entries); restore the complete file reader and retry.`);
+    const seen = new Set();
+    const expanded = new Set();
+    const validPath = (path) => typeof path === 'string' && path.length > 0 && !path.includes('\0');
+    const discovered = pages.flat().map(({ filename, status, previous_filename: previous }) => {
+      assert(validPath(filename) && !seen.has(filename) &&
+        ['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged'].includes(status),
+      'Incomplete or invalid GitHub PR file discovery; restore the complete file reader and retry.');
+      seen.add(filename);
+      expanded.add(filename);
+      if (status === 'renamed') {
+        assert(validPath(previous) && previous !== filename, 'GitHub PR file discovery omitted an old rename path.');
+        expanded.add(previous);
+      }
+      return [filename, status, status === 'renamed' ? previous : null];
+    });
+    // PR files describe the current PR, not the repair delta. A repair can revert a path out of that listing.
+    if (mode === 'full') {
+      assert(expanded.size === files.length && files.every((path) => expanded.has(path)),
+        'GitHub PR paths disagree with the exact full Git comparison; reconcile the target revisions and retry.');
+    }
+    return { filesHash: digest(files), discoveryHash: digest([host, repository, pr, base, baseSha, headSha, discovered]) };
   }
 
   async function readReviewContext({ worktree, revision, path, start, end, signal }) {
@@ -1088,6 +1129,7 @@ export function createReality({
     syncBase,
     worktreeState,
     readDiff,
+    readReviewInventory,
     readReviewContext,
     isAncestor,
     readReviewPolicy,

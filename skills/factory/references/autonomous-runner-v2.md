@@ -53,8 +53,10 @@ and optional `guidance`):
   fixes are passed to subsequent `Review` and `Address` turns. Explicit
   `conflict` verdicts or alternating cross-lens reversals on overlapping files
   settle immediately as `blocked` with both competing constraints summarized.
-- **Independent candidate review:** The first panel sees the complete authored
-  patch and original issue acceptance. A verified successor of a complete panel
+- **Independent candidate review:** Each lens starts with the canonical PR URL,
+  exact head and target base, assigned range, issue acceptance, and open
+  findings, not the patch or changed-file list. The first panel reviews the
+  complete authored patch. A verified successor of a complete panel
   can use the exact repair delta, checking fixes, affected callers and
   invariants, and new regressions. Findings remain open until the responsible
   independent lens verifies their resolution in a complete panel with current
@@ -68,23 +70,36 @@ and optional `guidance`):
   reported separately. Review and proof are bound to live acceptance, the
   candidate, review policy and verified publication.
   All endpoints hold when branch protection or effective rules cannot be verified.
-- **Sectioned candidate review:** Patches through 48,000 bytes for a delta or
-  160,000 bytes for a full review stay inline. Above those thresholds, the
-  controller measures and hashes the raw Git patch to successful EOF, then
-  verifies that contiguous UTF-8 byte ranges reconstruct it exactly. Each lens
-  receives the complete file inventory, every section's actual text, and a
-  final synthesis pass. A lens can request related sections and exact-revision
-  caller/callee line ranges together when isolated evidence is insufficient.
-  The controller retains compact dispatch receipts and open findings, not patch
-  bodies. It verifies all lens/section pairs, every final verdict, and current
-  patch and review inputs before dispositions can take effect.
+- **On-demand candidate evidence:** Each lens asks for the inventory and exact
+  patch together or separately, and may ask for pinned source ranges in the
+  same request or follow-ups. The controller checks the PR's file count and
+  pagination using host-qualified `gh api`, checking its head and target base
+  before and after discovery. It accounts for both rename paths when comparing
+  that listing to the full Git inventory. The PR listing is not a repair-delta
+  inventory: the exact Git range may include paths reverted out of the PR.
+  Floating GitHub patches do not prove the range, so the controller serves the
+  exact Git bytes, with deleted paths readable at the starting revision and
+  additions at the head. Pinned reads can include unchanged callers and tests.
+- **Complete coverage, including sectioned patches:** Requested patches through
+  48,000 bytes for a delta or 160,000 bytes for a full review fit in a single
+  evidence prompt. Above those thresholds, the controller verifies contiguous
+  UTF-8 byte ranges that reconstruct the exact Git patch. Each lens reads every
+  section and gives a final synthesis; it can request related sections and
+  pinned source together for cross-file reasoning. The controller retains
+  compact receipts bound to the exact range, inventory, lens and delivered
+  bytes, not patch bodies. An inventory-only lookup, a claimed read, another
+  lens's receipt, or a legacy result does not count as coverage. Before
+  assessment or reuse, it checks coverage, the measured Git comparison, and
+  live candidate and review inputs.
   Sectioning does not widen a delta, consume a repair, or change delivery gates.
   The bounded path allows 384,000 patch bytes, up to 20 sections of at most
   32,000 bytes each, 128,000 bytes per prompt, and 144 panel calls including
   retries. If evidence cannot fit or be verified, the hold reports scope,
   from/head/base, measured patch bytes, the limit and missing coverage.
   Split the change or arrange complete independent review within the limits;
-  neither a truncated diff nor a sample can satisfy the gate.
+  neither a truncated diff nor a sample can satisfy the gate. If GitHub
+  discovery or the reviewer read protocol is unavailable, restore the reader
+  and retry on the verified candidate.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`
   limit (or the explicit `maxIterations` override). Each dispatched corrective
   source batch, including conflicts or failed attempts, consumes one repair.

@@ -41,7 +41,9 @@ function makeScope(overrides = {}) {
   };
 }
 
-function makeFakeContext(args, agentHandler) {
+const requestEvidence = (extra = {}) => ({ requestInventory: true, requestPatch: true, contextRanges: [], ...extra });
+
+function makeFakeContext(args, agentHandler, readHandler = () => requestEvidence()) {
   const steps = new Map();
   const agentMemo = new Map();
   const phases = [];
@@ -62,7 +64,13 @@ function makeFakeContext(args, agentHandler) {
     async agent(prompt, options = {}) {
       const memoKey = JSON.stringify({ prompt, options });
       if (agentMemo.has(memoKey)) return agentMemo.get(memoKey);
-      const result = await agentHandler(prompt, options);
+      let result = options.schema?.properties?.requestInventory
+        ? await readHandler(prompt, options)
+        : await agentHandler(prompt, options);
+      if (result && options.schema?.properties?.relatedSections) {
+        result = { blockingFindings: '', advisoryNotes: '', conflictDetail: '', findings: [], dispositions: [],
+          broaderImpact: '', relatedSections: [], contextRanges: [], ...result };
+      }
       agentMemo.set(memoKey, result);
       return result;
     },
@@ -134,7 +142,16 @@ function makeFakeReality(overrides = {}) {
         mergeHead: state.mergeHead,
       };
     },
-    async readDiff(params) { return overrides.readDiff ? overrides.readDiff(state, params) : state.diff; },
+    async readDiff(params) {
+      const diff = overrides.readDiff ? await overrides.readDiff(state, params) : state.diff;
+      if (!diff || typeof diff.patch !== 'string') return diff;
+      return { fromSha: params.baseSha, headSha: params.headSha, bytes: Buffer.byteLength(diff.patch),
+        hash: byteHash(Buffer.from(diff.patch)), ...diff };
+    },
+    async readReviewInventory(params) {
+      return overrides.readReviewInventory ? overrides.readReviewInventory(state, params)
+        : { filesHash: digest(params.files), discoveryHash: digest(params) };
+    },
     async readReviewContext(params) { return overrides.readReviewContext(state, params); },
     async isAncestor(params) { return overrides.isAncestor ? overrides.isAncestor(state, params) : true; },
     async readReviewPolicy() { return state.policy ?? 'verified-policy'; },
@@ -239,6 +256,7 @@ function makeFakeReality(overrides = {}) {
     },
   };
 
+  if (overrides.withoutReviewInventory) delete reality.readReviewInventory;
   return { state, realityFactory: () => reality };
 }
 
@@ -447,7 +465,9 @@ test('v2 self-heals base merge conflicts, local test failures, long-prose review
           conflictDetail: '',
         };
       }
-      return { verdict: 'clean', summary: 'Clean.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
+      return { verdict: 'clean', summary: 'Clean.', blockingFindings: '', advisoryNotes: '', conflictDetail: '',
+        dispositions: [...prompt.matchAll(/^- \[([a-f0-9]{16})\] security:/gm)].map(([, id]) =>
+          ({ id, status: 'verified-resolved', evidence: 'The exact patch closes the injected input edge case.' })) };
     }
     throw new Error(`Unexpected label: ${label}`);
   });
@@ -574,7 +594,7 @@ test('v2 reality-first resume: existing open PR with commits skips planning and 
   const labels = [];
   const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }) }, async (_prompt, { label }) => {
     labels.push(label);
-    if (label.startsWith('v2:review:')) return { clean: true, summary: 'Clean.', findings: '' };
+    if (label.startsWith('v2:review:')) return { verdict: 'clean', summary: 'Clean.' };
     throw new Error(`Unexpected agent on resume: ${label}`);
   });
 
@@ -1356,13 +1376,13 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     };
     const action = (args) => handleV2Action({ session, journal, args });
     const start = (options = {}) => action({ action: 'start', scope, maxIterations: maximum, ...options });
-    const run = async (admission, handler, { pause, ...args } = {}) => {
+    const run = async (admission, handler, { pause, readHandler, ...args } = {}) => {
       const native = runs.get(admission.runId);
       const { ctx } = makeFakeContext({ ...native.args, ...args }, async (prompt, opts) => {
         if (opts.label.startsWith('v2:plan:')) return { plan: 'Implement the original acceptance.', blocked: false, reason: '' };
         if (opts.label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
         return handler(prompt, opts);
-      });
+      }, readHandler);
       Object.assign(ctx, { runId: native.runId, session, pause });
       const result = await workflow.run(ctx);
       native.status = 'completed';
@@ -1398,6 +1418,22 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     largeFile('cursor.mjs', `NEW_CURSOR_CONTRACT(${'x'.repeat(28_750)})`);
   const largeFull = largeFile('runtime.mjs', `PINNED_RUNTIME(${'🧭'.repeat(54_000)})`);
   const sectionClean = (extra = {}) => cleanReview({ relatedSections: [], contextRanges: [], ...extra });
+  const checkAssignment = (t, prompt, { head, from = BASE_SHA, files, patch, baseline, delta = false }) => {
+    assert.ok(prompt.includes(`${PUBLIC_ROOT}/pull/101`));
+    assert.ok(prompt.includes(`head ${head}, target base main @ ${BASE_SHA}`));
+    assert.ok(prompt.includes(`Assigned ${delta ? 'delta' : 'full'} comparison: ${from}..${head}`));
+    assert.match(prompt, /Original acceptance: keep dispatch and coverage guards and observe bounded cadence/);
+    for (const file of files) assert.ok(!prompt.includes(file), `Unexpected inventory path: ${file}`);
+    assert.ok(!prompt.includes(patch));
+    assert.doesNotMatch(prompt, /## (?:Diff summary|Complete file inventory|Exact patch section|Byte ranges)/);
+    if (delta) {
+      assert.match(prompt, /verified previously reviewed ancestor/);
+      assert.ok(prompt.includes(cadenceSymptoms));
+    }
+    const bytes = Buffer.byteLength(prompt);
+    assert.ok(bytes < baseline, `${bytes} assignment bytes vs ${baseline} bytes on 425ccc7`);
+    t.diagnostic(`${delta ? 'delta' : 'full'} architecture assignment: ${baseline} → ${bytes} bytes`);
+  };
   const measuredReality = (patchFor, { files = ['runtime.mjs'], execPatch } = {}) => createReality({
     host: 'github.com', repository: 'octo/demo', actor: 'alice',
     exec: async (file, args, options) => {
@@ -1412,6 +1448,148 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       assert.ok(args.includes('--stat'));
       return { stdout: 'Fixture stat' };
     },
+  });
+
+  const discoveryFixture = (failure) => {
+    const old = 'src/old-name.mjs', renamed = 'src/new-name.mjs', removed = 'src/removed.mjs';
+    const entries = [
+      { filename: renamed, status: 'renamed', previous_filename: old, patch: 'FLOATING_PATCH_SENTINEL' },
+      { filename: removed, status: 'removed' },
+      ...Array.from({ length: 99 }, (_, i) => ({ filename: `src/added-${i}.mjs`, status: 'added' })),
+    ];
+    const files = [old, ...entries.map(({ filename }) => filename)];
+    const patch = files.map((name) => name === old || name === removed
+      ? `diff --git a/${name} b/${name}\ndeleted file mode 100644\n--- a/${name}\n+++ /dev/null\n@@ -1 +0,0 @@\n-OLD_CODE\n`
+      : largeFile(name, 'EXACT_GIT_CODE')).join('');
+    let snapshots = 0, pageReads = 0;
+    const blobReads = [];
+    const host = 'git.example.test';
+    const source = createReality({ host, repository: 'octo/demo', actor: 'alice', async exec(file, args, options) {
+      if (file === 'gh') {
+        assert.deepEqual(args.slice(0, 3), ['api', '--hostname', host]);
+        assert.equal(args[args.indexOf('--method') + 1], 'GET');
+        if (args[3] === 'repos/octo/demo/pulls/101') {
+          snapshots++;
+          return { stdout: JSON.stringify({ number: 101, state: 'open', changed_files: entries.length,
+            head: { sha: failure === 'head' && snapshots > 1 ? HEAD_SHA_2 : HEAD_SHA_1 },
+            base: { ref: 'main', sha: failure === 'base' && snapshots > 1 ? BASE_SHA_2 : BASE_SHA,
+              repo: { full_name: 'octo/demo' } },
+          }) };
+        }
+        assert.equal(args[3], 'repos/octo/demo/pulls/101/files?per_page=100');
+        assert.ok(args.includes('--paginate') && args.includes('--slurp'));
+        pageReads++;
+        const pages = [entries.slice(0, 100), entries.slice(100)];
+        return { stdout: failure === 'truncated' ? JSON.stringify(pages).slice(0, -5)
+          : JSON.stringify(failure === 'missing page' ? pages.slice(0, 1)
+            : failure === 'duplicate page' ? [pages[0], [pages[0][0]]] : pages) };
+      }
+      assert.equal(file, 'git');
+      if (args.includes('cat-file')) {
+        const ref = args.at(-1);
+        blobReads.push(ref);
+        assert.ok([`${BASE_SHA}:${old}`, `${BASE_SHA}:${removed}`, `${HEAD_SHA_1}:${renamed}`,
+          `${HEAD_SHA_1}:tests/unchanged-caller.mjs`].includes(ref));
+        return measured(`PINNED ${ref}\n`, options.measureStdout);
+      }
+      assert.equal(args.at(-3), BASE_SHA);
+      assert.equal(args.at(-2), HEAD_SHA_1);
+      if (args.includes('--binary')) return measured(patch, options.measureStdout);
+      if (args.includes('--name-only')) return measured(`${files.join('\0')}\0`, options.measureStdout);
+      return { stdout: 'Fixture stat' };
+    } });
+    return { source, host, files, patch, old, renamed, removed, blobReads, pageReads: () => pageReads };
+  };
+
+  test('#208 lenses request full paginated discovery, exact Git fallback, and joint pinned source reads', async () => {
+    const { source, host, files, patch, old, renamed, removed, blobReads, pageReads } = discoveryFixture();
+    const fx = beginRepairScenario({ scope: makeScope({ host, issue: 164 }),
+      readDiff: (_state, params) => source.readDiff(params),
+      readReviewInventory: (_state, params) => source.readReviewInventory(params),
+      readReviewContext: (_state, params) => source.readReviewContext(params),
+    });
+    const span = (revision, path) => ({ revision, path, start: 1, end: 1 });
+    const result = await fx.run(await fx.start(), async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      assert.ok(prompt.includes(JSON.stringify(files)) && prompt.includes(patch));
+      assert.doesNotMatch(prompt, /FLOATING_PATCH_SENTINEL/);
+      if (label.includes(':architecture:')) {
+        assert.ok(prompt.includes(`PINNED ${BASE_SHA}:${old}`) && prompt.includes(`PINNED ${HEAD_SHA_1}:${renamed}`));
+      } else if (label.includes(':engineering:') && !label.includes(':read-1:')) {
+        return sectionClean({ contextRanges: [span('head', 'tests/unchanged-caller.mjs'), span('from', removed)] });
+      } else if (label.includes(':engineering:')) {
+        assert.ok(prompt.includes(`PINNED ${HEAD_SHA_1}:tests/unchanged-caller.mjs`) && prompt.includes(`PINNED ${BASE_SHA}:${removed}`));
+      }
+      return sectionClean();
+    }, { readHandler(prompt, { label }) {
+      assert.ok(prompt.includes(`https://${host}/octo/demo/pull/101`));
+      if (label.includes(':evidence-0:')) assert.ok(!prompt.includes(files[0]) && !prompt.includes(patch));
+      if (!label.includes(':architecture:')) return requestEvidence();
+      if (label.includes(':evidence-0:')) return requestEvidence({ requestPatch: false });
+      assert.ok(prompt.includes(JSON.stringify(files)) && !prompt.includes(patch));
+      return requestEvidence({ requestInventory: false, contextRanges: [span('from', old), span('head', renamed)] });
+    } });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(pageReads(), 1);
+    assert.equal(blobReads.length, 4);
+    // A delta can revert a path out of the PR entirely; discovery cannot replace its exact Git inventory.
+    const deltaFiles = ['src/reverted-out-of-pr.mjs'];
+    const binding = { pr: 101, base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1, files: deltaFiles };
+    await assert.rejects(source.readReviewInventory({ ...binding, mode: 'full' }), /paths disagree/);
+    assert.equal((await source.readReviewInventory({ ...binding, mode: 'delta' })).filesHash, digest(deltaFiles));
+  });
+
+  test('#208 incomplete, moving or unobserved evidence cannot publish review, proof or delivery', async (t) => {
+    for (const [failure, reason] of [
+      ['head', /PR head, target base, or repository moved/], ['base', /PR head, target base, or repository moved/],
+      ['missing page', /Incomplete GitHub PR file pagination/], ['duplicate page', /invalid GitHub PR file discovery/],
+      ['truncated', /Invalid JSON/], ['no reader', /evidence reader unavailable/], ['unbacked verdict', /supports read requests/],
+    ]) await t.test(failure, async () => {
+      const { source } = discoveryFixture(failure);
+      const fx = beginRepairScenario({
+        readDiff: (_state, params) => source.readDiff(params),
+        readReviewInventory: (_state, params) => source.readReviewInventory(params),
+        withoutReviewInventory: failure === 'no reader',
+      });
+      const out = await fx.run(await fx.start(), async (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        return sectionClean();
+      }, { readHandler: (_prompt, { label }) => failure === 'unbacked verdict' && label.includes(':security:')
+        ? { ...sectionClean(), claims: 'I read the whole patch already.' } : requestEvidence() });
+      assert.equal(out.status, 'blocked', out.blocker);
+      assert.match(out.blocker, reason);
+      assert.equal(fx.state.reviews.length, 0);
+      assert.equal(fx.state.comments.length, 0);
+      assert.equal(fx.state.readyCalls + fx.state.mergeCalls, 0);
+    });
+  });
+
+  test('#208 missing inline lens receipt or legacy panel cannot unlock proof on a new admission', async (t) => {
+    for (const mode of ['missing lens receipt', 'legacy manifest']) await t.test(mode, async () => {
+      const fx = beginRepairScenario();
+      const first = await fx.run(await fx.start(), async (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        return sectionClean();
+      });
+      assert.equal(first.status, 'verified-draft', first.blocker);
+      const read = fx.journal.read;
+      fx.journal.read = (key) => {
+        if (mode === 'missing lens receipt' && key.endsWith('section-review:1:engineering:final')) return undefined;
+        const value = read(key);
+        return mode === 'legacy manifest' && key.endsWith(':panel:1') ? { ...value, manifest: undefined } : value;
+      };
+      let freshLenses = 0;
+      const out = await fx.run(await fx.start(), async () => sectionClean(), { readHandler(_prompt, { label }) {
+        assert.match(label, /panel-2:/);
+        freshLenses++;
+        return label.includes(':engineering:') ? sectionClean() : requestEvidence();
+      } });
+      assert.equal(freshLenses, 3);
+      assert.equal(out.status, 'blocked');
+      assert.match(out.blocker, /engineering.*supports read requests/);
+      assert.equal(fx.state.reviews.length, 1);
+      assert.equal(fx.state.comments.length, 1);
+    });
   });
 
   test('#195 reviews all bytes of an oversized repair delta without widening, including a pinned cross-file comparison', async () => {
@@ -1463,13 +1641,13 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.equal(joint, true);
     assert.equal(verified.size, 3);
     assert.ok([...verified.values()].every((ids) => ids.size === 2));
-    assert.deepEqual(reads, [[BASE_SHA, HEAD_SHA_1], [HEAD_SHA_1, HEAD_SHA_2], [HEAD_SHA_1, HEAD_SHA_2]]);
+    assert.deepEqual(reads, [...Array(3).fill([BASE_SHA, HEAD_SHA_1]), ...Array(2).fill([HEAD_SHA_1, HEAD_SHA_2])]);
     assert.equal(result.repairs.consumed, 1);
     assert.equal(result.reviewPanels.delta, 1);
     assert.equal(result.reviewPanels.full, 1);
   });
 
-  test('#195 full single-file patch reconstructs exactly and every lens covers each section', async () => {
+  test('#195 full single-file patch reconstructs exactly and every lens covers each section', async (t) => {
     const source = measuredReality(() => largeFull);
     const fx = beginRepairScenario({ readDiff: (_state, params) => source.readDiff(params) });
     const expected = await source.readDiff({ baseSha: BASE_SHA, headSha: HEAD_SHA_1, maxBytes: reviewLimits.fullInline });
@@ -1485,7 +1663,12 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       if (id !== 'final') assert.ok(prompt.endsWith(expected.sections[Number(id) - 1].text));
       calls.set(lens, [...calls.get(lens) ?? [], id]);
       return sectionClean();
-    });
+    }, { readHandler(prompt, { label }) {
+      if (label.includes(':architecture:')) checkAssignment(t, prompt, {
+        head: HEAD_SHA_1, files: ['runtime.mjs'], patch: 'PINNED_RUNTIME', baseline: 35_920,
+      });
+      return requestEvidence();
+    } });
     assert.equal(result.status, 'verified-draft', result.blocker);
     assert.equal(calls.size, 3);
     for (const ids of calls.values()) assert.deepEqual(ids, [...expected.sections.map(({ id }) => String(id)), 'final']);
@@ -1666,7 +1849,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       return cleanReview(label.includes(':architecture:') ? { verdict: 'changes_requested', findings: [cadenceSymptoms] } : {});
     });
     assert.equal(result.status, 'blocked');
-    assert.deepEqual(reads, [BASE_SHA, HEAD_SHA_1]);
+    assert.deepEqual(reads, [BASE_SHA, BASE_SHA, BASE_SHA, HEAD_SHA_1]);
     assert.match(result.blocker, new RegExp(`delta patch review held.*${total} measured patch bytes.*${reviewLimits.patchBytes} patch bytes.*Split the change`));
     for (const sha of [BASE_SHA, HEAD_SHA_1, HEAD_SHA_2]) assert.ok(result.blocker.includes(sha));
     assert.equal(result.repairs.consumed, 1);
@@ -1979,7 +2162,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       assert.equal(fx.state.pr, null);
   });
 
-  test('#183 one repair buys one common-cause Address and exact delta verification, not a second audit', async () => {
+  test('#183 one repair buys one common-cause Address and exact delta verification, not a second audit', async (t) => {
     const diffs = [];
     const fx = beginRepairScenario({
       readDiff(_state, { baseSha, headSha }) {
@@ -2014,9 +2197,16 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         }
       }
       return cleanReview();
-    });
+    }, { readHandler(prompt, { label }) {
+      const delta = label.includes('panel-2:');
+      if (label.includes(':architecture:')) checkAssignment(t, prompt, {
+        delta, head: delta ? HEAD_SHA_2 : HEAD_SHA_1, from: delta ? HEAD_SHA_1 : BASE_SHA,
+        files: ['watch.mjs'], patch: delta ? repairPatch : fullPatch, baseline: delta ? 2_379 : 1_718,
+      });
+      return requestEvidence();
+    } });
     assert.equal(result.status, 'verified-draft', result.blocker);
-    assert.deepEqual(diffs, [[BASE_SHA, HEAD_SHA_1], [HEAD_SHA_1, HEAD_SHA_2]]);
+    assert.deepEqual(diffs, [...Array(3).fill([BASE_SHA, HEAD_SHA_1]), ...Array(2).fill([HEAD_SHA_1, HEAD_SHA_2])]);
     assert.equal(writes.length, 1);
     assert.deepEqual(result.repairs, { maximum: 1, consumed: 1, remaining: 0 });
     assert.deepEqual(result.reviewPanels, { full: 1, delta: 1, latest: 'delta', reason: null });
@@ -2084,7 +2274,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         if (label.includes('panel-1:') && label.includes(':architecture:')) {
           return cleanReview({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
         }
-        if (why === 'lens' && prompt.includes('## Repair delta')) {
+        if (why === 'lens' && prompt.includes('Assigned delta comparison:')) {
           return label.includes(':architecture:') ? cleanReview({ verdict: 'changes_requested', findings: [broaderFinding],
             broaderImpact: 'A public caller contract is affected.', dispositions: resolvePrior(prompt) }) : cleanReview();
         }
@@ -2140,16 +2330,16 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       if (label.startsWith('v2:build:')) return buildHead(fx.state);
       if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
       if (label.includes('panel-1:')) {
-        assert.equal(prompt.split('\n## Authored diff\n').at(-1), authored);
+        assert.ok(prompt.includes(authored));
         if (label.includes(':architecture:')) return cleanReview({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
       } else {
-        assert.equal(prompt.split('\n## Repair delta\n').at(-1), repaired);
+        assert.ok(prompt.includes(repaired) && !prompt.includes(authored));
         if (label.includes(':architecture:')) return cleanReview({ dispositions: resolvePrior(prompt) });
       }
       return cleanReview();
     });
     assert.equal(result.status, 'verified-draft', result.blocker);
-    assert.deepEqual(reads, [[BASE_SHA, HEAD_SHA_1], [HEAD_SHA_1, HEAD_SHA_2]]);
+    assert.deepEqual(reads, [...Array(3).fill([BASE_SHA, HEAD_SHA_1]), ...Array(2).fill([HEAD_SHA_1, HEAD_SHA_2])]);
     assert.deepEqual(result.reviewPanels, { full: 1, delta: 1, latest: 'delta', reason: null });
   });
 
@@ -2187,7 +2377,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     const fx = beginRepairScenario({ readDiff: () => ({ files: [], patch: '', truncated: false }) });
     const result = await fx.run(await fx.start(), async (prompt, { label }) => {
       if (label.startsWith('v2:build:')) return buildHead(fx.state);
-      assert.match(prompt, /## Authored diff\n\(empty\)/);
+      assert.match(prompt, /The exact assigned Git comparison is empty\.\n## Complete file inventory\n\[\]/);
       return cleanReview();
     });
     assert.equal(result.status, 'verified-draft', result.blocker);
@@ -2236,7 +2426,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       const claim = fx.journal.claim;
       fx.journal.claim = (key, value) => {
         const saved = claim(key, value);
-        if (saved && key.includes('lens-findings:1:architecture')) notify();
+        if (saved && key.includes('section-findings:1:architecture:final')) notify();
         return saved;
       };
       await assert.rejects(fx.run(admission, async (_prompt, { label }) => {
@@ -2306,7 +2496,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       assert.equal(result.baseSha, BASE_SHA_2);
       assert.equal(widenedPrompts.length, 3);
       for (const prompt of widenedPrompts) {
-        assert.match(prompt, /## Authored diff/);
+        assert.match(prompt, /Assigned full comparison:/);
         assert.match(prompt, /target base changed/);
         assert.ok(prompt.includes(cadenceSymptoms));
       }
@@ -2338,7 +2528,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     fx.state.policy = 'verified-policy';
     const next = await fx.run(await fx.start(), async (prompt, { label }) => {
       assert.match(label, /^v2:review:panel-3:/);
-      assert.match(prompt, /## Authored diff/);
+      assert.match(prompt, /Assigned full comparison:/);
       assert.ok(prompt.includes(cadenceSymptoms));
       assert.ok(prompt.includes(regression));
       return cleanReview(label.includes(':architecture:') ? { dispositions: resolvePrior(prompt) } : {});
@@ -2362,7 +2552,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       } : {});
     });
     assert.equal(first.status, 'blocked');
-    assert.match(first.blocker, /Could not retain open review findings.*evidence bound/);
+    assert.match(first.blocker, /could not retain open review findings.*evidence bound/);
     const next = await fx.run(await fx.start(), async (_prompt, { label }) => assert.fail(`Unexpected dispatch: ${label}`));
     assert.equal(next.status, 'blocked');
     assert.equal(next.blocker, first.blocker);
@@ -2396,7 +2586,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       for (const { label, prompt } of reviewed) {
         assert.match(label, /^v2:review:/);
         assert.match(prompt, /prior panel was blocked or conflicted/);
-        assert.match(prompt, /## Authored diff/);
+        assert.match(prompt, /Assigned full comparison:/);
       }
       assert.deepEqual(next.repairs, { maximum: 1, consumed: 0, remaining: 1 });
       assert.equal(fx.state.reviews.length, 2);

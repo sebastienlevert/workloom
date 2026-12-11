@@ -4,20 +4,21 @@ import {
   addressSchema,
   builderPrompt,
   builderSchema,
-  candidateReviewerSchema,
   plannerPrompt,
   plannerSchema,
   reviewPrompt,
   reviewerSchema,
+  reviewReadSchema,
   sectionReviewerSchema,
 } from './prompts.mjs';
 import { createV2Reporter } from './progress.mjs';
 import { createReality } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
 import { digest, journalRecordFits } from '../journal.mjs';
+import { githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import {
   assessFindings, boundedText, byteHash, completeDiff, issueAcceptance, itemProgress, patchManifest,
-  readItemEvidence, retainedReviewChain, reviewCoverage, reviewDiffProblem, reviewDispatchBinding, reviewLimits, sectionReceiptKey,
+  readItemEvidence, retainedReviewChain, reviewChunks, reviewCoverage, reviewDiffProblem, reviewDispatchBinding, reviewLimits, sectionReceiptKey,
   touchesBroadContract,
 } from './evidence.mjs';
 
@@ -37,7 +38,8 @@ function checkoutFingerprint(wt) {
 const isCleanCheckout = (wt) => !wt.dirtyFiles.length && !wt.conflictFiles.length && !wt.mergeHead;
 const sameLenses = (a, b) => a.length === b.length && a.every((lens, i) => lens === b[i]);
 const isReviewHold = ({ verdict }) => verdict === 'blocked' || verdict === 'conflict';
-const patchHash = (diff) => diff.hash ?? byteHash(Buffer.from(diff.patch));
+const exactRange = (diff, fromSha, headSha) => diff.fromSha === fromSha && diff.headSha === headSha &&
+  Number.isSafeInteger(diff.bytes) && diff.bytes >= 0 && /^[a-f0-9]{64}$/.test(diff.hash ?? '');
 
 function reviewHold(panel, bytes, limit, missing) {
   return new CandidateHold(`Complete ${panel.mode} patch review held (from ${panel.fromSha}, head ${panel.headSha}, base ${panel.baseSha}; ${bytes} measured patch bytes): missing ${missing}; limit: ${limit}. Split the change or arrange a complete independent review within the evidence limits, then retry.`);
@@ -103,29 +105,91 @@ async function callReadOnlyAgent(ctx, labelBase, prompt, options, maxRetries = 2
   return null;
 }
 
-async function reviewSections({ ctx, label, panel, diff, lens, render, modelOpts, readContext, store, charge, outstanding }) {
+async function reviewEvidence({ ctx, label, panel, diff, lens, render, modelOpts, readInventory, readContext, store, charge, outstanding }) {
+  const stop = (limit, detail) => { throw reviewHold(panel, diff.bytes, limit, `${lens} ${detail}`); };
+  const call = (step, prompt, schema, limit) => {
+    if (Buffer.byteLength(prompt) > limit) stop(`${limit} prompt bytes`, `${step} (joint evidence does not fit)`);
+    return callReadOnlyAgent(ctx, `${label}${step}`, prompt, { schema, ...modelOpts }, 2, () => {
+      if (!charge()) stop(`${reviewLimits.calls} panel calls including retries`, step);
+    });
+  };
+  async function addContext(context, requests) {
+    let added = false;
+    for (const request of requests) {
+      const revision = new Map([['from', panel.fromSha], ['head', panel.headSha], ['base', panel.baseSha]]).get(request?.revision);
+      const { path, start, end } = request ?? {};
+      if (!revision || typeof path !== 'string' || Buffer.byteLength(path) > 1024 ||
+          !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start ||
+          end - start >= reviewLimits.contextLines) stop(`valid pinned path and at most ${reviewLimits.contextLines} lines per range`, 'source request');
+      const key = JSON.stringify([revision, path, start, end]);
+      if (context.has(key)) continue;
+      if (context.size >= reviewLimits.contextRanges) stop(`${reviewLimits.contextRanges} pinned ranges per verdict`, 'source request');
+      let result;
+      try { result = await readContext({ revision, path, start, end }); }
+      catch (error) {
+        if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+        stop(`pinned UTF-8 blob (${reviewLimits.blobBytes} bytes) and range (${reviewLimits.contextBytes} bytes)`,
+          `unavailable ${request.revision}:${boundedText(path, 120)}:${start}-${end}: ${boundedText(error.message, 220)}`);
+      }
+      if (result?.revision !== revision || result.path !== path || result.start !== start || result.end !== end ||
+          !/^[a-f0-9]{64}$/.test(result.blobHash ?? '') || typeof result.text !== 'string' ||
+          Buffer.byteLength(result.text) > reviewLimits.contextBytes) {
+        stop('matching pinned source evidence', 'mismatched revision or range');
+      }
+      context.set(key, result);
+      added = true;
+    }
+    return added;
+  }
+  const initialContext = new Map();
+  let inventory;
+  let requestedPatch = false;
+  for (let attempt = 0; !inventory || !requestedPatch; attempt++) {
+    if (attempt > reviewLimits.comparisons) stop('bounded read requests', 'inventory or exact patch request');
+    const prompt = attempt ? render({ read: true, files: inventory && diff.files, context: [...initialContext.values()] }) : render();
+    const request = await call(`:evidence-${attempt}`, prompt, reviewReadSchema, reviewLimits.promptBytes);
+    if (typeof request?.requestInventory !== 'boolean' || typeof request.requestPatch !== 'boolean' ||
+        !Array.isArray(request.contextRanges) || request.contextRanges.length > reviewLimits.contextRanges) {
+      stop('structured read-only evidence support', 'inventory/patch request; configure a reviewer that supports read requests and retry');
+    }
+    let added = false;
+    if (request.requestInventory && !inventory) {
+      inventory = await readInventory();
+      if (inventory?.filesHash !== panel.manifest.filesHash || !/^[a-f0-9]{64}$/.test(inventory?.discoveryHash ?? '')) {
+        stop('complete GitHub discovery and exact Git inventory', 'verified inventory; restore the evidence reader and retry');
+      }
+      added = true;
+    }
+    if (request.requestPatch && !requestedPatch) {
+      requestedPatch = true;
+      added = true;
+    }
+    if (!await addContext(initialContext, request.contextRanges) && !added) {
+      stop('observed reads of both inventory and exact patch', 'read request did not advance coverage');
+    }
+  }
   const observations = [];
   const newFindings = new Map();
   let held;
   const broader = new Set();
-  for (const section of [...diff.sections, null]) {
-    const id = section?.id ?? 'final';
-    const scope = `${lens} ${section ? `section ${id}/${diff.sections.length}` : 'final verdict'}`;
-    const stop = (limit, detail) => { throw reviewHold(panel, diff.bytes, limit, `${scope}${detail ? ` (${detail})` : ''}`); };
+  const chunks = reviewChunks(diff);
+  const { sectioned } = panel.manifest;
+  for (const [index, section] of (sectioned ? [...chunks, null] : [chunks[0] ?? null]).entries()) {
+    const final = !sectioned || !section;
+    const id = final ? 'final' : section.id;
+    const scope = final ? 'final verdict' : `section ${id}/${chunks.length}`;
+    const hold = (limit, detail) => stop(limit, `${scope}${detail ? ` (${detail})` : ''}`);
     const related = new Map();
-    const context = new Map();
+    const context = index === 0 ? initialContext : new Map();
     for (let comparison = 0; ; comparison++) {
       const currentFindings = [...new Map([...outstanding.map((finding) => [finding.id, finding]), ...newFindings]).values()];
       if (Buffer.byteLength(JSON.stringify(currentFindings)) > reviewLimits.findingBytes) {
-        stop(`${reviewLimits.findingBytes} retained finding bytes`);
+        hold(`${reviewLimits.findingBytes} retained finding bytes`);
       }
       const prompt = render({ panel, files: diff.files, section, observations,
         related: [...related.values()], context: [...context.values()] }, currentFindings);
-      if (Buffer.byteLength(prompt) > reviewLimits.promptBytes) stop(`${reviewLimits.promptBytes} prompt bytes`, 'joint evidence does not fit');
-      const raw = await callReadOnlyAgent(ctx, `${label}:section-${id}:read-${comparison}`, prompt,
-        { schema: sectionReviewerSchema, ...modelOpts }, 2, () => {
-          if (!charge()) stop(`${reviewLimits.calls} panel calls including retries`);
-        });
+      const step = sectioned ? `:section-${id}:read-${comparison}` : comparison ? `:read-${comparison}` : '';
+      const raw = await call(step, prompt, sectionReviewerSchema, sectioned ? reviewLimits.promptBytes : reviewLimits.inlinePromptBytes);
       const verdict = boundCandidateResult(raw, normalizeReviewResult(raw?.verdict === 'changes_requested' && raw?.findings?.length
         ? { ...raw, blockingFindings: raw.findings.join('\n') } : raw));
       if (verdict?.verdict === 'changes_requested') {
@@ -135,7 +199,7 @@ async function reviewSections({ ctx, label, panel, diff, lens, render, modelOpts
           receipt = { outstanding: observed };
         } catch (error) {
           receipt = { blocker: reviewHold(panel, diff.bytes, `${reviewLimits.findingBytes} retained finding bytes`,
-            `${scope}: ${boundedText(error.message, 240)}`).message };
+            `${lens} ${scope}: could not retain open review findings: ${boundedText(error.message, 240)}`).message };
         }
         const key = `section-findings:${panel.sequence}:${lens}:${id}:${comparison}`;
         if (receipt.outstanding) receipt.outstanding = receipt.outstanding.filter((finding) => !newFindings.has(finding.id));
@@ -147,19 +211,21 @@ async function reviewSections({ ctx, label, panel, diff, lens, render, modelOpts
           !Array.isArray(raw.relatedSections) || !Array.isArray(raw.contextRanges) ||
           !raw.dispositions.every((d) => typeof d?.id === 'string' && ['verified-resolved', 'open'].includes(d.status) &&
             typeof d.evidence === 'string') || Buffer.byteLength(JSON.stringify(raw.dispositions)) > reviewLimits.findingBytes) {
-        stop('one usable result per lens and section (up to 3 attempts)', 'missing or malformed verdict');
+        hold('one usable result per lens and section (up to 3 attempts)', 'missing or malformed usable verdict');
       }
       if (verdict.broaderImpact) broader.add(verdict.broaderImpact);
       if (!raw.relatedSections.length && !raw.contextRanges.length) {
         if (!section && !related.size && !context.size && raw.dispositions.some(({ id, status }) =>
           status === 'verified-resolved' && outstanding.some((finding) => finding.id === id && finding.lens === lens))) {
-          stop('final disposition backed by actual revision-pinned evidence', 'no section or source range read');
+          hold('final disposition backed by actual revision-pinned evidence', 'no section or source range read');
         }
         store(sectionReceiptKey(panel.sequence, lens, id), {
           binding: reviewDispatchBinding(panel, lens, section ? panel.manifest.sections[section.id - 1] : null),
+          filesHash: digest(diff.files), discoveryHash: inventory.discoveryHash,
+          patchHash: section ? byteHash(Buffer.from(section.text)) : diff.bytes === 0 ? byteHash(Buffer.alloc(0)) : null,
           promptHash: byteHash(Buffer.from(prompt)), resultHash: digest(verdict),
         });
-        if (section) {
+        if (!final) {
           observations.push({ id, verdict: verdict.verdict, summary: verdict.summary, advisoryNotes: verdict.advisoryNotes,
             broaderImpact: verdict.broaderImpact });
           if (isReviewHold(verdict)) held ??= verdict;
@@ -168,44 +234,22 @@ async function reviewSections({ ctx, label, panel, diff, lens, render, modelOpts
         return { result: { ...(held ?? verdict), broaderImpact: boundedText([...broader].join('; '), 500) },
           newFindings: [...newFindings.values()] };
       }
-      if (comparison >= reviewLimits.comparisons) stop(`${reviewLimits.comparisons} comparison reads per verdict`);
+      if (comparison >= reviewLimits.comparisons) hold(`${reviewLimits.comparisons} comparison reads per verdict`);
       if (raw.relatedSections.length > reviewLimits.related || raw.contextRanges.length > reviewLimits.contextRanges) {
-        stop(`${reviewLimits.related} related sections and ${reviewLimits.contextRanges} pinned ranges per verdict`);
+        hold(`${reviewLimits.related} related sections and ${reviewLimits.contextRanges} pinned ranges per verdict`);
       }
       let added = false;
       for (const next of raw.relatedSections) {
-        if (!Number.isSafeInteger(next) || !diff.sections[next - 1]) stop('only inventoried sections can be read', `unknown section ${boundedText(next, 40)}`);
+        if (!Number.isSafeInteger(next) || !chunks[next - 1]) hold('only inventoried sections can be read', `unknown section ${boundedText(next, 40)}`);
         if (next !== section?.id && !related.has(next)) {
-          related.set(next, diff.sections[next - 1]);
+          related.set(next, chunks[next - 1]);
           added = true;
         }
       }
-      if (related.size > reviewLimits.related) stop(`${reviewLimits.related} related sections per verdict`);
-      for (const request of raw.contextRanges) {
-        const revision = new Map([['from', panel.fromSha], ['head', panel.headSha], ['base', panel.baseSha]]).get(request?.revision);
-        const { path, start, end } = request ?? {};
-        if (!revision || typeof path !== 'string' || Buffer.byteLength(path) > 1024 ||
-            !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start ||
-            end - start >= reviewLimits.contextLines) stop(`valid pinned path and at most ${reviewLimits.contextLines} lines per range`);
-        const key = JSON.stringify([revision, path, start, end]);
-        if (context.has(key)) continue;
-        if (context.size >= reviewLimits.contextRanges) stop(`${reviewLimits.contextRanges} pinned ranges per verdict`);
-        let result;
-        try { result = await readContext({ revision, path, start, end }); }
-        catch (error) {
-          if (isHardAbort(error) || ctx.signal?.aborted) throw error;
-          stop(`pinned UTF-8 blob (${reviewLimits.blobBytes} bytes) and range (${reviewLimits.contextBytes} bytes)`,
-            `unavailable ${request.revision}:${boundedText(path, 120)}:${start}-${end}: ${boundedText(error.message, 220)}`);
-        }
-        if (result?.revision !== revision || result.path !== path || result.start !== start || result.end !== end ||
-            !/^[a-f0-9]{64}$/.test(result.blobHash ?? '') || typeof result.text !== 'string' ||
-            Buffer.byteLength(result.text) > reviewLimits.contextBytes) {
-          stop('matching pinned source evidence', 'mismatched revision or range');
-        }
-        context.set(key, result);
-        added = true;
+      if (related.size > reviewLimits.related) hold(`${reviewLimits.related} related sections per verdict`);
+      if (!await addContext(context, raw.contextRanges) && !added) {
+        hold('one usable verdict after receiving requested evidence', 'repeated comparison without progress');
       }
-      if (!added) stop('one usable verdict after receiving requested evidence', 'repeated comparison without progress');
     }
   }
 }
@@ -707,7 +751,6 @@ export function defineAutonomousWorkflow({
         ctx.phase('Review');
         const cfg = phaseCfg('review');
         const started = now();
-        const sequence = item && subject === 'candidate' ? itemEvidence.panels.at(-1).sequence : null;
         reporter.logPhase(
           subject === 'plan' ? 'Review (plan)' : 'Review',
           'started',
@@ -734,6 +777,14 @@ export function defineAutonomousWorkflow({
           if (findingHold) throw findingHold;
         };
         let calls = 0;
+        let inventoryRead;
+        const readInventory = () => inventoryRead ??= Promise.resolve().then(() => {
+          if (typeof reality.readReviewInventory !== 'function') {
+            throw new CandidateHold('Candidate evidence reader unavailable; restore the host-qualified GitHub file reader and retry.');
+          }
+          return reality.readReviewInventory({ pr: prObj.number, base: scope.base, baseSha,
+            headSha, mode: dispatch.mode, files: diff.files, signal: ctx.signal });
+        });
         const rawResults = await ctx.parallel(
           lenses.map((lens) => async () => {
             const lensStart = now();
@@ -744,13 +795,12 @@ export function defineAutonomousWorkflow({
               issue,
               repository: scope.repository,
               plan,
-              pr: prObj?.number,
+              prUrl: dispatch?.prUrl,
               headSha,
               base: scope.base,
               baseSha,
+              fromSha: dispatch?.fromSha,
               worktree: scope.worktree,
-              diffStat: diff?.stat,
-              diff: diff?.patch,
               reviewHistory: history,
               guidance: cfg.guidance,
               ...reviewScope,
@@ -759,10 +809,10 @@ export function defineAutonomousWorkflow({
             });
             let normalized;
             let newFindings = [];
-            if (dispatch?.manifest) {
+            if (dispatch) {
               try {
-                ({ result: normalized, newFindings } = await reviewSections({
-                  ctx, label, panel: dispatch, diff, lens, render, modelOpts: cfg.modelOpts, store,
+                ({ result: normalized, newFindings } = await reviewEvidence({
+                  ctx, label, panel: dispatch, diff, lens, render, modelOpts: cfg.modelOpts, store, readInventory,
                   charge: () => {
                     if (findingHold) throw findingHold;
                     return ++calls <= reviewLimits.calls;
@@ -772,31 +822,12 @@ export function defineAutonomousWorkflow({
               } catch (error) {
                 if (isHardAbort(error) || ctx.signal?.aborted) throw error;
                 return { hold: error instanceof CandidateHold ? error.message
-                  : reviewHold(dispatch, diff.bytes, 'complete verified section and final receipts',
+                  : reviewHold(dispatch, diff.bytes, 'complete verified evidence reads and final receipts',
                     `${lens} lens: ${boundedText(error.message, 240)}`).message };
               }
             } else {
-              const prompt = render();
-              if (dispatch && Buffer.byteLength(prompt) > reviewLimits.inlinePromptBytes) {
-                return { hold: reviewHold(dispatch, diff.bytes ?? Buffer.byteLength(diff.patch),
-                  `${reviewLimits.inlinePromptBytes} inline prompt bytes`, `${lens} verdict`).message };
-              }
-              const raw = await callReadOnlyAgent(ctx, label, prompt,
-                { schema: subject === 'candidate' && (item || reviewScope?.outstanding?.length) ? candidateReviewerSchema : reviewerSchema, ...cfg.modelOpts });
-              normalized = normalizeReviewResult(subject === 'candidate' && (item || reviewScope?.outstanding?.length) && raw?.findings?.length &&
-                raw.verdict === 'changes_requested' ? { ...raw, blockingFindings: raw.findings.join('\n') } : raw);
-              if (subject === 'candidate' && (item || reviewScope?.outstanding?.length)) normalized = boundCandidateResult(raw, normalized);
-            }
-            if (sequence !== null && !dispatch?.manifest && normalized?.verdict === 'changes_requested') {
-              let receipt;
-              try {
-                const { outstanding } = assessFindings([{ ...normalized, lens, dispositions: [] }], []);
-                receipt = { outstanding };
-              } catch (error) {
-                receipt = { blocker: `Could not retain open review findings: ${boundedText(error.message, 450)}` };
-              }
-              claim(`lens-findings:${sequence}:${lens}`, receipt);
-              if (receipt.blocker) throw new CandidateHold(receipt.blocker);
+              normalized = normalizeReviewResult(await callReadOnlyAgent(ctx, label, render(),
+                { schema: reviewerSchema, ...cfg.modelOpts }));
             }
             if (normalized && !normalized.__failed) {
               reporter.logPhase(
@@ -1038,13 +1069,13 @@ export function defineAutonomousWorkflow({
           return false;
         }
       };
-      const matchesSectionedPatch = async (dispatch) => {
+      const matchesReviewPatch = async (dispatch) => {
         const measured = await reality.readDiff({
           worktree: scope.worktree, baseSha: dispatch.fromSha, headSha: dispatch.headSha,
           maxBytes: dispatch.mode === 'full' ? reviewLimits.fullInline : reviewLimits.deltaInline, signal: ctx.signal,
         });
-        return completeDiff(measured) && measured.sections && measured.fromSha === dispatch.fromSha &&
-          measured.headSha === dispatch.headSha && patchHash(measured) === dispatch.patchHash &&
+        return completeDiff(measured) && exactRange(measured, dispatch.fromSha, dispatch.headSha) &&
+          measured.hash === dispatch.patchHash &&
           digest(patchManifest(measured)) === digest(dispatch.manifest);
       };
 
@@ -1464,14 +1495,15 @@ export function defineAutonomousWorkflow({
         let reused = false;
         let wideningReason = 'initial authored candidate';
         const savedPanel = itemEvidence?.panels.at(-1);
-        const savedCoverage = (savedPanel?.manifest || baseline?.coverage)
+        const prUrl = `${githubRoot(scope)}/pull/${pr.number}`;
+        const savedCoverage = savedPanel
           ? reviewCoverage(savedPanel, (key) => journal.read(`${item.key}:${key}`)) : null;
         const sameReviewInputs = savedPanel && baseline?.inputs === inputs && baseline.baseSha === baseSha &&
           baseline.sequence === savedPanel.sequence && savedPanel.inputs === inputs &&
-          savedPanel.headSha === baseline.headSha && savedPanel.baseSha === baseline.baseSha &&
+          savedPanel.prUrl === prUrl && savedPanel.headSha === baseline.headSha && savedPanel.baseSha === baseline.baseSha &&
           savedPanel.mode === baseline.mode && sameLenses(savedPanel.lenses ?? [], reviewLenses) &&
           typeof savedPanel.patchHash === 'string' &&
-          (!(savedPanel.manifest || baseline.coverage) || savedCoverage && savedCoverage === baseline.coverage) &&
+          savedCoverage && savedCoverage === baseline.coverage &&
           baseline.pr === pr.number && baseline.round?.lenses &&
           sameLenses(baseline.round.lenses.map(({ lens }) => lens), reviewLenses) &&
           Array.isArray(baseline.outstanding);
@@ -1483,8 +1515,7 @@ export function defineAutonomousWorkflow({
         for (const { panel: retainedPanel, review: retainedReview } of (verifiedBaseline ? chain : [])) {
           if (retainedReview.pr === pr.number && !retainedReview.round.lenses.some(isReviewHold)) {
             try {
-              if (await validateRetainedReview(retainedReview) &&
-                  (!retainedPanel.manifest || await matchesSectionedPatch(retainedPanel))) continue;
+              if (await validateRetainedReview(retainedReview) && await matchesReviewPatch(retainedPanel)) continue;
             } catch (error) {
               if (isHardAbort(error) || ctx.signal?.aborted) throw error;
             }
@@ -1494,6 +1525,11 @@ export function defineAutonomousWorkflow({
           verifiedBaseline = false;
         }
         if (verifiedBaseline && baseline.headSha === headSha) {
+          if ((await liveInputs(inputs, 'Could not verify live inputs before review reuse')).baseMoved) {
+            lastBlocker = 'Target base changed before review reuse; verdict discarded.';
+            consumeIteration('base-moved-before-review-reuse');
+            continue;
+          }
           reused = true;
           panel = { ok: true, results: baseline.round.lenses };
           reviewUrl = baseline.publication.url;
@@ -1521,11 +1557,11 @@ export function defineAutonomousWorkflow({
                 throw reviewHold({ mode: 'delta', fromSha: baseline.headSha, headSha, baseSha },
                   diff.bytes, diff.problem.limit, diff.problem.missing);
               }
-              if (diff?.sections && (diff.fromSha !== baseline.headSha || diff.headSha !== headSha || !completeDiff(diff))) {
-                throw reviewHold({ mode: 'delta', fromSha: baseline.headSha, headSha, baseSha }, diff.bytes,
-                  'matching complete sections', 'exact patch range or byte coverage');
-              }
               const problem = reviewDiffProblem(diff, { requireChanges: true });
+              if ((diff?.sections && problem) || (!problem && !exactRange(diff, baseline.headSha, headSha))) {
+                throw reviewHold({ mode: 'delta', fromSha: baseline.headSha, headSha, baseSha }, diff.bytes,
+                  'matching complete Git evidence', 'exact patch range or byte coverage');
+              }
               if (problem) wideningReason = `repair delta ${problem}`;
               else if (diff.broadImpact || touchesBroadContract(diff.files)) wideningReason = 'repair touches broader contracts';
               else wideningReason = null;
@@ -1533,18 +1569,6 @@ export function defineAutonomousWorkflow({
           }
         }
         const outstandingFindings = () => itemEvidence?.assessments.at(-1)?.outstanding ?? baseline?.outstanding ?? legacyOutstanding;
-        const retainOpenFindings = (results, prior) => {
-          const sequence = itemEvidence.panels.at(-1).sequence;
-          let observation;
-          try {
-            const { outstanding } = assessFindings(results.map((result) => ({ ...result, dispositions: [] })), prior);
-            observation = { sequence, outstanding };
-          } catch (error) {
-            observation = { sequence, blocker: `Could not retain open review findings: ${boundedText(error.message, 450)}` };
-          }
-          claim(`observed-findings:${sequence}`, observation);
-          refreshEvidence();
-        };
         let currentPanel;
         const priorForFindings = () => [...new Map([...panelScope.outstanding, ...(panel.newFindings ?? [])]
           .map((finding) => [finding.id, finding])).values()];
@@ -1559,12 +1583,12 @@ export function defineAutonomousWorkflow({
           const fromSha = mode === 'delta' ? baseline.headSha : baseSha;
           const range = { mode, fromSha, headSha, baseSha };
           if (diff?.problem) throw reviewHold(range, diff.bytes, diff.problem.limit, diff.problem.missing);
-          if (diff?.sections && (diff.fromSha !== fromSha || diff.headSha !== headSha || !completeDiff(diff))) {
-            throw reviewHold(range, diff.bytes, 'matching complete sections', 'exact patch range or byte coverage');
-          }
           const problem = reviewDiffProblem(diff);
+          if ((diff?.sections && problem) || (!problem && !exactRange(diff, fromSha, headSha))) {
+            throw reviewHold(range, diff.bytes, 'matching complete Git evidence', 'exact patch range or byte coverage');
+          }
           if (problem) candidateHold(`Full authored patch ${problem} (${wideningReason}); complete evidence is required for independent review.`);
-          panelScope = { mode, wideningReason, previousHead: baseline?.headSha, outstanding: outstandingFindings() };
+          panelScope = { mode, wideningReason, outstanding: outstandingFindings() };
           const readyForPanel = await liveInputs(inputs, 'Could not verify live inputs immediately before candidate panel');
           if (readyForPanel.baseMoved) {
             lastBlocker = 'Target base changed before candidate panel dispatch.';
@@ -1572,9 +1596,10 @@ export function defineAutonomousWorkflow({
             continue converge;
           }
           const sequence = item ? (itemEvidence.panels.at(-1)?.sequence ?? 0) + 1 : iter;
-          currentPanel = { sequence, ...range, inputs, reason: wideningReason, patchHash: patchHash(diff), lenses: reviewLenses,
+          currentPanel = { sequence, ...range, inputs, reason: wideningReason, patchHash: diff.hash, lenses: reviewLenses,
+            prUrl,
             ...(mode === 'delta' && { predecessor: baseline.sequence }),
-            ...(diff.sections && { manifest: patchManifest(diff) }) };
+            manifest: patchManifest(diff) };
           if (item) {
             claim(`panel:${sequence}`, currentPanel);
             refreshEvidence();
@@ -1588,18 +1613,14 @@ export function defineAutonomousWorkflow({
             reviewScope: panelScope, dispatch: currentPanel,
           });
           if (item) refreshEvidence();
-          if (panel.hold) candidateHold(panel.hold);
-          // Retain newly reported blockers even if the panel cannot validate candidate inputs or dispositions.
-          if (item && !currentPanel.manifest && panel.results.some(({ verdict }) => verdict === 'changes_requested')) {
-            retainOpenFindings(panel.results, priorForFindings());
-          }
-          if (!item && currentPanel.manifest) legacyOutstanding = priorForFindings();
+          if (!item) legacyOutstanding = priorForFindings();
           const afterPanel = await liveInputs(inputs, 'Could not verify live inputs after candidate panel');
           if (afterPanel.baseMoved) {
             lastBlocker = 'Target base changed during candidate panel; verdict discarded.';
             consumeIteration('base-moved-during-review');
             continue converge;
           }
+          if (panel.hold) candidateHold(panel.hold);
           if (mode === 'delta' && panel.ok && panel.results.some((r) => r.broaderImpact) &&
               !panel.results.some(isReviewHold)) {
             wideningReason = boundedText(`reviewer identified broader impact: ${panel.results.filter((r) => r.broaderImpact)
@@ -1622,35 +1643,32 @@ export function defineAutonomousWorkflow({
           });
         }
 
-        const prior = reused ? outstandingFindings() : priorForFindings();
-        const newFindingIds = new Set(panel.newFindings?.map(({ id }) => id));
-        const findings = item || currentPanel?.manifest || prior.length
-          ? reused ? { outstanding: prior, resolved: [] }
-            : await observed('Incomplete independent review evidence', async () => {
-              try {
-                return assessFindings(panel.results.map((result) => ({
-                  ...result, dispositions: result.dispositions?.filter(({ id }) => !newFindingIds.has(id)),
-                })), prior);
-              } catch (error) {
-                if (!currentPanel.manifest) throw error;
-                throw reviewHold(currentPanel, diff.bytes, `${reviewLimits.findingBytes} assessment bytes`,
-                  `complete finding assessment: ${boundedText(error.message, 240)}`);
-              }
-            })
-          : null;
-        if (currentPanel?.manifest) {
+        if (currentPanel) {
           if (item && reviewCoverage(currentPanel, (key) => journal.read(`${item.key}:${key}`)) !== panel.coverage) {
             throw reviewHold(currentPanel, diff.bytes, 'matching controller-recorded receipts', 'lens/section coverage at assessment');
           }
-          if (!await observed('Could not revalidate sectioned patch before assessment', () => matchesSectionedPatch(currentPanel))) {
+          if (!await observed('Could not revalidate exact patch before assessment', () => matchesReviewPatch(currentPanel))) {
             throw reviewHold(currentPanel, diff.bytes, 'stable exact-patch revision and inventory', 'fresh matching patch evidence');
           }
-          const fresh = await liveInputs(inputs, 'Could not verify live inputs before sectioned review assessment');
+          const fresh = await liveInputs(inputs, 'Could not verify live inputs before review assessment');
           if (fresh.baseMoved) {
-            lastBlocker = 'Target base changed before sectioned review assessment; verdict discarded.';
+            lastBlocker = 'Target base changed before review assessment; verdict discarded.';
             continue converge;
           }
         }
+        const prior = reused ? outstandingFindings() : priorForFindings();
+        const newFindingIds = new Set(panel.newFindings?.map(({ id }) => id));
+        const findings = reused ? { outstanding: prior, resolved: [] }
+          : await observed('Incomplete independent review evidence', async () => {
+            try {
+              return assessFindings(panel.results.map((result) => ({
+                ...result, dispositions: result.dispositions?.filter(({ id }) => !newFindingIds.has(id)),
+              })), prior);
+            } catch (error) {
+              throw reviewHold(currentPanel, diff.bytes, `${reviewLimits.findingBytes} assessment bytes`,
+                `complete finding assessment: ${boundedText(error.message, 240)}`);
+            }
+          });
         if (!item && findings) legacyOutstanding = findings.outstanding;
         const reviewLines = [
           `## Factory v2 Independent Review (head \`${headSha}\`, base \`${baseSha}\`)`,
@@ -1700,13 +1718,9 @@ export function defineAutonomousWorkflow({
         }
 
         if (!reused) {
-          if (item && !currentPanel.manifest) {
-            const sequence = itemEvidence.panels.at(-1).sequence;
-            claim(`assessment:${sequence}`, { sequence, ...findings });
-          }
           const body = reviewLines.join('\n');
           const marker = `<!-- workloom:v2-review:${digest([headSha, baseSha, inputs, body,
-            ...(currentPanel.manifest ? [currentPanel.mode, currentPanel.fromSha, currentPanel.patchHash] : [])])} -->`;
+            currentPanel.mode, currentPanel.fromSha, currentPanel.patchHash])} -->`;
           const prevRound = reviewHistory.at(-1) ?? null;
           const deltaFiles = panelScope.mode !== 'delta' && prevRound?.headSha && typeof reality.readChangedFiles === 'function'
             ? await reality.readChangedFiles({ worktree: scope.worktree, fromSha: prevRound.headSha, toSha: headSha, signal: ctx.signal }).catch(() => diff.files)
@@ -1721,7 +1735,7 @@ export function defineAutonomousWorkflow({
           const sequence = currentPanel.sequence;
           const retained = { sequence, pr: pr.number, baseSha, headSha, inputs, mode: panelScope.mode,
             reason: panelScope.wideningReason, ...findings, round: currentRound,
-            ...(currentPanel.manifest && { coverage: panel.coverage }) };
+            coverage: panel.coverage };
           let reconcileOnly = false;
           let intentKey;
           if (item) {
@@ -1753,12 +1767,10 @@ export function defineAutonomousWorkflow({
           if (item) {
             await verifyPublication('review', reviewRef);
             if (!journal.read(`${item.key}:${intentKey}:published`)) claim(`${intentKey}:published`, reviewRef);
-            if (currentPanel.manifest) {
-              const published = await liveInputs(inputs, 'Could not verify live inputs after sectioned review publication');
-              if (published.baseMoved) {
-                lastBlocker = 'Target base changed before sectioned review readback; verdict discarded.';
-                continue converge;
-              }
+            const published = await liveInputs(inputs, 'Could not verify live inputs after review publication');
+            if (published.baseMoved) {
+              lastBlocker = 'Target base changed before review readback; verdict discarded.';
+              continue converge;
             }
             baseline = { ...retained, publication: reviewRef };
             await observed('Could not retain complete independent review', async () => claim(`review:${sequence}`, baseline));

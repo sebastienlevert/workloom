@@ -11,11 +11,12 @@ export function reviewDiffProblem(diff, { requireChanges = false } = {}) {
   for (const file of diff.files) {
     if (typeof file !== 'string' || !file.length || file.includes('\0')) return 'invalid';
   }
+  if (new Set(diff.files).size !== diff.files.length) return 'invalid';
   if (diff.truncated) return 'truncated';
   if (diff.sections !== undefined) return diff.files.length && verifySections(diff) ? null : 'invalid';
   if (typeof diff.patch !== 'string') return 'invalid';
-  const hasPatch = Boolean(diff.patch.trim());
-  if (hasPatch !== (diff.files.length > 0)) return 'invalid';
+  const hasPatch = diff.patch.length > 0;
+  if (hasPatch !== (diff.files.length > 0) || (hasPatch && !diff.patch.trim())) return 'invalid';
   if (diff.hash !== undefined &&
       (diff.bytes !== Buffer.byteLength(diff.patch) || diff.hash !== byteHash(Buffer.from(diff.patch)))) return 'invalid';
   return requireChanges && !hasPatch ? 'empty' : null;
@@ -108,39 +109,53 @@ export function verifySections({ sections, bytes, hash }) {
   return next === bytes && byteHash(Buffer.concat(parts)) === hash;
 }
 
+export const reviewChunks = (diff) => diff.sections ?? (diff.bytes ? [
+  { id: 1, start: 0, end: diff.bytes, hash: diff.hash, text: diff.patch },
+] : []);
+
 export const patchManifest = (diff) => ({
+  version: 1,
   bytes: diff.bytes,
   filesHash: digest(diff.files),
-  sections: diff.sections.map(({ text: _text, ...section }) => section),
+  sectioned: Boolean(diff.sections),
+  sections: reviewChunks(diff).map(({ text: _text, ...section }) => section),
 });
 
 export const reviewDispatchBinding = (panel, lens, section) => digest([
-  panel.sequence, panel.mode, panel.fromSha, panel.headSha, panel.baseSha, panel.inputs,
+  panel.sequence, panel.prUrl, panel.mode, panel.fromSha, panel.headSha, panel.baseSha, panel.inputs,
   panel.patchHash, panel.manifest, panel.lenses, lens, section,
 ]);
 
 export const sectionReceiptKey = (sequence, lens, id) => `section-review:${sequence}:${lens}:${id}`;
 export function reviewCoverage(panel, read) {
   const manifest = panel?.manifest;
-  if (!manifest || !Array.isArray(manifest.sections) || !manifest.sections.length ||
+  if (manifest?.version !== 1 || typeof manifest.sectioned !== 'boolean' || !Array.isArray(manifest.sections) ||
+      (manifest.sectioned ? !manifest.sections.length : manifest.sections.length !== (manifest.bytes ? 1 : 0)) ||
       manifest.sections.length > reviewLimits.sections || !Number.isSafeInteger(manifest.bytes) ||
-      manifest.bytes > reviewLimits.patchBytes || !Array.isArray(panel.lenses) ||
+      manifest.bytes < 0 || manifest.bytes > reviewLimits.patchBytes || !Array.isArray(panel.lenses) ||
       !panel.lenses.length || new Set(panel.lenses).size !== panel.lenses.length) return null;
   const hash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-  if (!hash(panel.patchHash) || !hash(manifest.filesHash)) return null;
+  if (!hash(panel.patchHash) || !hash(manifest.filesHash) ||
+      (!manifest.sectioned && panel.patchHash !== (manifest.sections[0]?.hash ?? byteHash(Buffer.alloc(0))))) return null;
   let end = 0;
   for (const [index, section] of manifest.sections.entries()) {
     if (section?.id !== index + 1 || section.start !== end || !Number.isSafeInteger(section.end) ||
-        section.end <= end || section.end - end > reviewLimits.sectionBytes || !hash(section.hash)) return null;
+        section.end <= end || (manifest.sectioned && section.end - end > reviewLimits.sectionBytes) || !hash(section.hash)) return null;
     end = section.end;
   }
   if (end !== manifest.bytes) return null;
   const receipts = [];
+  let discoveryHash;
   for (const lens of panel.lenses) {
-    for (const section of [...manifest.sections, null]) {
-      const receipt = read(sectionReceiptKey(panel.sequence, lens, section?.id ?? 'final'));
+    for (const section of manifest.sectioned ? [...manifest.sections, null] : [manifest.sections[0] ?? null]) {
+      const id = manifest.sectioned && section ? section.id : 'final';
+      const receipt = read(sectionReceiptKey(panel.sequence, lens, id));
       if (receipt?.binding !== reviewDispatchBinding(panel, lens, section) ||
-          !hash(receipt.promptHash) || !hash(receipt.resultHash)) return null;
+          receipt.filesHash !== manifest.filesHash ||
+          receipt.patchHash !== (section?.hash ?? (manifest.bytes === 0 ? panel.patchHash : null)) ||
+          !hash(receipt.discoveryHash) || !hash(receipt.promptHash) || !hash(receipt.resultHash) ||
+          (discoveryHash && receipt.discoveryHash !== discoveryHash)) return null;
+      discoveryHash = receipt.discoveryHash;
       receipts.push(receipt);
     }
   }
@@ -156,17 +171,15 @@ export function retainedReviewChain(panel, read, panels) {
         review.headSha !== headSha || review.inputs !== inputs || !Array.isArray(review.outstanding) ||
         !Array.isArray(review.round?.lenses) || digest(lenses) !== digest(review.round.lenses.map(({ lens }) => lens)) ||
         typeof current.patchHash !== 'string') return null;
-    if (current.manifest || review.coverage) {
-      const coverage = reviewCoverage(current, read);
-      if (!coverage || review.coverage !== coverage) return null;
-    }
+    const coverage = reviewCoverage(current, read);
+    if (!coverage || review.coverage !== coverage) return null;
     chain.push({ panel: current, review });
     if (mode === 'full') return fromSha === baseSha ? chain : null;
     if (mode !== 'delta') return null;
     const prior = current.predecessor === undefined
       ? panels.findLast((entry) => entry.sequence < sequence)
       : panels.find((entry) => entry.sequence === current.predecessor);
-    if (!prior || prior.sequence >= sequence || prior.headSha !== fromSha || prior.baseSha !== baseSha ||
+    if (!prior || prior.sequence >= sequence || prior.prUrl !== current.prUrl || prior.headSha !== fromSha || prior.baseSha !== baseSha ||
         prior.inputs !== inputs || digest(prior.lenses) !== digest(lenses)) return null;
     current = prior;
   }
@@ -206,8 +219,7 @@ export function readItemEvidence(journal, itemKey) {
     const completeChain = retainedReviewChain(panel, (key) => byKey.get(key), panels);
     const verifiedChain = completeChain && !completeChain.some(({ panel }) => rejectedReviews.has(panel.sequence));
     const assessment = byKey.get(`assessment:${sequence}`) ?? byKey.get(`observed-findings:${sequence}`);
-    const settled = verifiedChain ? review
-      : !rejectedReviews.has(sequence) && !panel.manifest && panel.mode === 'full' ? assessment : null;
+    const settled = verifiedChain ? review : null;
     if (settled) {
       assessments.push(settled);
       continue;
