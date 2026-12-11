@@ -209,7 +209,10 @@ export function planReviewPrompt({ issue, repository, baseSha, endpoint, discove
     'Return the exact plan revision. Only concrete P0/P1 findings can change the verdict: include severity, violated requirement and source, concrete impact, evidence, common cause, next action, and section ("*" only if unbounded). Put advice in advisoryNotes, including any P2.',
     'For the same open obligation, put updated evidence in its open disposition, not in findings. List each distinct new defect even if it shares a section, source, or requirement. Your verdict describes new findings only; clean with an open disposition still leaves that obligation open.',
     'Use kind=revision for an in-scope correction, fact for discoverable evidence, decision (conflict verdict) only for mutually exclusive requirements with both sourced constraints, or external (blocked verdict) with a named owner and evidence required.',
-    'On full review set boundaryVerified=true only if you independently checked that the section map captures the plan’s inter-section contracts, requirements and exact-base dependencies for future deltas. A full verdict does not require the map to be complete.',
+    ...(!delta ? [
+      'On full review set boundaryVerified=true only if you independently checked that the section map captures the plan’s inter-section contracts, requirements and exact-base dependencies for future deltas. A full verdict does not require the map to be complete.',
+      'On full review, broaderImpact informs future review scope; it does not request another panel for this revision. Report concrete P0/P1 blockers in findings or keep an existing finding open, not only in broaderImpact.',
+    ] : []),
     'For every open ID from your lens, report an open or evidenced verified-resolved disposition on this exact revision. Omission does not close it. Do not dispose another lens’s findings. For an external response, independently observe the named evidence at its source, or keep the finding open if it is unavailable or unverifiable.',
     'For read-only context, request fullPlan=true or contextRanges (path, start, end pinned to the exact base) before the final verdict. Request necessary context together.',
     ...(context ? ['## Requested exact context (finish review now; no further requests)', ...context] : []),

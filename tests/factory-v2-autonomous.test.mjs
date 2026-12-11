@@ -1714,6 +1714,144 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.equal(fx.state.pr, null);
   });
 
+  test('#213 a complete full Plan panel carries broader-impact blockers to the next round', async (t) => {
+    for (const widened of [false, true]) await t.test(widened ? 'widened full panel' : 'initial full panel', async (t) => {
+      const { journal } = localJournal(t);
+      const fx = beginRepairScenario({ fixtureJournal: journal });
+      const blockingRound = widened ? 2 : 1;
+      const finalRound = blockingRound + 1;
+      const admission = await fx.start({ maxPlanRounds: finalRound });
+      const key = `${fx.runs.get(admission.runId).args.repairItem.key}:plan-v3`;
+      const broaderImpact = 'The secondary caller shares the validation contract.';
+      const broaderFinding = planFinding({ evidence: 'The secondary caller skips empty-input validation.',
+        action: 'Add empty-input coverage for the secondary caller.' });
+      let builds = 0;
+      let wideCalls = 0;
+      const result = await fx.run(admission, (_prompt, { label }) => {
+        if (!label.startsWith('v2:build:')) return cleanReview();
+        builds++;
+        const accepted = journal.read(`${key}:assessment:${finalRound}`);
+        assert.ok(accepted?.accepted, 'Build must wait for independent closure on the next revision');
+        return buildHead(fx.state);
+      }, { planHandler(prompt, { label }) {
+        const round = Number(/:r(\d+):/.exec(label)[1]);
+        const ids = openIds(prompt);
+        if (label.startsWith('v2:plan:')) {
+          if (round === 1) return planDraft();
+          const checks = round === finalRound ? 'Test empty input at both callers.' : 'Test empty input at the primary caller.';
+          assert.equal(ids.length, 1);
+          if (round === finalRound) {
+            assert.match(prompt, /The secondary caller skips empty-input validation/);
+            assert.equal(ids[0].lens, 'engineering');
+          }
+          return planDraft(checks, { responses: [{ id: ids[0].id, kind: 'revision', section: 'checks', evidence: checks }] });
+        }
+        const lens = label.split(':')[3];
+        const dispositions = ids.filter((entry) => entry.lens === lens).map(({ id }) => disposition(id));
+        if (round === finalRound) {
+          assert.match(prompt, /Review mode: full.+prior coverage is incomplete or unbounded/);
+          return { verdict: 'clean', dispositions };
+        }
+        if (round < blockingRound) return lens === 'architecture' ? { verdict: 'changes_requested', findings: [planFinding()] } : { verdict: 'clean' };
+        if (widened && !label.includes(':wide:')) {
+          assert.match(prompt, /Review mode: delta/);
+          return { verdict: 'clean', broaderImpact: lens === 'engineering' ? broaderImpact : '', dispositions };
+        }
+        if (widened) {
+          wideCalls++;
+          assert.match(prompt, /Review mode: full.+an independent lens could not bound the delta/);
+          assert.equal(ids[0]?.lens, 'architecture', 'A delta that widens cannot close the prior finding');
+        }
+        return lens === 'engineering'
+          ? { verdict: 'changes_requested', findings: [broaderFinding], broaderImpact }
+          : { verdict: 'clean', dispositions };
+      } });
+      const assessment = journal.read(`${key}:assessment:${blockingRound}`);
+      assert.equal(assessment?.complete, true, result.blocker);
+      assert.equal(assessment.accepted, false);
+      assert.equal(assessment.broader, true);
+      assert.deepEqual(assessment.outstanding.map(({ evidence }) => evidence), [broaderFinding.evidence]);
+      assert.deepEqual(assessment.closed, widened ? journal.read(`${key}:assessment:1`).added : []);
+      assert.equal(wideCalls, widened ? 3 : 0);
+      assert.equal(result.status, 'verified-draft', result.blocker);
+      assert.equal(builds, 1);
+      assert.equal(result.repairs.consumed, 0);
+    });
+  });
+
+  test('#213 historical unversioned Plan receipts keep their original incomplete assessment on recovery', async (t) => {
+    for (const unsupported of [false, true]) await t.test(unsupported ? 'unknown version holds' : 'legacy incomplete round is retained', async (t) => {
+      const { journal } = localJournal(t);
+      const overrides = new Map();
+      const fx = beginRepairScenario({ fixtureJournal: { ...journal,
+        read: (key) => overrides.get(key) ?? journal.read(key),
+        claim(key, value) {
+          if (key.endsWith(':plan-v3:panel:1:initial')) {
+            const { semanticsVersion, ...legacy } = value;
+            assert.ok(semanticsVersion, 'New dispatches must version their receipt semantics');
+            return journal.claim(key, legacy);
+          }
+          if (key.includes(':plan-v3:lens:1:initial:')) {
+            const panel = key.replace(/:lens:1:initial:.+$/, ':panel:1:initial');
+            return journal.claim(key, { ...value, dispatch: digest(journal.read(panel)) });
+          }
+          return journal.claim(key, value);
+        },
+      } });
+      const admission = await fx.start({ maxPlanRounds: 2 });
+      const key = `${fx.runs.get(admission.runId).args.repairItem.key}:plan-v3`;
+      const first = await fx.run(admission, () => assert.fail('The historical incomplete round cannot authorize Build'), {
+        planHandler(_prompt, { label }) {
+          return label.startsWith('v2:plan:') ? planDraft()
+            : label.includes(':architecture:') ? { verdict: 'changes_requested', findings: [planFinding()], broaderImpact: 'Shared caller' }
+            : { verdict: 'clean' };
+        },
+      });
+      assert.equal(first.planHold.kind, 'incomplete');
+      assert.equal(first.planHold.round, 1);
+      assert.equal(first.repairs.consumed, 0);
+      const assessmentKey = `${key}:assessment:1`;
+      const panelKey = `${key}:panel:1:initial`;
+      const lensKeys = journal.keysWithPrefix(`${key}:lens:1:initial:`);
+      assert.equal(lensKeys.length, 3);
+      const historical = [assessmentKey, panelKey, ...lensKeys].map((receipt) => [receipt, journal.read(receipt)]);
+      assert.equal(journal.read(assessmentKey).accepted, false);
+      if (unsupported) {
+        const unknown = { ...journal.read(panelKey), semanticsVersion: 999 };
+        overrides.set(panelKey, unknown);
+        for (const lens of lensKeys) overrides.set(lens, { ...journal.read(lens), dispatch: digest(unknown) });
+      }
+      let builds = 0;
+      const next = await fx.run(await fx.start(), (_prompt, { label }) => {
+        if (!label.startsWith('v2:build:')) return cleanReview();
+        builds++;
+        return buildHead(fx.state);
+      }, { planHandler(prompt, { label }) {
+        assert.equal(unsupported, false, 'Unknown dispatch semantics cannot be used to continue');
+        assert.match(label, /:r2:/, 'A historical round cannot be replayed');
+        const [{ id }] = openIds(prompt);
+        assert.deepEqual([id], first.planProgress.open);
+        if (label.startsWith('v2:plan:')) {
+          assert.match(prompt, /Same-item recovery/);
+          const checks = 'Cover the reported empty-input case.';
+          return planDraft(checks, { responses: [{ id, kind: 'revision', section: 'checks', evidence: checks }] });
+        }
+        return { verdict: 'clean', dispositions: label.includes(':architecture:') ? [disposition(id)] : [] };
+      } });
+      assert.equal(next.repairs.consumed, 0);
+      for (const [receipt, value] of historical) assert.deepEqual(journal.read(receipt), value);
+      assert.equal(builds, unsupported ? 0 : 1);
+      if (unsupported) {
+        assert.equal(next.planHold.kind, 'evidence');
+        assert.equal(journal.read(`${key}:round:2`), undefined);
+      } else {
+        assert.equal(next.status, 'verified-draft', next.blocker);
+        assert.equal(next.planProgress.round, 2);
+        assert.deepEqual(next.planProgress.closed, first.planProgress.open);
+      }
+    });
+  });
+
   test('#204 recovery after an attributable Build restores the accepted private Plan or holds', async (t) => {
     for (const mode of ['private', 'published', 'missing lens']) await t.test(mode, async (t) => {
       const { journal } = localJournal(t);
