@@ -322,7 +322,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const admitted = await session.workflow.start(workflowV2 ?? workflowV2Name, {
       args: workflowArgs,
       notifyOnComplete: true,
-      logPhaseNames: true,
+      logPhaseNames: false,
     });
     assert(typeof admitted?.runId === 'string' && admitted.runId, 'Workflow start did not return a verified runId');
     const record = { version: 2, engine: 'v2', attempt: nextAttempt, runId: admitted.runId, scope,
@@ -352,7 +352,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const hold = await executionModeHold(session);
     if (hold) return hold;
     invocation?.signal?.throwIfAborted();
-    const resumed = await session.workflow.resume(latest.record.runId, { notifyOnComplete: true, logPhaseNames: true });
+    const resumed = await session.workflow.resume(latest.record.runId, { notifyOnComplete: true, logPhaseNames: false });
     assert(resumed?.runId === latest.record.runId, 'Resumed native run differs from the admission receipt');
     return {
       engine: 'v2',

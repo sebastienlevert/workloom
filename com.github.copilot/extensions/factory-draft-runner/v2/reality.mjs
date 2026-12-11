@@ -177,6 +177,8 @@ export function createReality({
       baseSha: pr.base?.sha,
       baseRef: pr.base?.ref,
       headRef: pr.head?.ref,
+      headRepoFullName: pr.head?.repo?.full_name ?? null,
+      baseRepoFullName: pr.base?.repo?.full_name ?? null,
       mergeCommitSha: pr.merge_commit_sha ?? null,
     };
   }
@@ -985,6 +987,7 @@ export function createReality({
     return {
       merged: true,
       mergeCommitSha: verifiedPr.mergeCommitSha,
+      baseRepoFullName: verifiedPr.baseRepoFullName,
       issueClosed: verifiedIssue.state === 'closed',
     };
   }

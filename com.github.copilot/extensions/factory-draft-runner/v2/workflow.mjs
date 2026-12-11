@@ -317,7 +317,19 @@ export function defineAutonomousWorkflow({
       const phaseOverrides = args.phases ?? {};
 
       const phaseCfg = (name) => resolvePhaseConfig(phaseOverrides, models, name);
-      const reporter = createV2Reporter({ ctx, scope, now });
+      const observedHeads = new Map();
+      const targetRepository = (repository) =>
+        typeof repository === 'string' && repository.toLowerCase() === scope.repository.toLowerCase() ? repository : null;
+      const headKey = (pr, sha) => JSON.stringify([pr, sha]);
+      const observePrHead = (live, number = live?.number) => {
+        if (live && live.number === number) {
+          observedHeads.set(headKey(number, live.headSha), targetRepository(live.baseRepoFullName) && live.headRepoFullName);
+        }
+      };
+      const headRepository = (pr, sha) => observedHeads.get(headKey(pr, sha));
+      const reporter = createV2Reporter({ ctx, scope, headRepository, now });
+      const baseCommit = (sha) => reporter.formatCommit(sha, scope.repository);
+      const prCommit = (pr, sha) => reporter.formatCommit(sha, headRepository(pr, sha));
       let itemEvidence;
       const refreshEvidence = () => {
         itemEvidence = readItemEvidence(journal, item.key);
@@ -339,7 +351,7 @@ export function defineAutonomousWorkflow({
         repoDir: args.repoDir,
       });
 
-      const finish = (fields) => {
+      const finish = (fields, mergeRepository) => {
         const outcome = {
           engine: 'v2',
           runId: ctx.runId,
@@ -352,7 +364,7 @@ export function defineAutonomousWorkflow({
           ...(latestPanelScope ? { reviewScope: latestPanelScope } : {}),
           ...(fields.blocker ? { blocker: sanitizeText(fields.blocker) } : {}),
         };
-        outcome.report = reporter.formatFinishTable(outcome);
+        outcome.report = reporter.formatFinishTable(outcome, mergeRepository);
         try { ctx.log(outcome.report); } catch { /* Best-effort logging. */ }
         return outcome;
       };
@@ -466,18 +478,25 @@ export function defineAutonomousWorkflow({
         return current;
       };
       let existingPr = await reality.findPrByBranch(scope.branch, ctx.signal);
+      observePrHead(existingPr);
       if (item && existingPr && existingPr.state !== 'open' && existingPr.state !== 'merged') {
         throw new CandidateHold('The admitted branch has a closed PR; reconcile the original destination before another write.');
       }
       if (existingPr?.state === 'merged') {
+        let mergedPr = existingPr;
         if (item) {
           const live = await reality.readPr(existingPr.number, ctx.signal);
           if (!ownsPr(live) || live.state !== 'merged' || live.headSha !== existingPr.headSha || !live.mergeCommitSha ||
               !new RegExp(`^Closes #${scope.issue}\\b`, 'm').test(live.body)) {
             throw new CandidateHold('Merged PR could not be attributed to this admitted item.');
           }
+          observePrHead(live, existingPr.number);
+          mergedPr = live;
         }
-        reporter.logPhase('Discover', 'passed', `PR #${existingPr.number} is already merged as ${existingPr.mergeCommitSha?.slice(0, 7) ?? 'verified'}.`, {
+        const mergeRepository = mergedPr.number === existingPr.number && mergedPr.mergeCommitSha === existingPr.mergeCommitSha
+          ? targetRepository(mergedPr.baseRepoFullName) : null;
+        const mergeLabel = existingPr.mergeCommitSha ? reporter.formatCommit(existingPr.mergeCommitSha, mergeRepository) : 'verified';
+        reporter.logPhase('Discover', 'passed', `PR #${existingPr.number} is already merged as ${mergeLabel}.`, {
           pr: existingPr,
           headSha: existingPr.headSha,
           elapsedMs: now() - discoverStart,
@@ -491,7 +510,7 @@ export function defineAutonomousWorkflow({
           baseSha: existingPr.baseSha,
           mergeCommit: existingPr.mergeCommitSha,
           issueClosed: issue.state === 'closed',
-        });
+        }, mergeRepository);
       }
       if (issue.state !== 'open') {
         reporter.logPhase('Discover', 'blocked', `Issue #${scope.issue} is ${issue.state}, not open.`, { elapsedMs: now() - discoverStart });
@@ -513,6 +532,7 @@ export function defineAutonomousWorkflow({
           if (!ownsPr(live) || live.state !== 'open' || live.headSha !== existingPr.headSha) {
             throw new CandidateHold('Existing PR ownership or head does not match the admitted item.');
           }
+          observePrHead(live, existingPr.number);
         }
         const uncertain = itemEvidence.writes.find((write) => {
           const outcome = itemEvidence.outcomes.get(write.ordinal);
@@ -560,8 +580,8 @@ export function defineAutonomousWorkflow({
         'Discover',
         'passed',
         existingPr
-          ? `Reusing open PR #${existingPr.number} (${initialWt.commitsAhead} commit(s) ahead of ${scope.base} @ ${initialSync.baseSha.slice(0, 7)}); sync=${initialSync.status}.`
-          : `Worktree ready on ${scope.branch} (${initialWt.commitsAhead} commit(s) ahead of ${scope.base} @ ${initialSync.baseSha.slice(0, 7)}); sync=${initialSync.status}.`,
+          ? `Reusing open PR #${existingPr.number} (${initialWt.commitsAhead} commit(s) ahead of ${scope.base} @ ${baseCommit(initialSync.baseSha)}); sync=${initialSync.status}.`
+          : `Worktree ready on ${scope.branch} (${initialWt.commitsAhead} commit(s) ahead of ${scope.base} @ ${baseCommit(initialSync.baseSha)}); sync=${initialSync.status}.`,
         { pr: existingPr, headSha: initialWt.headSha, elapsedMs: now() - discoverStart }
       );
 
@@ -816,6 +836,7 @@ export function defineAutonomousWorkflow({
             live.baseRef !== scope.base || item && !ownsPr(live)) {
           candidateHold(`PR #${pr.number} identity, state, head or target branch changed.`);
         }
+        observePrHead(live, pr.number);
         if (endpoint === 'draft' && item && live.isDraft !== true) {
           candidateHold(`PR #${pr.number} is no longer a draft; the selected endpoint was not verified.`);
         }
@@ -858,6 +879,8 @@ export function defineAutonomousWorkflow({
         });
       }
 
+      const logIntegratedBase = () => reporter.logPhase('Address (sync)', 'passed',
+        `Merged latest ${scope.base} (${baseCommit(baseSha)}) cleanly into ${scope.branch}.`, { pr, headSha });
       const transitionLimit = item ? maxTransitions : maxIterations;
       converge: for (let iter = priorIters + 1; iter <= transitionLimit; iter++) {
         ctx.signal?.throwIfAborted();
@@ -892,7 +915,7 @@ export function defineAutonomousWorkflow({
           headSha = sync.headSha;
           if (item) observedCheckout = await observeSync(sync, observedCheckout);
           if (sync.status === 'merged') {
-            reporter.logPhase('Address (sync)', 'passed', `Merged latest ${scope.base} (${baseSha.slice(0, 7)}) cleanly into ${scope.branch}.`, { pr, headSha });
+            logIntegratedBase();
           } else if (sync.status === 'conflicts') {
             nextTask = 'resolve-conflicts';
             taskDetails = `Conflicted files after merging ${scope.base} (${baseSha.slice(0, 12)}):\n${sync.conflictFiles.join('\n')}`;
@@ -1158,6 +1181,7 @@ export function defineAutonomousWorkflow({
           continue;
         }
         if (prePushSync.status === 'merged' || headSha !== validatedHead || baseSha !== validatedBase) {
+          if (prePushSync.status === 'merged') logIntegratedBase();
           ctx.phase('Test');
           const postMergeVal = await reality.runValidation({
             worktree: scope.worktree,
@@ -1214,13 +1238,15 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         const livePr = await reality.readPr(pr.number, ctx.signal);
+        observePrHead(livePr, pr.number);
         if (livePr?.headSha === headSha) pr = { ...pr, ...livePr };
         if (!item) pr = { ...pr, headSha };
         lastCandidate = { issueUrl: issue.url, pr: pr.number, prUrl: pr.url, headSha, baseSha, planUrl };
+        const pushedCommit = reporter.formatCommit(pushedHead, headRepository(pr.number, pushedHead) ?? scope.repository);
         reporter.logPhase(
           'Build',
           'passed',
-          pr.created ? `Pushed ${headSha.slice(0, 7)} and opened draft PR #${pr.number}.` : `Pushed ${headSha.slice(0, 7)} to PR #${pr.number}.`,
+          pr.created ? `Pushed ${pushedCommit} and opened draft PR #${pr.number}.` : `Pushed ${pushedCommit} to PR #${pr.number}.`,
           { pr, headSha, links: [{ label: `PR #${pr.number}`, url: pr.url }], record: false }
         );
 
@@ -1313,7 +1339,7 @@ export function defineAutonomousWorkflow({
             refreshEvidence();
           }
           reporter.logPhase('Review', 'started', mode === 'full'
-            ? `Full candidate panel: ${wideningReason}.` : `Delta candidate panel from ${baseline.headSha.slice(0, 12)}.`, { pr, headSha });
+            ? `Full candidate panel: ${wideningReason}.` : `Delta candidate panel from ${prCommit(pr.number, baseline.headSha)}.`, { pr, headSha });
           panel = await runReviewPanel({
             subject: 'candidate',
             labelPrefix: item ? `v2:review:panel-${itemEvidence.panels.at(-1).sequence}:${headSha}` : `v2:review:iter-${iter}`,
@@ -1562,7 +1588,7 @@ export function defineAutonomousWorkflow({
         let ciPauseCount = 0;
         while (ci.status === 'pending') {
           for (let poll = 0; ci.status === 'pending' && poll < ciMaxPolls; poll++) {
-            reporter.logPhase('Deliver', 'pending', `Waiting for CI checks on ${headSha.slice(0, 7)} (${poll + 1}/${ciMaxPolls}).`, {
+            reporter.logPhase('Deliver', 'pending', `Waiting for CI checks on ${prCommit(pr.number, headSha)} (${poll + 1}/${ciMaxPolls}).`, {
               pr,
               headSha,
               record: false,
@@ -1573,7 +1599,7 @@ export function defineAutonomousWorkflow({
           if (ci.status !== 'pending') break;
           if (typeof ctx.pause === 'function' && ciPauseCount < maxCiPauses) {
             ciPauseCount++;
-            reporter.logPhase('Deliver', 'paused', `Pausing (${ciPauseCount}/${maxCiPauses}) while CI checks remain pending on ${headSha.slice(0, 7)}.`, {
+            reporter.logPhase('Deliver', 'paused', `Pausing (${ciPauseCount}/${maxCiPauses}) while CI checks remain pending on ${prCommit(pr.number, headSha)}.`, {
               pr,
               headSha,
             });
@@ -1653,7 +1679,7 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         if (gate.baseMoved) {
-          reporter.logPhase('Deliver', 'pending', `Base moved to ${gate.liveBase?.slice(0, 7)} at merge gate; syncing and re-verifying.`, { pr, headSha });
+          reporter.logPhase('Deliver', 'pending', `Base moved to ${baseCommit(gate.liveBase)} at merge gate; syncing and re-verifying.`, { pr, headSha });
           lastBlocker = gate.reason;
           consumeIteration('base-moved-merge-gate');
           continue;
@@ -1696,12 +1722,13 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         if (mergeOutcome.baseMoved) {
-          reporter.logPhase('Deliver', 'pending', `Base moved to ${mergeOutcome.liveBase?.slice(0, 7)} right before merge; syncing and re-verifying.`, { pr, headSha });
+          reporter.logPhase('Deliver', 'pending', `Base moved to ${baseCommit(mergeOutcome.liveBase)} right before merge; syncing and re-verifying.`, { pr, headSha });
           lastBlocker = `Base ${scope.base} moved before merge submission.`;
           consumeIteration('base-moved-pre-merge');
           continue;
         }
-        reporter.logPhase('Deliver', 'passed', `Merged PR #${pr.number} as ${mergeOutcome.mergeCommitSha?.slice(0, 7)}.`, {
+        const mergeRepository = targetRepository(mergeOutcome.baseRepoFullName);
+        reporter.logPhase('Deliver', 'passed', `Merged PR #${pr.number} as ${reporter.formatCommit(mergeOutcome.mergeCommitSha, mergeRepository)}.`, {
           pr,
           headSha,
           elapsedMs: now() - deliverStart,
@@ -1720,7 +1747,7 @@ export function defineAutonomousWorkflow({
           reviewUrl,
           proofUrl,
           iterations: iter,
-        });
+        }, mergeRepository);
       }
 
       return finish({
