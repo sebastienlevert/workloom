@@ -9,6 +9,7 @@ const exactHash = /^[a-f0-9]{64}$/;
 const exactTree = /^[a-f0-9]{40}$/;
 const contextLimit = 8;
 const promptLimit = 128_000;
+const panelSemanticsVersion = 2;
 const recoverableHolds = new Set(['external', 'incomplete', 'invalid', 'planner', 'prerequisite', 'unchanged', 'overflow']);
 
 export const canContinuePlanHold = (kind, round, maximum) => recoverableHolds.has(kind) && round < maximum;
@@ -255,6 +256,15 @@ function assess(snapshot, open, results, complete, mode) {
     accepted: complete && !(mode === 'delta' && broader) && !outstanding.length && results.every(({ verdict }) => verdict === 'clean') };
 }
 
+const panelDispatch = (snapshot, review, lenses, open, versioned = true) => ({
+  revision: snapshot.revision, runId: snapshot.runId, binding: snapshot.binding, review, lenses, openHash: digest(open),
+  ...(versioned && { semanticsVersion: panelSemanticsVersion }),
+});
+
+const widenedAssessment = (delta, full) => ({
+  ...full, added: [...new Set([...delta.added, ...full.added])], broader: full.complete && full.broader,
+});
+
 export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, lenses, maximum, planner, reviewer, reporter,
   readAgent, readContext }) {
   const mem = new Map();
@@ -289,7 +299,9 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
   };
   const readStage = (round, stage, snapshot, review, open, binding) => {
     const dispatch = read(`panel:${round}:${stage}`);
-    const wanted = { revision: snapshot.revision, runId: snapshot.runId, binding: snapshot.binding, review, lenses, openHash: digest(open) };
+    const versioned = dispatch && Object.hasOwn(dispatch, 'semanticsVersion');
+    assert(!versioned || dispatch.semanticsVersion === panelSemanticsVersion, 'Unsupported Plan panel receipt semantics.');
+    const wanted = panelDispatch(snapshot, review, lenses, open, versioned);
     assert(dispatch && equal(dispatch, wanted), 'Plan dispatch binding or verified delta is missing or stale.');
     const results = lenses.flatMap((lens) => {
       const receipt = read(`lens:${round}:${stage}:${lens}`);
@@ -312,7 +324,9 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       }
       return provisional ? [{ ...validate(provisional), valid: false, dispositions: [] }] : [];
     });
-    const complete = results.length === lenses.length && results.every(({ valid, broader }) => valid && !(review.mode === 'full' && broader));
+    const allReceiptsValid = results.length === lenses.length && results.every(({ valid }) => valid);
+    // Unversioned dispatches retain their original completeness rule so stored assessments still match.
+    const complete = allReceiptsValid && (versioned || review.mode !== 'full' || results.every(({ broader }) => !broader));
     return { results, assessment: assess(snapshot, open, results, complete, review.mode) };
   };
   const progressOf = (round, assessment) => ({ round, mode: assessment.mode,
@@ -364,7 +378,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         const widened = reviewScope(snapshot, prior, assessment.outstanding, 'an independent lens could not bound the delta');
         if (read(`panel:${round}:wide`)) {
           const full = readStage(round, 'wide', snapshot, widened, assessment.outstanding, binding).assessment;
-          assessment = { ...full, added: [...new Set([...assessment.added, ...full.added])], broader: false };
+          assessment = widenedAssessment(assessment, full);
         } else assessment = { ...assessment, complete: false, accepted: false };
       }
       progress = progressOf(round, assessment);
@@ -392,7 +406,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
   };
 
   async function runStage({ round, stage, snapshot, review, open, binding }) {
-    const dispatch = { revision: snapshot.revision, runId: snapshot.runId, binding: snapshot.binding, review, lenses, openHash: digest(open) };
+    const dispatch = panelDispatch(snapshot, review, lenses, open);
     const params = { issue, repository: scope.repository, endpoint: scope.endpoint ?? 'draft', baseSha: binding.baseSha,
       discovery: binding.discovery, revision: snapshot.revision, review, snapshot, open, guidance: reviewer.guidance };
     for (const lens of lenses) checkPrompt(planReviewPrompt({ ...params, lens }));
@@ -533,7 +547,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         if (review.mode === 'delta' && assessment.complete && assessment.broader) {
           const widened = reviewScope(snapshot, prior, assessment.outstanding, 'an independent lens could not bound the delta');
           const full = await runStage({ round, stage: 'wide', snapshot, review: widened, open: assessment.outstanding, binding });
-          assessment = { ...full, added: [...new Set([...assessment.added, ...full.added])], broader: false };
+          assessment = widenedAssessment(assessment, full);
         }
         store(`assessment:${round}`, assessment);
         progress = progressOf(round, assessment);

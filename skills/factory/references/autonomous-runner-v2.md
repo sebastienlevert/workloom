@@ -57,9 +57,13 @@ and optional `guidance`):
   dependencies, plus open findings and proposed responses. Lenses can request the
   complete current draft and pinned source ranges. Every lens sees the entire
   dependency map and must independently verify the impact boundary before its
-  prior coverage carries forward. An unverified boundary, changed scope,
-  approach, base, or input binding widens review; missing or inconsistent
-  evidence holds.
+  prior coverage carries forward. A delta with broader impact or an unverified
+  boundary widens to a full panel. Changed scope, approach, base, or input
+  binding also requires full review. Missing or inconsistent receipts hold.
+  Broader impact alone does not make a full panel incomplete; reviewers report
+  blockers as concrete findings. Broader impact from a complete full panel
+  also prevents the next panel from using a delta. New dispatches bind the
+  receipt semantics; unversioned receipts retain their original rules on recovery.
   Independent lens receipts are bound to immutable private snapshots. Every lens
   must be accounted for and the originating lens must explicitly verify closure of
   each P0/P1 blocker. Partial panels retain blockers but cannot close them.
