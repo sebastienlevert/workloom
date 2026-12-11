@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { digest } from '../journal.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
@@ -10,6 +11,117 @@ export const issueAcceptance = (issue, number) => {
 
 export const boundedText = (value, limit = 1_500) => sanitizeText(value).slice(0, limit);
 
+export const reviewLimits = Object.freeze({
+  deltaInline: 48_000, fullInline: 160_000, patchBytes: 384_000, sectionBytes: 32_000,
+  sections: 20, inventoryBytes: 64_000, promptBytes: 128_000, inlinePromptBytes: 256_000,
+  calls: 144, comparisons: 2, related: 2, contextRanges: 2, contextLines: 120,
+  blobBytes: 512_000, contextBytes: 24_000, findingBytes: 24_000,
+});
+export const byteHash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+export function exactUtf8(bytes) {
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  assert(Buffer.from(text).equals(bytes), 'UTF-8 does not round-trip.');
+  return text;
+}
+
+export function sectionPatch(bytes, hash) {
+  const boundaries = [];
+  let fileStart = 0;
+  for (let start = 0; start < bytes.length;) {
+    const header = bytes.subarray(start, start + 11).toString('ascii');
+    if (header === 'diff --git ') {
+      fileStart = start;
+      boundaries.push({ start, fileStart, hunkStart: null });
+    } else if (header.startsWith('@@ ') || header.startsWith('@@@ ')) {
+      boundaries.push({ start, fileStart, hunkStart: start });
+    }
+    const newline = bytes.indexOf(10, start);
+    if (newline < 0) break;
+    start = newline + 1;
+  }
+  const sections = [];
+  for (let start = 0; start < bytes.length;) {
+    let end = Math.min(start + reviewLimits.sectionBytes, bytes.length);
+    if (end < bytes.length) {
+      const useful = ({ start: offset }) => offset >= start + reviewLimits.sectionBytes / 2 && offset <= end;
+      const boundary = boundaries.findLast((entry) => useful(entry) && entry.hunkStart === null) ??
+        boundaries.findLast(useful);
+      const lineEnd = bytes.lastIndexOf(10, end - 1) + 1;
+      end = boundary?.start ?? (lineEnd >= start + reviewLimits.sectionBytes / 2 ? lineEnd : end);
+      while ((bytes[end] & 0xc0) === 0x80) end--;
+    }
+    const at = (offset) => {
+      const context = boundaries.findLast((entry) => entry.start <= offset);
+      return context ? [context.fileStart, context.hunkStart] : [null, null];
+    };
+    const part = bytes.subarray(start, end);
+    sections.push({ id: sections.length + 1, start, end, hash: byteHash(part),
+      context: [at(start), at(end - 1)], text: exactUtf8(part) });
+    start = end;
+  }
+  assert(verifySections({ sections, bytes: bytes.length, hash }), 'Sectioned patch did not reconstruct exactly.');
+  return sections;
+}
+
+export function verifySections({ sections, bytes, hash }) {
+  if (!Array.isArray(sections) || !sections.length || sections.length > reviewLimits.sections ||
+      !Number.isSafeInteger(bytes) || bytes > reviewLimits.patchBytes) return false;
+  let next = 0;
+  const parts = [];
+  for (const [index, section] of sections.entries()) {
+    if (!section || section.id !== index + 1 || section.start !== next || typeof section.text !== 'string' ||
+        !Array.isArray(section.context) || section.context.length !== 2 ||
+        section.context.some((point) => !Array.isArray(point) || point.length !== 2 ||
+          point.some((offset) => offset !== null && (!Number.isSafeInteger(offset) || offset < 0 || offset >= bytes))) ||
+        !Number.isSafeInteger(section.end) || section.end <= next || section.end > bytes) return false;
+    const part = Buffer.from(section.text);
+    if (part.length !== section.end - next || part.length > reviewLimits.sectionBytes ||
+        part.toString('utf8') !== section.text || byteHash(part) !== section.hash) return false;
+    parts.push(part);
+    next = section.end;
+  }
+  return next === bytes && byteHash(Buffer.concat(parts)) === hash;
+}
+
+export const patchManifest = (diff) => ({
+  bytes: diff.bytes,
+  filesHash: digest(diff.files),
+  sections: diff.sections.map(({ text: _text, ...section }) => section),
+});
+
+export const reviewDispatchBinding = (panel, lens, section) => digest([
+  panel.sequence, panel.mode, panel.fromSha, panel.headSha, panel.baseSha, panel.inputs,
+  panel.patchHash, panel.manifest, panel.lenses, lens, section,
+]);
+
+export const sectionReceiptKey = (sequence, lens, id) => `section-review:${sequence}:${lens}:${id}`;
+export function reviewCoverage(panel, read) {
+  const manifest = panel?.manifest;
+  if (!manifest || !Array.isArray(manifest.sections) || !manifest.sections.length ||
+      manifest.sections.length > reviewLimits.sections || !Number.isSafeInteger(manifest.bytes) ||
+      manifest.bytes > reviewLimits.patchBytes || !Array.isArray(panel.lenses) ||
+      !panel.lenses.length || new Set(panel.lenses).size !== panel.lenses.length) return null;
+  const hash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  if (!hash(panel.patchHash) || !hash(manifest.filesHash)) return null;
+  let end = 0;
+  for (const [index, section] of manifest.sections.entries()) {
+    if (section?.id !== index + 1 || section.start !== end || !Number.isSafeInteger(section.end) ||
+        section.end <= end || section.end - end > reviewLimits.sectionBytes || !hash(section.hash)) return null;
+    end = section.end;
+  }
+  if (end !== manifest.bytes) return null;
+  const receipts = [];
+  for (const lens of panel.lenses) {
+    for (const section of [...manifest.sections, null]) {
+      const receipt = read(sectionReceiptKey(panel.sequence, lens, section?.id ?? 'final'));
+      if (receipt?.binding !== reviewDispatchBinding(panel, lens, section) ||
+          !hash(receipt.promptHash) || !hash(receipt.resultHash)) return null;
+      receipts.push(receipt);
+    }
+  }
+  return digest(receipts);
+}
+
 export function readItemEvidence(journal, itemKey) {
   const prefix = `${itemKey}:`;
   const entries = journal.keysWithPrefix(prefix).map((key) => [key.slice(prefix.length), journal.read(key)]);
@@ -18,14 +130,29 @@ export function readItemEvidence(journal, itemKey) {
   const panels = entries.filter(([key]) => /^panel:\d+$/.test(key)).map(([, value]) => value)
     .sort((a, b) => a.sequence - b.sequence);
   const byKey = new Map(entries);
+  const sectionFindings = new Map();
+  for (const [key, receipt] of entries) {
+    const match = /^section-findings:(\d+):/.exec(key);
+    if (!match) continue;
+    const sequence = Number(match[1]);
+    if (!sectionFindings.has(sequence)) sectionFindings.set(sequence, []);
+    sectionFindings.get(sequence).push(receipt);
+  }
   const assessments = [];
-  for (const { sequence, lenses } of panels) {
-    const settled = byKey.get(`assessment:${sequence}`) ?? byKey.get(`observed-findings:${sequence}`);
+  for (const panel of panels) {
+    const { sequence, lenses } = panel;
+    const review = byKey.get(`review:${sequence}`);
+    const settled = panel.manifest
+      ? review?.coverage && review.coverage === reviewCoverage(panel, (key) => byKey.get(key)) && review
+      : byKey.get(`assessment:${sequence}`) ?? byKey.get(`observed-findings:${sequence}`);
     if (settled) {
       assessments.push(settled);
       continue;
     }
-    const partial = (lenses ?? []).map((lens) => byKey.get(`lens-findings:${sequence}:${lens}`)).filter(Boolean);
+    const partial = [
+      ...(lenses ?? []).map((lens) => byKey.get(`lens-findings:${sequence}:${lens}`)).filter(Boolean),
+      ...(sectionFindings.get(sequence) ?? []),
+    ];
     if (!partial.length) continue;
     const previous = assessments.at(-1);
     const open = new Map((previous?.outstanding ?? []).map((finding) => [finding.id, finding]));
@@ -34,7 +161,7 @@ export function readItemEvidence(journal, itemKey) {
     }
     const outstanding = [...open.values()];
     const blocker = previous?.blocker ?? partial.find((receipt) => receipt.blocker)?.blocker ??
-      (Buffer.byteLength(JSON.stringify(outstanding)) > 24_000 ? 'Interrupted review exceeds the bounded finding ledger.' : undefined);
+      (Buffer.byteLength(JSON.stringify(outstanding)) > reviewLimits.findingBytes ? 'Interrupted review exceeds the bounded finding ledger.' : undefined);
     assessments.push({ sequence, outstanding, ...(blocker && { blocker }) });
   }
   return {
@@ -85,15 +212,18 @@ export function assessFindings(results, previous) {
     }
   }
   const outstanding = [...open.values()];
-  assert(Buffer.byteLength(JSON.stringify({ outstanding, resolved })) <= 24_000,
+  assert(Buffer.byteLength(JSON.stringify({ outstanding, resolved })) <= reviewLimits.findingBytes,
     'Independent findings exceed the bounded review evidence; manual reconciliation is required.');
   return { outstanding, resolved: resolved.filter(({ id }) => !open.has(id)) };
 }
 
 export function completeDiff(diff) {
-  return Boolean(diff && diff.truncated !== true && Array.isArray(diff.files) &&
-    typeof diff.patch === 'string' && (diff.patch.trim() || diff.files.length === 0) &&
-    !diff.patch.includes('...[diff truncated at '));
+  if (!diff || diff.problem || diff.truncated === true || !Array.isArray(diff.files) ||
+      diff.files.some((file) => typeof file !== 'string' || !file)) return false;
+  if (diff.sections !== undefined) return verifySections(diff);
+  return typeof diff.patch === 'string' && Boolean(diff.patch.trim() || diff.files.length === 0) &&
+    !diff.patch.includes('...[diff truncated at ') &&
+    (!diff.hash || diff.bytes === Buffer.byteLength(diff.patch) && diff.hash === byteHash(Buffer.from(diff.patch)));
 }
 
 const broadContractPath = /(?:^|\/)(?:AGENTS\.md|APPROVALS\.(?:md|ya?ml)|CODEOWNERS|package(?:-lock)?\.json|[^/]+\.schema\.json|extension\.json)$|^\.github\/|^skills\/[^/]+\/(?:SKILL\.md$|references\/.*contract\.md$)/i;
