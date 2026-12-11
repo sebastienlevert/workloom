@@ -1269,83 +1269,73 @@ test('#177 durable iteration budget: preserves remaining budget across crash and
   }
 });
 
-test('createReality.readPrFeedback retains trusted feedback across replies, revisions, and pages', async () => {
-  const cursors = [];
-  let commentPageHead = HEAD_SHA_1;
-  let finalHead = HEAD_SHA_1;
-  let repeatedCursor = false;
+const feedbackPage = (nodes, hasNextPage = false) => ({ nodes, pageInfo: { hasNextPage, endCursor: 'next-page' } });
+const feedbackComment = (id, body, login = 'bob', authorAssociation = 'COLLABORATOR', type = 'User') =>
+  ({ fullDatabaseId: String(id), body, author: { login, __typename: type }, authorAssociation });
+const feedbackThread = (id, comments, state = {}) => ({ id, path: 'src/index.mjs', line: 10,
+  isResolved: false, isOutdated: false, comments: feedbackPage(comments), ...state });
+const feedbackReview = (id, state, body, { login = 'bob', authorAssociation = 'COLLABORATOR', commit = HEAD_SHA_1,
+  submittedAt = new Date(Date.UTC(2026, 0, 1, 0, 0, id % 60)).toISOString() } = {}) => ({
+  fullDatabaseId: String(id), state, body, submittedAt, commit: { oid: commit },
+  author: { login, __typename: 'User' }, authorAssociation,
+});
+const feedbackResponse = (pullRequest) => ({ stdout: JSON.stringify({ data: { repository: { pullRequest } } }) });
+
+test('createReality.readPrFeedback retains trusted replies and old requests and reconciles verified dismissal', async () => {
+  let head = HEAD_SHA_1;
+  let calls = 0;
+  let changeHead = false;
   let feedbackChanged = false;
   let unknownIdentity;
-  const page = (nodes, endCursor = null) => ({ nodes, pageInfo: { hasNextPage: Boolean(endCursor), endCursor } });
-  const comment = (databaseId, body, login = 'bob', authorAssociation = 'COLLABORATOR', oid = HEAD_SHA_1, type = 'User') =>
-    ({ databaseId, body, author: { login, __typename: type }, authorAssociation, commit: { oid } });
-  const review = (id, state, body, { login = 'bob', association = 'COLLABORATOR', commit = HEAD_SHA_1 } = {}) =>
-    ({ id, state, body, commit_id: commit, user: { login, type: 'User' }, author_association: association });
   const reality = createReality({
     host: 'github.com',
     repository: 'octo/demo',
     actor: 'alice',
     exec: async (file, args, { input }) => {
-      if (file === 'gh' && args.includes('graphql')) {
-        const { query, variables: { owner, name, number, thread, after } } = JSON.parse(input);
-        assert.deepEqual({ owner, name, number }, { owner: 'octo', name: 'demo', number: 101 });
-        if (!query.includes('comments(')) {
-          return { stdout: JSON.stringify({ data: { repository: { pullRequest: { headRefOid: finalHead } } } }) };
-        }
-        cursors.push([thread ?? null, after]);
-        const threadPage = (id, comments, state = {}) => ({ id, path: 'src/index.mjs', line: 10,
-          isResolved: false, isOutdated: false, comments, ...state });
-        if (thread) {
-          assert.match(query, /comments\(first:\d+, after:\$after\)/);
-          assert.equal(thread, 'thread-1');
-          assert.equal(after, 'next-comment-page');
-          return { stdout: JSON.stringify({ data: {
-            repository: { pullRequest: { headRefOid: commentPageHead } },
-            node: { id: thread, comments: page([comment(3, 'Also cover retry on timeout.', 'charlie', 'MEMBER')],
-              repeatedCursor ? 'next-comment-page' : null) },
-          } }) };
-        }
-        assert.match(query, /comments\(first:\d+\)/);
-        const reviewThreads = after ? page([
-          threadPage('thread-4', page([
-            { ...comment(7, feedbackChanged ? 'Only guard against missing input.'
-              : 'Guard against empty input; the quoted marker is `<!-- workloom:v2-review:example -->`.', 'bob', 'COLLABORATOR', BASE_SHA),
-              ...(unknownIdentity === 'comment author' && { author: null }),
-              ...(unknownIdentity === 'comment association' && { authorAssociation: null }) },
-            comment(8, 'No change needed.', 'stranger', 'NONE'),
-            comment(9, 'Acknowledged.', 'robot', 'MEMBER', HEAD_SHA_1, 'Bot'),
-          ])),
-        ]) : page([
-          threadPage('thread-1', page([
-            comment(1, 'Guard against stale checkpoint retirement.', 'bob', 'COLLABORATOR', BASE_SHA),
-            comment(2, 'I fixed this.', 'alice', 'OWNER'),
-          ], 'next-comment-page'), { isResolved: feedbackChanged }),
-          threadPage('thread-2', page([comment(4, 'Resolved finding.')]), { isResolved: true }),
-          threadPage('thread-3', page([comment(5, 'Outdated finding.')]), { isOutdated: true }),
-        ], 'next-thread-page');
-        return { stdout: JSON.stringify({ data: { repository: { pullRequest: { headRefOid: HEAD_SHA_1, reviewThreads } } } }) };
-      }
-      if (file === 'gh' && args.includes('repos/octo/demo/pulls/101/reviews?per_page=100')) {
-        return { stdout: JSON.stringify([
-          { ...review(20, feedbackChanged ? 'DISMISSED' : 'CHANGES_REQUESTED', 'Still-active old request', { commit: BASE_SHA }),
-            ...(unknownIdentity === 'review author' && { user: null }),
-            ...(unknownIdentity === 'review association' && { author_association: undefined }) },
-          review(21, 'COMMENTED', 'Handle recovery after cancellation.'),
-          review(22, 'COMMENTED', 'Do not treat me as trusted.', { login: 'stranger', association: 'NONE' }),
-          review(23, 'COMMENTED', 'Old comment', { commit: BASE_SHA }),
-          review(24, 'CHANGES_REQUESTED', `${'Context. '.repeat(190)}\nHandle failed retries.`, { login: 'charlie' }),
-          review(25, 'COMMENTED', 'Self review', { login: 'alice' }),
-          review(26, 'COMMENTED', '<!-- workloom:v2-review:marker -->'),
-          review(27, 'COMMENTED', ''),
-          review(28, 'CHANGES_REQUESTED', 'Superseded request', { login: 'dana', commit: BASE_SHA }),
-          review(29, 'APPROVED', '', { login: 'dana' }),
-          review(30, 'DISMISSED', 'Dismissed request', { login: 'erin', commit: BASE_SHA }),
-          review(31, 'DISMISSED', 'An unrelated dismissed review by bob.'),
-          review(32, 'CHANGES_REQUESTED', '', { login: 'frank', commit: BASE_SHA }),
-          ...(feedbackChanged ? [review(33, 'APPROVED', '', { login: 'frank' })] : []),
-        ]) };
-      }
-      throw new Error(`Unexpected exec: ${file} ${args.join(' ')}`);
+      assert.equal(file, 'gh');
+      assert.ok(args.includes('graphql'));
+      const { query, variables } = JSON.parse(input);
+      assert.deepEqual(variables, { owner: 'octo', name: 'demo', number: 101 });
+      assert.match(query, /reviewThreads\(first:100\)[\s\S]*comments\(first:100\)[\s\S]*reviews\(first:100\)/);
+      calls++;
+      return feedbackResponse({
+        headRefOid: changeHead && calls % 2 === 0 ? HEAD_SHA_2 : head,
+        reviewThreads: feedbackPage([
+          feedbackThread('thread-1', [
+            feedbackComment(1, 'Guard against stale checkpoint retirement.'),
+            feedbackComment(2, 'I fixed this.', 'alice', 'OWNER'),
+            feedbackComment(3, 'Also cover retry on timeout.', 'charlie', 'MEMBER'),
+          ], { isResolved: feedbackChanged }),
+          feedbackThread('thread-2', [feedbackComment(4, 'Resolved finding.')], { isResolved: true }),
+          feedbackThread('thread-3', [feedbackComment(5, 'Outdated finding.')], { isOutdated: true }),
+          feedbackThread('thread-4', [
+            { ...feedbackComment(7, feedbackChanged ? 'Only guard against missing input.'
+              : 'Guard against empty input; the quoted marker is `<!-- workloom:v2-review:example -->`.'),
+            ...(unknownIdentity === 'comment author' && { author: null }),
+            ...(unknownIdentity === 'comment association' && { authorAssociation: null }) },
+            feedbackComment(8, 'No change needed.', 'stranger', 'NONE'),
+            feedbackComment(9, 'Acknowledged.', 'robot', 'MEMBER', 'Bot'),
+          ]),
+        ]),
+        reviews: feedbackPage([
+          { ...feedbackReview(6_291_245_416, feedbackChanged ? 'DISMISSED' : 'CHANGES_REQUESTED',
+            'Still-active old request', { commit: BASE_SHA }),
+          ...((feedbackChanged || unknownIdentity === 'review author') && { author: null }),
+          ...((feedbackChanged || unknownIdentity === 'review association') && { authorAssociation: null }) },
+          feedbackReview(21, 'COMMENTED', 'Handle recovery after cancellation.'),
+          feedbackReview(22, 'COMMENTED', 'Do not treat me as trusted.', { login: 'stranger', authorAssociation: 'NONE' }),
+          feedbackReview(23, 'COMMENTED', 'Old comment', { commit: BASE_SHA }),
+          feedbackReview(24, 'CHANGES_REQUESTED', `${'Context. '.repeat(190)}\nHandle failed retries.`, { login: 'charlie' }),
+          feedbackReview(25, 'COMMENTED', 'Self review', { login: 'alice' }),
+          feedbackReview(26, 'COMMENTED', '<!-- workloom:v2-review:marker -->'),
+          feedbackReview(27, 'COMMENTED', ''),
+          feedbackReview(29, 'APPROVED', '', { login: 'dana' }),
+          feedbackReview(28, 'CHANGES_REQUESTED', 'Superseded request', { login: 'dana', commit: BASE_SHA }),
+          feedbackReview(31, 'DISMISSED', 'An unrelated dismissed review by bob.'),
+          feedbackReview(32, 'CHANGES_REQUESTED', '', { login: 'frank', commit: BASE_SHA }),
+          ...(feedbackChanged ? [feedbackReview(33, 'APPROVED', '', { login: 'frank' })] : []),
+        ]),
+      });
     },
   });
 
@@ -1353,7 +1343,7 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
   const { entries: feedback, complete } = await reality.readPrFeedback(request);
   assert.equal(complete, true);
   assert.deepEqual(feedback.map(({ id }) => id),
-    ['thread:1', 'thread:3', 'thread:5', 'thread:7', 'review:21', 'review:23', 'review:20', 'review:24', 'review:32']);
+    ['thread:1', 'thread:3', 'thread:5', 'thread:7', 'review:21', 'review:23', 'review:6291245416', 'review:24', 'review:32']);
   assert.deepEqual(feedback[0], { id: 'thread:1', author: 'bob', path: 'src/index.mjs', line: 10,
     body: 'Guard against stale checkpoint retirement.' });
   assert.equal(feedback[2].outdated, true);
@@ -1363,11 +1353,10 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
   assert.equal(feedback[6].state, 'CHANGES_REQUESTED');
   assert.match(feedback[7].body, /Handle failed retries\.$/);
   assert.equal(feedback[8].body, '');
-  const traversal = [[null, null], ['thread-1', 'next-comment-page'], [null, 'next-thread-page']];
-  assert.deepEqual(cursors, traversal.concat(traversal));
+  assert.equal(calls, 2);
   for (const kind of ['comment author', 'comment association', 'review author', 'review association']) {
     unknownIdentity = kind;
-    const id = kind.startsWith('comment') ? 'thread:7' : 'review:20';
+    const id = kind.startsWith('comment') ? 'thread:7' : 'review:6291245416';
     const ledger = createFeedbackLedger();
     ledger.observe(101, { entries: feedback, complete });
     const partial = await reality.readPrFeedback({ ...request, requireComplete: false });
@@ -1378,71 +1367,61 @@ test('createReality.readPrFeedback retains trusted feedback across replies, revi
   }
   unknownIdentity = undefined;
   feedbackChanged = true;
-  const current = await reality.readPrFeedback({ ...request, requireComplete: false });
+  const current = await reality.readPrFeedback(request);
   assert.equal(current.complete, true);
   assert.deepEqual(current.entries.map(({ id }) => id), ['thread:5', 'thread:7', 'review:21', 'review:23', 'review:24']);
   assert.equal(current.entries[1].body, 'Only guard against missing input.');
-  finalHead = HEAD_SHA_2;
+  const ledger = createFeedbackLedger();
+  ledger.observe(101, { entries: feedback, complete });
+  assert.ok(!ledger.observe(101, current).some(({ id }) => id === 'review:6291245416'));
+  head = HEAD_SHA_2;
   assert.equal((await reality.readPrFeedback({ ...request, requireComplete: false })).complete, false);
   await assert.rejects(() => reality.readPrFeedback(request), /exact PR head/);
-  finalHead = HEAD_SHA_1;
-  feedbackChanged = false;
+  head = HEAD_SHA_1;
   await assert.rejects(() => reality.readPrFeedback({ ...request, headSha: HEAD_SHA_2 }), /exact PR head/);
-  commentPageHead = HEAD_SHA_2;
+  calls = 0;
+  changeHead = true;
   await assert.rejects(() => reality.readPrFeedback(request), /exact PR head/);
-  commentPageHead = HEAD_SHA_1;
-  repeatedCursor = true;
-  await assert.rejects(() => reality.readPrFeedback(request), /Review comment cursor could not be verified/);
 });
 
 test('createReality.readPrFeedback cannot retire feedback from a mixed paginated snapshot', async (t) => {
-  for (const kind of ['thread swap between pages', 'review dismissal changed during verification']) await t.test(kind, async () => {
-    let active = 'both';
-    let move = false;
+  for (const kind of ['thread state swaps', 'active thread has more comments', 'more review bodies', 'dismissal during verification']) await t.test(kind, async () => {
+    let mode = 'stable';
+    let reads = 0;
+    let pageReads = 0;
     const reality = createReality({ repository: 'octo/demo', actor: 'alice', async exec(_file, args, { input }) {
-      if (args.includes('graphql')) {
-        const { query, variables: { after } } = JSON.parse(input);
-        const pullRequest = { headRefOid: HEAD_SHA_1 };
-        if (query.includes('reviewThreads(')) {
-          if (after && move && kind === 'thread swap between pages') {
-            active = 'first';
-            move = false;
-          }
-          const id = after ? 'second' : 'first';
-          pullRequest.reviewThreads = {
-            nodes: [{ id, isOutdated: false, isResolved: active !== 'both' && id !== active, comments: {
-              nodes: [{ id: `comment-${id}`, body: `Retain ${id} coverage.`,
-                author: { login: 'bob', __typename: 'User' }, authorAssociation: 'COLLABORATOR' }],
-              pageInfo: { hasNextPage: false },
-            } }],
-            pageInfo: { hasNextPage: !after, endCursor: 'second' },
-          };
-        }
-        return { stdout: JSON.stringify({ data: { repository: { pullRequest } } }) };
-      }
-      assert.ok(args.includes('repos/octo/demo/pulls/101/reviews?per_page=100'));
-      const state = move && kind === 'review dismissal changed during verification' ? 'DISMISSED' : 'CHANGES_REQUESTED';
-      if (state === 'DISMISSED') move = false;
-      return { stdout: JSON.stringify([{ id: 20, state, body: 'Keep the fallback.',
-        user: { login: 'bob', type: 'User' }, author_association: 'COLLABORATOR' }]) };
+      assert.ok(args.includes('graphql'));
+      const { variables: { after } } = JSON.parse(input);
+      reads++;
+      if (after) pageReads++;
+      const swap = mode === 'changing' && kind === 'thread state swaps';
+      const extraComments = mode === 'changing' && kind === 'active thread has more comments';
+      const dismissed = mode === 'resolved' || mode === 'changing' && kind === 'dismissal during verification' && reads % 2 === 1;
+      const threads = [1, 2].map((id) => feedbackThread(`thread-${id}`, [
+        feedbackComment(id, `Retain thread ${id} coverage.`),
+      ], {
+        // Each traversal can see both pages resolved if the other thread is opened before the next page.
+        isResolved: swap || mode === 'resolved',
+        ...(extraComments && { comments: feedbackPage([], true) }),
+      }));
+      return feedbackResponse({ headRefOid: HEAD_SHA_1,
+        reviewThreads: swap ? feedbackPage([threads[after ? 1 : 0]], !after) : feedbackPage(threads),
+        reviews: feedbackPage([feedbackReview(20, dismissed ? 'DISMISSED' : 'CHANGES_REQUESTED', 'Keep the fallback.')],
+          mode === 'changing' && kind === 'more review bodies'),
+      });
     } });
     const ledger = createFeedbackLedger();
     const request = { pr: 101, headSha: HEAD_SHA_1 };
     ledger.observe(101, await reality.readPrFeedback({ ...request, requireComplete: true }));
-    const enableChange = () => {
-      active = kind === 'thread swap between pages' ? 'second' : 'both';
-      move = true;
-    };
-    enableChange();
+    mode = 'changing';
     const partial = await reality.readPrFeedback(request);
     assert.equal(partial.complete, false);
     assert.equal(ledger.observe(101, partial).length, 3);
-    enableChange();
-    await assert.rejects(() => reality.readPrFeedback({ ...request, requireComplete: true }), /feedback changed/);
-    if (kind === 'thread swap between pages') {
-      const verified = await reality.readPrFeedback({ ...request, requireComplete: true });
-      assert.deepEqual(ledger.observe(101, verified).map(({ id }) => id).sort(), ['review:20', 'thread:comment-first']);
-    }
+    await assert.rejects(() => reality.readPrFeedback({ ...request, requireComplete: true }),
+      kind === 'dismissal during verification' ? /feedback changed/ : /consistent snapshot across feedback pages/);
+    assert.equal(pageReads, 0, 'Cursor traversal cannot certify completeness, even if it would repeatedly return the same mixed state.');
+    mode = 'resolved';
+    assert.deepEqual(ledger.observe(101, await reality.readPrFeedback({ ...request, requireComplete: true })), []);
   });
 });
 
@@ -1562,9 +1541,11 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
     for (const mode of ['last iteration', 'restart after cleanup', 'restart before last-iteration settlement']) await t.test(mode, async (t) => {
       const maximum = mode === 'restart after cleanup' ? 2 : 1;
       let interrupted = false;
+      let unavailable = false;
+      const retained = { id: 'thread:50', author: 'bob', body: 'Keep the callback on restart.' };
       const fx = decisionScenario(t, { scope: makeScope({ issue: 182, endpoint: 'ready' }),
         initial: { pr: openCandidate(), headSha: HEAD_SHA_1, commitsAhead: 1, dirtyFiles: [' M watch.mjs'],
-          prFeedback: [{ id: 'thread:50', author: 'bob', body: 'Keep the callback on restart.' }] },
+          prFeedback: [retained] },
         verifyWorktree(state) {
           if (mode === 'restart before last-iteration settlement' && state.headSha === HEAD_SHA_2 && !interrupted) {
             interrupted = true;
@@ -1576,8 +1557,8 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
             interrupted = true;
             throw Object.assign(new Error('Stopped after checkout cleanup'), { name: 'AbortError' });
           }
-          if (interrupted) throw new Error('Best-effort feedback transport unavailable on resume');
-          return { entries: state.prFeedback, complete: state.headSha === HEAD_SHA_1 };
+          if (unavailable) throw new Error('Feedback transport unavailable on resume');
+          return state.prFeedback;
         },
       });
       const writes = [];
@@ -1597,7 +1578,6 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
         if (label.endsWith(':clean-dirty')) {
           assert.doesNotMatch(prompt, /Keep the callback on restart/);
           fx.state.dirtyFiles = [];
-          fx.state.prFeedback = []; // A later best-effort read cannot replace the feedback already observed.
           return buildHead(fx.state, HEAD_SHA_2);
         }
         assert.match(label, /fix-comments$/);
@@ -1609,6 +1589,16 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
         assert.equal(fx.state.validateCalls, 0);
         assert.equal(fx.state.pushCalls, 0);
         fx.reopenJournal();
+        unavailable = true;
+        const held = await fx.run(run, async () => assert.fail('A failed scan must not dispatch a worker after restart.'));
+        assert.equal(held.status, 'blocked', held.blocker);
+        assert.match(held.blocker, /Feedback transport unavailable on resume/);
+        const prefix = `v2:run:${run.runId}:pr-feedback:snapshot:101:`;
+        const [snapshot] = fx.journal.keysWithPrefix(prefix);
+        assert.equal(fx.journal.read(snapshot).rows[0].body, retained.body);
+        assert.equal(fx.state.validateCalls + fx.state.pushCalls + fx.state.readyCalls, 0);
+        fx.reopenJournal();
+        unavailable = false;
       }
       const result = await fx.run(run, handler);
       assert.equal(writes[0], 'v2:address:iter-1:clean-dirty');
@@ -1877,7 +1867,6 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
         scope: makeScope({ issue: 182, endpoint: 'ready' }),
         readPrFeedback(state, params) {
           if (!continued) return [];
-          assert.equal(params.requireComplete, true);
           assert.equal(params.pr, 101);
           reads.push(params.headSha);
           if (mode === 'incomplete scan') throw new Error('Review threads unavailable');
@@ -1960,95 +1949,6 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
           readPrFeedback: (state) => ({ entries: state.prFeedback, complete: state.prFeedback.length > 0 }),
         });
 
-        test('#182 complete feedback reconciliation survives restart and never repairs a superseded version', async (t) => {
-          for (const mode of ['edited comment', 'shortened request', 'dismissed request']) await t.test(mode, async (t) => {
-            const oversized = mode !== 'edited comment';
-            const old = oversized
-              ? { id: 'review:92', author: 'bob', state: 'CHANGES_REQUESTED', body: 'x'.repeat(50_000) }
-              : { id: 'thread:50', author: 'bob', body: 'Remove the retry.' };
-            const revised = { ...old, body: 'Keep the retry but bound it.' };
-            const active = mode === 'dismissed request' ? [] : [revised];
-            let complete = mode !== 'dismissed request';
-            const fx = decisionScenario(t, { scope: makeScope({ issue: 182, endpoint: 'ready' }),
-              initial: { pr: openCandidate(), headSha: HEAD_SHA_1, commitsAhead: 1, prFeedback: complete ? [old] : [] },
-              readPrFeedback: (state) => ({ entries: state.prFeedback, complete }),
-            });
-            const run = fx.seedLegacy(2);
-            if (!complete) {
-              assert.equal(fx.journal.claim(`v2:run:${run.runId}:pr-feedback:oversized:101`, {
-                reason: 'Trusted PR feedback review:92 exceeds the assessment bound; reconcile the full finding before proceeding.',
-              }), true);
-            }
-            const initial = await fx.run(run, async (prompt, { label }) => {
-              assert.match(label, /^v2:feedback:/);
-              assert.match(prompt, /Remove the retry/);
-              return { assessments: [] };
-            });
-            assert.equal(initial.status, 'blocked');
-            assert.match(initial.blocker, oversized ? /exceeds the assessment bound/ : /assessment was incomplete/);
-
-            fx.reopenJournal();
-            complete = false;
-            fx.state.prFeedback = oversized ? active : [];
-            const partial = await fx.run(run, async (prompt, { label }) => {
-              assert.equal(oversized, false);
-              assert.match(label, /^v2:feedback:/);
-              assert.match(prompt, /Remove the retry/);
-              return { assessments: [] };
-            });
-            assert.equal(partial.status, 'blocked');
-            assert.match(partial.blocker, oversized ? /exceeds the assessment bound/ : /assessment was incomplete/);
-            assert.equal(fx.state.validateCalls, 0);
-            assert.equal(fx.state.pushCalls, 0);
-            assert.equal(fx.state.readyCalls, 0);
-
-            if (mode === 'edited comment') {
-              for (const entries of [active, []]) {
-                fx.reopenJournal();
-                fx.state.prFeedback = entries;
-                let workers = 0;
-                const competing = await fx.run(run, async () => { workers++; return { assessments: [] }; });
-                assert.equal(competing.status, 'blocked', competing.blocker);
-                assert.match(competing.blocker, /thread:50 has competing versions/);
-                assert.equal(workers, 0, 'Competing versions must not reach assessment or a write worker.');
-                assert.equal(fx.state.validateCalls + fx.state.pushCalls + fx.state.readyCalls + fx.state.mergeCalls, 0);
-              }
-            }
-            fx.reopenJournal();
-            complete = true;
-            fx.state.prFeedback = active;
-            if (active.length) {
-              await assert.rejects(() => fx.run(run, async (prompt, { label }) => {
-                assert.match(label, /^v2:feedback:/);
-                assert.deepEqual(JSON.parse(prompt.split('\n').at(-1)).map(({ body }) => body), [revised.body]);
-                throw Object.assign(new Error('Stopped after retaining the reconciled snapshot'), { name: 'AbortError' });
-              }), /Stopped after retaining the reconciled snapshot/);
-              fx.reopenJournal();
-              complete = false;
-              fx.state.prFeedback = [];
-            }
-            let repairs = 0;
-            const result = await fx.run(run, async (prompt, { label }) => {
-              if (label.startsWith('v2:feedback:')) return assessHostedFeedback(prompt, ({ body }) => {
-                assert.equal(body, revised.body);
-                return fx.state.headSha === HEAD_SHA_2 ? feedbackResolved : feedbackOpen;
-              });
-              if (label.startsWith('v2:address:')) {
-                repairs++;
-                assert.match(label, /fix-comments$/);
-                assert.match(prompt, /Keep the retry but bound it/);
-                assert.doesNotMatch(prompt, /Remove the retry/);
-                return buildHead(fx.state, HEAD_SHA_2);
-              }
-              return cleanReview();
-            });
-            assert.equal(result.status, 'verified-ready', result.blocker);
-            assert.equal(repairs, active.length);
-            assert.ok(fx.state.validateCalls && fx.state.reviews.length);
-            assert.equal(fx.state.readyCalls, 1);
-            assert.equal(fx.state.mergeCalls, 0);
-          });
-        });
         const run = fx.seedLegacy(2);
         let workers = 0;
         const handler = async (_prompt, { label }) => {
@@ -2072,6 +1972,126 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
         assert.equal(fx.state.readyCalls, 0);
       });
     }
+  });
+
+  test('#182 complete feedback reconciliation survives restart and never repairs a superseded version', async (t) => {
+    for (const mode of ['edited comment', 'shortened request', 'dismissed request', 'unknown new comment']) await t.test(mode, async (t) => {
+      const oversized = mode === 'shortened request' || mode === 'dismissed request';
+      const old = oversized
+        ? { id: 'review:92', author: 'bob', state: 'CHANGES_REQUESTED', body: 'x'.repeat(50_000) }
+        : { id: 'thread:50', author: 'bob', body: 'Remove the retry.' };
+      const revised = { ...old, body: 'Keep the retry but bound it.' };
+      const active = mode === 'dismissed request' ? [] : [revised];
+      let complete = mode !== 'dismissed request';
+      let abortAfterAssessment = false;
+      const fx = decisionScenario(t, { scope: makeScope({ issue: 182, endpoint: 'ready' }),
+        initial: { pr: openCandidate(), headSha: HEAD_SHA_1, commitsAhead: 1, prFeedback: complete ? [old] : [] },
+        readPrFeedback(state) {
+          if (abortAfterAssessment) throw Object.assign(new Error('Stopped after retaining assessment'), { name: 'AbortError' });
+          return { entries: state.prFeedback, complete };
+        },
+      });
+      const run = fx.seedLegacy(2);
+      let workers = 0;
+      const noWorkers = async () => { workers++; throw new Error('Unverified feedback must not reach a worker'); };
+      if (mode === 'dismissed request') {
+        assert.equal(fx.journal.claim(`v2:run:${run.runId}:pr-feedback:oversized:101`, {
+          reason: 'Trusted PR feedback review:92 exceeds the assessment bound; reconcile the full finding before proceeding.',
+        }), true);
+      }
+      if (oversized) {
+        const initial = await fx.run(run, noWorkers);
+        assert.equal(initial.status, 'blocked');
+        assert.match(initial.blocker, /exceeds the assessment bound/);
+      } else if (mode === 'edited comment') {
+        await assert.rejects(() => fx.run(run, async (prompt, { label }) => {
+          assert.match(label, /^v2:feedback:/);
+          const result = assessHostedFeedback(prompt, ({ body }) => {
+            assert.equal(body, old.body);
+            return feedbackResolved;
+          });
+          abortAfterAssessment = true;
+          return result;
+        }), /Stopped after retaining assessment/);
+        abortAfterAssessment = false;
+      }
+
+      const held = async (entries, reason) => {
+        fx.reopenJournal();
+        complete = false;
+        fx.state.prFeedback = entries;
+        const partial = await fx.run(run, noWorkers);
+        assert.equal(partial.status, 'blocked', partial.blocker);
+        assert.match(partial.blocker, reason);
+        assert.equal(workers, 0);
+        assert.equal(fx.state.validateCalls + fx.state.pushCalls + fx.state.readyCalls + fx.state.mergeCalls + fx.state.comments.length, 0);
+      };
+      // The unverified source may not appear in the scan at all. Even a retained resolution must not be used.
+      await held([], oversized ? /exceeds the assessment bound/ : /Current PR feedback was incomplete/);
+      if (mode === 'edited comment') {
+        await held(active, /thread:50 has competing versions/);
+        await held([], /thread:50 has competing versions/);
+      }
+      fx.reopenJournal();
+      complete = true;
+      fx.state.prFeedback = active;
+      if (active.length) {
+        await assert.rejects(() => fx.run(run, async (prompt, { label }) => {
+          assert.match(label, /^v2:feedback:/);
+          assert.deepEqual(JSON.parse(prompt.split('\n').at(-1)).map(({ body }) => body), [revised.body]);
+          throw Object.assign(new Error('Stopped after retaining the reconciled snapshot'), { name: 'AbortError' });
+        }), /Stopped after retaining the reconciled snapshot/);
+        await held([], /Current PR feedback was incomplete/);
+        complete = true;
+        fx.state.prFeedback = active;
+      }
+      let repairs = 0;
+      const result = await fx.run(run, async (prompt, { label }) => {
+        if (label.startsWith('v2:feedback:')) return assessHostedFeedback(prompt, ({ body }) => {
+          assert.equal(body, revised.body);
+          return fx.state.headSha === HEAD_SHA_2 ? feedbackResolved : feedbackOpen;
+        });
+        if (label.startsWith('v2:address:')) {
+          repairs++;
+          assert.match(label, /fix-comments$/);
+          assert.match(prompt, /Keep the retry but bound it/);
+          assert.doesNotMatch(prompt, /Remove the retry/);
+          return buildHead(fx.state, HEAD_SHA_2);
+        }
+        return cleanReview();
+      });
+      assert.equal(result.status, 'verified-ready', result.blocker);
+      assert.equal(repairs, active.length);
+      assert.ok(fx.state.validateCalls && fx.state.reviews.length);
+      assert.equal(fx.state.readyCalls, 1);
+      assert.equal(fx.state.mergeCalls, 0);
+    });
+  });
+
+  test('#182 an incomplete delivery scan blocks ordinary proof and readiness', async (t) => {
+    for (const stage of ['before proof', 'before readiness']) await t.test(stage, async (t) => {
+      let checkedCi = false;
+      const fx = decisionScenario(t, { scope: makeScope({ issue: 182, endpoint: 'ready' }),
+        initial: { pr: openCandidate(), headSha: HEAD_SHA_1, commitsAhead: 1 },
+        readPrFeedback(state) {
+          const incomplete = stage === 'before proof' ? state.reviews.length > 0 : checkedCi;
+          return { entries: [], complete: !incomplete, reason: 'Unverifiable reviewer identity' };
+        },
+        inspectCi() {
+          checkedCi = true;
+          return { status: 'passed', failedChecks: [] };
+        },
+      });
+      const result = await fx.run(fx.seedLegacy(2), async (_prompt, { label }) => {
+        assert.match(label, /^v2:review:/);
+        return cleanReview();
+      });
+      assert.equal(result.status, 'blocked', result.blocker);
+      assert.match(result.blocker, /Unverifiable reviewer identity/);
+      assert.equal(fx.state.reviews.length, 1);
+      assert.equal(fx.state.comments.length, stage === 'before proof' ? 0 : 1);
+      assert.equal(fx.state.readyCalls + fx.state.mergeCalls, 0);
+    });
   });
 
   test('#182 failed last repair records unpublished Test evidence without a push or older review', async (t) => {

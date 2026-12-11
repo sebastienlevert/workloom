@@ -395,9 +395,6 @@ export function defineAutonomousWorkflow({
       const priorIters = item ? 0 : Math.max(0, ...[ctx.runId, ...(args.predecessorRunIds ?? [])]
         .map((runId) => readConsumedIterationCount(journal, runId)));
       const legacyRuns = [...new Set([...(args.predecessorRunIds ?? []), ctx.runId])];
-      const mustCheckFeedback = Boolean(priorDecision || (item
-        ? item.predecessor && nativeReceipts().some((record) => record.repairItem?.key === item.key && record.decisionSuccessor)
-        : legacyRuns.some((runId) => readDecision(journal, runId))));
       const legacyPlan = !item && journal
         ? legacyRuns.map((runId) => journal.read(`v2:run:${runId}:accepted-plan`)).filter(Boolean).at(-1)
         : null;
@@ -451,6 +448,21 @@ export function defineAutonomousWorkflow({
           if (isHardAbort(error) || error instanceof CandidateHold) throw error;
           throw new CandidateHold(`${label}: ${boundedText(error.message ?? String(error), 450)}`);
         }
+      };
+      const feedbackLedger = createFeedbackLedger(journal, !journal ? [] : item ? [`${item.key}:pr-feedback`]
+        : legacyRuns.filter(Boolean).map((runId) => `v2:run:${runId}:pr-feedback`));
+      const readFreshFeedback = async (pr) => {
+        if (!pr) return [];
+        return observed('Could not verify current PR feedback', async () => {
+          const feedback = await reality.readPrFeedback({ pr: pr.number, headSha: pr.headSha, signal: ctx.signal });
+          if (!Array.isArray(feedback?.entries) || typeof feedback.complete !== 'boolean') {
+            throw new Error('Current PR feedback was incomplete.');
+          }
+          // Keep observations across restart, but don't assess or act on a partial projection.
+          const entries = feedbackLedger.observe(pr.number, feedback);
+          if (!feedback.complete) throw new Error(feedback.reason || 'Current PR feedback was incomplete.');
+          return entries;
+        });
       };
       const checkout = { worktree: scope.worktree, branch: scope.branch, signal: ctx.signal };
       const readCheckout = (baseSha) => reality.worktreeState({ ...checkout, baseSha, includeDirtyContent: Boolean(item) });
@@ -567,6 +579,7 @@ export function defineAutonomousWorkflow({
         }
       }
 
+      if (existingPr?.state === 'open') await readFreshFeedback(existingPr);
       if (itemEvidence?.writes.length || priorDecision) {
         await reality.verifyWorktree(checkout);
       } else {
@@ -846,28 +859,10 @@ export function defineAutonomousWorkflow({
       const legacyReviews = !item && journal ? legacyRuns.flatMap((runId) => journal.keysWithPrefix(`v2:run:${runId}:review:`)
         .map((key) => journal.read(key))).sort((a, b) => a.round.iter - b.round.iter) : [];
       if (!item) reviewHistory.push(...legacyReviews.slice(-8).map(({ round }) => round));
-      const feedbackLedger = createFeedbackLedger(journal, !journal ? [] : item ? [`${item.key}:pr-feedback`]
-        : legacyRuns.filter(Boolean).map((runId) => `v2:run:${runId}:pr-feedback`));
       let baseline = itemEvidence?.reviews.at(-1);
       let repairInputs;
       const candidateHold = (blocker) => {
         throw new CandidateHold(blocker);
-      };
-      const readFreshFeedback = async () => {
-        if (!pr) return [];
-        return observed('Could not verify current PR feedback', async () => {
-          let feedback = { entries: [], complete: false };
-          try {
-            feedback = await reality.readPrFeedback({ pr: pr.number, headSha: pr.headSha ?? headSha,
-              requireComplete: mustCheckFeedback, signal: ctx.signal });
-          } catch (error) {
-            if (mustCheckFeedback || isHardAbort(error) || ctx.signal?.aborted) throw error;
-            // A best-effort scan cannot erase feedback already observed on this PR.
-          }
-          if (!Array.isArray(feedback?.entries) || typeof feedback.complete !== 'boolean' ||
-              mustCheckFeedback && !feedback.complete) candidateHold('Current PR feedback was incomplete.');
-          return feedbackLedger.observe(pr.number, feedback);
-        });
       };
       const assessFeedback = async (feedback, wt, expectedInputs) => {
         return observed('Could not assess trusted PR feedback', async () => {
@@ -904,7 +899,7 @@ export function defineAutonomousWorkflow({
         for (let pass = 0; feedback.length; pass++) {
           if (pass === 3) candidateHold('Trusted PR feedback kept changing during assessment; recheck before proceeding.');
           const actionable = await assessFeedback(feedback, wt, expectedInputs);
-          const current = await readFreshFeedback();
+          const current = await readFreshFeedback(pr);
           if (current.length === feedback.length && current.every((entry, i) => entry.version === feedback[i].version)) {
             return actionable;
           }
@@ -1038,7 +1033,7 @@ export function defineAutonomousWorkflow({
           return exhaust(priorIters, priorDecision.evidence);
         }
         const wt = await readCheckout(baseSha);
-        const feedback = await assessCurrentFeedback(await readFreshFeedback(), wt);
+        const feedback = await assessCurrentFeedback(await readFreshFeedback(pr), wt);
         if (feedback.length && isCleanCheckout(wt)) {
           lastBlocker = 'Trusted PR feedback remains after the last recorded iteration.';
           return exhaust(priorIters, { phase: 'Address', taskKind: 'fix-comments',
@@ -1089,7 +1084,7 @@ export function defineAutonomousWorkflow({
         ctx.signal?.throwIfAborted();
         const consumeIteration = (reason) => { if (!item) recordIterationConsumed(journal, ctx.runId, iter, headSha, reason); };
         const checkDeliveryFeedback = async (inputs) => {
-          const observedFeedback = await readFreshFeedback();
+          const observedFeedback = await readFreshFeedback(pr);
           let feedback = [];
           if (observedFeedback.length) {
             const wt = await readCheckout(baseSha);
@@ -1098,8 +1093,7 @@ export function defineAutonomousWorkflow({
             }
             feedback = await assessCurrentFeedback(observedFeedback, wt, inputs);
           }
-          if ((mustCheckFeedback || observedFeedback.length) &&
-              (await liveInputs(inputs, 'Could not verify candidate after checking hosted feedback')).baseMoved) {
+          if ((await liveInputs(inputs, 'Could not verify candidate after checking hosted feedback')).baseMoved) {
             candidateHold('Target base changed while checking hosted feedback; reassess before delivery.');
           }
           if (!feedback.length) return null;
@@ -1120,7 +1114,7 @@ export function defineAutonomousWorkflow({
         );
 
         // Inspect the published head before local sync or a retained repair can advance it.
-        const observedFeedback = await readFreshFeedback();
+        const observedFeedback = await readFreshFeedback(pr);
 
         // 3b. Sync with latest target branch (skip if MERGE_HEAD conflicts are already pending resolution)
         if (item) await requireUnchangedCheckout(observedCheckout, baseSha, 'sync or repair');

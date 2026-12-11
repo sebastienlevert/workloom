@@ -144,12 +144,17 @@ an earlier revision or a self or untrusted author replied later. Quoted markers
 do not hide feedback. Factory journals active feedback before checkout cleanup
 or repair. Only a complete scan of the exact published head can retire a
 resolved thread, a dismissed or superseded review, or an earlier version of
-an edited comment. A partial or failed scan cannot retire feedback. Factory
-treats missing author identity or association as incomplete, not as evidence
-that feedback is untrusted. Before retiring feedback, Factory requires two
-bounded reads of the paginated threads and reviews to agree on the same
-published head. It holds rather than assessing competing versions of a source
-or truncated feedback. A later complete scan can reconcile edits or clear an
+an edited comment. Each bounded read requests the exact head, review threads,
+unresolved-thread comments, and review bodies in one GitHub response. Factory
+requires two complete reads to agree; matching cursor traversals cannot prove
+completeness because GitHub does not provide a snapshot across pages. If any
+required connection has more than 100 entries, Factory holds for manual
+reconciliation instead of retiring feedback or proceeding with a partial read.
+Unverifiable author identity or association also makes the scan incomplete;
+a verifiably dismissed review is inactive even if its author was deleted.
+Factory journals observations from incomplete scans but does not assess them,
+reuse a stale assessment, dispatch a repair, or advance delivery until a
+complete read reconciles them. A later complete scan can also clear an
 oversized-feedback hold after the finding is shortened or no longer active.
 
 An independent read-only assessment routes open feedback to Address within the
