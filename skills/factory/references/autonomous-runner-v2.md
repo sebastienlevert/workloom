@@ -8,8 +8,8 @@ a fresh start with `engine: "v2"` (or `/factory owner/repo#123 --runner --v2`).
 
 | Layer | Owns |
 |---|---|
-| **Deterministic controller (`v2/reality.mjs`, `v2/workflow.mjs`)** | Live Git and GitHub facts, worktree creation/reuse, `origin/<base>` merging and conflict detection, local validation (`git diff --check`, `npm run validate`, `npm test`), idempotent PR/comment/review creation, CI polling and failed-log extraction, trusted `APPROVALS.yml` and native branch-rule enforcement, and exact-`HEAD` guarded squash merge. |
-| **Agent workers (`v2/prompts.mjs`)** | High-latitude engineering judgment in four focused roles (**Planner**, **Critic**, **Builder**, **Reviewer**) using short 2–5 KB prompts and unconstrained Markdown prose. |
+| **Deterministic controller (`v2/reality.mjs`, `v2/plan.mjs`, `v2/workflow.mjs`)** | Live Git and GitHub facts, private Plan snapshots and panel receipts, worktree creation/reuse, `origin/<base>` merging and conflict detection, local validation (`git diff --check`, `npm run validate`, `npm test`), idempotent PR/comment/review creation, CI polling and failed-log extraction, trusted `APPROVALS.yml` and native branch-rule enforcement, and exact-`HEAD` guarded squash merge. |
+| **Agent workers (`v2/prompts.mjs`)** | Engineering judgment in focused roles, including Planner, independent Plan Reviewer, Builder, and independent Candidate Reviewer. Workers cite exact-revision evidence and return structured coverage and finding dispositions. |
 
 Workers never echo SHA-256 phase tokens, parse internal `events.jsonl` logs, or
 fit findings into 160-character presentation caps. Outbound sanitization
@@ -26,11 +26,12 @@ and optional `guidance`):
 1. **Discover:** Inspects live Git/GitHub state, worktree, base SHA, and existing PR.
    An already-merged PR completes immediately; an existing open PR with commits
    skips planning and enters validation/review directly.
-2. **Plan:** Drafts a private (or `publishPlan: true` published) implementation
-   plan.
-3. **Review (reusable):** Unified multi-lens independent review engine
-   (`reviewLenses`, or `planReviewLenses` for plan review) reused across **Plan**
-   review, **Build** review, and post-**Address** re-review.
+2. **Plan:** Discovers exact-base prerequisites and drafts an implementation
+   plan. Plan is private by default. `publishPlan: true` can publish the accepted
+   current plan on the original issue; drafts, diffs, and findings stay private.
+3. **Review:** Independently reviews plans (`planReviewLenses`, defaulting to
+   `reviewLenses`) and authored candidates (`reviewLenses`). Plan and candidate
+   holds are reported separately and never consume each other's budgets.
 4. **Build:** Initial greenfield implementation of the accepted plan in the
    isolated task worktree.
 5. **Test:** Deterministic local validation (`git diff --check`, `npm run validate`,
@@ -45,6 +46,32 @@ and optional `guidance`):
 
 ## Anti-oscillation & host-session visibility
 
+- **Independent Plan review:** Factory verifies a bounded, NUL-delimited
+  exact-base Git inventory and reads discovered policy, template, validation, and
+  delivery blobs. Only a complete successful read can establish absence within
+  that scope. The planner accounts for applicable inputs and separates issue
+  requirements, non-goals, hypotheses, and evidence. Merge-only sign-off is not a
+  draft prerequisite.
+- **Private Plan revisions:** The first panel reviews the full draft. Later
+  panels receive a controller-verified delta, affected requirements and source
+  dependencies, plus open findings and proposed responses. Lenses can request the
+  complete current draft and pinned source ranges. A prior lens's coverage carries
+  forward only for unchanged passages and dependencies. A changed scope, approach,
+  base, or input binding widens review; missing or inconsistent evidence holds.
+  Independent lens receipts are bound to immutable private snapshots. Every lens
+  must be accounted for and the originating lens must explicitly verify closure of
+  each P0/P1 blocker. Partial panels retain blockers but cannot close them.
+  Decisions go to Clarify with both sourced constraints; external holds identify
+  the owner and missing prerequisite. Advice, repeated unchanged blockers, and
+  retries do not reset or extend the admitted round allowance. Status shows the
+  review mode and new, open, and closed IDs without exposing private evidence.
+- **Plan-to-Build handoff:** Before opt-in Plan publication and initial Build or
+  `Address (implement)`, Factory rechecks live acceptance, exact base, policy
+  inputs, snapshot, and panel receipts. A clean `--no-ff` base sync can add commits
+  without adding any authored source. Ahead count and a worker's `done` message
+  alone never authorize testing or publishing an unpublished candidate. Factory
+  checks exact Git tree identities and attributable source and sync receipts
+  before choosing the next task and on recovery.
 - **Severity-gated convergence:** Reviewers separate concrete P0/P1
   `blockingFindings` from non-blocking P2 `advisoryNotes`. Both are published in
   the PR `COMMENT` review, but only `blockingFindings` trigger another `Address`

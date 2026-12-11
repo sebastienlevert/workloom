@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -62,7 +63,16 @@ function makeFakeContext(args, agentHandler) {
     async agent(prompt, options = {}) {
       const memoKey = JSON.stringify({ prompt, options });
       if (agentMemo.has(memoKey)) return agentMemo.get(memoKey);
-      const result = await agentHandler(prompt, options);
+      let result = await agentHandler(prompt, options);
+      if (result && options.label.startsWith('v2:plan:')) result = {
+        paths: ['src/index.mjs'], prerequisites: [], sections: [], responses: [], ...result,
+      };
+      if (result && options.label.startsWith('v2:plan-review:')) result = {
+        revision: /Exact plan revision: ([a-f0-9]{64})/.exec(prompt)?.[1],
+        coverage: JSON.parse(/^Required coverage \(return these IDs\): (.+)\.$/m.exec(prompt)[1]),
+        findings: [], dispositions: [], advisoryNotes: '', broaderImpact: '', fullPlan: false, contextRanges: [],
+        ...result,
+      };
       agentMemo.set(memoKey, result);
       return result;
     },
@@ -127,6 +137,8 @@ function makeFakeReality(overrides = {}) {
       return {
         branch: state.branch ?? 'feat/42-autonomous',
         headSha: state.headSha,
+        headTree: state.headTree ?? state.headSha,
+        baseTree: state.baseTree ?? state.baseSha,
         commitsAhead: state.commitsAhead,
         dirtyFiles: state.dirtyFiles,
         dirtyFingerprint: state.dirtyFiles.length ? digest(state.dirtyContent ?? '') : undefined,
@@ -135,6 +147,12 @@ function makeFakeReality(overrides = {}) {
       };
     },
     async readDiff(params) { return overrides.readDiff ? overrides.readDiff(state, params) : state.diff; },
+    async discoverPlanInputs(params) {
+      return overrides.discoverPlanInputs ? overrides.discoverPlanInputs(state, params) : {
+        revision: params.revision, endpoint: params.endpoint, tree: params.revision, complete: true, scope: 'repository tree',
+        inventoryHash: byteHash(Buffer.from('fixture inventory')), blobs: [],
+      };
+    },
     async readReviewContext(params) { return overrides.readReviewContext(state, params); },
     async isAncestor(params) { return overrides.isAncestor ? overrides.isAncestor(state, params) : true; },
     async readReviewPolicy() { return state.policy ?? 'verified-policy'; },
@@ -169,9 +187,13 @@ function makeFakeReality(overrides = {}) {
       };
       return state.pr;
     },
-    async postCommentIdempotent({ number, marker, body }) {
+    async postCommentIdempotent({ number, marker, body, beforeWrite }) {
       const existing = state.comments.find((c) => c.number === number && c.marker === marker);
       if (existing) return { ...existing, reused: true };
+      if (beforeWrite) {
+        await overrides.beforePlanPublication?.(state);
+        await beforeWrite();
+      }
       const comment = {
         id: state.comments.length + 1,
         number,
@@ -239,7 +261,7 @@ function makeFakeReality(overrides = {}) {
     },
   };
 
-  return { state, realityFactory: () => reality };
+  return { state, realityFactory: () => ({ ...reality, ...overrides.reality }) };
 }
 
 test('sanitize redacts recognizable secrets without mangling prose', () => {
@@ -346,14 +368,20 @@ test('v2 self-heals multi-round long prose plan review and transient read-only w
   const seenLabels = [];
   let planReviewRound1Done = false;
   let plannerAttempts = 0;
+  let findingId;
 
   const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }) }, async (prompt, { label }) => {
     seenLabels.push(label);
     if (label.startsWith('v2:plan:')) {
       plannerAttempts++;
       if (plannerAttempts === 1) return null; // Transient SDK disconnect on read-only planner
-      if (label.includes(':r2:')) assert.match(prompt, /detailed multi-paragraph critique exceeding 160 characters/);
-      return { plan: `## Plan attempt ${plannerAttempts}\nCover edge cases.`, blocked: false, reason: '' };
+      if (label.includes(':r2:')) {
+        assert.match(prompt, /detailed multi-paragraph critique exceeding 160 characters/);
+        findingId = /- \[([a-f0-9]{16})\] architecture:/.exec(prompt)[1];
+        return { plan: '## Plan\nCover empty and duplicate input separately.', blocked: false, reason: '',
+          responses: [{ id: findingId, kind: 'revision', section: '*', evidence: 'Cover empty and duplicate input separately.' }] };
+      }
+      return { plan: '## Plan\nCover edge cases.', blocked: false, reason: '' };
     }
     if (label.startsWith('v2:plan-review:')) {
       if (!planReviewRound1Done && label.includes(':architecture:')) {
@@ -361,13 +389,16 @@ test('v2 self-heals multi-round long prose plan review and transient read-only w
         return {
           verdict: 'changes_requested',
           summary: 'Needs concrete edge cases.',
-          blockingFindings: 'This is a detailed multi-paragraph critique exceeding 160 characters by a wide margin. ' +
-            'It explains exact file paths, failure modes, and acceptance criteria that Factory v1 would have rejected on length caps.',
+          findings: [{ severity: 'P1', kind: 'revision', section: '*', requirement: 'Cover input validation', source: 'Issue acceptance',
+            impact: 'Bad inputs can abort execution.', cause: 'Missing test cases', action: 'Test empty and duplicate inputs.',
+            evidence: 'This is a detailed multi-paragraph critique exceeding 160 characters by a wide margin. ' +
+              'It explains exact file paths, failure modes, and acceptance criteria that Factory v1 would have rejected on length caps.' }],
           advisoryNotes: '',
           conflictDetail: '',
         };
       }
-      return { verdict: 'clean', summary: 'All concerns addressed.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
+      return { verdict: 'clean', dispositions: label.includes(':r2:architecture:') ?
+        [{ id: findingId, status: 'verified-resolved', evidence: 'Revised plan separately verifies both input cases.' }] : [] };
     }
     if (label.startsWith('v2:build:')) {
       state.headSha = HEAD_SHA_1;
@@ -1322,9 +1353,9 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.match(feedback[0].body, /Guard against empty input/);
   });
 
-  function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), ...realityOverrides } = {}) {
+  function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), fixtureJournal, ...realityOverrides } = {}) {
     const receipts = new Map();
-    const journal = {
+    const journal = fixtureJournal ?? {
       read: (key) => receipts.get(key),
       keysWithPrefix: (prefix) => [...receipts.keys()].filter((key) => key.startsWith(prefix)),
       claim(key, value) {
@@ -1356,13 +1387,15 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     };
     const action = (args) => handleV2Action({ session, journal, args });
     const start = (options = {}) => action({ action: 'start', scope, maxIterations: maximum, ...options });
-    const run = async (admission, handler, { pause, ...args } = {}) => {
+    const run = async (admission, handler, { pause, planHandler, afterContext, ...args } = {}) => {
       const native = runs.get(admission.runId);
       const { ctx } = makeFakeContext({ ...native.args, ...args }, async (prompt, opts) => {
+        if (planHandler && (opts.label.startsWith('v2:plan:') || opts.label.startsWith('v2:plan-review:'))) return planHandler(prompt, opts);
         if (opts.label.startsWith('v2:plan:')) return { plan: 'Implement the original acceptance.', blocked: false, reason: '' };
         if (opts.label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
         return handler(prompt, opts);
       });
+      afterContext?.(ctx);
       Object.assign(ctx, { runId: native.runId, session, pause });
       const result = await workflow.run(ctx);
       native.status = 'completed';
@@ -1388,6 +1421,390 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
   const resolvePrior = (prompt) => [...prompt.matchAll(/^- \[([a-f0-9]{16})\] architecture:/gm)].map(([, id]) => ({
     id, status: 'verified-resolved', evidence: 'Traced the affected caller and verified the resume sequence on this revision.',
   }));
+
+  const planSections = [
+    { id: 'scope', invariants: ['accepted-scope'], inputs: ['scope.md'] },
+    { id: 'approach', invariants: ['compatibility'], inputs: ['design.md'] },
+    { id: 'checks', invariants: ['validation-evidence'], inputs: ['src/index.mjs'] },
+    { id: 'other', invariants: ['unrelated-format'], inputs: ['unrelated.md'] },
+  ];
+  const planDraft = (checks = 'Test normal input.', extra = {}) => ({
+    plan: `## [scope] Scope\nKeep scope.\n\n## [approach] Approach\nKeep approach.\n\n## [checks] Checks\n${checks}\n\n## [other] Other\nUNRELATED_PRIVATE_PLAN_TEXT`,
+    blocked: false, sections: planSections, ...extra,
+  });
+  const openIds = (prompt) => [...prompt.matchAll(/^- \[([a-f0-9]{16})\] (\w+):/gm)].map(([, id, lens]) => ({ id, lens }));
+  const planFinding = (extra = {}) => ({ severity: 'P1', kind: 'revision', section: 'checks', cause: 'Validation evidence',
+    requirement: 'Validate empty input', source: 'Issue acceptance / validation', impact: 'Empty input can bypass validation.',
+    evidence: 'PRIVATE_FINDING_PROSE: the proposed checks omit the empty input case.', action: 'Add the empty-input regression.', ...extra });
+  const disposition = (id) => ({ id, status: 'verified-resolved', evidence: 'Independently checked the revised path and its negative case.' });
+  const localJournal = (t) => {
+    const root = mkdtempSync(join(process.cwd(), '.factory-204-tests-'));
+    t.after(() => rmSync(root, { force: true, recursive: true }));
+    return { root, journal: openJournal(join(root, 'session')) };
+  };
+
+  test('#204 focused Plan deltas retain omitted and new blockers until their original lenses resolve them', async (t) => {
+    const { journal } = localJournal(t);
+    const fx = beginRepairScenario({ fixtureJournal: journal,
+      readReviewContext(_state, { revision, path, start, end }) {
+        return { revision, path, start, end, blobHash: 'b'.repeat(64), text: 'PINNED_RUNTIME_LINE' };
+      },
+      readDiff: () => ({ files: ['src/index.mjs'], patch: '', truncated: true }),
+    });
+    const logs = [];
+    let requested = false;
+    let dispatched = 0;
+    const result = await fx.run(await fx.start(), async (_prompt, { label }) => {
+      assert.match(label, /^v2:build:/);
+      dispatched++;
+      return buildHead(fx.state);
+    }, { afterContext(ctx) { ctx.log = (line) => logs.push(line); }, planHandler(prompt, { label }) {
+      const round = Number(/:r(\d+):/.exec(label)[1]);
+      const ids = openIds(prompt);
+      if (label.startsWith('v2:plan:')) {
+        if (round === 1) return planDraft();
+        const checks = round === 2 ? 'Test empty input at the caller.' : 'Test empty input from CLI and API separately.';
+        assert.equal(ids.length, round === 2 ? 1 : 2);
+        return planDraft(checks, { responses: ids.map(({ id }) => ({ id, kind: 'revision', section: 'checks', evidence: checks })) });
+      }
+      if (round === 1) {
+        assert.match(prompt, /Review mode: full.+first independent panel/);
+        assert.match(prompt, /UNRELATED_PRIVATE_PLAN_TEXT/);
+        return label.includes(':architecture:')
+          ? { verdict: 'changes_requested', findings: [planFinding(), planFinding()] } : { verdict: 'clean' };
+      }
+      assert.match(prompt, /Review mode: delta/);
+      assert.match(prompt, /Verified delta.+\n@@ checks.+\n-.*\n\+/);
+      assert.match(prompt, /Affected requirements and invariants: \["validation-evidence"\]/);
+      if (round === 2 && label.includes(':engineering:')) {
+        if (!label.includes(':context:')) {
+          assert.doesNotMatch(prompt, /UNRELATED_PRIVATE_PLAN_TEXT/);
+          return { verdict: 'clean', fullPlan: true, contextRanges: [{ path: 'src/index.mjs', start: 1, end: 1 }] };
+        }
+        requested = true;
+        assert.match(prompt, /UNRELATED_PRIVATE_PLAN_TEXT/);
+        assert.match(prompt, /PINNED_RUNTIME_LINE/);
+        return { verdict: 'changes_requested', findings: [planFinding({ requirement: 'Validate API entry', impact: 'Direct callers bypass the CLI check.',
+          evidence: 'The exact-base runtime accepts API input.', action: 'Test API callers directly.' })] };
+      }
+      assert.doesNotMatch(prompt, /UNRELATED_PRIVATE_PLAN_TEXT/);
+      const lens = label.split(':')[3];
+      return { verdict: 'clean', dispositions: round === 3 ? ids.filter((entry) => entry.lens === lens).map(({ id }) => disposition(id)) : [] };
+    } });
+    assert.equal(requested, true);
+    assert.equal(dispatched, 1);
+    assert.equal(fx.state.validateCalls, 1);
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.planHold, undefined, 'Candidate-review hold must not be reported as a Plan failure');
+    assert.equal(result.planProgress.closed.length, 2);
+    assert.deepEqual(result.planProgress.open, []);
+    assert.match(logs.join('\n'), /round 2 \(delta\): new [a-f0-9]+; open [a-f0-9]+, [a-f0-9]+; closed none/);
+    assert.doesNotMatch(JSON.stringify({ result, logs, comments: fx.state.comments, reviews: fx.state.reviews }), /PRIVATE_(PLAN_TEXT|FINDING_PROSE)|UNRELATED_PRIVATE/);
+  });
+
+  test('#204 independent Plan decisions, partial panels, and stalled blockers never authorize source', async (t) => {
+    for (const mode of ['decision', 'external', 'partial', 'wrong lens', 'unchanged', 'stale snapshot', 'stale lens', 'changed acceptance',
+      'drift before publication']) {
+      await t.test(mode, async (t) => {
+        const { journal } = localJournal(t);
+        const fx = beginRepairScenario({ fixtureJournal: journal, beforePlanPublication(state) {
+          if (mode === 'drift before publication') state.baseSha = BASE_SHA_2;
+        } });
+        const admission = await fx.start({ publishPlan: true });
+        let drafts = 0;
+        const result = await fx.run(admission, (_prompt, { label }) => assert.fail(`Unexpected source or candidate dispatch: ${label}`), {
+          planHandler(prompt, { label }) {
+            if (label.startsWith('v2:plan:')) {
+              drafts++;
+              const ids = openIds(prompt);
+              const changed = 'Test the reported case at the CLI.';
+              return drafts === 1 ? planDraft() : planDraft(changed, { responses: ids.map(({ id }) => ({
+                id, kind: 'revision', section: 'checks', evidence: changed,
+              })) });
+            }
+            if (mode === 'stale snapshot') {
+              if (label.includes(':security:')) {
+                const [key] = journal.keysWithPrefix(`${fx.runs.get(admission.runId).args.repairItem.key}:plan-v3:snapshot:`);
+                rmSync(journal.pathFor(key));
+              }
+              return { verdict: 'clean' };
+            }
+            if (mode === 'stale lens') return { verdict: 'clean', ...(label.includes(':security:') && { revision: '0'.repeat(64) }) };
+            if (mode === 'drift before publication') return { verdict: 'clean' };
+            if (mode === 'changed acceptance') {
+              if (label.includes(':security:')) fx.state.issue.body += ' Unadmitted scope.';
+              return { verdict: 'clean' };
+            }
+            if (mode === 'partial' && label.includes(':security:')) return null;
+            if (label.includes(':architecture:') && (drafts === 1 || mode === 'unchanged')) {
+              if (mode === 'decision') return { verdict: 'conflict', findings: [planFinding({ kind: 'decision',
+                opposingRequirement: 'Never use default policy', opposingSource: 'Repository AGENTS.md', action: 'Choose absence or require policy.' })] };
+              if (mode === 'external') return { verdict: 'blocked', findings: [planFinding({ kind: 'external',
+                owner: 'repository maintainer', action: 'Install the draft delivery attestation.' })] };
+              return { verdict: 'changes_requested', findings: [planFinding()] };
+            }
+            return { verdict: 'clean', dispositions: mode === 'wrong lens' && drafts === 2 && label.includes(':security:')
+              ? openIds(prompt).map(({ id }) => disposition(id)) : [] };
+          },
+        });
+        const hold = { decision: 'decision', external: 'external', partial: 'incomplete', 'wrong lens': 'incomplete',
+          unchanged: 'unchanged', 'stale snapshot': 'evidence', 'stale lens': 'incomplete', 'changed acceptance': 'acceptance',
+          'drift before publication': 'stale' }[mode];
+        assert.equal(result.planHold?.kind, hold, result.blocker);
+        assert.equal(fx.state.validateCalls, 0);
+        assert.deepEqual(fx.state.comments, []);
+        assert.equal(fx.state.pr, null);
+        assert.equal(drafts, ['wrong lens', 'unchanged'].includes(mode) ? 2 : 1);
+        if (['decision', 'external', 'partial', 'wrong lens', 'unchanged'].includes(mode)) assert.equal(result.planProgress.open.length, 1);
+        if (['decision', 'external'].includes(mode)) {
+          const status = await fx.action({ action: 'status', repository: 'octo/demo', issue: 164 });
+          assert.match(status.report, mode === 'decision' ? /Choose absence.*Issue acceptance.*Repository AGENTS\.md/
+            : /Install the draft delivery attestation.*repository maintainer/);
+          assert.doesNotMatch(status.report, /PRIVATE_FINDING_PROSE|UNRELATED_PRIVATE_PLAN_TEXT/);
+        }
+      });
+    }
+  });
+
+  test('#204 verified facts support focused Plan review, while material scope and broader impact widen it', async (t) => {
+    for (const mode of ['verified fact', 'unsupported fact', 'scope changed', 'lens widens']) await t.test(mode, async (t) => {
+      const { journal } = localJournal(t);
+      const fx = beginRepairScenario({ fixtureJournal: journal, readReviewContext(_state, params) {
+        return { ...params, blobHash: 'a'.repeat(64), text: 'isEmpty(input) guards the CLI and API.' };
+      } });
+      let builds = 0;
+      let fullFollowups = 0;
+      const result = await fx.run(await fx.start(), async (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state); }
+        return cleanReview();
+      }, { planHandler(prompt, { label }) {
+        const second = label.includes(':r2:');
+        const wide = label.includes(':wide:');
+        const [finding] = openIds(prompt);
+        const fact = mode.endsWith('fact');
+        if (label.startsWith('v2:plan:')) {
+          if (!second) return planDraft();
+          const correction = 'Verify the empty input case at both entry points.';
+          const update = planDraft(fact ? 'Test normal input.' : correction, { responses: [fact
+            ? { id: finding.id, kind: 'fact', evidence: mode === 'verified fact' ? 'isEmpty(input) guards the CLI and API.' : 'Unverified claim.',
+              source: 'src/index.mjs', start: 5, end: 5 }
+            : { id: finding.id, kind: 'revision', section: 'checks', evidence: correction }] });
+          if (mode === 'scope changed') update.plan = update.plan.replace('Keep scope.', 'Extend scope to the second entry point.');
+          return update;
+        }
+        if (!second) return label.includes(':architecture:') ? { verdict: 'changes_requested',
+          findings: [planFinding({ kind: fact ? 'fact' : 'revision' })] } : { verdict: 'clean' };
+        if (wide || mode === 'scope changed') {
+          fullFollowups++;
+          assert.match(prompt, /Review mode: full.+(?:scope or approach|independent lens)/);
+          assert.match(prompt, /UNRELATED_PRIVATE_PLAN_TEXT/);
+        } else {
+          assert.match(prompt, /Review mode: delta/);
+          assert.doesNotMatch(prompt, /UNRELATED_PRIVATE_PLAN_TEXT/);
+        }
+        if (mode === 'lens widens' && !wide && label.includes(':engineering:')) {
+          return { verdict: 'clean', broaderImpact: 'The other entry point was not mapped.' };
+        }
+        return { verdict: 'clean', dispositions: label.includes(':architecture:') ? [disposition(finding.id)] : [] };
+      } });
+      if (mode === 'unsupported fact') {
+        assert.equal(result.planHold?.kind, 'invalid');
+        assert.equal(builds, 0);
+      } else {
+        assert.equal(result.status, 'verified-draft', result.blocker);
+        assert.equal(builds, 1);
+        assert.equal(fullFollowups, mode === 'verified fact' ? 0 : 3);
+      }
+    });
+  });
+
+  async function planGitFixture(t, { policies = false, fault } = {}) {
+    const { root, journal } = localJournal(t);
+    const origin = join(root, 'origin');
+    const seed = join(root, 'seed');
+    const worktree = join(root, 'task');
+    const git = (cwd, ...args) => execFileSync('git', ['--no-pager', ...args], { cwd, encoding: 'utf8' }).trim();
+    const branch = 'feat/42-autonomous';
+    const configure = (dir) => {
+      git(dir, 'config', 'user.name', 'Factory fixture');
+      git(dir, 'config', 'user.email', 'factory@example.test');
+      git(dir, 'config', 'core.autocrlf', 'false');
+      git(dir, 'config', 'commit.gpgsign', 'false');
+    };
+    git(root, 'init', '--quiet', '--bare', '--initial-branch=main', origin);
+    git(root, 'init', '--quiet', '--initial-branch=main', seed);
+    configure(seed);
+    mkdirSync(join(seed, 'src'));
+    writeFileSync(join(seed, 'src', 'index.mjs'), 'export const original = true;\n');
+    if (policies) {
+      writeFileSync(join(seed, 'AGENTS.md'), 'Verify the repository prerequisites.\n');
+      writeFileSync(join(seed, 'src', 'AGENTS.md'), 'Cover both API and CLI consumers.\n');
+      writeFileSync(join(seed, 'APPROVALS.md'), 'Sign-off is required only for merge.\n');
+      writeFileSync(join(seed, 'package.json'), '{"scripts":{"test":"node --test"}}\n');
+    }
+    git(seed, 'add', '.');
+    git(seed, 'commit', '--quiet', '-m', 'Initial fixture');
+    git(seed, 'push', '--quiet', origin, 'main');
+    git(root, 'clone', '--quiet', '--config', 'core.autocrlf=false', origin, worktree);
+    configure(worktree);
+    git(worktree, 'remote', 'set-url', 'origin', 'https://github.com/octo/demo.git');
+    git(worktree, 'switch', '--quiet', '-c', branch);
+    const baseSha = git(worktree, 'rev-parse', 'HEAD');
+    const nestedOid = policies && git(seed, 'rev-parse', 'HEAD:src/AGENTS.md');
+    const liveBase = () => git(root, '--git-dir', origin, 'rev-parse', 'refs/heads/main');
+    let advance = 0;
+    const moveBase = () => {
+      writeFileSync(join(seed, 'target.txt'), `target revision ${++advance}\n`);
+      git(seed, 'add', '.');
+      git(seed, 'commit', '--quiet', '-m', 'Advance target');
+      git(seed, 'push', '--quiet', origin, 'main');
+      return liveBase();
+    };
+    const real = createReality({ host: 'github.com', repository: 'octo/demo', actor: 'alice',
+      async exec(file, args, options) {
+        assert.equal(file, 'git', 'Fixture must not contact GitHub.');
+        if (args.includes('ls-tree')) {
+          if (fault === 'failed listing') throw new Error('Git inventory failed.');
+          if (fault === 'overflow') return { bytes: options.measureStdout + 1, hash: '0'.repeat(64), buffer: null };
+          const output = await defaultExec(file, args, options);
+          if (fault === 'missing NUL') return measured(output.buffer.subarray(0, -1), options.measureStdout);
+          if (fault === 'invalid UTF-8') return measured(Buffer.concat([Buffer.from([255]), output.buffer]), options.measureStdout);
+          return output;
+        }
+        if (fault === 'unreadable blob' && args.includes('cat-file') && args.includes(nestedOid)) throw new Error('Blob unavailable.');
+        return defaultExec(file, args.includes('fetch') ? args.map((arg) => arg === 'origin' ? origin : arg) : args, options);
+      },
+    });
+    return { journal, real, baseSha, moveBase, liveBase, worktree, git, scope: makeScope({ baseSha, worktree, branch, issue: 164 }) };
+  }
+
+  test('#204 exact Git inventory distinguishes scoped absence, omitted nested policy, and unknown reads', async (t) => {
+    for (const mode of ['absent', 'omitted nested', 'corrected nested', 'failed listing', 'overflow', 'missing NUL', 'invalid UTF-8', 'unreadable blob']) {
+      await t.test(mode, async (t) => {
+        const git = await planGitFixture(t, { policies: mode !== 'absent', fault: mode });
+        const fx = beginRepairScenario({ fixtureJournal: git.journal, scope: git.scope, reality: {
+          discoverPlanInputs: git.real.discoverPlanInputs, readReviewContext: git.real.readReviewContext,
+        } });
+        fx.state.baseSha = fx.state.headSha = git.baseSha;
+        let planner = 0;
+        let critique = 0;
+        const result = await fx.run(await fx.start({ publishPlan: true }), (_prompt, { label }) => {
+          if (label.startsWith('v2:build:')) return buildHead(fx.state);
+          return cleanReview();
+        }, { planHandler(prompt, { label }) {
+          if (label.startsWith('v2:plan:')) {
+            planner++;
+            assert.match(prompt, /Complete inventory scope.*Absence/s);
+            if (mode !== 'absent') {
+              assert.match(prompt, /src\/AGENTS\.md/);
+              assert.match(prompt, /APPROVALS\.md.*merge only/);
+            }
+            if (mode === 'corrected nested' && planner === 2) assert.match(prompt, /Prerequisite account to correct before critique\n.*src\/AGENTS\.md/);
+            const omit = mode === 'omitted nested' || mode === 'corrected nested' && planner === 1;
+            return planDraft('Test API and CLI before delivery.', { prerequisites: mode === 'absent' ? [] :
+              ['AGENTS.md', 'package.json', ...(omit ? [] : ['src/AGENTS.md'])]
+                .map((path) => ({ path, disposition: 'required', evidence: 'Verified exact-base validation responsibilities.' })) });
+          }
+          critique++;
+          return { verdict: 'clean' };
+        } });
+        if (mode === 'absent' || mode === 'corrected nested') {
+          assert.equal(result.status, 'verified-draft', result.blocker);
+          assert.equal(planner, mode === 'absent' ? 1 : 2);
+          assert.equal(critique, 3);
+          assert.equal(fx.state.comments.filter(({ body }) => /UNRELATED_PRIVATE_PLAN_TEXT/.test(body)).length, 1,
+            'Only opt-in accepted plan publication may include plan text.');
+        } else {
+          assert.equal(result.planHold.kind, mode === 'omitted nested' ? 'prerequisite' : 'discovery');
+          if (mode === 'omitted nested' || mode === 'unreadable blob') assert.match(result.blocker, /src\/AGENTS\.md/);
+          assert.equal(critique, 0);
+          assert.equal(fx.state.validateCalls, 0);
+          assert.deepEqual(fx.state.comments, []);
+        }
+      });
+    }
+  });
+
+  test('#204 real sync-only merge cannot bypass re-review before Build or Address, including resume', async (t) => {
+    for (const mode of ['before Build', 'before Address', 'resume before Build', 'resume before Address', 'reaccept new base']) {
+      await t.test(mode, async (t) => {
+        const git = await planGitFixture(t);
+        const isAddress = mode.includes('Address');
+        const resume = mode.startsWith('resume');
+        const allowReaccept = mode === 'reaccept new base';
+        let moved = false;
+        let interrupted = false;
+        const source = [];
+        let pushes = 0;
+        const fx = beginRepairScenario({ fixtureJournal: git.journal, scope: git.scope, reality: {
+          ...Object.fromEntries(['syncBase', 'worktreeState', 'verifyWorktree', 'ensureWorktree', 'isAncestor', 'readDiff'].map((name) => [name, git.real[name]])),
+          readRemoteRef: async () => git.liveBase(),
+          async discoverPlanInputs(params) {
+            if (resume && params.revision !== git.baseSha && !interrupted) {
+              interrupted = true;
+              throw Object.assign(new Error('Executor paused after recording sync'), { name: 'AbortError' });
+            }
+            return git.real.discoverPlanInputs(params);
+          },
+          async pushBranch({ expectedHead }) { pushes++; return expectedHead; },
+        } });
+        const admission = await fx.start({ maxPlanRounds: allowReaccept ? 2 : 1 });
+        const work = async (_prompt, { label }) => {
+          if (!/v2:(?:build|address):/.test(label)) return cleanReview();
+          source.push(label);
+          if (!isAddress && !allowReaccept) assert.fail(`Source dispatched despite base drift: ${label}`);
+          if (isAddress) {
+            assert.equal(source.length, 1, 'No Address (implement) can dispatch with stale acceptance.');
+            moved = true;
+            fx.state.baseSha = git.moveBase();
+            return doneWriting; // Build returned done but made no commit.
+          }
+          writeFileSync(join(git.worktree, 'src', 'index.mjs'), 'export const authored = true;\n');
+          git.git(git.worktree, 'add', '.');
+          git.git(git.worktree, 'commit', '--quiet', '-m', 'Implement fixture');
+          fx.state.headSha = git.git(git.worktree, 'rev-parse', 'HEAD');
+          return doneWriting;
+        };
+        const run = () => fx.run(admission, work, { planHandler(prompt, { label }) {
+          if (label.startsWith('v2:plan:')) return planDraft();
+          if (label.includes(':r2:')) assert.match(prompt, /Review mode: full.+bound review inputs changed/);
+          if (!isAddress && !moved && label.includes(':security:')) {
+            moved = true;
+            fx.state.baseSha = git.moveBase();
+          }
+          return { verdict: 'clean' };
+        } });
+        if (resume) {
+          await assert.rejects(run(), { name: 'AbortError' });
+          fx.runs.get(admission.runId).status = 'paused';
+          if (!isAddress) fx.state.baseSha = git.moveBase();
+          await fx.action({ action: 'resume', repository: 'octo/demo', issue: 164 });
+        }
+        const result = await run();
+        if (allowReaccept) {
+          assert.equal(result.status, 'verified-draft', result.blocker);
+          assert.equal(source.length, 1);
+          assert.notEqual(git.git(git.worktree, 'rev-parse', 'HEAD^{tree}'), git.git(git.worktree, 'rev-parse', `${git.liveBase()}^{tree}`));
+          assert.equal(fx.state.validateCalls, 1);
+          assert.equal(pushes, 1);
+        } else {
+          const wt = await git.real.worktreeState({ worktree: git.worktree, baseSha: git.liveBase() });
+          assert.equal(wt.commitsAhead, resume && !isAddress ? 2 : 1, 'Git created sync-only merge commits.');
+          assert.equal(wt.headTree, wt.baseTree);
+          assert.equal(result.planHold?.kind, 'exhausted', result.blocker);
+          assert.equal(fx.state.validateCalls, 0);
+          assert.equal(pushes, 0);
+          assert.equal(fx.state.pr, null);
+          assert.equal(source.length, isAddress ? 1 : 0);
+          const key = fx.runs.get(admission.runId).args.repairItem.key;
+          assert.equal(git.journal.keysWithPrefix(`${key}:write:`).length, source.length);
+          const syncKeys = git.journal.keysWithPrefix(`${key}:sync:`);
+          assert.equal(syncKeys.length, wt.commitsAhead);
+          assert.ok(syncKeys.every((key) => git.journal.read(key).authored === false));
+        }
+      });
+    }
+  });
 
   const measured = (text, limit) => {
     const buffer = Buffer.isBuffer(text) ? text : Buffer.from(text);
@@ -1709,7 +2126,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
           if (mode === 'policy') fx.state.policy = 'changed-policy';
         }
         return sectionClean();
-      }, mode === 'prompt bound' ? { phases: { review: { guidance: 'x'.repeat(reviewLimits.promptBytes) } } } : {});
+      }, mode === 'prompt bound' ? { phases: { review: { guidance: 'x'.repeat(reviewLimits.promptBytes - 16_000) } } } : {});
       assert.equal(result.status, 'blocked', result.blocker);
       if (mode === 'prompt bound') assert.match(result.blocker, new RegExp(`${reviewLimits.promptBytes} prompt bytes`));
       assert.equal(fx.state.reviews.length, 0);

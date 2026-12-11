@@ -13,6 +13,18 @@ import { byteHash, exactUtf8, reviewLimits, sectionPatch } from './evidence.mjs'
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
 
+export class PlanDiscoveryError extends Error {}
+
+function planInputKind(path) {
+  if (/(?:^|\/)APPROVALS\.(?:md|ya?ml)$/i.test(path)) return 'merge-policy';
+  if (/(?:^|\/)(?:AGENTS\.md|CLAUDE\.md|CODEOWNERS|POLICY\.md|copilot-instructions\.md|CONTRIBUTING(?:\.md)?|[^/]+\.instructions\.md)$/i.test(path)) return 'policy';
+  if (/(?:^|\/)(?:issue_template|pull_request_template)(?:\/|\.|$)/i.test(path)) return 'template';
+  if (/^\.github\/(?:workflows|rulesets)\//i.test(path) || /(?:^|\/)(?:DELIVERY|VALIDATION)\.md$/i.test(path)) return 'delivery';
+  if (/(?:^|\/)(?:package\.json|Makefile|Cargo\.toml|pyproject\.toml|pom\.xml|build\.gradle(?:\.kts)?|go\.mod|justfile|[^/]+\.(?:sln|csproj))$/i.test(path) ||
+      /(?:^|\/)(?:eslint|vitest|jest|playwright)\.config\.[cm]?[jt]s$|^scripts\/(?:validate|verify|test)[^/]*$/i.test(path)) return 'validation';
+  return null;
+}
+
 export function defaultExec(file, args, options = {}) {
   const { cwd, input, timeout = 60_000, signal, env, measureStdout } = options;
   const hash = measureStdout === undefined ? null : createHash('sha256');
@@ -382,6 +394,8 @@ export function createReality({
 
   async function worktreeState({ worktree, baseSha, includeDirtyContent = false, signal }) {
     const headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
+    const headTree = await readTree({ worktree, revision: headSha, signal });
+    const baseTree = baseSha && await readTree({ worktree, revision: baseSha, signal });
     const branch = await git(worktree, ['branch', '--show-current'], { signal });
     const countRaw = baseSha ? await git(worktree, ['rev-list', '--count', `${baseSha}..HEAD`], { signal }) : null;
     const statusArgs = ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'];
@@ -397,7 +411,15 @@ export function createReality({
       const index = await git(worktree, ['ls-files', '--stage', '-z'], { signal });
       dirtyFingerprint = digest([index, await dirtyContent(worktree, dirtyFiles, signal)]);
     }
-    return { branch, headSha, ...(baseSha ? { commitsAhead: Number(countRaw) || 0 } : {}), dirtyFiles, conflictFiles, mergeHead, dirtyFingerprint };
+    return { branch, headSha, headTree, ...(baseSha ? { baseTree, commitsAhead: Number(countRaw) || 0 } : {}),
+      dirtyFiles, conflictFiles, mergeHead, dirtyFingerprint };
+  }
+
+  async function readTree({ worktree, revision, signal }) {
+    if (!isSha(revision)) throw new Error('Tree identity requires an exact revision.');
+    const tree = await git(worktree, ['rev-parse', '--verify', `${revision}^{tree}`], { signal });
+    if (!isSha(tree)) throw new Error('Git did not identify an exact tree.');
+    return tree;
   }
 
   function readMergeHead(worktree, signal) {
@@ -471,6 +493,68 @@ export function createReality({
     const text = lines.slice(start - 1, end).join('');
     if (Buffer.byteLength(text) > reviewLimits.contextBytes) throw new Error(`Pinned range exceeds ${reviewLimits.contextBytes} context bytes.`);
     return { revision, path, start, end, blobHash: blob.hash, text };
+  }
+
+  async function discoverPlanInputs({ worktree, revision, endpoint, signal }) {
+    let tree;
+    let listing;
+    try {
+      tree = await readTree({ worktree, revision, signal });
+      listing = await exec('git', ['--no-pager', 'ls-tree', '-r', '-z', '--full-tree', tree],
+        { cwd: worktree, signal, measureStdout: reviewLimits.inventoryBytes });
+      assertMeasurement(listing, reviewLimits.inventoryBytes);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw new PlanDiscoveryError('Restore a successful, measured Git tree inventory at the exact base before Plan review.');
+    }
+    if (!listing.buffer) throw new PlanDiscoveryError('The exact-base tree inventory exceeds its byte limit. Bound the admitted repository scope before Plan review.');
+    let raw;
+    try { raw = exactUtf8(listing.buffer); }
+    catch { throw new PlanDiscoveryError('The exact-base tree inventory is not valid UTF-8. Reconcile the listed Git paths before Plan review.'); }
+    if (raw && !raw.endsWith('\0')) throw new PlanDiscoveryError('Restore a complete NUL-terminated Git tree inventory before Plan review.');
+    const entries = raw ? raw.slice(0, -1).split('\0') : [];
+    const seen = new Set();
+    const relevant = [];
+    for (const entry of entries) {
+      const match = /^(100644|100755|120000|160000) (blob|commit) ([a-f0-9]{40})\t([\s\S]+)$/.exec(entry);
+      if (!match || (match[1] === '160000') !== (match[2] === 'commit')) {
+        throw new PlanDiscoveryError('Reconcile an invalid exact-base Git tree inventory entry before Plan review.');
+      }
+      const [, mode, , oid, path] = match;
+      if (seen.has(path) || path.split('/').some((part) => !part || part === '.' || part === '..')) {
+        throw new PlanDiscoveryError('Reconcile an invalid or repeated exact-base Git tree path before Plan review.');
+      }
+      seen.add(path);
+      const kind = planInputKind(path);
+      if (kind) relevant.push({ mode, oid, path, kind });
+    }
+    if (relevant.length > 200) throw new PlanDiscoveryError('The exact-base prerequisite inventory exceeds its path limit. Bound the admitted scope before Plan review.');
+    const blobs = [];
+    let remaining = 4 * reviewLimits.blobBytes;
+    for (const { mode, oid, path, kind } of relevant) {
+      if (kind === 'merge-policy' && endpoint !== 'merge') {
+        blobs.push({ path, kind, oid, appliesToEndpoint: false });
+        continue;
+      }
+      const label = JSON.stringify(sanitizeText(path));
+      if (!/^100/.test(mode)) throw new PlanDiscoveryError(`Reconcile listed prerequisite ${label}; it is not a regular Git blob at the exact base.`);
+      const limit = Math.min(reviewLimits.blobBytes, remaining);
+      let blob;
+      try {
+        blob = await exec('git', ['--no-pager', 'cat-file', 'blob', oid],
+          { cwd: worktree, signal, measureStdout: limit });
+        assertMeasurement(blob, limit);
+        if (!blob.buffer) throw new Error('Blob exceeds its bound.');
+        exactUtf8(blob.buffer);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        throw new PlanDiscoveryError(`Restore a complete exact-base read of listed prerequisite blob ${label} before Plan review.`);
+      }
+      remaining -= blob.bytes;
+      blobs.push({ path, kind, oid, hash: blob.hash, bytes: blob.bytes, appliesToEndpoint: true });
+    }
+    return { revision, tree, endpoint, scope: 'repository tree: policy, template, validation, and delivery paths',
+      complete: true, inventoryHash: listing.hash, blobs };
   }
 
   async function isAncestor({ worktree, fromSha, toSha, signal }) {
@@ -658,7 +742,7 @@ export function createReality({
     entry.user?.login?.toLowerCase() === actor.toLowerCase() && Number.isSafeInteger(entry.id) &&
     typeof entry.html_url === 'string' && entry.html_url.startsWith(`${githubRoot({ host, repository })}/`);
 
-  async function postCommentIdempotent({ number, marker, body, verify = false, signal }) {
+  async function postCommentIdempotent({ number, marker, body, verify = false, beforeWrite, signal }) {
     const safeBody = `${marker}\n${sanitizeText(body)}`;
     const comments = await ghApi(`${repoRoot}/issues/${number}/comments?per_page=100`, { paginate: true, signal });
     const existing = comments.find((c) => verify ? matchesPublication(c, safeBody) &&
@@ -667,6 +751,7 @@ export function createReality({
     if (existing) {
       return { id: existing.id, url: existing.html_url, reused: true };
     }
+    await beforeWrite?.();
     const posted = await ghApi(`${repoRoot}/issues/${number}/comments`, {
       method: 'POST',
       body: { body: safeBody },
@@ -1087,6 +1172,8 @@ export function createReality({
     verifyWorktree,
     syncBase,
     worktreeState,
+    readTree,
+    discoverPlanInputs,
     readDiff,
     readReviewContext,
     isAncestor,
