@@ -194,13 +194,7 @@ function lensResult(raw, lens, revision, review, open, contextHash) {
       ...(item.kind === 'decision' ? ['opposingRequirement', 'opposingSource'] : []),
       ...(item.kind === 'external' ? ['owner'] : [])];
     const evidence = Object.fromEntries(fields.map((field) => [field, planText(item[field])]));
-    const prior = item.existingId === undefined ? null
-      : open.find(({ id, lens: owner }) => id === item.existingId && owner === lens);
-    if (item.existingId !== undefined) {
-      assert(prior?.kind === item.kind && prior.section === item.section && prior.requirement === evidence.requirement &&
-        prior.source === evidence.source, 'Reaffirmation must identify the same open obligation from this Plan lens.');
-    }
-    const identity = prior?.identity ?? digest([lens, item.section, item.kind, fields.filter((field) => field !== 'cause')
+    const identity = digest([lens, item.section, item.kind, fields.filter((field) => field !== 'cause')
       .map((field) => item[field].trim())]);
     return { id: identity.slice(0, 16), identity, group: digest(evidence.cause.toLowerCase()).slice(0, 12),
       lens, origin: revision, kind: item.kind, section: item.section, severity: item.severity, ...evidence };

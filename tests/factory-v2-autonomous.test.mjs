@@ -1619,29 +1619,33 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     });
   });
 
-  test('#204 reaffirming the same Plan obligation does not count as a new finding', async (t) => {
-    const { journal } = localJournal(t);
-    const fx = beginRepairScenario({ fixtureJournal: journal });
-    let firstId;
-    const result = await fx.run(await fx.start(), () => assert.fail('The reaffirmed blocker is still open'), {
-      planHandler(prompt, { label }) {
-        const second = label.includes(':r2:');
-        const [finding] = openIds(prompt);
-        const checks = 'Validate empty inputs at the public edge.';
-        if (label.startsWith('v2:plan:')) return second
-          ? planDraft(checks, { responses: [{ id: finding.id, kind: 'revision', section: 'checks', evidence: checks }] })
-          : planDraft();
-        if (!label.includes(':architecture:')) return { verdict: 'clean' };
-        if (!second) return { verdict: 'changes_requested', findings: [planFinding()] };
-        firstId = finding.id;
-        return { verdict: 'changes_requested', findings: [planFinding({ existingId: firstId,
-          evidence: 'The exact caller trace shows the same empty-input case is still omitted.', action: 'Exercise it at the caller.' })] };
-      },
+  test('#204 reaffirming a Plan obligation is distinct from reporting a new blocker', async (t) => {
+    for (const addBlocker of [false, true]) await t.test(addBlocker ? 'new defect cannot reuse an old ID' : 'same defect is not progress', async (t) => {
+      const { journal } = localJournal(t);
+      const fx = beginRepairScenario({ fixtureJournal: journal });
+      let firstId;
+      const result = await fx.run(await fx.start({ maxPlanRounds: 2 }), () => assert.fail('An unresolved blocker remains'), {
+        planHandler(prompt, { label }) {
+          const second = label.includes(':r2:');
+          const [finding] = openIds(prompt);
+          const checks = 'Validate empty inputs at the public edge.';
+          if (label.startsWith('v2:plan:')) return second
+            ? planDraft(checks, { responses: [{ id: finding.id, kind: 'revision', section: 'checks', evidence: checks }] })
+            : planDraft();
+          if (!label.includes(':architecture:')) return { verdict: 'clean' };
+          if (!second) return { verdict: 'changes_requested', findings: [planFinding()] };
+          firstId = finding.id;
+          const reaffirm = { id: firstId, status: 'open', evidence: 'The caller trace shows the same empty-input case is still omitted.' };
+          return addBlocker ? { verdict: 'changes_requested', dispositions: [reaffirm], findings: [planFinding({ existingId: firstId,
+            evidence: 'The secondary CLI entry also accepts an empty argument.', action: 'Cover the secondary CLI caller.' })] }
+            : { verdict: 'clean', dispositions: [reaffirm] };
+        },
+      });
+      assert.equal(result.planHold.kind, addBlocker ? 'exhausted' : 'unchanged');
+      assert.equal(result.planProgress.new.length, addBlocker ? 1 : 0);
+      assert.deepEqual(result.planProgress.open, [firstId, ...result.planProgress.new]);
+      assert.equal(fx.state.validateCalls, 0);
     });
-    assert.equal(result.planHold.kind, 'unchanged');
-    assert.deepEqual(result.planProgress.open, [firstId]);
-    assert.deepEqual(result.planProgress.new, []);
-    assert.equal(fx.state.validateCalls, 0);
   });
 
   test('#204 continuation consumes an interrupted Plan reservation without stranding accepted evidence', async (t) => {
