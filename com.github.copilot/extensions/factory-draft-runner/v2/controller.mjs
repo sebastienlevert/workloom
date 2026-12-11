@@ -7,7 +7,7 @@ import { executionModeHold } from '../human-input.mjs';
 import { workflowV2Name } from './workflow.mjs';
 import { sanitizeText } from './sanitize.mjs';
 import { itemProgress, readItemEvidence } from './evidence.mjs';
-import { planProgressText } from './plan.mjs';
+import { canContinuePlanHold, planProgressText } from './plan.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
 // Strict Git ref check (leading alphanumeric, no control chars, no option-like leading '-', no '..' or '.lock').
@@ -181,6 +181,9 @@ export function formatV2Status(native, record, journal) {
     ...(res.planProgress ? [planProgressText(res.planProgress)] : []),
     ...(res.planHold ? [`Plan hold: ${res.planHold.kind}${res.planHold.finding ? ` (${res.planHold.lens}: ${res.planHold.finding})` : ''}.`] : []),
     ...(ownerAction ? [`Private next action: ${sanitizeText(ownerAction).replace(/\s+/g, ' ')}`] : []),
+    ...(res.planHold && canContinuePlanHold(res.planHold.kind, res.planHold.round, record.planSettings?.maximum)
+      ? ['After supplying the missing evidence or correction, start a same-item continuation to use the remaining Plan rounds.']
+      : []),
   ].join('\n');
 }
 

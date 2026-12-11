@@ -18,7 +18,7 @@ export const plannerSchema = {
     paths: strings,
     prerequisites: objectArray({ path: string, disposition: kind('required', 'not-applicable'), evidence: string }),
     sections: objectArray({ id: string, invariants: strings, inputs: strings }),
-    responses: objectArray({ id: string, kind: kind('revision', 'fact', 'impediment'), evidence: string,
+    responses: objectArray({ id: string, kind: kind('revision', 'fact', 'external', 'impediment'), evidence: string,
       section: string, source: string, start: { type: 'integer' }, end: { type: 'integer' } },
     ['id', 'kind', 'evidence']),
   },
@@ -26,7 +26,7 @@ export const plannerSchema = {
 
 export const planReviewerSchema = {
   type: 'object',
-  required: ['revision', 'verdict', 'coverage', 'findings', 'dispositions', 'advisoryNotes', 'broaderImpact', 'fullPlan', 'contextRanges'],
+  required: ['revision', 'verdict', 'coverage', 'findings', 'dispositions', 'advisoryNotes', 'broaderImpact', 'boundaryVerified', 'fullPlan', 'contextRanges'],
   properties: {
     revision: string,
     verdict: kind('clean', 'changes_requested', 'conflict', 'blocked'),
@@ -39,6 +39,7 @@ export const planReviewerSchema = {
     dispositions: objectArray({ id: string, status: kind('verified-resolved', 'open'), evidence: string }),
     advisoryNotes: string,
     broaderImpact: string,
+    boundaryVerified: { type: 'boolean' },
     fullPlan: { type: 'boolean' },
     contextRanges: planRanges,
   },
@@ -162,7 +163,7 @@ function prerequisiteBlock(discovery) {
   ];
 }
 
-export function plannerPrompt({ issue, repository, base, baseSha, worktree, endpoint, discovery, priorPlan, open, preflightCorrection, guidance }) {
+export function plannerPrompt({ issue, repository, base, baseSha, worktree, endpoint, discovery, priorPlan, open, preflightCorrection, recovery, guidance }) {
   return [
     `You are the Planner for ${repository}#${issue.number} (base ${base} @ ${baseSha.slice(0, 12)}).`,
     'Inspect the repository read-only (do NOT edit files, commit, push, or post to GitHub).',
@@ -170,7 +171,7 @@ export function plannerPrompt({ issue, repository, base, baseSha, worktree, endp
     'Write a concise Markdown plan. Separate exact issue requirements, non-goals, hypotheses, and verified facts; cite the pinned sources for applicable policies, validation, templates, delivery prerequisites, and existing behavior exposed by the change.',
     'List proposed edit paths in paths, and identify every applicable root/ancestor policy and account for discovered delivery, template, and validation inputs in prerequisites. Mark an input not-applicable only with a specific exact-base reason. Do not treat merge-only sign-off as a draft prerequisite.',
     'Use stable headings "## [scope] Scope", "## [approach] Approach", and "## [id] Title" for independently reviewable sections. In sections, map each exact heading ID to stable requirement/invariant identifiers and all relevant exact-base source paths. An incomplete mapping forces full review.',
-    'Map every open ID in responses: revision = exact changed passage and section; fact = exact verifying source excerpt with path and start/end lines; impediment = specific decision or prerequisite still needed. Responses do not close findings.',
+    'Map every open ID in responses: revision = exact changed passage and section; fact = exact verifying source excerpt with path and start/end lines; external = newly observed evidence for an external finding, with a precise source the originating lens can independently check read-only; impediment = specific decision or prerequisite still needed. Responses do not close findings.',
     'Set blocked=true only if no safe draft is possible; explain the specific decision or independently missing prerequisite in reason, without quoting private review prose.',
     ...guidanceBlock(guidance),
     '',
@@ -178,6 +179,9 @@ export function plannerPrompt({ issue, repository, base, baseSha, worktree, endp
     issue.body || '(no description)',
     ...prerequisiteBlock(discovery),
     ...(preflightCorrection ? ['', '## Prerequisite account to correct before critique', preflightCorrection] : []),
+    ...(recovery ? ['', '## Same-item recovery (no extra Plan rounds)', recovery.next,
+      'Check whether the prerequisite or evidence has actually changed. Do not retry unchanged work or treat an owner assertion as independently verified.',
+      ...(recovery.responses?.length ? ['Previous proposed responses:', JSON.stringify(recovery.responses)] : [])] : []),
     ...(priorPlan ? ['', '## Previous reviewed plan', priorPlan] : []),
     ...(open.length ? ['', '## Independent findings still open', ...planFindings(open)] : []),
   ].join('\n');
@@ -194,17 +198,18 @@ export function planReviewPrompt({ issue, repository, baseSha, endpoint, discove
     ...guidanceBlock(guidance),
     `Review mode: ${review.mode}. Reason: ${review.reason}.`,
     `Required coverage (return these IDs): ${JSON.stringify(review.sections)}.`,
-    `Coverage map (verify the requirements and exact-base source dependencies are complete): ${JSON.stringify(snapshot.sections
-      .filter(({ id }) => review.sections.includes(id)).map(({ id, inputs, invariants }) => ({ id, inputs, invariants })))}.`,
+    `Complete coverage map (including omitted sections; these are planner claims, not evidence): ${JSON.stringify(snapshot.sections
+      .map(({ id, inputs, invariants }) => ({ id, inputs, invariants })))}.`,
     ...(delta ? [`## Verified delta from ${review.previous}`, review.patch,
       `Affected requirements and invariants: ${JSON.stringify(review.invariants)}.`,
-      'Focus on the delta and its affected dependencies, not unrelated sections. Report broaderImpact if that boundary cannot be verified.',
+      'Focus on the delta and its affected dependencies. Look for unmapped contracts with omitted sections, using the full current plan and pinned source on demand. Set boundaryVerified=true only if you independently verified that every omitted section is unaffected; otherwise set it false to require the full panel, and describe broaderImpact if known.',
     ] : ['## Full proposed plan', snapshot.plan, '## Accounted prerequisite decisions', JSON.stringify(snapshot.prerequisites)]),
     ...(open.length ? ['## Open findings and planner responses', ...planFindings(open),
       JSON.stringify(snapshot.responses)] : []),
     'Return the exact plan revision. Only concrete P0/P1 findings can change the verdict: include severity, violated requirement and source, concrete impact, evidence, common cause, next action, and section ("*" only if unbounded). Put advice in advisoryNotes, including any P2.',
     'Use kind=revision for an in-scope correction, fact for discoverable evidence, decision (conflict verdict) only for mutually exclusive requirements with both sourced constraints, or external (blocked verdict) with a named owner and evidence required.',
-    'For every open ID from your lens, report an open or evidenced verified-resolved disposition on this exact revision. Omission does not close it. Do not dispose another lens’s findings.',
+    'On full review set boundaryVerified=true only if you independently checked that the section map captures the plan’s inter-section contracts, requirements and exact-base dependencies for future deltas. A full verdict does not require the map to be complete.',
+    'For every open ID from your lens, report an open or evidenced verified-resolved disposition on this exact revision. Omission does not close it. Do not dispose another lens’s findings. For an external response, independently observe the named evidence at its source, or keep the finding open if it is unavailable or unverifiable.',
     'For read-only context, request fullPlan=true or contextRanges (path, start, end pinned to the exact base) before the final verdict. Request necessary context together.',
     ...(context ? ['## Requested exact context (finish review now; no further requests)', ...context] : []),
     `## Exact issue #${issue.number}: ${issue.title}`,

@@ -55,27 +55,37 @@ and optional `guidance`):
 - **Private Plan revisions:** The first panel reviews the full draft. Later
   panels receive a controller-verified delta, affected requirements and source
   dependencies, plus open findings and proposed responses. Lenses can request the
-  complete current draft and pinned source ranges. A prior lens's coverage carries
-  forward only for unchanged passages and dependencies. A changed scope, approach,
-  base, or input binding widens review; missing or inconsistent evidence holds.
+  complete current draft and pinned source ranges. Every lens sees the entire
+  dependency map and must independently verify the impact boundary before its
+  prior coverage carries forward. An unverified boundary, changed scope,
+  approach, base, or input binding widens review; missing or inconsistent
+  evidence holds.
   Independent lens receipts are bound to immutable private snapshots. Every lens
   must be accounted for and the originating lens must explicitly verify closure of
   each P0/P1 blocker. Partial panels retain blockers but cannot close them.
   Decisions go to Clarify with both sourced constraints; external holds identify
-  the owner and missing prerequisite. Advice, repeated unchanged blockers, and
-  retries do not reset or extend the admitted round allowance. Status shows the
-  review mode and new, open, and closed IDs without exposing private evidence.
+  the owner and missing prerequisite. A settled same-item continuation can
+  spend a remaining round to check a substantive correction or newly observed
+  evidence, even when the base and policy have not changed. The originating lens
+  verifies external evidence independently; unchanged work does not trigger a
+  repeat panel. Advice and retries do not extend the admitted allowance.
+  Status shows the review mode and new, open, and closed IDs without exposing
+  private evidence.
 - **Plan-to-Build handoff:** Before opt-in Plan publication and initial Build or
   `Address (implement)`, Factory rechecks live acceptance, exact base, policy
   inputs, snapshot, and panel receipts. A clean `--no-ff` base sync can add commits
   without adding any authored source. Ahead count and a worker's `done` message
   alone never authorize testing or publishing an unpublished candidate. Factory
   checks exact Git tree identities and attributable source and sync receipts
-  before choosing the next task and on recovery.
+  before choosing the next task and on recovery. A recovered authored candidate
+  uses the exact private, independently accepted revision bound to its source
+  claim, even if recovery occurs before the first Test. Missing evidence holds.
 - **Severity-gated convergence:** Reviewers separate concrete P0/P1
-  `blockingFindings` from non-blocking P2 `advisoryNotes`. Both are published in
-  the PR `COMMENT` review, but only `blockingFindings` trigger another `Address`
-  iteration.
+  `blockingFindings` from non-blocking P2 `advisoryNotes`. Only `blockingFindings`
+  trigger another `Address` iteration. When reviewers see a private Plan, the
+  PR `COMMENT` review publishes only controller-owned facts (verdicts, finding
+  IDs, and disposition status). Reviewer prose stays in private evidence for
+  Address; opt-in Plan publication remains a separate exact-plan operation.
 - **Cross-round review memory & oscillation detection:** Prior round verdicts and
   fixes are passed to subsequent `Review` and `Address` turns. Explicit
   `conflict` verdicts or alternating cross-lens reversals on overlapping files

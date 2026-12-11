@@ -70,7 +70,7 @@ function makeFakeContext(args, agentHandler) {
       if (result && options.label.startsWith('v2:plan-review:')) result = {
         revision: /Exact plan revision: ([a-f0-9]{64})/.exec(prompt)?.[1],
         coverage: JSON.parse(/^Required coverage \(return these IDs\): (.+)\.$/m.exec(prompt)[1]),
-        findings: [], dispositions: [], advisoryNotes: '', broaderImpact: '', fullPlan: false, contextRanges: [],
+        findings: [], dispositions: [], advisoryNotes: '', broaderImpact: '', boundaryVerified: true, fullPlan: false, contextRanges: [],
         ...result,
       };
       agentMemo.set(memoKey, result);
@@ -321,8 +321,9 @@ test('v2 happy path: draft mode keeps plan private by default and settles verifi
   const start = logs.find((line) => line.includes('Factory v2: Started.'));
   assert.ok(start.includes(`Base main (${INPUT_SHA.slice(0, 7)}).`));
   assert.ok(!start.includes('/commit/'));
-  const workerLog = logs.find((line) => line.includes(`Local scratch hash: ${INPUT_SHA}`));
+  const workerLog = logs.find((line) => line.includes('Completed implement (1 commit(s) ahead).'));
   assert.ok(workerLog && !workerLog.includes('/commit/'));
+  assert.ok(logs.every((line) => !line.includes(`Local scratch hash: ${INPUT_SHA}`)));
   assert.ok(logs.some((line) => line.includes(`Pushed ${commitLink(PUBLIC_ROOT, HEAD_SHA_1)}`)));
   assert.ok(logs.includes(out.report));
   assert.ok(out.report.includes(`[PR #101](${PUBLIC_ROOT}/pull/101) (${commitLink(PUBLIC_ROOT, HEAD_SHA_1)})`));
@@ -1128,19 +1129,14 @@ test('createReality enforces effective rulesets, renamed files, superseded revie
   assert.match(policyEdit.reason, /APPROVALS\.yml blocked merge/);
 });
 
-test('#177 severity gating: advisoryNotes are published without triggering another Address loop', async () => {
-  const { state, realityFactory } = makeFakeReality();
+test('#177 severity gating: advisoryNotes from reviewers without private Plan context are published without triggering Address', async () => {
+  const { state, realityFactory } = makeFakeReality({ initial: { headSha: HEAD_SHA_1, commitsAhead: 1,
+    pr: { number: 101, state: 'open', isDraft: true, url: `${PUBLIC_ROOT}/pull/101`, headSha: HEAD_SHA_1 },
+  } });
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
   let addressCalls = 0;
 
   const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'draft' }) }, async (_prompt, { label }) => {
-    if (label.startsWith('v2:plan:')) return { plan: '## Plan', blocked: false, reason: '' };
-    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Ok', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
-    if (label.startsWith('v2:build:')) {
-      state.headSha = HEAD_SHA_1;
-      state.commitsAhead = 1;
-      return { done: true, summary: 'Built', blocked: false, reason: '' };
-    }
     if (label.startsWith('v2:address:')) {
       addressCalls++;
       return { done: true, summary: 'Should not run', blocked: false, conflict: false, reason: '' };
@@ -1212,6 +1208,7 @@ test('#177 oscillation detection: allows normal 2-round handoff and stops on A->
   assert.equal(out.status, 'blocked');
   assert.equal(out.iterations, 3);
   assert.match(out.blocker, /Cross-lens review oscillation detected on reported-hold\.mjs/);
+  assert.doesNotMatch(out.blocker, /Strict allowlist drops|Free-form text re-introduced/);
   // Verify round 2 reviewer received round 1 review memory
   assert.match(iterReviewPrompt2, /Prior review rounds & settled constraints/);
   assert.match(iterReviewPrompt2, /Forbid free-form text/);
@@ -1410,6 +1407,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     conflictDetail: '', findings: [], dispositions: [], broaderImpact: '', ...extra,
   });
   const cadenceSymptoms = 'Resume skips a cadence tick and duplicate telemetry repeats the same tick (shared scheduler cursor).';
+  const architectureFindingId = (text) => digest(['architecture', text]).slice(0, 16);
   const doneWriting = { done: true, blocked: false, conflict: false, summary: 'Commit complete', reason: '' };
   const fullPatch = '@@ watch @@\n+authored cadence and unchanged dispatch/coverage guards\n';
   const repairPatch = '@@ watch @@\n-resume tick\n+advance cursor once\n';
@@ -1464,14 +1462,16 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       if (label.startsWith('v2:plan:')) {
         if (round === 1) return planDraft();
         const checks = round === 2 ? 'Test empty input at the caller.' : 'Test empty input from CLI and API separately.';
-        assert.equal(ids.length, round === 2 ? 1 : 2);
+        assert.equal(ids.length, 2);
         return planDraft(checks, { responses: ids.map(({ id }) => ({ id, kind: 'revision', section: 'checks', evidence: checks })) });
       }
       if (round === 1) {
         assert.match(prompt, /Review mode: full.+first independent panel/);
         assert.match(prompt, /UNRELATED_PRIVATE_PLAN_TEXT/);
         return label.includes(':architecture:')
-          ? { verdict: 'changes_requested', findings: [planFinding(), planFinding()] } : { verdict: 'clean' };
+          ? { verdict: 'changes_requested', findings: [planFinding(), planFinding(),
+            planFinding({ evidence: 'The secondary CLI entry point skips validation.', action: 'Test the secondary CLI entry point.' })] }
+          : { verdict: 'clean' };
       }
       assert.match(prompt, /Review mode: delta/);
       assert.match(prompt, /Verified delta.+\n@@ checks.+\n-.*\n\+/);
@@ -1489,7 +1489,8 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       }
       assert.doesNotMatch(prompt, /UNRELATED_PRIVATE_PLAN_TEXT/);
       const lens = label.split(':')[3];
-      return { verdict: 'clean', dispositions: round === 3 ? ids.filter((entry) => entry.lens === lens).map(({ id }) => disposition(id)) : [] };
+      const owned = ids.filter((entry) => entry.lens === lens);
+      return { verdict: 'clean', dispositions: (round === 2 ? owned.slice(0, 1) : owned).map(({ id }) => disposition(id)) };
     } });
     assert.equal(requested, true);
     assert.equal(dispatched, 1);
@@ -1498,7 +1499,8 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.equal(result.planHold, undefined, 'Candidate-review hold must not be reported as a Plan failure');
     assert.equal(result.planProgress.closed.length, 2);
     assert.deepEqual(result.planProgress.open, []);
-    assert.match(logs.join('\n'), /round 2 \(delta\): new [a-f0-9]+; open [a-f0-9]+, [a-f0-9]+; closed none/);
+    assert.match(logs.join('\n'), /round 1 \(full\): new [a-f0-9]+, [a-f0-9]+; open/);
+    assert.match(logs.join('\n'), /round 2 \(delta\): new [a-f0-9]+; open [a-f0-9]+, [a-f0-9]+; closed [a-f0-9]+/);
     assert.doesNotMatch(JSON.stringify({ result, logs, comments: fx.state.comments, reviews: fx.state.reviews }), /PRIVATE_(PLAN_TEXT|FINDING_PROSE)|UNRELATED_PRIVATE/);
   });
 
@@ -1564,6 +1566,149 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         }
       });
     }
+  });
+
+  test('#204 same-item continuation checks a restored external prerequisite without resetting Plan rounds', async (t) => {
+    for (const restored of [true, false]) await t.test(restored ? 'verified' : 'unverified', async (t) => {
+      const { journal } = localJournal(t);
+      const fx = beginRepairScenario({ fixtureJournal: journal });
+      let builds = 0;
+      let panels = 0;
+      const worker = (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state); }
+        return cleanReview();
+      };
+      const planHandler = (prompt, { label }) => {
+        const round = Number(/:r(\d+):/.exec(label)[1]);
+        const [finding] = openIds(prompt);
+        const origin = label.includes(':architecture:');
+        if (label.startsWith('v2:plan:')) {
+          if (round === 1) return planDraft();
+          assert.match(prompt, /Same-item recovery/);
+          return planDraft(undefined, { responses: [{ id: finding.id, ...(round === 2
+            ? { kind: 'impediment', evidence: 'The service remains unavailable.' }
+            : { kind: 'external', source: 'Read-only attestation status from the repository maintainer',
+              evidence: 'The attestation now reports available for this repository.' }) }] });
+        }
+        panels++;
+        if (round === 1 && origin) return { verdict: 'blocked', findings: [planFinding({ kind: 'external',
+          owner: 'repository maintainer', action: 'Restore the delivery attestation.' })] };
+        assert.notEqual(round, 2, 'An unchanged external prerequisite must not trigger another panel');
+        if (round === 3) assert.match(prompt, /Review mode: full.+previously unmapped source/);
+        return { verdict: 'clean', dispositions: round === 3 && origin
+          ? [{ ...disposition(finding.id), status: restored ? 'verified-resolved' : 'open',
+            evidence: restored ? 'Independently observed the current attestation for this repository.' : 'The attestation does not exist.' }] : [] };
+      };
+      const first = await fx.run(await fx.start(), worker, { planHandler });
+      assert.equal(first.planHold.kind, 'external');
+      const second = await fx.run(await fx.start(), worker, { planHandler });
+      assert.equal(second.planHold.kind, 'external');
+      assert.equal(panels, 3);
+      const third = await fx.run(await fx.start(), worker, { planHandler });
+      assert.equal(third.planProgress.round, 3);
+      assert.equal(panels, 6);
+      assert.equal(builds, restored ? 1 : 0);
+      if (restored) assert.equal(third.status, 'verified-draft', third.blocker);
+      else {
+        assert.equal(third.planHold.kind, 'external');
+        assert.deepEqual(third.planProgress.open, first.planProgress.open);
+        const fourth = await fx.run(await fx.start(), () => assert.fail('Plan allowance is exhausted'),
+          { planHandler: () => assert.fail('Plan allowance is exhausted') });
+        assert.equal(fourth.planHold.kind, 'external');
+      }
+    });
+  });
+
+  test('#204 an unverified dependency boundary widens before accepting a revised Plan', async (t) => {
+    const { journal } = localJournal(t);
+    const fx = beginRepairScenario({ fixtureJournal: journal });
+    const original = 'Test the invocation before writing the shared cursor.';
+    const change = 'Test the invocation after writing the shared cursor.';
+    const withContract = (checks, extra) => {
+      const draft = planDraft(checks, extra);
+      return { ...draft, plan: draft.plan.replace('UNRELATED_PRIVATE_PLAN_TEXT', 'Another consumer reads the shared cursor before validation.') };
+    };
+    let wideCalls = 0;
+    const result = await fx.run(await fx.start({ maxPlanRounds: 2 }), () => assert.fail('An unresolved contract must block Build'), {
+      planHandler(prompt, { label }) {
+        const second = label.includes(':r2:');
+        const origin = label.includes(':architecture:');
+        const [finding] = openIds(prompt);
+        if (label.startsWith('v2:plan:')) return second
+          ? withContract(change, { responses: [{ id: finding.id, kind: 'revision', section: 'checks', evidence: change }] })
+          : withContract(original);
+        if (!second) return origin ? { verdict: 'changes_requested', findings: [planFinding()] } : { verdict: 'clean' };
+        if (!label.includes(':wide:')) {
+          assert.match(prompt, /Review mode: delta/);
+          assert.match(prompt, /Complete coverage map .+"id":"other"/);
+          assert.doesNotMatch(prompt, /Another consumer reads/);
+          return { verdict: 'clean', boundaryVerified: !origin, dispositions: origin ? [disposition(finding.id)] : [] };
+        }
+        wideCalls++;
+        assert.match(prompt, /Review mode: full/);
+        assert.match(prompt, /Another consumer reads/);
+        return origin ? { verdict: 'changes_requested', dispositions: [disposition(finding.id)], findings: [
+          planFinding({ section: 'other', requirement: 'Preserve the other consumer’s order', impact: 'The consumer can read stale state.',
+            evidence: 'The other consumer reads the shared cursor before validation.', action: 'Preserve the shared cursor contract.' }),
+        ] } : { verdict: 'clean' };
+      },
+    });
+    assert.equal(wideCalls, 3);
+    assert.equal(result.planHold.kind, 'exhausted');
+    assert.equal(result.planProgress.open.length, 1);
+    assert.equal(result.planProgress.closed.length, 1);
+    assert.equal(fx.state.pr, null);
+  });
+
+  test('#204 recovery after an attributable Build restores the accepted private Plan or holds', async (t) => {
+    for (const mode of ['private', 'published', 'missing lens']) await t.test(mode, async (t) => {
+      const { journal } = localJournal(t);
+      const fx = beginRepairScenario({ fixtureJournal: journal });
+      const admission = await fx.start({ publishPlan: mode === 'published' });
+      const halt = Object.assign(new Error('Interrupted before Test'), { name: 'AbortError' });
+      const marker = 'PRIVATE_AUTHORED_PLAN_PASSAGE';
+      const plan = `Verify ${marker} on the second caller.`;
+      await assert.rejects(() => fx.run(admission, (prompt, { label }) => {
+        assert.match(label, /^v2:build:/);
+        assert.ok(prompt.includes(plan));
+        return buildHead(fx.state);
+      }, {
+        afterContext(ctx) { ctx.phase = (phase) => { if (phase === 'Test') throw halt; }; },
+        planHandler: (_prompt, { label }) => label.startsWith('v2:plan:') ? planDraft(plan) : { verdict: 'clean' },
+      }), halt);
+      const native = fx.runs.get(admission.runId);
+      const key = native.args.repairItem.key;
+      assert.ok(journal.read(`${key}:write:0`).planRevision);
+      assert.equal(journal.read(`${key}:outcome:0`).authored, true);
+      native.status = 'cancelled';
+      if (mode === 'missing lens') rmSync(journal.pathFor(`${key}:plan-v3:lens:1:initial:security`));
+      const logs = [];
+      const result = await fx.run(await fx.start(), (prompt, { label }) => {
+        if (label.startsWith('v2:address:')) {
+          assert.ok(prompt.includes(`The change breaks ${marker}`));
+          return { ...doneWriting, done: false, blocked: true, reason: plan };
+        }
+        assert.match(label, /^v2:review:/);
+        assert.ok(prompt.includes(plan), 'Candidate review must use the exact Plan that authorized the source claim');
+        return cleanReview(label.includes(':architecture:') ? { verdict: 'changes_requested', summary: plan,
+          findings: [`P1: The change breaks ${marker}.`], advisoryNotes: plan } : { summary: plan, advisoryNotes: plan });
+      }, {
+        afterContext(ctx) { ctx.log = (line) => logs.push(line); },
+        planHandler: () => assert.fail('Do not replan a recovered candidate'),
+      });
+      if (mode === 'missing lens') {
+        assert.equal(result.planHold.kind, 'evidence');
+        assert.equal(fx.state.validateCalls, 0);
+        assert.equal(fx.state.pr, null);
+        return;
+      }
+      assert.equal(fx.state.reviews.length, 1);
+      assert.match(fx.state.reviews[0].body, /Blocking Findings \(P0\/P1\)[\s\S]*\[([a-f0-9]+)\] Open/);
+      const [receipt] = journal.keysWithPrefix(`${key}:lens-findings:1:architecture`);
+      assert.ok(JSON.stringify(journal.read(receipt)).includes(marker), 'Address still needs the private finding');
+      assert.doesNotMatch(JSON.stringify({ result, logs, reviews: fx.state.reviews }), new RegExp(marker));
+      assert.equal(fx.state.comments.some(({ body }) => body.includes(marker)), mode === 'published');
+    });
   });
 
   test('#204 verified facts support focused Plan review, while material scope and broader impact widen it', async (t) => {
@@ -2154,7 +2299,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.equal(result.status, 'blocked');
     assert.match(result.blocker, /Repair budget exhausted/);
     assert.equal(result.repairs.consumed, 1);
-    assert.ok(fx.state.reviews.some(({ body }) => body.includes(cadenceSymptoms)));
+    assert.ok(fx.state.reviews.some(({ body }) => body.includes(`[${architectureFindingId(cadenceSymptoms)}] Open`)));
     assert.equal(fx.state.comments.length, 0);
   });
   const limitedRead = () => ({
@@ -2460,9 +2605,10 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.match(result.blocker, /Repair budget exhausted/);
     assert.equal(result.reviewPanels.delta, 1);
     const latest = fx.state.reviews.at(-1).body;
-    assert.doesNotMatch(latest, /shared scheduler cursor/);
-    assert.match(latest, /loses its saved checkpoint/);
-    assert.match(latest, /dispatches twice on startup/);
+    assert.ok(!latest.includes(`[${architectureFindingId(cadenceSymptoms)}] Open`));
+    assert.ok(latest.includes(`[${architectureFindingId('Cadence loses its saved checkpoint.')}] Open`));
+    assert.ok(latest.includes(`[${architectureFindingId('Affected caller dispatches twice on startup.')}] Open`));
+    assert.doesNotMatch(latest, /shared scheduler cursor|loses its saved checkpoint|dispatches twice on startup/);
     assert.equal(fx.state.comments.length, 0);
   });
 
@@ -2729,7 +2875,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       }
       assert.equal(result.repairs.consumed, 1);
       assert.equal(fx.state.reviews.length, 2);
-      assert.ok(fx.state.reviews[0].body.includes(cadenceSymptoms));
+      assert.ok(fx.state.reviews[0].body.includes(`[${architectureFindingId(cadenceSymptoms)}] Open`));
       assert.match(fx.state.reviews[1].body, /Independently verified fixes/);
     });
   });
