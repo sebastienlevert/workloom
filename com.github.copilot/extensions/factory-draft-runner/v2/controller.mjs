@@ -7,6 +7,7 @@ import { executionModeHold } from '../human-input.mjs';
 import { workflowV2Name } from './workflow.mjs';
 import { sanitizeText } from './sanitize.mjs';
 import { itemProgress, readItemEvidence } from './evidence.mjs';
+import { canContinuePlanHold, planProgressText } from './plan.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
 // Strict Git ref check (leading alphanumeric, no control chars, no option-like leading '-', no '..' or '.lock').
@@ -131,7 +132,7 @@ export function formatV2Status(native, record, journal) {
   const prCell = res.prUrl
     ? `[PR #${res.pr}](${res.prUrl})${res.headSha ? ` (\`${res.headSha.slice(0, 7)}\`)` : ''}`
     : '—';
-  const currentPhase = native.currentPhase?.title ??
+  const currentPhase = res.planHold ? 'Plan' : native.currentPhase?.title ??
     native.phases?.findLast?.((p) => p.status === 'active' || p.status === 'running' || p.status === 'completed')?.title ??
     (native.status === 'completed' ? 'Settled' : 'Running');
   const statusLabel = native.status === 'completed' ? (res.status ?? 'completed') : native.status;
@@ -153,6 +154,22 @@ export function formatV2Status(native, record, journal) {
       : native.status === 'running'
         ? `Active phase: ${currentPhase}.`
         : `Status: ${statusLabel}${iterInfo}`;
+  let ownerAction;
+  if (res.planHold && journal && Number.isSafeInteger(res.planHold.round)) {
+    const key = `${record.repairItem?.key ?? record.predecessorRunIds?.[0] ?? record.runId}:plan-v3`;
+    try {
+      const hold = journal.read(`${key}:hold:${res.planHold.round}`);
+      const finding = hold?.kind === res.planHold.kind && hold.finding;
+      if (finding && finding.id === res.planHold.finding) {
+        ownerAction = finding.kind === 'decision'
+          ? `${finding.action} Constraint from ${finding.source}: ${finding.requirement}. ` +
+            `Conflicting constraint from ${finding.opposingSource}: ${finding.opposingRequirement}.`
+          : `${finding.action}${finding.owner ? ` (owner: ${finding.owner})` : ''}`;
+      } else if (res.planHold.kind === 'planner' && hold?.kind === 'planner') {
+        ownerAction = journal.read(`${key}:planner-impediment:${res.planHold.round}`)?.reason;
+      }
+    } catch { /* The public summary never substitutes for the private receipt. */ }
+  }
 
   return [
     `Factory v2 status: ${statusLabel}`,
@@ -161,6 +178,12 @@ export function formatV2Status(native, record, journal) {
     '| --- | --- | --- | --- | --- | --- |',
     `| [Issue #${scope.issue}](${issueUrl}) | ${prCell} | ${scope.endpoint} | ${currentPhase} | ${statusLabel} | ${detail.replace(/\|/g, '&#124;')} |`,
     ...accounting,
+    ...(res.planProgress ? [planProgressText(res.planProgress)] : []),
+    ...(res.planHold ? [`Plan hold: ${res.planHold.kind}${res.planHold.finding ? ` (${res.planHold.lens}: ${res.planHold.finding})` : ''}.`] : []),
+    ...(ownerAction ? [`Private next action: ${sanitizeText(ownerAction).replace(/\s+/g, ' ')}`] : []),
+    ...(res.planHold && canContinuePlanHold(res.planHold.kind, res.planHold.round, record.planSettings?.maximum)
+      ? ['After supplying the missing evidence or correction, start a same-item continuation to use the remaining Plan rounds.']
+      : []),
   ].join('\n');
 }
 
@@ -286,12 +309,28 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         reviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
         new Set(reviewLenses).size === reviewLenses.length, 'Review lenses must be distinct nonempty identifiers.');
     }
+    const inheritedPlan = predecessor?.planSettings ?? (predecessor ? {
+        maximum: prior.args?.maxPlanRounds ?? 3,
+        lenses: prior.args?.planReviewLenses ?? prior.args?.reviewLenses ?? ['architecture', 'engineering', 'security'],
+    } : undefined);
+    const planSettings = {
+        maximum: args.maxPlanRounds ?? inheritedPlan?.maximum ?? 3,
+        lenses: args.planReviewLenses ?? inheritedPlan?.lenses ?? reviewLenses ?? ['architecture', 'engineering', 'security'],
+    };
+    assert(Number.isSafeInteger(planSettings.maximum) && planSettings.maximum >= 1 && planSettings.maximum <= 5,
+        'Plan rounds must be between 1 and 5.');
+    assert(Array.isArray(planSettings.lenses) && planSettings.lenses.length > 0 && planSettings.lenses.length <= 8 &&
+        planSettings.lenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
+        new Set(planSettings.lenses).size === planSettings.lenses.length, 'Plan lenses must be distinct nonempty identifiers.');
+    assert(!inheritedPlan || digest(inheritedPlan) === digest(planSettings),
+        'Same-item continuation must preserve the admitted Plan round allowance and lenses.');
     const reserveKey = attemptReservationKey(baseKey, nextAttempt);
     const reserved = journal.claim(reserveKey, {
       version: 2,
       engine: 'v2',
       attempt: nextAttempt,
       scope,
+      planSettings,
       ...(repairItem ? { repairItem } : { legacyMaximum, predecessorRunIds }),
       reservedAt: Date.now(),
     });
@@ -313,9 +352,9 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         maxIterations: legacyMaximum,
         predecessorRunIds,
       }),
-      ...(args.maxPlanRounds !== undefined ? { maxPlanRounds: args.maxPlanRounds } : {}),
+      maxPlanRounds: planSettings.maximum,
       ...(reviewLenses !== undefined ? { reviewLenses } : {}),
-      ...(args.planReviewLenses !== undefined ? { planReviewLenses: args.planReviewLenses } : {}),
+      planReviewLenses: planSettings.lenses,
       ...(normalizedPhases ? { phases: normalizedPhases } : {}),
       models: models ?? defaultModels(),
     };
@@ -325,7 +364,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       logPhaseNames: false,
     });
     assert(typeof admitted?.runId === 'string' && admitted.runId, 'Workflow start did not return a verified runId');
-    const record = { version: 2, engine: 'v2', attempt: nextAttempt, runId: admitted.runId, scope,
+    const record = { version: 2, engine: 'v2', attempt: nextAttempt, runId: admitted.runId, scope, planSettings,
       ...(repairItem ? { repairItem, ...(reviewLenses ? { reviewLenses } : {}) } : { legacyMaximum, predecessorRunIds }), createdAt: Date.now() };
     assert(journal.claim(attemptNativeKey(baseKey, nextAttempt), record), 'Native run receipt already claimed');
     return {
