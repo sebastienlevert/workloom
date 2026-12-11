@@ -485,54 +485,6 @@ test('v2 reality-first resume: already-merged Enterprise PR links the fork head 
     throw new Error('Should not invoke any agent when PR is already merged');
   });
 
-  test('createReality retains Enterprise fork and target repositories during PR discovery', async () => {
-    const reality = createReality({
-      ...makeScope({ host: 'git.example.test' }),
-      exec: async (file, args) => {
-        assert.equal(file, 'gh');
-        assert.ok(args.includes('--hostname') && args.includes('git.example.test'));
-        assert.ok(args.includes('repos/octo/demo/pulls?state=all&head=octo%3Afeat%2F42-autonomous&per_page=10'));
-        return { stdout: JSON.stringify([{ number: 101, state: 'closed', merged_at: '2026-01-01', merge_commit_sha: MERGE_SHA,
-          head: { sha: HEAD_SHA_1, repo: { full_name: 'Outside/demo-fork' } },
-          base: { sha: BASE_SHA, repo: { full_name: 'octo/demo' } } }]) };
-      },
-    });
-    const pr = await reality.findPrByBranch(makeScope().branch);
-    assert.equal(pr.state, 'merged');
-    assert.equal(pr.headRepoFullName, 'Outside/demo-fork');
-    assert.equal(pr.baseRepoFullName, 'octo/demo');
-  });
-
-  test('v2 never links an unpublished successor or an ambiguous PR revision', async (t) => {
-    for (const [name, headSha, headRepoFullName, baseRepoFullName] of [
-      ['unpublished local successor', HEAD_SHA_2, 'outside/demo-fork', 'octo/demo'],
-      ['missing head repository', HEAD_SHA_1, null, 'octo/demo'],
-      ['malformed head repository', HEAD_SHA_1, 'outside/demo-fork/extra', 'octo/demo'],
-      ['mismatched target repository', HEAD_SHA_1, 'outside/demo-fork', 'wrong/demo'],
-    ]) await t.test(name, async () => {
-      const { realityFactory } = makeFakeReality({
-        initial: {
-          headSha,
-          commitsAhead: 1,
-          pr: { number: 101, url: `${PUBLIC_ROOT}/pull/101`, state: 'open', headSha: HEAD_SHA_1,
-            headRepoFullName, baseRepoFullName },
-        },
-        runValidation: () => ({ ok: false, failedCommand: 'npm test', outputTail: `Unverified hash: ${INPUT_SHA}`, passed: [] }),
-      });
-      const { ctx, logs } = makeFakeContext({ scope: makeScope(), maxIterations: 1 }, async () => {
-        assert.fail('Should settle before spawning a worker or pushing');
-      });
-      const out = await defineAutonomousWorkflow({ realityFactory }).run(ctx);
-      assert.equal(out.status, 'blocked');
-      const testLog = logs.find((line) => line.includes('Test: Failed.'));
-      assert.ok(testLog.includes(`(\`${headSha.slice(0, 7)}\`)`));
-      assert.ok(!testLog.includes('/commit/'));
-      assert.ok(!out.report.includes(`/commit/${headSha}`));
-      assert.ok(out.report.includes(`Unverified hash: ${INPUT_SHA}`));
-      assert.ok(!out.report.includes(`/commit/${INPUT_SHA}`));
-    });
-  });
-
   const out = await wf.run(ctx);
   assert.equal(out.status, 'merged');
   assert.equal(out.mergeCommit, MERGE_SHA);
@@ -541,6 +493,54 @@ test('v2 reality-first resume: already-merged Enterprise PR links the fork head 
   assert.ok(out.report.includes(`[PR #101](${ENTERPRISE_ROOT}/pull/101) (${commitLink(FORK_ROOT, HEAD_SHA_1)})`));
   assert.ok(out.report.includes(`Merge commit: ${commitLink(ENTERPRISE_ROOT, MERGE_SHA)}`));
   assert.ok(out.report.includes(`| Discover | Passed | PR #101 is already merged as ${commitLink(ENTERPRISE_ROOT, MERGE_SHA)}. |`));
+});
+
+test('createReality retains Enterprise fork and target repositories during PR discovery', async () => {
+  const reality = createReality({
+    ...makeScope({ host: 'git.example.test' }),
+    exec: async (file, args) => {
+      assert.equal(file, 'gh');
+      assert.ok(args.includes('--hostname') && args.includes('git.example.test'));
+      assert.ok(args.includes('repos/octo/demo/pulls?state=all&head=octo%3Afeat%2F42-autonomous&per_page=10'));
+      return { stdout: JSON.stringify([{ number: 101, state: 'closed', merged_at: '2026-01-01', merge_commit_sha: MERGE_SHA,
+        head: { sha: HEAD_SHA_1, repo: { full_name: 'Outside/demo-fork' } },
+        base: { sha: BASE_SHA, repo: { full_name: 'octo/demo' } } }]) };
+    },
+  });
+  const pr = await reality.findPrByBranch(makeScope().branch);
+  assert.equal(pr.state, 'merged');
+  assert.equal(pr.headRepoFullName, 'Outside/demo-fork');
+  assert.equal(pr.baseRepoFullName, 'octo/demo');
+});
+
+test('v2 never links an unpublished successor or an ambiguous PR revision', async (t) => {
+  for (const [name, headSha, headRepoFullName, baseRepoFullName] of [
+    ['unpublished local successor', HEAD_SHA_2, 'outside/demo-fork', 'octo/demo'],
+    ['missing head repository', HEAD_SHA_1, null, 'octo/demo'],
+    ['malformed head repository', HEAD_SHA_1, 'outside/demo-fork/extra', 'octo/demo'],
+    ['mismatched target repository', HEAD_SHA_1, 'outside/demo-fork', 'wrong/demo'],
+  ]) await t.test(name, async () => {
+    const { realityFactory } = makeFakeReality({
+      initial: {
+        headSha,
+        commitsAhead: 1,
+        pr: { number: 101, url: `${PUBLIC_ROOT}/pull/101`, state: 'open', headSha: HEAD_SHA_1,
+          headRepoFullName, baseRepoFullName },
+      },
+      runValidation: () => ({ ok: false, failedCommand: 'npm test', outputTail: `Unverified hash: ${INPUT_SHA}`, passed: [] }),
+    });
+    const { ctx, logs } = makeFakeContext({ scope: makeScope(), maxIterations: 1 }, async () => {
+      assert.fail('Should settle before spawning a worker or pushing');
+    });
+    const out = await defineAutonomousWorkflow({ realityFactory }).run(ctx);
+    assert.equal(out.status, 'blocked');
+    const testLog = logs.find((line) => line.includes('Test: Failed.'));
+    assert.ok(testLog.includes(`(\`${headSha.slice(0, 7)}\`)`));
+    assert.ok(!testLog.includes('/commit/'));
+    assert.ok(!out.report.includes(`/commit/${headSha}`));
+    assert.ok(out.report.includes(`Unverified hash: ${INPUT_SHA}`));
+    assert.ok(!out.report.includes(`/commit/${INPUT_SHA}`));
+  });
 });
 
 test('v2 reality-first resume: existing open PR with commits skips planning and reuses PR', async () => {
