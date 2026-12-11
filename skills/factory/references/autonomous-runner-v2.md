@@ -63,8 +63,10 @@ and optional `guidance`):
   Blocked or conflicted panels are reassessed on follow-up, even on the same
   head. Changed base/review inputs, broader contracts, missing evidence, or
   unverifiable ancestry or delta widen review; an incomplete full patch holds
-  delivery. Review and proof are bound to live acceptance, the candidate,
-  review policy and verified publication.
+  delivery. Completeness comes from the diff reader's result, not diagnostic
+  text quoted in the patch. Truncated, invalid, and unavailable reads are
+  reported separately. Review and proof are bound to live acceptance, the
+  candidate, review policy and verified publication.
   All endpoints hold when branch protection or effective rules cannot be verified.
 - **Sectioned candidate review:** Patches through 48,000 bytes for a delta or
   160,000 bytes for a full review stay inline. Above those thresholds, the

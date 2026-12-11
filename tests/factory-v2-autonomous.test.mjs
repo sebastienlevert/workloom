@@ -99,7 +99,7 @@ function makeFakeReality(overrides = {}) {
     ciCalls: 0,
     readyCalls: 0,
     mergeCalls: 0,
-    diff: { stat: '1 file changed, 20 insertions(+)', files: ['src/index.mjs'], patch: '+export const ok = true;\n' },
+    diff: { stat: '1 file changed, 20 insertions(+)', files: ['src/index.mjs'], patch: '+export const ok = true;\n', truncated: false },
     prFeedback: [],
     mergeGate: { eligible: true },
     ...overrides.initial,
@@ -1128,7 +1128,7 @@ test('#177 severity gating: advisoryNotes are published without triggering anoth
 test('#177 oscillation detection: allows normal 2-round handoff and stops on A->B->A reversal cycle (PR #172 pattern)', async () => {
   const { state, realityFactory } = makeFakeReality({
     initial: {
-      diff: { stat: '1 file changed', files: ['reported-hold.mjs'], patch: '+export function project() {}\n' },
+      diff: { stat: '1 file changed', files: ['reported-hold.mjs'], patch: '+export function project() {}\n', truncated: false },
     },
   });
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
@@ -1525,7 +1525,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     const fx = beginRepairScenario({
       readDiff(_state, params) {
         reads.push(params.baseSha);
-        return params.baseSha === HEAD_SHA_1 ? large.readDiff(params) : { files: ['watch.mjs'], patch: fullPatch, stat: 'watch changed' };
+        return params.baseSha === HEAD_SHA_1 ? large.readDiff(params) : { files: ['watch.mjs'], patch: fullPatch, stat: 'watch changed', truncated: false };
       },
     });
     const result = await fx.run(await fx.start(), async (_prompt, { label }) => {
@@ -1609,6 +1609,10 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.ok(fx.state.reviews.some(({ body }) => body.includes(cadenceSymptoms)));
     assert.equal(fx.state.comments.length, 0);
   });
+  const limitedRead = () => ({
+    files: ['watch.mjs'], patch: fullPatch.slice(0, 10) + '\n...[diff truncated at 10 bytes]', truncated: true,
+  });
+
   test('createReality.readPr projects the REST branch and both repositories for ownership checks', async () => {
     const scope = makeScope();
     const reality = createReality({
@@ -1892,7 +1896,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
   });
 
   test('#183 omitted findings remain open and affected regressions still block delivery', async () => {
-    const fx = beginRepairScenario({ readDiff: () => ({ files: ['watch.mjs'], patch: repairPatch }) });
+    const fx = beginRepairScenario({ readDiff: () => ({ files: ['watch.mjs'], patch: repairPatch, truncated: false }) });
     const result = await fx.run(await fx.start(), async (prompt, { label }) => {
       if (label.startsWith('v2:build:')) return buildHead(fx.state);
       if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
@@ -1917,17 +1921,23 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
   test('#183 widens only to a complete full patch when delta eligibility is lost', async (t) => {
     for (const [why, reason] of [
       ['base', 'target base changed'], ['policy', 'policy changed'], ['ancestry', 'not a verified ancestor'],
-      ['missing', 'publication is incomplete'], ['failed', 'delta unavailable'], ['truncated', 'delta unavailable'],
-      ['contract', 'broader contracts'], ['lens', 'reviewer identified broader impact'], ['full-truncated', 'Complete full patch'],
+      ['missing', 'publication is incomplete'], ['failed', 'delta unavailable'], ['truncated', 'delta truncated'],
+      ['invalid', 'delta invalid'], ['empty', 'delta empty'], ['contract', 'broader contracts'],
+      ['lens', 'reviewer identified broader impact'], ['full-truncated', 'Full authored patch truncated'],
     ]) await t.test(why, async () => {
       const fx = beginRepairScenario({
         isAncestor: () => why !== 'ancestry',
-        readDiff(_state, { baseSha, headSha }) {
+        readDiff(_state, params) {
+          const { baseSha, headSha } = params;
           if (baseSha === HEAD_SHA_1) {
             if (why === 'failed' || why === 'full-truncated') throw new Error('git diff failed');
-            return { files: [why === 'contract' ? 'APPROVALS.yml' : 'watch.mjs'], patch: repairPatch, truncated: why === 'truncated' };
+            if (why === 'truncated') return limitedRead(params);
+            if (why === 'invalid') return { files: ['watch.mjs'], patch: repairPatch };
+            if (why === 'empty') return { files: [], patch: '', truncated: false };
+            return { files: [why === 'contract' ? 'APPROVALS.yml' : 'watch.mjs'], patch: repairPatch, truncated: false };
           }
-          return { files: ['watch.mjs'], patch: fullPatch, truncated: headSha === HEAD_SHA_2 && why === 'full-truncated' };
+          if (headSha === HEAD_SHA_2 && why === 'full-truncated') return limitedRead(params);
+          return { files: ['watch.mjs'], patch: fullPatch, truncated: false };
         },
       });
       let sawWidened = false;
@@ -1957,6 +1967,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       if (why === 'full-truncated') {
         assert.equal(result.status, 'blocked');
         assert.match(result.blocker, new RegExp(reason));
+        assert.equal(sawWidened, false);
         assert.equal(fx.state.comments.length, 0);
       } else {
         assert.equal(result.status, 'verified-draft', result.blocker);
@@ -1967,6 +1978,89 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       }
       assert.equal(result.repairs.consumed, 1);
     });
+  });
+
+  test('#198 diagnostic quotes in a complete patch reach independent full and delta panels unchanged', async () => {
+    const limited = await limitedRead();
+    assert.equal(limited.truncated, true);
+    const diagnostic = limited.patch.split('\n').at(-1);
+    const files = ['v2/evidence.mjs', 'tests/review.mjs'];
+    const patchFor = (before, after) => files.map((file) => [
+      `diff --git a/${file} b/${file}`,
+      `--- a/${file}`,
+      `+++ b/${file}`,
+      '@@ -1,2 +1,2 @@',
+      ` // ${diagnostic}`,
+      `-export const status = ${JSON.stringify(`${before}: ${diagnostic}`)};`,
+      `+export const status = ${JSON.stringify(`${after}: ${diagnostic}`)};`,
+      '',
+    ].join('\n')).join('');
+    const authored = patchFor('base', 'initial');
+    const repaired = patchFor('initial', 'repaired');
+    const reads = [];
+    const readDiff = measuredReality((baseSha) => baseSha === BASE_SHA ? authored : repaired, { files }).readDiff;
+    const fx = beginRepairScenario({
+      readDiff(_state, params) {
+        reads.push([params.baseSha, params.headSha]);
+        return readDiff(params);
+      },
+    });
+    const result = await fx.run(await fx.start(), async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+      if (label.includes('panel-1:')) {
+        assert.equal(prompt.split('\n## Authored diff\n').at(-1), authored);
+        if (label.includes(':architecture:')) return cleanReview({ verdict: 'changes_requested', findings: [cadenceSymptoms] });
+      } else {
+        assert.equal(prompt.split('\n## Repair delta\n').at(-1), repaired);
+        if (label.includes(':architecture:')) return cleanReview({ dispositions: resolvePrior(prompt) });
+      }
+      return cleanReview();
+    });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.deepEqual(reads, [[BASE_SHA, HEAD_SHA_1], [HEAD_SHA_1, HEAD_SHA_2]]);
+    assert.deepEqual(result.reviewPanels, { full: 1, delta: 1, latest: 'delta', reason: null });
+  });
+
+  test('#198 an unavailable or invalid full read holds before candidate review', async (t) => {
+    const complete = { files: ['watch.mjs'], patch: fullPatch, truncated: false };
+    for (const [name, evidence, problem] of [
+      ['read failed', new Error('git diff failed'), 'unavailable'],
+      ['absent result', undefined, 'unavailable'],
+      ['missing flag', { files: complete.files, patch: fullPatch }, 'invalid'],
+      ['mistyped flag', { ...complete, truncated: 'false' }, 'invalid'],
+      ['mistyped patch', { ...complete, patch: 42 }, 'invalid'],
+      ['mistyped file list', { ...complete, files: 'watch.mjs' }, 'invalid'],
+      ['mistyped file entry', { ...complete, files: [null] }, 'invalid'],
+      ['changed files without patch', { ...complete, patch: ' \n' }, 'invalid'],
+      ['patch without changed files', { ...complete, files: [] }, 'invalid'],
+    ]) await t.test(name, async () => {
+      let candidateCalls = 0;
+      const fx = beginRepairScenario({ readDiff() {
+        if (evidence instanceof Error) throw evidence;
+        return evidence;
+      } });
+      const result = await fx.run(await fx.start(), async (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        candidateCalls++;
+        return cleanReview();
+      });
+      assert.equal(result.status, 'blocked');
+      assert.match(result.blocker, new RegExp(`Full authored patch ${problem}`));
+      assert.equal(candidateCalls, 0);
+      assert.equal(fx.state.comments.length, 0);
+    });
+  });
+
+  test('#198 a verified empty full patch can still be reviewed', async () => {
+    const fx = beginRepairScenario({ readDiff: () => ({ files: [], patch: '', truncated: false }) });
+    const result = await fx.run(await fx.start(), async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      assert.match(prompt, /## Authored diff\n\(empty\)/);
+      return cleanReview();
+    });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(result.reviewPanels.full, 1);
   });
 
   test('#183 a partial panel keeps blockers open for a complete same-head follow-up', async () => {
