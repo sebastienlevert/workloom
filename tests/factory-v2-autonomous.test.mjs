@@ -1526,7 +1526,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
   });
 
   test('#195 a retained delta cannot bypass missing or rejected coverage from its full baseline', async (t) => {
-    for (const drift of ['receipt', 'patch', 'publication']) await t.test(drift, async () => {
+    for (const drift of ['receipt', 'patch', 'publication', 'interrupted full panel']) await t.test(drift, async () => {
       let rejectOriginalPatch = false;
       const source = measuredReality((base, head) => base === HEAD_SHA_1 ? repairPatch
         : rejectOriginalPatch && head === HEAD_SHA_1 ? largeFull.replace('PINNED_RUNTIME', 'CHANGED_RUNTIME') : largeFull);
@@ -1547,14 +1547,25 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       if (drift === 'receipt') {
         const lookup = fx.journal.read;
         fx.journal.read = (key) => key.endsWith('section-review:1:engineering:final') ? undefined : lookup(key);
-      } else if (drift === 'patch') rejectOriginalPatch = true;
+      } else if (drift === 'patch' || drift === 'interrupted full panel') rejectOriginalPatch = true;
       else fx.state.reviews[0].body = 'Edited review';
+      if (drift === 'interrupted full panel') {
+        const interrupted = await fx.run(await fx.start(), async (prompt, { label }) => {
+          assert.match(label, /panel-3:/);
+          assert.ok(prompt.includes(cadenceSymptoms));
+          return label.includes(':engineering:section-final:') ? null : sectionClean();
+        });
+        assert.equal(interrupted.status, 'blocked');
+        assert.match(interrupted.blocker, /engineering final verdict/);
+        assert.equal(fx.state.reviews.length, 2);
+      }
       const observed = [];
       const recovered = await fx.run(await fx.start(), async (prompt, { label }) => {
         observed.push({ label, retained: prompt.includes(cadenceSymptoms) });
         return sectionClean();
       });
-      assert.ok(observed.length && observed.every(({ label, retained }) => label.includes('panel-3:') && retained),
+      const expectedPanel = drift === 'interrupted full panel' ? 'panel-4:' : 'panel-3:';
+      assert.ok(observed.length && observed.every(({ label, retained }) => label.includes(expectedPanel) && retained),
         JSON.stringify({ observed, scope: recovered.reviewScope, panels: recovered.reviewPanels, blocker: recovered.blocker }));
       assert.equal(recovered.status, 'blocked');
       assert.equal(recovered.reviewPanels.latest, 'full');

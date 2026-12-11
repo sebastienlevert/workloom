@@ -173,7 +173,7 @@ export function retainedReviewChain(panel, read, panels) {
   return null;
 }
 
-export function readItemEvidence(journal, itemKey, rejectedReviews = new Set()) {
+export function readItemEvidence(journal, itemKey) {
   const prefix = `${itemKey}:`;
   const entries = journal.keysWithPrefix(prefix).map((key) => [key.slice(prefix.length), journal.read(key)]);
   const writes = entries.filter(([key]) => /^write:\d+$/.test(key)).map(([, value]) => value)
@@ -181,6 +181,16 @@ export function readItemEvidence(journal, itemKey, rejectedReviews = new Set()) 
   const panels = entries.filter(([key]) => /^panel:\d+$/.test(key)).map(([, value]) => value)
     .sort((a, b) => a.sequence - b.sequence);
   const byKey = new Map(entries);
+  const rejectedReviews = new Set();
+  for (const [key, receipt] of entries) {
+    const match = /^rejected-review:(\d+)$/.exec(key);
+    if (!match) continue;
+    const sequence = Number(match[1]);
+    const panel = byKey.get(`panel:${sequence}`);
+    assert(panel?.sequence === sequence && digest(panel) === receipt?.panelHash,
+      'Rejected review receipt does not match its original panel.');
+    rejectedReviews.add(sequence);
+  }
   const sectionFindings = new Map();
   for (const [key, receipt] of entries) {
     const match = /^section-findings:(\d+):/.exec(key);
@@ -221,6 +231,7 @@ export function readItemEvidence(journal, itemKey, rejectedReviews = new Set()) 
   return {
     writes,
     panels,
+    rejectedReviews,
     assessments,
     outcomes: new Map(entries.filter(([key]) => key.startsWith('outcome:')).map(([, value]) => [value.ordinal, value])),
     reviews: entries.filter(([key]) => /^review:\d+$/.test(key)).map(([, value]) => value)

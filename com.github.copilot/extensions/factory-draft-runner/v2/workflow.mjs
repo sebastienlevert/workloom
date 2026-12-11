@@ -1476,10 +1476,11 @@ export function defineAutonomousWorkflow({
           sameLenses(baseline.round.lenses.map(({ lens }) => lens), reviewLenses) &&
           Array.isArray(baseline.outstanding);
         const heldBaseline = sameReviewInputs && baseline.round.lenses.some(isReviewHold);
-        const rejectedReviews = new Set();
         const chain = sameReviewInputs && !heldBaseline
           ? retainedReviewChain(savedPanel, (key) => journal.read(`${item.key}:${key}`), itemEvidence.panels) : null;
-        for (const { panel: retainedPanel, review: retainedReview } of chain ?? []) {
+        let verifiedBaseline = Boolean(chain) &&
+          !chain.some(({ panel }) => itemEvidence.rejectedReviews.has(panel.sequence));
+        for (const { panel: retainedPanel, review: retainedReview } of (verifiedBaseline ? chain : [])) {
           if (retainedReview.pr === pr.number && !retainedReview.round.lenses.some(isReviewHold)) {
             try {
               if (await validateRetainedReview(retainedReview) &&
@@ -1488,12 +1489,10 @@ export function defineAutonomousWorkflow({
               if (isHardAbort(error) || ctx.signal?.aborted) throw error;
             }
           }
-          rejectedReviews.add(retainedPanel.sequence);
+          claim(`rejected-review:${retainedPanel.sequence}`, { panelHash: digest(retainedPanel) });
+          refreshEvidence();
+          verifiedBaseline = false;
         }
-        const verifiedBaseline = Boolean(chain) && rejectedReviews.size === 0;
-        const recoveredFindings = rejectedReviews.size
-          ? readItemEvidence(journal, item.key, rejectedReviews).assessments.at(-1) : null;
-        if (recoveredFindings?.blocker) candidateHold(recoveredFindings.blocker);
         if (verifiedBaseline && baseline.headSha === headSha) {
           reused = true;
           panel = { ok: true, results: baseline.round.lenses };
@@ -1533,10 +1532,7 @@ export function defineAutonomousWorkflow({
             }
           }
         }
-        const outstandingFindings = () => [...new Map([
-          ...(itemEvidence?.assessments.at(-1)?.outstanding ?? baseline?.outstanding ?? legacyOutstanding),
-          ...(recoveredFindings?.outstanding ?? []),
-        ].map((finding) => [finding.id, finding])).values()];
+        const outstandingFindings = () => itemEvidence?.assessments.at(-1)?.outstanding ?? baseline?.outstanding ?? legacyOutstanding;
         const retainOpenFindings = (results, prior) => {
           const sequence = itemEvidence.panels.at(-1).sequence;
           let observation;
