@@ -4,6 +4,42 @@
 the original runner under the same `workloom_factory_runner` tool. Select it on
 a fresh start with `engine: "v2"` (or `/factory owner/repo#123 --runner --v2`).
 
+## Sequential merge batches
+
+From a checkout whose fetch and push `origin` agree, submit one finite
+selection, for example `/workloom:factory 227 228-231 --runner --v2 --merge`.
+The `/workloom-factory` native shortcut also accepts that shape. Use short
+numbers, `#N`, issue URLs or `owner/repo#N` selectors for that same repository.
+Ascending ranges are inclusive. Alias duplicates keep their first occurrence;
+the limit is 16 distinct issues. This route does not accept parallelism,
+automatic selection, or a non-merge endpoint. The v1 `scopes` draft protocol
+is unchanged.
+
+The runner validates the full selection before creating a worktree or
+starting a native run. It reads GitHub's incoming blocked-by relations and
+explicit `Depends on #N` declarations in issue bodies. Use one declaration
+per prerequisite; an issue URL or Markdown link can replace `#N`. Incidental
+references are not dependencies. Factory displays a stable dependency order
+and preserves input order among eligible issues. Cycles and unavailable
+relationship evidence prevent kickoff. An unresolved external prerequisite
+holds its dependent without admitting the external issue.
+
+The original scoped request controls every item; the host may ask for one
+batch confirmation if it cannot directly verify all command arguments.
+Factory refreshes the target and rechecks prerequisites at each admission.
+Each issue runs in its own native workflow with its own Plan, review, proof,
+validation, and merge gates. The controller releases the slot only after
+attributable merge, verified issue closure, and native settlement. A draft,
+CI wait, or queue entry is not a completed item.
+
+Use `/workloom:factory status <batch-id>` for the original and current orders,
+active issue/run/PR, and pending work. Use `/workloom:factory resume <batch-id>`
+in the original session to recheck a held item or recover after interruption;
+do not resubmit the list. Status and resume can also use an exact member with
+`--runner --v2 --status` or `--runner --v2 --resume`. If a native start or
+delivery effect is unknown, Factory holds rather than replaying the write or
+skipping to the next issue.
+
 ## Core split of responsibilities
 
 | Layer | Owns |

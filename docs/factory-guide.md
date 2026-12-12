@@ -253,6 +253,14 @@ self-healing autonomous runner (`workloom-factory-v2`), which handles base
 sync, test/review/CI repair loops, and policy-gated delivery without rigid
 worker ceremony; see the
 [autonomous runner v2 reference](../skills/factory/references/autonomous-runner-v2.md).
+With `/factory 227 228-231 --runner --v2 --merge`, Factory verifies the
+explicit same-repository list and orders it by GitHub blockers and `Depends on`
+declarations. Cycles or unverifiable relationship reads stop preflight. An
+undelivered external prerequisite holds its dependent without adding another
+issue. Only a verified merge, issue closure, and settled native run release
+the active slot. For this route use `/factory status <batch-id>` or
+`/factory resume <batch-id>` in the original session; do not resubmit the list.
+See [sequential merge batches](../skills/factory/references/autonomous-runner-v2.md#sequential-merge-batches).
 The legacy batch controls below are unchanged.
 
 ```text

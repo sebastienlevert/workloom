@@ -4,6 +4,7 @@ import { createController, defineDraftWorkflow } from './adapter.mjs';
 import { nativeAssessmentVersion } from './phase-start.mjs';
 import { defineAutonomousWorkflow } from './v2/workflow.mjs';
 import { createV2RequestAuthority, FactoryAuthorityHold, guardV2Delivery } from './v2/controller.mjs';
+import { BatchHold } from './v2/batch.mjs';
 import manifest from './extension.json' with { type: 'json' };
 
 let journal, handle;
@@ -25,7 +26,8 @@ const authority = createV2RequestAuthority(journalAccess);
 const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model, { nativeAssessmentSupport }));
 const workflowV2 = defineWorkflow(defineAutonomousWorkflow({
   journal: journalAccess,
-  authorizeDelivery: (inputs) => guardV2Delivery({ ...inputs, journal: journalAccess, observeRequest: authority.observe }),
+  authorizeDelivery: (inputs) => guardV2Delivery({ ...inputs, journal: journalAccess, observeRequest: authority.observe,
+    observeBatch: (input) => authority.observeBatch({ session, ...input }) }),
 }));
 const session = await joinSession({
   workflows: [workflow, workflowV2],
@@ -45,7 +47,7 @@ const session = await joinSession({
         const result = await handle(args, invocation);
         return { resultType: 'success', textResultForLlm: JSON.stringify(result) };
       } catch (error) {
-        if (error instanceof FactoryAuthorityHold) {
+        if (error instanceof FactoryAuthorityHold || error instanceof BatchHold) {
           return { resultType: 'success', textResultForLlm: JSON.stringify({ status: 'blocked', reason: error.message }) };
         }
         return { resultType: 'failure',
@@ -57,4 +59,4 @@ const session = await joinSession({
 if (!session.workspacePath) throw new Error('Session-local durable Factory storage is unavailable');
 journal = openJournal(session.workspacePath);
 handle = createController({ session, journal, workflow, workflowV2, nativeAssessmentSupport,
-  v2RequestObserver: authority.observe });
+  v2RequestObserver: authority.observe, v2BatchObserver: authority.observeBatch, v2ConfirmBatch: authority.confirmBatch });
