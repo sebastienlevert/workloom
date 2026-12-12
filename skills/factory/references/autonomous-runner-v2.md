@@ -137,6 +137,15 @@ and optional `guidance`):
   from/head/base, measured patch bytes, the limit and missing coverage.
   Split the change or arrange complete independent review within the limits;
   neither a truncated diff nor a sample can satisfy the gate.
+- **Plan context:** New items pin a read-only context protocol. The reviewer may
+  ask for whole files or inclusive exact-base ranges, and ask again without
+  spending a Plan round. A range extending beyond EOF returns its actual
+  extent; a missing or mismatched source holds with a bounded diagnosis.
+  Advertised model capacity and explicit capacity rejections can split context
+  into pages without dropping evidence. The reviewer acknowledges each paged
+  input and carries its observations forward before returning final coverage.
+  The controller binds the dispatched pages and retains findings without
+  storing source text in the receipt. Older items retain their admitted protocol.
 - **Reviewer continuation:** Plan context and candidate follow-ups use the same
   workflow-scoped reviewer role when exposed by the host. Consolidated inline
   reviews can request exact source ranges under the same read bounds as

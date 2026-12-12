@@ -123,7 +123,7 @@ function isHardAbort(error) {
     error?.data?.code === 'workflow_cancelled';
 }
 
-async function callReadOnlyAgent(ctx, labelBase, prompt, options, maxRetries = 2, beforeAttempt, privateEvidence = false) {
+async function callReadOnlyAgent(ctx, labelBase, prompt, options, maxRetries = 2, beforeAttempt, privateEvidence = false, capacityError) {
   let lastError;
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
     ctx.signal?.throwIfAborted();
@@ -133,7 +133,7 @@ async function callReadOnlyAgent(ctx, labelBase, prompt, options, maxRetries = 2
       if (result !== null && result !== undefined) return result;
       ctx.log(`[v2] ${labelBase} returned empty/unparsed result (attempt ${attempt}/${maxRetries + 1}); retrying read-only.`);
     } catch (error) {
-      if (isHardAbort(error)) throw error;
+      if (isHardAbort(error) || capacityError?.(error)) throw error;
       lastError = error;
       ctx.log(`[v2] ${labelBase} failed transiently (attempt ${attempt}/${maxRetries + 1})${privateEvidence ? '.' :
         `: ${sanitizeText(error.message ?? String(error))}`}`);
@@ -534,6 +534,8 @@ export function defineAutonomousWorkflow({
       const scope = args.scope ?? {};
       const endpoint = scope.endpoint ?? 'draft';
       const item = args.repairItem;
+      const contextProtocol = args.planContextProtocol;
+      assert(contextProtocol === undefined || contextProtocol === 1, 'Unsupported Plan context protocol.');
       const ownsPr = (live) => live?.baseRef === scope.base && live.headRef === scope.branch &&
         live.headRepoFullName?.toLowerCase() === scope.repository.toLowerCase() &&
         live.baseRepoFullName?.toLowerCase() === scope.repository.toLowerCase();
@@ -642,6 +644,8 @@ export function defineAutonomousWorkflow({
             !sameLenses(current.planSettings.lenses, planReviewLenses))) {
           throw new PlanHold('admission', 'The Plan allowance or lenses differ from the original reservation. Resume with the admitted settings.');
         }
+        assert(admission.planSettings?.contextProtocol === contextProtocol && current.planSettings?.contextProtocol === contextProtocol &&
+          (!native || native.planSettings?.contextProtocol === contextProtocol), 'Plan context protocol differs from its admission.');
         refreshEvidence();
         assert(reviewLenses.length <= 8 && reviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
           new Set(reviewLenses).size === reviewLenses.length, 'Candidate review requires distinct, bounded independent lenses.');
@@ -706,8 +710,14 @@ export function defineAutonomousWorkflow({
       assert(planReviewLenses.length <= 8 && planReviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
         new Set(planReviewLenses).size === planReviewLenses.length, 'Plan review requires distinct, bounded independent lenses.');
       planReview = createPlanReview({ ctx, scope, issue, acceptance, journal, key: planKey, lenses: planReviewLenses, maximum: maxPlanRounds,
-        planner: phaseCfg('plan'), reviewer: phaseCfg('review'), reporter, readAgent: callReadOnlyAgent, reviewTopology, reviewerRole,
-        readContext: (request) => reality.readReviewContext({ ...checkout, ...request }) });
+        planner: phaseCfg('plan'), reviewer: phaseCfg('review'), reporter, readAgent: callReadOnlyAgent, reviewTopology, reviewerRole, contextProtocol,
+        readContext: (request) => reality.readReviewContext({ ...checkout, ...request }),
+        readPlanContext: (request) => reality.readPlanContext({ ...checkout, ...request }),
+        async promptCapacity(model) {
+          const catalog = await ctx.session?.rpc?.model?.list?.();
+          const entry = catalog?.list?.find(({ id }) => id === model);
+          return entry?.capabilities?.limits?.max_prompt_tokens;
+        } });
       const planInputs = async (baseSha) => {
         const checkAcceptance = async () => {
           const current = await reality.readIssue(scope.issue, ctx.signal);
