@@ -2030,6 +2030,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
   const actor = { login: 'alice', id: 17, role: 'maintain', writeAccess: true };
   const pin = digest('trusted batch policy');
   const launches = [], worktrees = [], effects = [], resumes = [], forms = [];
+  let failSlotGraph = options.failSlotGraph;
   const events = [{ type: 'skill.invoked', id: 'original-batch', data: {
     name: 'factory', pluginName: 'workloom', trigger: 'user-invoked',
     arguments: `${selection} --runner --v2 --merge`,
@@ -2040,9 +2041,15 @@ function dependencyBatchFixture(t, selection, options = {}) {
     events.push({ type: 'user.message', id: 'exact-batch', timestamp: '2026-12-12T10:15:00Z',
       data: { content: `/workloom:factory ${text}` } });
   }
+  const declarations = {
+    228: 'Depends on #227 for global config, storage boundaries, and write primitives.',
+    229: 'Depends on #227, not the memory file, message board, or caller-adoption issue.',
+    230: 'Depends on #227 for shared storage and structured access.',
+    231: 'Depends on #227. Capability discovery can land independently.',
+  };
   for (const issue of [...issues, 999]) {
     const issueValue = { number: issue, url: `${PUBLIC_ROOT}/issues/${issue}`, state: 'open', title: `Issue ${issue}`,
-      body: options.bodies?.[issue] ?? (issue > 227 && issue < 232 ? 'Depends on #227' : '') };
+      body: options.bodies?.[issue] ?? declarations[issue] ?? '' };
     const { state, realityFactory } = makeFakeReality({ initial: { issue: issueValue, pins: pin } });
     const io = realityFactory();
     byIssue.set(issue, { issue: issueValue, state, io: {
@@ -2134,11 +2141,20 @@ function dependencyBatchFixture(t, selection, options = {}) {
     observation?.abort();
     observation = new AbortController();
     journal = openJournal(workspace);
+    const claim = journal.claim;
+    journal.claim = (key, value) => {
+      if (failSlotGraph && key.includes(':graph:0:')) {
+        failSlotGraph = false;
+        throw new Error('Injected failure before the dependency journal was persisted');
+      }
+      return claim(key, value);
+    };
     const authority = createV2RequestAuthority(journal, { now: () => Date.parse('2026-12-12T10:15:05Z'),
       async confirm(_session, prompt) { forms.push(prompt); return { state: 'answered', selection: 'merge' }; } });
     controller = createController({ journal, session, workflowV2: { name: workflowV2Name },
       ...(options.argumentless && { v2BatchObserver: authority.observeBatch, v2ConfirmBatch: authority.confirmBatch }),
       v2RealityFactory: realityFactory, v2BatchSleep: (_ms, signal) => delay(5, undefined, { signal }),
+      v2BatchSignal: observation.signal,
       v2PrepareBatch: async () => ({ host: 'github.com', repository: 'octo/demo', actor: { ...actor }, base: 'main',
         repoDir: 'E:\\octo\\demo', destination: (_, issue) => ({
           issue, base: 'main', branch: `feat/batch-${issue}`, worktree: `E:\\octo\\batch-${issue}`,
@@ -2147,7 +2163,14 @@ function dependencyBatchFixture(t, selection, options = {}) {
   }
   reopen();
   t.after(() => { observation.abort(); rmSync(workspace, { recursive: true, force: true }); });
-  const invoke = (args) => controller({ engine: 'v2', ...args }, { sessionId: session.sessionId, signal: observation.signal });
+  const invoke = async (args) => {
+    const request = new AbortController();
+    try {
+      return await controller({ engine: 'v2', ...args }, { sessionId: session.sessionId, signal: request.signal });
+    } finally {
+      request.abort();
+    }
+  };
   async function finish(runId) {
     const native = runs.get(runId), state = byIssue.get(native.args.scope.issue).state;
     const { ctx } = makeFakeContext({ ...native.args, fixtureDelivery: true }, async (prompt, { label }) => {
@@ -2201,6 +2224,17 @@ test('#232 native dependency batch hands off sequentially without another user i
     assert.deepEqual(h.effects, first.originalOrder);
     assert.equal(h.events.length, 1);
   });
+});
+
+test('#232 a dependency journal failure does not strand an undelivered slot reservation', async (t) => {
+  const h = dependencyBatchFixture(t, '227 228', { failSlotGraph: true, issues: [227, 228] });
+  const blocked = await h.start();
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.activeIssue, null);
+  assert.deepEqual(h.launches, []);
+  const resumed = await h.invoke({ action: 'resume', batchId: blocked.batchId });
+  assert.equal(resumed.activeIssue, 227, resumed.reason);
+  assert.deepEqual(h.launches, [[227, BASE_SHA]]);
 });
 
 test('#232 batch preflight prevents invalid, cyclic, unavailable and externally held admissions', async (t) => {
@@ -4414,6 +4448,79 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
       assert.equal(evidence.reviews.at(-1).resolved.length, Number(mode === 'delta'));
       assert.equal(journal.keysWithPrefix(`${key}:section-review:`).length, 0);
       assert.doesNotMatch(JSON.stringify(result), /PRIVATE_224_PLAN|CANDIDATE_LATE_SENTINEL|file 8 line/);
+    });
+  });
+
+  test('#239 evidence lookup misses continue the same candidate panel', async (t) => {
+    const repo = candidateGit224(t);
+    for (const mode of ['inline', 'sectioned', 'invalid final']) await t.test(mode, async () => {
+      const journal = openJournal(join(repo.root, `lookup-${mode}`));
+      const fx = candidateScenario224(repo, { fixtureJournal: journal });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      const turns = new Map();
+      const unknown = 'PRIVATE_UNKNOWN_SELECTOR';
+      const result = await fx.run(admission, (prompt, { label, schema }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state, mode === 'sectioned' ? repo.sectioned : repo.inline);
+        assert.match(label, /^v2:review:panel-1:/, 'A lookup must not start another panel or repair');
+        const reply = (extra = {}) => sectionClean({ lensCoverage: dimensionsFor224, contextPage: pageId(prompt), ...extra });
+        const ask = (extra) => reply({ contextNote: 'Keep the exact evidence already reviewed.', ...extra });
+        const stage = /:section-(\w+)/.exec(label)?.[1] ?? 'inline';
+        const turn = turns.get(stage) ?? 0;
+        turns.set(stage, turn + 1);
+        const advertised = /^Use evidence selectors: ([^.]+)\./m.exec(prompt)?.[1];
+        assert.ok(advertised?.includes('observations'));
+        assert.equal(schema.properties.evidence.description, `Supported evidence selectors: ${advertised}.`);
+        assert.equal(schema.properties.evidence.items.enum, undefined, 'Service recoverable lookup misses, not schema errors');
+        assert.doesNotMatch(prompt, new RegExp(unknown));
+        if (mode === 'sectioned') {
+          if (turn === 0) return ask({ evidence: ['observations'] });
+          if (stage === '1') {
+            assert.match(prompt, /Lens observations \(no completed section observations yet\)[^\n]*\n\[\]/);
+            if (turn === 1) return ask({ evidence: ['observations'] });
+            assert.equal(turn, 2);
+            return reply({ summary: 'Verified first patch section.' });
+          }
+          assert.equal(turn, 1);
+          assert.match(prompt, /Lens observations \(not a substitute for source\)[\s\S]*Verified first patch section\./);
+          return reply();
+        }
+        if (turn === 0) {
+          return ask({ evidence: [unknown], ...(mode === 'invalid final' && {
+            findings: [{ text: candidateFinding224, lenses: ['architecture'] }],
+          }) });
+        }
+        assert.match(prompt, /Evidence lookup status[\s\S]*notice is not candidate evidence/);
+        if (mode === 'invalid final') {
+          assert.match(prompt, /Keep the exact evidence already reviewed/);
+          return reply({ lensCoverage: ['architecture'] });
+        }
+        if (turn === 1) return ask({ evidence: [unknown, 'observations', 'inventory'], relatedSections: [1],
+          contextRanges: [{ revision: 'head', path: 'src/source-0.mjs', start: 40, end: 42 }] });
+        assert.equal(turn, 2);
+        assert.match(prompt, /Lens observations \(no completed section observations yet\)[^\n]*\n\[\]/);
+        assert.match(prompt, /Complete file inventory \(ordered JSON\)/);
+        assert.match(prompt, /Exact patch section 1:/);
+        assert.match(prompt, /Pinned source .*"src\/source-0\.mjs" lines 40–42/);
+        assert.match(prompt, /file 0 line 42/);
+        return reply();
+      }, { planHandler: candidatePlan224 });
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      assert.equal(evidence.panels.length, 1);
+      assert.equal(result.repairs.consumed, 0);
+      if (mode === 'invalid final') {
+        assert.equal(result.status, 'blocked', result.blocker);
+        assert.match(result.blocker, /lacks valid coverage/);
+        assert.equal(evidence.candidatePanels.get(1).coverage, null);
+        assert.deepEqual(evidence.assessments[0].outstanding.map(({ text }) => text), [candidateFinding224]);
+        assert.deepEqual(fx.state.comments, []);
+      } else {
+        assert.equal(result.status, 'verified-draft', result.blocker);
+        assert.ok(evidence.candidatePanels.get(1).coverage);
+        assert.equal(evidence.reviews.length, 1);
+        if (mode === 'inline') assert.equal(turns.get('inline'), 3);
+        else assert.equal(turns.get('final'), 2);
+      }
     });
   });
 

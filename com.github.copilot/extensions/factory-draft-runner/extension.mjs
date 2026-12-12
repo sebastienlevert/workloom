@@ -58,5 +58,8 @@ const session = await joinSession({
 });
 if (!session.workspacePath) throw new Error('Session-local durable Factory storage is unavailable');
 journal = openJournal(session.workspacePath);
+const batchObservation = new AbortController();
+session.on('session.shutdown', () => batchObservation.abort());
 handle = createController({ session, journal, workflow, workflowV2, nativeAssessmentSupport,
-  v2RequestObserver: authority.observe, v2BatchObserver: authority.observeBatch, v2ConfirmBatch: authority.confirmBatch });
+  v2RequestObserver: authority.observe, v2BatchObserver: authority.observeBatch, v2ConfirmBatch: authority.confirmBatch,
+  v2BatchSignal: batchObservation.signal });

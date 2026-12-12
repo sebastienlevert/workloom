@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile, validateFactoryConfig } from '../../../skills/factory/scripts/phase-config.mjs';
@@ -2282,21 +2282,26 @@ async function bindImplementRetry(session, native, kickoff, journal, scope, evid
     planAttemptId: prior.plan.attempt.attemptId, plan, issueBodySha256, issueCreatedAt, issueLastEditedAt };
 }
 
-async function prepareV2Batch(realityFactory, signal) {
+export async function prepareV2Batch(realityFactory, signal, cwd) {
   const verify = async (reason, read) => {
     try { return await read(); } catch {
       signal?.throwIfAborted();
       throw new BatchHold(reason);
     }
   };
-  const { repoDir, target, io } = await verify('The active checkout must have one matching GitHub fetch and push origin.', async () => {
-    const { stdout } = await defaultExec('git', ['rev-parse', '--show-toplevel'], { cwd: process.cwd(), signal });
-    const repoDir = stdout.trim();
+  const { repoDir, worktreesDir, target, io } = await verify('The active checkout must have one matching GitHub fetch and push origin.', async () => {
+    const { stdout } = await defaultExec('git', ['rev-parse', '--is-bare-repository'], { cwd, signal });
+    const bare = stdout.trim() === 'true';
+    const rootFlag = bare ? '--absolute-git-dir' : '--show-toplevel';
+    const root = await defaultExec('git', ['rev-parse', rootFlag], { cwd, signal });
+    if (!isAbsolute(root.stdout.trim())) throw new Error('Git did not report an absolute repository path.');
+    const gitRoot = resolve(root.stdout.trim());
+    const repoDir = bare ? resolve(cwd) : gitRoot;
     const fetch = await defaultExec('git', ['remote', 'get-url', '--all', 'origin'], { cwd: repoDir, signal });
     const target = parseGitHubRemote(fetch.stdout.replace(/\r?\n$/, ''));
     const io = realityFactory({ ...target, repoDir });
     await io.verifyOrigin(repoDir, signal);
-    return { repoDir, target, io };
+    return { repoDir, worktreesDir: dirname(gitRoot), target, io };
   });
   const base = await verify('Could not verify the canonical repository and its writable default target branch.',
     () => io.readBatchRepository(signal, { writable: true }));
@@ -2304,7 +2309,7 @@ async function prepareV2Batch(realityFactory, signal) {
     () => io.readBatchActor({ signal }));
   return { ...target, repoDir, base, actor, destination(id, issue) {
     const name = `factory-v2-${id.slice(0, 20)}-${issue}`;
-    return { issue, base, branch: `feat/${name}`, worktree: join(dirname(repoDir), name) };
+    return { issue, base, branch: `feat/${name}`, worktree: join(worktreesDir, name) };
   } };
 }
 
@@ -2314,14 +2319,19 @@ export function createController({ session, journal, workflow, workflowV2,
   baseMovement = baseMovementVersion, workerRecoveryProtocol = workerRecoveryVersion, capabilityProtocol = capabilityVersion,
   schedulePanels = true, coordinationEnabled = true, nativeAssessmentSupport, v2RequestObserver, v2VerifyActor,
   v2RealityFactory = createReality, v2PrepareBatch = prepareV2Batch, v2BatchObserver = observeV2BatchRequest,
-  v2ConfirmBatch = async () => {}, v2BatchSleep, now = Date.now }) {
+  v2ConfirmBatch = async () => {}, v2BatchSleep, v2BatchSignal, now = Date.now }) {
   assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
   assert([0, 1, privateCritiqueVersion, critiqueRoundsVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
   assert(workerRecoveryProtocol === 0 || workerRecoveryProtocol === workerRecoveryVersion, 'Unknown worker recovery protocol');
   assert(capabilityProtocol === 0 || capabilityProtocol === capabilityVersion, 'Unknown capability diagnostics protocol');
   const v2Batch = createBatchController({
     session, journal, realityFactory: v2RealityFactory, bindScope: bindV2Scope, workflowName: workflowV2Name,
-    sleep: v2BatchSleep, prepare: (signal) => v2PrepareBatch(v2RealityFactory, signal),
+    sleep: v2BatchSleep, observationSignal: v2BatchSignal, prepare: async (signal) => {
+      const events = await session.getEvents();
+      const context = events.findLast((event) => !event.agentId && !event.checkpoint &&
+        ['session.start', 'session.resume', 'session.context_changed'].includes(event.type) && event.data?.context?.cwd);
+      return v2PrepareBatch(v2RealityFactory, signal, context?.data.context.cwd ?? process.cwd());
+    },
     observe: async (input) => {
       try { return await v2BatchObserver({ session, ...input }); }
       catch (error) {

@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { prepareV2Batch } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { declaredPrerequisites, parseBatchInvocation, readBatchGraph, stableDependencyOrder }
   from '../com.github.copilot/extensions/factory-draft-runner/v2/batch.mjs';
-import { createReality } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
+import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
 
 const target = { host: 'github.com', repository: 'octo/demo' };
 const ref = (issue) => ({ ...target, issue });
@@ -31,10 +34,35 @@ test('native merge batches resolve bounded ranges and aliases in the original ch
 test('explicit prerequisite records ignore mentions, quotations and code; reject inconsistent links', () => {
   const body = `See #5 for background.\n> Depends on #6\n<!-- Depends on #7 -->\n\`\`\`md\nDepends on #8\n\`\`\`\n` +
     `<blockquote>\nDepends on #9\n</blockquote>\n    Depends on #10\n` +
-    '- Depends on #11.\nDepends on: [#12](https://github.com/octo/demo/issues/12)';
-  assert.deepEqual(declaredPrerequisites(body, ref(20)), [ref(11), ref(12)]);
+    '- Depends on #11.\nDepends on: [#12](https://github.com/octo/demo/issues/12)\n' +
+    'Depends on #13 for shared storage.\nDepends on #14, not the message board (#15).\n' +
+    'Depends on https://github.com/octo/demo/issues/16. Verification is separate.';
+  assert.deepEqual(declaredPrerequisites(body, ref(20)), [ref(11), ref(12), ref(13), ref(14), ref(16)]);
   assert.throws(() => declaredPrerequisites('Depends on [#2](https://github.com/octo/demo/issues/1)', ref(20)), /inconsistent/);
   assert.throws(() => declaredPrerequisites('Depends on the later experiment', ref(20)), /unresolved/);
+  assert.throws(() => declaredPrerequisites('Depends on #2, #3', ref(20)), /unresolved/);
+});
+
+test('native batch uses the real bare container and places new worktrees beside existing ones', async (t) => {
+  const cwd = mkdtempSync(join(process.cwd(), '.factory-batch-bare-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => defaultExec('git', args, { cwd });
+  const bare = join(cwd, '.bare');
+  await git('init', '--bare', '--initial-branch=main', bare);
+  writeFileSync(join(cwd, '.git'), 'gitdir: .bare\n');
+  await git('remote', 'add', 'origin', 'https://github.com/octo/demo.git');
+  const actor = { id: 17, login: 'alice', writeAccess: true };
+  const reality = (scope) => ({
+    verifyOrigin: createReality(scope).verifyOrigin,
+    readBatchActor: async () => actor,
+    readBatchRepository: async () => 'main',
+  });
+  const prepared = await prepareV2Batch(reality, undefined, cwd);
+  assert.equal(prepared.repoDir, cwd);
+  assert.equal(prepared.repository, target.repository);
+  assert.equal(dirname(prepared.destination('batch', 227).worktree), cwd);
+  await git('remote', 'set-url', '--push', 'origin', 'https://github.com/octo/other.git');
+  await assert.rejects(prepareV2Batch(reality, undefined, cwd), /matching GitHub fetch and push origin/);
 });
 
 test('stable ordering chooses the lowest eligible input ordinal and reports only actual cycle members', () => {

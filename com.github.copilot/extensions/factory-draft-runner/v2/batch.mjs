@@ -83,11 +83,13 @@ export function declaredPrerequisites(body, target) {
     const declaration = /^ {0,3}(?:[-*+] |\d+[.)] )?depends on\b\s*:?\s*(.*)$/i.exec(line);
     if (!declaration) continue;
     const text = declaration[1].trim();
-    const match = /^(?:\[([^\]]+)\]\((https:\/\/[^()\s]+)\)|<(https:\/\/[^<>\s]+)>|([^\s]+))[.]?\s*$/.exec(text);
-    const token = (match?.[2] ?? match?.[3] ?? match?.[4])?.replace(/\.$/, '');
+    const match = /^(?:\[([^\]]+)\]\((https:\/\/[^()\s]+)\)|<(https:\/\/[^<>\s]+)>|(\S+?))(?=$|[.,;:!?](?:\s|$)|\s+(?:for|because|to)\s)/i.exec(text);
+    const token = match?.[2] ?? match?.[3] ?? match?.[4];
     const ref = token && issueSelector(token, target);
     const linkedLabel = match?.[1] && issueSelector(match[1], target);
-    requireEvidence(ref && (!linkedLabel || issueIdentity(linkedLabel) === issueIdentity(ref)),
+    const nextToken = match && /^[,;]\s*(\S+)/.exec(text.slice(match[0].length))?.[1];
+    requireEvidence(ref && (!linkedLabel || issueIdentity(linkedLabel) === issueIdentity(ref)) &&
+      !(nextToken && /^(?:[[<]|https:\/\/|[\w./-]*#\d|\d)/i.test(nextToken)),
       `Issue #${target.issue} has an unresolved or inconsistent Depends on declaration.`);
     result.push(ref);
   }
@@ -310,7 +312,7 @@ async function settledDelivery({ journal, batch, active, record, native, io, sig
 }
 
 export function createBatchController({ session, journal, realityFactory, prepare, observe, confirm, checkMode,
-  readAdmission, bindScope, startItem, foreignOwner, workflowName,
+  readAdmission, bindScope, startItem, foreignOwner, workflowName, observationSignal,
   sleep = (ms, signal) => delay(ms, undefined, { signal, ref: false }) }) {
   const observers = new Map();
   const blocking = new Map(), transitions = new Map();
@@ -426,9 +428,11 @@ export function createBatchController({ session, journal, realityFactory, prepar
       await observe({ batch, original: batch.request });
       signal?.throwIfAborted();
       requireEvidence(!scope || !foreignOwner(scope), `Issue #${issue} already has a native delivery owner.`);
-      const reservation = { slot, issue, order: graph.order, ...(scope ? { scope, policyPin } : { delivered: graph.delivered[issue] }) };
+      const graphFingerprint = digest(graph);
+      saveGraph(`${key}:graph:${slot}:${graphFingerprint}`, graph);
+      const reservation = { slot, issue, order: graph.order, graphFingerprint,
+        ...(scope ? { scope, policyPin } : { delivered: graph.delivered[issue] }) };
       if (!journal.claim(`${key}:slot:${slot}`, reservation)) return 'wait';
-      saveGraph(key + `:graph:${slot}`, graph);
       if (scope) {
         await startItem(batch, scope, policyPin, signal);
         return 'watch';
@@ -474,18 +478,17 @@ export function createBatchController({ session, journal, realityFactory, prepar
     transitions.set(batch.id, { promise: transition, resume });
     return transition;
   }
-  function watch(batch, signal) {
+  function watch(batch) {
+    const signal = observationSignal;
     if (observers.has(batch.id)) return;
     const runner = (async () => {
-      let backoff = 100, polls = 0;
-      while (polls < 360) {
+      let backoff = 100;
+      while (true) {
         await sleep(backoff, signal);
         const state = await drive(batch, signal);
         if (state === 'done' || state === 'hold') return;
-        polls = state === 'watch' ? 0 : polls + 1;
         backoff = state === 'watch' ? 100 : Math.min(backoff * 2, 5000);
       }
-      blocking.set(batch.id, { reason: 'Automatic observation ended; resume this same batch to recheck the active run.' });
     })().catch(() => {
       blocking.set(batch.id, { reason: 'Automatic observation was interrupted; resume this same batch.' });
     }).finally(() => observers.delete(batch.id));
@@ -531,12 +534,12 @@ export function createBatchController({ session, journal, realityFactory, prepar
       await confirm({ original, batch, invocation });
       await observe({ batch, original: request });
       signal?.throwIfAborted();
-      requireEvidence(journal.claim(key, batch), 'This Factory batch admission is already reserved; use status.');
       saveGraph(`${key}:original`, graph);
+      requireEvidence(journal.claim(key, batch), 'This Factory batch admission is already reserved; use status.');
       for (const target of issues) requireEvidence(journal.claim(memberKey(target), { batchId: id }),
         `Issue #${target.issue} was concurrently claimed; this batch is held without launching work.`);
       const state = await drive(batch, signal);
-      if (state === 'wait' || state === 'watch') watch(batch, signal);
+      if (state === 'wait' || state === 'watch') watch(batch);
       return view(batch);
     }
     requireEvidence(['status', 'resume'].includes(args.action) && (args.engine === undefined || args.engine === 'v2') &&
@@ -549,7 +552,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
       'Factory v2 batch was not found in the original owning session.');
     if (args.action === 'resume') {
       const state = await drive(batch, signal, true);
-      if (state === 'wait' || state === 'watch') watch(batch, signal);
+      if (state === 'wait' || state === 'watch') watch(batch);
     }
     return view(batch);
   };
