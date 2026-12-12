@@ -3,7 +3,7 @@ import { openJournal } from './journal.mjs';
 import { createController, defineDraftWorkflow } from './adapter.mjs';
 import { nativeAssessmentVersion } from './phase-start.mjs';
 import { defineAutonomousWorkflow } from './v2/workflow.mjs';
-import { guardV2Delivery, observeV2Request } from './v2/controller.mjs';
+import { createV2RequestAuthority, FactoryAuthorityHold, guardV2Delivery } from './v2/controller.mjs';
 import manifest from './extension.json' with { type: 'json' };
 
 let journal, handle;
@@ -21,20 +21,33 @@ const journalAccess = {
   },
 };
 const nativeAssessmentSupport = nativeAssessmentVersion;
+const authority = createV2RequestAuthority(journalAccess);
 const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model, { nativeAssessmentSupport }));
 const workflowV2 = defineWorkflow(defineAutonomousWorkflow({
   journal: journalAccess,
-  authorizeDelivery: (inputs) => guardV2Delivery({ ...inputs, journal: journalAccess, observeRequest: observeV2Request }),
+  authorizeDelivery: (inputs) => guardV2Delivery({ ...inputs, journal: journalAccess, observeRequest: authority.observe }),
 }));
 const session = await joinSession({
   workflows: [workflow, workflowV2],
+  interaction: { commands: [{
+    ...manifest.commands[0],
+    async handler(context) {
+      try { await authority.command(session, context); }
+      catch (error) {
+        await session.log(error instanceof FactoryAuthorityHold ? error.message : 'Factory could not verify this native command.');
+      }
+    },
+  }] },
   tools: [{
     ...manifest.tools[0],
     async handler(args, invocation) {
       try {
         const result = await handle(args, invocation);
         return { resultType: 'success', textResultForLlm: JSON.stringify(result) };
-      } catch {
+      } catch (error) {
+        if (error instanceof FactoryAuthorityHold) {
+          return { resultType: 'success', textResultForLlm: JSON.stringify({ status: 'blocked', reason: error.message }) };
+        }
         return { resultType: 'failure',
           textResultForLlm: 'Factory runner unavailable, blocked, or admission uncertain. Read the same original scope, not a new start. Do not change permissions or retry unknown work.' };
       }
@@ -44,4 +57,4 @@ const session = await joinSession({
 if (!session.workspacePath) throw new Error('Session-local durable Factory storage is unavailable');
 journal = openJournal(session.workspacePath);
 handle = createController({ session, journal, workflow, workflowV2, nativeAssessmentSupport,
-  v2RequestObserver: observeV2Request });
+  v2RequestObserver: authority.observe });

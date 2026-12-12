@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { isAbsolute, normalize, win32 } from 'node:path';
 import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readFactoryConfig, resolveCorrectionBudget } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { digest } from '../journal.mjs';
-import { executionModeHold } from '../human-input.mjs';
+import { elicitFactoryDecision, executionModeHold } from '../human-input.mjs';
 import { workflowV2Name } from './workflow.mjs';
 import { sanitizeText } from './sanitize.mjs';
 import { defaultReviewLenses, deliveryLedger, itemProgress, outstandingDelivery, readItemEvidence } from './evidence.mjs';
@@ -116,31 +117,26 @@ function requestSelection(raw, scope) {
   return { endpoint: endpoints[0]?.slice(2) ?? 'draft', action };
 }
 
-// The SDK distinguishes user-invoked skills from agent loads. A user.message
-// alone (including its caller-supplied source) is not positive authority.
-export async function observeV2Request({ session, scope, action, original }) {
-  if (typeof session?.getEvents !== 'function') throw new Error('Host cannot observe current scoped Factory authority.');
+const rootEvent = (event) => !event.agentId && !event.checkpoint && !event.occurredAt;
+const userFactoryEvent = (event) => rootEvent(event) && event.type === 'skill.invoked' &&
+  event.data?.trigger === 'user-invoked' && event.data?.name === 'factory' && event.data?.pluginName === 'workloom';
+const factoryMessage = (row) => typeof row.data?.content === 'string'
+  && /^\/(?:workloom:)?factory\s+([^\r\n]+)$/.exec(row.data.content.trim());
+
+async function requestEvents(session) {
+  if (typeof session?.getEvents !== 'function') throw new FactoryAuthorityHold('Host cannot observe current scoped Factory authority.');
   const events = await session.getEvents();
-  if (!Array.isArray(events)) throw new Error('Host did not return verifiable Factory request history.');
-  const root = (event) => !event.agentId && !event.checkpoint && !event.occurredAt;
-  const factory = (event) => root(event) && event.type === 'skill.invoked' &&
-    event.data?.trigger === 'user-invoked' && event.data?.name === 'factory' && event.data?.pluginName === 'workloom';
-  const index = events.findLastIndex((event) => factory(event) && (original ? event.id === original.id :
-    requestSelection(event.data.arguments, scope)?.action === action));
-  const event = events[index];
-  const request = event && { id: event.id, invocation: event.data.arguments, sessionId: session.sessionId, action };
-  const selection = requestSelection(request?.invocation, scope);
-  if (!request?.id || selection?.endpoint !== scope.endpoint || selection.action !== action ||
-      original && digest(request) !== digest(original)) {
-    throw new Error('No matching host-verified original Factory request for this endpoint and item.');
-  }
+  if (!Array.isArray(events)) throw new FactoryAuthorityHold('Host did not return verifiable Factory request history.');
+  return events;
+}
+
+function checkRequestCurrent(events, index, scope, request) {
   const superseded = events.slice(index + 1).some((row) => {
-    if (!root(row)) return false;
+    if (!rootEvent(row)) return false;
     if (['session.shutdown', 'session.snapshot_rewind', 'abort'].includes(row.type)) return true;
-    if (factory(row)) return !['resume', 'status'].includes(requestSelection(row.data.arguments, scope)?.action);
+    if (userFactoryEvent(row)) return !['resume', 'status'].includes(requestSelection(row.data.arguments, scope)?.action);
     if (row.type !== 'user.message' || row.data?.isAutopilotContinuation) return false;
-    const message = typeof row.data?.content === 'string' &&
-      /^\/(?:workloom:)?factory\s+([^\r\n]+)$/.exec(row.data.content.trim());
+    const message = factoryMessage(row);
     if (message) return message[1] !== request.invocation &&
       !['resume', 'status'].includes(requestSelection(message[1], scope)?.action);
     if (typeof row.data?.content !== 'string') return false;
@@ -148,8 +144,162 @@ export async function observeV2Request({ session, scope, action, original }) {
     return /^(?:please\s+)?(?:do not|don['\u2019]t|never)\s+(?:ready|merge|ship)\b/i.test(text) ||
       /^(?:please\s+)?(?:stop|cancel|abort|pause|hold)(?:\s+(?:(?:this|the|current)\s+)?(?:factory|run|delivery|merge|ship|here)\b|\s*[.!]?$)/i.test(text);
   });
-  if (superseded) throw new Error('Original Factory request was stopped, replaced, or is no longer verifiably current.');
+  if (superseded) throw new FactoryAuthorityHold('Original Factory request was stopped, replaced, or is no longer verifiably current.');
+}
+
+function fullRequest(events, { session, scope, action, original }) {
+  const index = events.findLastIndex((event) => userFactoryEvent(event) && (original ? event.id === original.id :
+    requestSelection(event.data.arguments, scope)?.action === action));
+  const event = events[index];
+  const request = event && { id: event.id, invocation: event.data.arguments, sessionId: session.sessionId, action };
+  const selection = requestSelection(request?.invocation, scope);
+  if (!request?.id || selection?.endpoint !== scope.endpoint || selection.action !== action ||
+      original && digest(request) !== digest(original)) return;
+  checkRequestCurrent(events, index, scope, request);
   return request;
+}
+
+// Messages can route a proposed scope, but only native evidence can authorize it.
+export async function observeV2Request(input) {
+  const request = fullRequest(await requestEvents(input.session), input);
+  if (!request) throw new Error('No matching host-verified original Factory request for this endpoint and item.');
+  return request;
+}
+
+export class FactoryAuthorityHold extends Error {}
+
+export const factoryCommandName = 'workloom-factory';
+
+function commandTarget(input) {
+  const [selector] = input.trim().split(/\s+/);
+  const publicIssue = /^([^/#]+\/[^/#]+)#([1-9]\d*)$/.exec(selector);
+  const urlIssue = /^https:\/\/([^/:?#]+)\/([^/#]+\/[^/#]+)\/issues\/([1-9]\d*)$/.exec(selector);
+  const repository = publicIssue?.[1] ?? urlIssue?.[2];
+  const issue = Number(publicIssue?.[2] ?? urlIssue?.[3]);
+  if (isCanonicalGitHubRepository(repository) && Number.isSafeInteger(issue) && issue > 0) {
+    return { host: githubHost(urlIssue?.[1]), repository, issue, endpoint: 'merge' };
+  }
+}
+
+export function createV2RequestAuthority(journal, { now = Date.now, confirm = elicitFactoryDecision } = {}) {
+  let nativeCommand, supplemental;
+  const recent = (time) => Number.isFinite(time) && now() >= time && now() - time <= 300_000;
+  const matches = (request, scope, action) => {
+    const selection = requestSelection(request.invocation, scope);
+    return selection?.action === action && selection?.endpoint === scope.endpoint;
+  };
+  const anchorIndex = (events, anchor) => {
+    const index = events.findIndex(({ id }) => id === anchor);
+    if (index < 0) throw new FactoryAuthorityHold('Factory cannot verify the original command in this session history.');
+    return index;
+  };
+  const scopeIdentity = ({ host, repository, issue, endpoint, actor, base, branch, worktree, backend, authorityRef }) =>
+    digest([githubHost(host), repository.toLowerCase(), issue, endpoint, actor.toLowerCase(), base, branch, worktree, backend, authorityRef]);
+
+  return {
+    async command(session, context) {
+      const input = typeof context.args === 'string' && context.args.trim();
+      const target = input && commandTarget(input);
+      if (context.sessionId !== session.sessionId || context.commandName !== factoryCommandName ||
+          context.command?.trim() !== `/${factoryCommandName} ${input}` || !target ||
+          !matches({ invocation: input }, target, 'start')) {
+        throw new FactoryAuthorityHold(`Use /${factoryCommandName} <repository#issue> --runner --v2 --merge.`);
+      }
+      const hold = await executionModeHold(session);
+      if (hold) throw new FactoryAuthorityHold(hold.reason);
+      const anchor = (await requestEvents(session)).findLast(({ id }) => typeof id === 'string');
+      if (!anchor) throw new FactoryAuthorityHold('Factory cannot verify the owning session history.');
+      const request = { id: randomUUID(), invocation: input, sessionId: session.sessionId, action: 'start' };
+      const offer = { request, anchor: anchor.id, createdAt: now() };
+      nativeCommand = offer;
+      try {
+        const sent = await session.send({ mode: 'enqueue', source: 'system',
+          prompt: `The native Workloom Factory command requested Factory v2 merge for ${githubRoot(target)}/issues/${target.issue}. ` +
+            'Use the Factory skill to verify the target, GitHub account, current base, and isolated checkout, then call the native runner for that exact single issue. ' +
+            'The runner will obtain native confirmation if required. Do not create an artificial slash invocation, retry an uncertain start, or use another backend.' });
+        if (typeof sent !== 'string' || !sent) throw new Error('No native message receipt');
+      } catch {
+        if (nativeCommand === offer) nativeCommand = undefined;
+        throw new FactoryAuthorityHold('Factory could not verify kickoff routing. Check status before issuing another command.');
+      }
+    },
+    async observe(input) {
+      const { session, scope, action, original, invocation } = input;
+      const events = await requestEvents(session);
+      if (original?.source === 'native-confirmation') {
+        if (!supplemental || digest(original) !== digest(supplemental.request) ||
+            original.sessionId !== session.sessionId || scopeIdentity(scope) !== supplemental.scope ||
+            !matches(original, scope, action) ||
+            (nativeCommand && nativeCommand.request.id !== supplemental.nativeCommandId)) {
+          throw new FactoryAuthorityHold('The original Factory confirmation is no longer available in this extension session.');
+        }
+        checkRequestCurrent(events, anchorIndex(events, supplemental.anchor), scope, original);
+        return original;
+      }
+      const nativeIndex = nativeCommand && events.findIndex(({ id }) => id === nativeCommand.anchor);
+      const explicitIndex = events.findLastIndex(userFactoryEvent);
+      if (original || ((!nativeCommand || nativeIndex < explicitIndex) &&
+          events[explicitIndex]?.data.arguments !== undefined)) {
+        const request = fullRequest(events, input);
+        if (request) {
+          if (nativeCommand && nativeIndex >= 0 && events.findIndex(({ id }) => id === request.id) <= nativeIndex) {
+            throw new FactoryAuthorityHold('A newer native Factory command replaced the original request.');
+          }
+          return request;
+        }
+      }
+      if (original || action !== 'start' || scope.endpoint !== 'merge' ||
+          invocation?.sessionId !== session.sessionId || invocation.agentId) {
+        throw new FactoryAuthorityHold('No matching host-verified original Factory request for this endpoint and item.');
+      }
+      let request, anchor;
+      const nativeCommandId = nativeCommand?.request.id;
+      if (nativeCommand && nativeIndex >= explicitIndex && nativeIndex >= 0) {
+        if (!recent(nativeCommand.createdAt) || !matches(nativeCommand.request, scope, action)) {
+          throw new FactoryAuthorityHold('The pending native Factory command is stale or does not match this issue and endpoint.');
+        }
+        ({ request, anchor } = nativeCommand);
+      } else {
+        const event = events[explicitIndex];
+        const command = events.findLast((row) => rootEvent(row) && row.type === 'user.message' && !row.data?.isAutopilotContinuation);
+        const args = command && factoryMessage(command)?.[1];
+        if (!event?.id || event.data.arguments !== undefined || !command?.id ||
+            events.indexOf(command) <= explicitIndex || !recent(Date.parse(command.timestamp)) ||
+            !matches({ invocation: args }, scope, action)) {
+          throw new FactoryAuthorityHold('Factory could not verify the exact command arguments. Use the qualified native Factory shortcut.');
+        }
+        request = { id: event.id, invocation: args, sessionId: session.sessionId, action };
+        anchor = command.id;
+        checkRequestCurrent(events, explicitIndex, scope, request);
+      }
+      checkRequestCurrent(events, anchorIndex(events, anchor), scope, request);
+      if (session.capabilities?.ui?.elicitation !== true || typeof session.ui?.elicitation !== 'function') {
+        throw new FactoryAuthorityHold('This host did not supply verified Factory arguments or a native confirmation dialog.');
+      }
+      if (!journal.claim(`v2:confirmation:${digest([session.sessionId, request.id])}`, { version: 1 })) {
+        throw new FactoryAuthorityHold('This Factory request already used its confirmation. Check status before issuing a new command.');
+      }
+      await input.beforeConfirm?.();
+      invocation.signal?.throwIfAborted();
+      const answer = await confirm(session, `Start Factory v2 in merge mode for ${githubRoot(scope)}/issues/${scope.issue} ` +
+        `as ${scope.actor}? Factory may implement this issue and merge its PR only after review, proof, validation, and repository gates pass.`, [
+        { id: 'merge', title: 'Start Factory in merge mode' },
+        { id: 'hold', title: 'Do not start' },
+      ]);
+      if (answer.state !== 'answered' || answer.selection !== 'merge') {
+        throw new FactoryAuthorityHold('Factory merge was not confirmed. No native run was started.');
+      }
+      const confirmed = { ...request, source: 'native-confirmation' };
+      invocation.signal?.throwIfAborted();
+      const current = await requestEvents(session);
+      checkRequestCurrent(current, anchorIndex(current, anchor), scope, confirmed);
+      if (nativeCommand?.request.id !== nativeCommandId) {
+        throw new FactoryAuthorityHold('A newer native Factory command replaced the original request.');
+      }
+      supplemental = { request: confirmed, scope: scopeIdentity(scope), anchor, nativeCommandId };
+      return confirmed;
+    },
+  };
 }
 
 export async function guardV2Delivery({ ctx, journal, observeRequest = observeV2Request, reality, operation, cleanup = false }) {
@@ -486,8 +636,17 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     }
     if (!predecessor || promoting || request) {
       let observed;
+      const readActor = async () => {
+        const current = await verifyActor(scope, invocation?.signal);
+        assert(current?.login?.toLowerCase() === scope.actor.toLowerCase() && Number.isSafeInteger(current.id) &&
+          (!predecessor?.admission?.actor || current.id === predecessor.admission.actor.id),
+        'GitHub actor does not match the admitted owner.');
+        return current;
+      };
+      let confirmingActor;
       try {
-        observed = await observeRequest({ session, scope, action: request?.action ?? action, original: request });
+        observed = await observeRequest({ session, scope, action: request?.action ?? action, original: request, invocation,
+          beforeConfirm: async () => { confirmingActor = await readActor(); } });
       } catch (error) {
         if (promoting || !predecessor?.admission || !isPausedQueue(scope, journal)) throw error;
         // A stopped queue still needs read-only reconciliation and its narrow cleanup path.
@@ -499,10 +658,11 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       if (!request) assert(!attempts.some(({ record }) => record.admission?.request?.id === observed.id),
         'A distinct admission requires a new host-verified request.');
       request = observed;
-      actor = await verifyActor(scope, invocation?.signal);
-      assert(actor?.login?.toLowerCase() === scope.actor.toLowerCase() && Number.isSafeInteger(actor.id) &&
-        (!predecessor?.admission?.actor || actor.id === predecessor.admission.actor.id),
-      'GitHub actor does not match the admitted owner.');
+      actor = await readActor();
+      assert(!confirmingActor || confirmingActor.id === actor.id, 'GitHub actor changed during Factory confirmation.');
+      if (request.source === 'native-confirmation' && !reconcileOnly) {
+        await observeRequest({ session, scope, action: request.action, original: request });
+      }
     }
     invocation?.signal?.throwIfAborted();
     const admission = request ? { attempt: nextAttempt, request, actor } : undefined;
