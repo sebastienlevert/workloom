@@ -1967,7 +1967,7 @@ async function overview(workflow, journal, signal, now) {
   if (active.length) {
     try {
       const scan = journal.scanEntries((key) => /^(?:batch:)?kickoff:.*:native$/.test(key) ||
-        /^v2:kickoff:.*:native$/.test(key) || /^v2:kickoff:(?!.*:(?:reserve|native)$)/.test(key));
+        /^v2:kickoff:[^:#]+#[1-9]\d*(?::attempt-[1-9]\d*:native)?$/.test(key));
       incomplete ||= scan.incomplete;
       for (const { key, value } of scan.entries) {
         const id = value?.runId;

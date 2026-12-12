@@ -108,8 +108,10 @@ or `--continue`, follow the [shared checkpoint contract](references/shared-check
 Select `--runner --v2` (`engine: "v2"` on `workloom_factory_runner`) to use the
 thin, self-healing [autonomous runner v2](references/autonomous-runner-v2.md):
 deterministic Git/GitHub/validation/policy checks in controller code, private
-Planner/Critic prose loops by default, parallel unconstrained reviews, automatic
-base-drift/test/review/CI self-healing, and immediate honest blocker settlement.
+Planner/Critic loops, one independent reviewer covering the configured lenses
+per new review panel, automatic base-drift/test/review/CI self-healing, and
+immediate blocker settlement. Use `reviewTopology: "separate"` on a new v2
+admission when required; existing items retain their admitted topology.
 To continue a verified draft from this same session, follow the
 [promotion contract](references/merge-runner.md#promote-a-verified-draft).
 Use `--mode draft` or `--mode ready` for an explicit non-merge endpoint.

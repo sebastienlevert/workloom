@@ -1,19 +1,35 @@
 import { spawn } from 'node:child_process';
+import assert from 'node:assert/strict';
+import { constants as bufferLimits } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { lstat, open, readlink } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { lstat, open, readFile, readlink } from 'node:fs/promises';
 import { dirname, join, win32 } from 'node:path';
 import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
-import { issueAcceptance } from './evidence.mjs';
+import { byteHash, exactUtf8, issueAcceptance, reviewLimits, sectionPatch, validContextPath, validSourceSelector } from './evidence.mjs';
 
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
 
+export class PlanDiscoveryError extends Error {}
+export class PlanSourceError extends Error {}
+
+function planInputKind(path) {
+  if (/(?:^|\/)APPROVALS\.(?:md|ya?ml)$/i.test(path)) return 'merge-policy';
+  if (/(?:^|\/)(?:AGENTS\.md|CLAUDE\.md|CODEOWNERS|POLICY\.md|copilot-instructions\.md|CONTRIBUTING(?:\.md)?|[^/]+\.instructions\.md)$/i.test(path)) return 'policy';
+  if (/(?:^|\/)(?:issue_template|pull_request_template)(?:\/|\.|$)/i.test(path)) return 'template';
+  if (/^\.github\/(?:workflows|rulesets)\//i.test(path) || /(?:^|\/)(?:DELIVERY|VALIDATION)\.md$/i.test(path)) return 'delivery';
+  if (/(?:^|\/)(?:package\.json|Makefile|Cargo\.toml|pyproject\.toml|pom\.xml|build\.gradle(?:\.kts)?|go\.mod|justfile|[^/]+\.(?:sln|csproj))$/i.test(path) ||
+      /(?:^|\/)(?:eslint|vitest|jest|playwright)\.config\.[cm]?[jt]s$|^scripts\/(?:validate|verify|test)[^/]*$/i.test(path)) return 'validation';
+  return null;
+}
+
 export function defaultExec(file, args, options = {}) {
-  const { cwd, input, timeout = 60_000, signal, env } = options;
+  const { cwd, input, timeout = 60_000, signal, env, measureStdout } = options;
+  const hash = measureStdout === undefined ? null : createHash('sha256');
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       return reject(signal.reason ?? new Error('Aborted'));
@@ -27,6 +43,8 @@ export function defaultExec(file, args, options = {}) {
     const stdoutChunks = [];
     const stderrChunks = [];
     let totalBytes = 0;
+    let stdoutBytes = 0;
+    let retainedBytes = 0;
     let settled = false;
     let timer;
 
@@ -39,7 +57,7 @@ export function defaultExec(file, args, options = {}) {
       settled = true;
       cleanup();
       try { child.kill(); } catch { /* Best-effort kill. */ }
-      err.stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      if (!hash) err.stdout = Buffer.concat(stdoutChunks).toString('utf8');
       err.stderr = Buffer.concat(stderrChunks).toString('utf8');
       reject(err);
     };
@@ -55,6 +73,14 @@ export function defaultExec(file, args, options = {}) {
     }
 
     child.stdout.on('data', (chunk) => {
+      if (hash) {
+        stdoutBytes += chunk.length;
+        hash.update(chunk);
+        const keep = Math.min(chunk.length, measureStdout - retainedBytes);
+        if (keep > 0) stdoutChunks.push(Buffer.from(chunk.subarray(0, keep)));
+        retainedBytes += keep;
+        return;
+      }
       totalBytes += chunk.length;
       if (totalBytes > MAX_BUFFER_BYTES) return fail(new Error(`Output exceeded maxBuffer (${MAX_BUFFER_BYTES} bytes)`));
       stdoutChunks.push(chunk);
@@ -70,12 +96,15 @@ export function defaultExec(file, args, options = {}) {
       if (settled) return;
       settled = true;
       cleanup();
-      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8');
-      if (code === 0) return resolve({ stdout, stderr });
+      if (code === 0) {
+        if (hash) return resolve({ bytes: stdoutBytes, hash: hash.digest('hex'),
+          buffer: stdoutBytes <= measureStdout ? Buffer.concat(stdoutChunks, retainedBytes) : null, stderr });
+        return resolve({ stdout: Buffer.concat(stdoutChunks).toString('utf8'), stderr });
+      }
       const err = new Error(`Command failed with exit code ${code}: ${file} ${args.join(' ')}`);
       err.code = code;
-      err.stdout = stdout;
+      if (!hash) err.stdout = Buffer.concat(stdoutChunks).toString('utf8');
       err.stderr = stderr;
       reject(err);
     });
@@ -101,6 +130,23 @@ function nulRecords(raw, name, emptyAllowed = false) {
   if (raw === '' && emptyAllowed) return [];
   if (typeof raw !== 'string' || !raw.endsWith('\0') || /\uFFFD/.test(raw)) throw new Error('Invalid or incomplete ' + name + '.');
   return raw.slice(0, -1).split('\0');
+}
+
+function exactInventory(buffer) {
+  const files = [];
+  for (let offset = 0; offset < buffer.length;) {
+    const next = buffer.indexOf(0, offset);
+    assert(next > offset, 'Expected nonempty NUL-terminated Git paths.');
+    files.push(exactUtf8(buffer.subarray(offset, next)));
+    offset = next + 1;
+  }
+  return files;
+}
+
+function assertMeasurement({ bytes, hash, buffer }, limit) {
+  assert(Number.isSafeInteger(bytes) && bytes >= 0 && /^[a-f0-9]{64}$/.test(hash ?? '') &&
+    (bytes > limit ? buffer === null : Buffer.isBuffer(buffer) && buffer.length === bytes && byteHash(buffer) === hash),
+  'Git output was not measured completely.');
 }
 
 /**
@@ -378,6 +424,8 @@ export function createReality({
 
   async function worktreeState({ worktree, baseSha, includeDirtyContent = false, signal }) {
     const headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
+    const headTree = await readTree({ worktree, revision: headSha, signal });
+    const baseTree = baseSha && await readTree({ worktree, revision: baseSha, signal });
     const branch = await git(worktree, ['branch', '--show-current'], { signal });
     const countRaw = baseSha ? await git(worktree, ['rev-list', '--count', `${baseSha}..HEAD`], { signal }) : null;
     const statusArgs = ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'];
@@ -393,7 +441,15 @@ export function createReality({
       const index = await git(worktree, ['ls-files', '--stage', '-z'], { signal });
       dirtyFingerprint = digest([index, await dirtyContent(worktree, dirtyFiles, signal)]);
     }
-    return { branch, headSha, ...(baseSha ? { commitsAhead: Number(countRaw) || 0 } : {}), dirtyFiles, conflictFiles, mergeHead, dirtyFingerprint };
+    return { branch, headSha, headTree, ...(baseSha ? { baseTree, commitsAhead: Number(countRaw) || 0 } : {}),
+      dirtyFiles, conflictFiles, mergeHead, dirtyFingerprint };
+  }
+
+  async function readTree({ worktree, revision, signal }) {
+    if (!isSha(revision)) throw new Error('Tree identity requires an exact revision.');
+    const tree = await git(worktree, ['rev-parse', '--verify', `${revision}^{tree}`], { signal });
+    if (!isSha(tree)) throw new Error('Git did not identify an exact tree.');
+    return tree;
   }
 
   function readMergeHead(worktree, signal) {
@@ -403,21 +459,264 @@ export function createReality({
     });
   }
 
-  async function readDiff({ worktree, baseSha, headSha, maxBytes = 48_000, signal }) {
+  async function readDiff({ worktree, baseSha, headSha, maxBytes = reviewLimits.deltaInline, signal, evidenceVersion }) {
     if (!isSha(baseSha) || !isSha(headSha)) throw new Error('Review diff requires exact revisions.');
-    const gitDiff = (flags) => exec('git', ['--no-pager', 'diff', '--no-ext-diff', '--no-textconv',
+    const legacy = evidenceVersion === undefined;
+    assert(legacy || evidenceVersion === 1, 'Unsupported candidate evidence version.');
+    const patchCapacity = legacy ? reviewLimits.patchBytes : bufferLimits.MAX_LENGTH;
+    const inventoryCapacity = legacy ? reviewLimits.inventoryBytes : bufferLimits.MAX_LENGTH;
+    const gitDiff = (flags, measureStdout) => exec('git', ['--no-pager', ...(!legacy ? ['--no-replace-objects'] : []),
+      'diff', '--no-ext-diff', '--no-textconv',
       '--no-color', '--no-renames', '--ignore-submodules=none', '--submodule=short', ...flags, baseSha, headSha, '--'],
-    { cwd: worktree, signal, env: gitEnv });
-    const [{ stdout: stat }, { stdout: filesRaw }, { stdout: rawPatch }] = await Promise.all([
-      gitDiff(['--stat']), gitDiff(['--name-only', '-z']), gitDiff(['--binary', '--full-index']),
-    ]);
-    const files = filesRaw.split('\0').filter(Boolean);
-    const broadImpact = /^(?:GIT binary patch|(?:(?:new|deleted) file |old |new )mode (?:120000|160000)|index .* (?:120000|160000)\r?$|Submodule )/m.test(rawPatch);
-    const truncated = Buffer.byteLength(rawPatch, 'utf8') > maxBytes;
-    const patch = truncated
-      ? `${Buffer.from(rawPatch, 'utf8').subarray(0, maxBytes).toString('utf8')}\n...[diff truncated at ${maxBytes} bytes; inspect files directly in worktree]`
-      : rawPatch;
-    return { stat, files, patch, truncated, broadImpact };
+    { cwd: worktree, signal, measureStdout, ...(!legacy && measureStdout !== undefined && { timeout: 0 }) });
+    const measured = await gitDiff(['--binary', '--full-index'], patchCapacity);
+    const { bytes, hash, buffer } = measured;
+    assertMeasurement(measured, patchCapacity);
+    const evidence = { bytes, hash, fromSha: baseSha, headSha };
+    if (!buffer) return { ...evidence, problem: { missing: 'entire patch', limit: legacy ? `${patchCapacity} patch bytes` : 'native Git byte buffer capacity' } };
+    let patch;
+    let sections;
+    let files;
+    try {
+      if (bytes <= maxBytes || legacy) patch = exactUtf8(buffer);
+      if (bytes > maxBytes) sections = sectionPatch(buffer, hash, { legacy });
+    }
+    catch { return { ...evidence, problem: { missing: 'exact patch text', limit: 'strict UTF-8 round-trip' } }; }
+    let inventory;
+    try {
+      inventory = await gitDiff(['--name-only', '-z'], inventoryCapacity);
+      assertMeasurement(inventory, inventoryCapacity);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return { ...evidence, problem: { missing: 'complete file inventory', limit: 'successful Git inventory read' } };
+    }
+    if (!inventory.buffer) return { ...evidence, problem: {
+      missing: `file inventory (${inventory.bytes} bytes)`, limit: legacy ? `${inventoryCapacity} inventory bytes` : 'native Git byte buffer capacity',
+    } };
+    try {
+      files = exactInventory(inventory.buffer);
+    } catch { return { ...evidence, problem: { missing: 'exact NUL-delimited file inventory', limit: 'strict UTF-8 round-trip' } }; }
+    const broadPattern = /^(?:GIT binary patch|(?:(?:new|deleted) file |old |new )mode (?:120000|160000)|index .* (?:120000|160000)\r?$|Submodule )/m;
+    // Mode/index records are whole short lines; the overlap also catches headers split across long-line sections.
+    const broadImpact = patch !== undefined ? broadPattern.test(patch)
+      : sections?.some(({ text, start, end }, i) => {
+        const previous = sections[i - 1];
+        const begin = previous?.start ?? start;
+        const left = begin && buffer[begin - 1] !== 10 ? '\0' : '';
+        const right = end < bytes.length && buffer[end] !== 10 ? '\0' : '';
+        return broadPattern.test(`${left}${previous?.text ?? ''}${text}${right}`);
+      });
+    const common = { ...evidence, files, broadImpact, ...(!legacy && { evidenceVersion, inventoryBytes: inventory.bytes, inventoryHash: inventory.hash }) };
+    if (bytes <= maxBytes) {
+      let stat;
+      try { ({ stdout: stat } = await gitDiff(['--stat'])); }
+      catch (error) {
+        if (signal?.aborted) throw error;
+        // The stat is display-only; the exact patch and path inventory are already complete.
+        stat = `${files.length} changed file(s); summary unavailable.`;
+      }
+      return { ...common, stat, patch, truncated: false };
+    }
+    return sections ? { ...common, sections, truncated: false } : { ...evidence, problem: {
+      missing: 'complete section inventory', limit: `${reviewLimits.sections} review sections`,
+    } };
+  }
+
+  async function readReviewInventory({ pr, base, baseSha, headSha, mode, files, signal }) {
+    const endpoint = `${repoRoot}/pulls/${pr}`;
+    const snapshot = async () => {
+      const live = await ghApi(endpoint, { signal });
+      assert(live?.number === pr && live.state === 'open' && live.head?.sha === headSha &&
+        live.base?.ref === base && live.base?.sha === baseSha &&
+        live.base?.repo?.full_name?.toLowerCase() === repository.toLowerCase(), 'Candidate changed during inventory read.');
+      assert(Number.isSafeInteger(live.changed_files) && live.changed_files >= 0 && live.changed_files <= 3000,
+        'GitHub file inventory is unavailable or exceeds native pagination capacity.');
+      return live.changed_files;
+    };
+    const expected = await snapshot();
+    const { stdout } = await exec('gh', ['api', '--hostname', host, `${endpoint}/files?per_page=100`, '--paginate',
+      '--jq', 'map({filename, status, previous_filename}) | @json'], { signal });
+    const pages = stdout.trimEnd().split(/\r?\n/).map((line) => parseJson(line, 'GitHub PR file page'));
+    assert(await snapshot() === expected && Array.isArray(pages) &&
+      pages.length === Math.max(1, Math.ceil(expected / 100)) &&
+      pages.every((page, i) => Array.isArray(page) && page.length === Math.min(100, expected - i * 100)),
+    'Incomplete GitHub PR file inventory.');
+    const seen = new Set();
+    const expanded = new Set();
+    const valid = (path) => typeof path === 'string' && path.length && !path.includes('\0');
+    const discovered = pages.flat().map(({ filename, status, previous_filename: previous }) => {
+      assert(valid(filename) && !seen.has(filename) &&
+        ['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged'].includes(status), 'Invalid GitHub PR file inventory.');
+      seen.add(filename);
+      expanded.add(filename);
+      if (status === 'renamed') {
+        assert(valid(previous) && previous !== filename, 'GitHub omitted the original path of a rename.');
+        expanded.add(previous);
+      }
+      return [filename, status, status === 'renamed' ? previous : null];
+    });
+    // The GitHub inventory describes the full PR; a repair delta can include a path reverted out of that inventory.
+    if (mode === 'full') {
+      assert(expanded.size === files.length && files.every((path) => expanded.has(path)),
+        'GitHub inventory differs from the verified full Git comparison.');
+    }
+    return digest([host, repository, pr, base, baseSha, headSha, mode, files, discovered]);
+  }
+
+  async function readReviewContext({ worktree, revision, path, start, end, signal, evidenceVersion }) {
+    if (evidenceVersion === 1) {
+      if (!isSha(revision) || !validSourceSelector({ path, start, end })) throw new Error('Invalid pinned source selector.');
+      const get = (args, measureStdout) => exec('git', ['--no-pager', '--no-replace-objects', ...args],
+        { cwd: worktree, signal, measureStdout, timeout: 0 });
+      const tree = await get(['ls-tree', '-z', '--full-tree', revision, '--', `:(literal)${path}`], bufferLimits.MAX_LENGTH);
+      assertMeasurement(tree, bufferLimits.MAX_LENGTH);
+      const entry = tree.buffer && /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t([^\0]+)\0$/u.exec(exactUtf8(tree.buffer));
+      if (!entry || entry[3] !== path) throw new Error('Pinned regular source blob unavailable.');
+      const object = entry[2];
+      const blob = await get(['cat-file', 'blob', object], bufferLimits.MAX_LENGTH);
+      assertMeasurement(blob, bufferLimits.MAX_LENGTH);
+      const capacity = () => Object.assign(new Error('Pinned source exceeds native Node.js capacity.'), { code: 'candidate_source_capacity' });
+      if (!blob.buffer) throw capacity();
+      const oid = createHash(object.length === 40 ? 'sha1' : 'sha256').update(`blob ${blob.bytes}\0`).update(blob.buffer).digest('hex');
+      if (oid !== object) throw new Error('Pinned Git blob identity mismatch.');
+      if (blob.buffer.includes(0)) throw new Error('Pinned source is not text.');
+      const first = start ?? 1;
+      let totalLines = 0, from = 0, to = blob.bytes;
+      for (let offset = 0; offset < blob.bytes;) {
+        if (++totalLines === first) from = offset;
+        const newline = blob.buffer.indexOf(10, offset);
+        offset = newline < 0 ? blob.bytes : newline + 1;
+        if (totalLines === end) to = offset;
+      }
+      if (first > totalLines && (totalLines || start !== undefined || end !== undefined)) {
+        throw new Error('Pinned range starts after end of file.');
+      }
+      if (from || to < blob.bytes) {
+        const decoder = new TextDecoder('utf-8', { fatal: true });
+        const chunkBytes = 64 * 1024;
+        for (let offset = 0; offset < blob.bytes; offset += chunkBytes) {
+          signal?.throwIfAborted();
+          decoder.decode(blob.buffer.subarray(offset, offset + chunkBytes), { stream: true });
+        }
+        decoder.decode();
+      }
+      const range = blob.buffer.subarray(from, to);
+      let text;
+      try { text = exactUtf8(range); }
+      catch (error) { if (error?.code === 'ERR_STRING_TOO_LONG' || error instanceof RangeError) throw capacity(); throw error; }
+      return { revision, path, start: first, end: Math.min(end ?? totalLines, totalLines), totalLines, object,
+        blobHash: blob.hash, blobBytes: blob.bytes, offset: from, rangeHash: byteHash(range), text };
+    }
+    assert(evidenceVersion === undefined, 'Unsupported candidate evidence version.');
+    if (!isSha(revision) || typeof path !== 'string' || Buffer.byteLength(path) > 1024 ||
+        /[\0\\]/.test(path) || path.split('/').some((part) => !part || part === '.' || part === '..') ||
+        !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 ||
+        end < start || end - start >= reviewLimits.contextLines) throw new Error('Invalid pinned blob range.');
+    const blob = await exec('git', ['--no-pager', 'cat-file', 'blob', `${revision}:${path}`],
+      { cwd: worktree, signal, measureStdout: reviewLimits.blobBytes });
+    assertMeasurement(blob, reviewLimits.blobBytes);
+    if (!blob.buffer) throw new Error(`Pinned blob is ${blob.bytes} bytes (limit ${reviewLimits.blobBytes}).`);
+    const raw = exactUtf8(blob.buffer);
+    const lines = raw.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+    if (end > lines.length) throw new Error(`Pinned blob has only ${lines.length} lines.`);
+    const text = lines.slice(start - 1, end).join('');
+    if (Buffer.byteLength(text) > reviewLimits.contextBytes) throw new Error(`Pinned range exceeds ${reviewLimits.contextBytes} context bytes.`);
+    return { revision, path, start, end, blobHash: blob.hash, text };
+  }
+
+  async function readPlanContext({ worktree, revision, path, start = 1, end, signal }) {
+    if (!isSha(revision) || !validContextPath(path) || !Number.isSafeInteger(start) || start < 1 ||
+        (end !== undefined && (!Number.isSafeInteger(end) || end < start))) {
+      throw new PlanSourceError('Plan context requires a repository-relative path and valid inclusive line coordinates.');
+    }
+    let blob;
+    try {
+      blob = await exec('git', ['--no-pager', 'cat-file', 'blob', `${revision}:${path}`],
+        { cwd: worktree, signal, measureStdout: bufferLimits.MAX_STRING_LENGTH });
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') throw error;
+      throw new PlanSourceError('The requested source blob is unavailable at the exact Plan base.');
+    }
+    try { assertMeasurement(blob, bufferLimits.MAX_STRING_LENGTH); }
+    catch { throw new PlanSourceError('The source blob did not pass complete byte verification.'); }
+    if (!blob.buffer) throw new PlanSourceError('The source blob exceeds the Node.js text decoding capacity.');
+    let source;
+    try { source = exactUtf8(blob.buffer); }
+    catch { throw new PlanSourceError('The requested source blob is not verifiable UTF-8 text.'); }
+    let totalLines = 0, from = 0, to = source.length;
+    for (let offset = 0; offset < source.length;) {
+      if (++totalLines === start) from = offset;
+      const newline = source.indexOf('\n', offset);
+      offset = newline < 0 ? source.length : newline + 1;
+      if (totalLines === end) to = offset;
+    }
+    if (start > totalLines && (totalLines || start !== 1 || end !== undefined)) {
+      throw new PlanSourceError('The requested source range starts after the end of the exact-base file.');
+    }
+    return { revision, path, start, end: Math.min(end ?? totalLines, totalLines),
+      totalLines, blobHash: blob.hash, text: source.slice(from, to) };
+  }
+
+  async function discoverPlanInputs({ worktree, revision, endpoint, signal }) {
+    let tree;
+    let listing;
+    try {
+      tree = await readTree({ worktree, revision, signal });
+      listing = await exec('git', ['--no-pager', 'ls-tree', '-r', '-z', '--full-tree', tree],
+        { cwd: worktree, signal, measureStdout: reviewLimits.inventoryBytes });
+      assertMeasurement(listing, reviewLimits.inventoryBytes);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw new PlanDiscoveryError('Restore a successful, measured Git tree inventory at the exact base before Plan review.');
+    }
+    if (!listing.buffer) throw new PlanDiscoveryError('The exact-base tree inventory exceeds its byte limit. Bound the admitted repository scope before Plan review.');
+    let raw;
+    try { raw = exactUtf8(listing.buffer); }
+    catch { throw new PlanDiscoveryError('The exact-base tree inventory is not valid UTF-8. Reconcile the listed Git paths before Plan review.'); }
+    if (raw && !raw.endsWith('\0')) throw new PlanDiscoveryError('Restore a complete NUL-terminated Git tree inventory before Plan review.');
+    const entries = raw ? raw.slice(0, -1).split('\0') : [];
+    const seen = new Set();
+    const relevant = [];
+    for (const entry of entries) {
+      const match = /^(100644|100755|120000|160000) (blob|commit) ([a-f0-9]{40})\t([\s\S]+)$/.exec(entry);
+      if (!match || (match[1] === '160000') !== (match[2] === 'commit')) {
+        throw new PlanDiscoveryError('Reconcile an invalid exact-base Git tree inventory entry before Plan review.');
+      }
+      const [, mode, , oid, path] = match;
+      if (seen.has(path) || path.split('/').some((part) => !part || part === '.' || part === '..')) {
+        throw new PlanDiscoveryError('Reconcile an invalid or repeated exact-base Git tree path before Plan review.');
+      }
+      seen.add(path);
+      const kind = planInputKind(path);
+      if (kind) relevant.push({ mode, oid, path, kind });
+    }
+    if (relevant.length > 200) throw new PlanDiscoveryError('The exact-base prerequisite inventory exceeds its path limit. Bound the admitted scope before Plan review.');
+    const blobs = [];
+    let remaining = 4 * reviewLimits.blobBytes;
+    for (const { mode, oid, path, kind } of relevant) {
+      if (kind === 'merge-policy' && endpoint !== 'merge') {
+        blobs.push({ path, kind, oid, appliesToEndpoint: false });
+        continue;
+      }
+      const label = JSON.stringify(sanitizeText(path));
+      if (!/^100/.test(mode)) throw new PlanDiscoveryError(`Reconcile listed prerequisite ${label}; it is not a regular Git blob at the exact base.`);
+      const limit = Math.min(reviewLimits.blobBytes, remaining);
+      let blob;
+      try {
+        blob = await exec('git', ['--no-pager', 'cat-file', 'blob', oid],
+          { cwd: worktree, signal, measureStdout: limit });
+        assertMeasurement(blob, limit);
+        if (!blob.buffer) throw new Error('Blob exceeds its bound.');
+        exactUtf8(blob.buffer);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        throw new PlanDiscoveryError(`Restore a complete exact-base read of listed prerequisite blob ${label} before Plan review.`);
+      }
+      remaining -= blob.bytes;
+      blobs.push({ path, kind, oid, hash: blob.hash, bytes: blob.bytes, appliesToEndpoint: true });
+    }
+    return { revision, tree, endpoint, scope: 'repository tree: policy, template, validation, and delivery paths',
+      complete: true, inventoryHash: listing.hash, blobs };
   }
 
   async function isAncestor({ worktree, fromSha, toSha, signal }) {
@@ -444,9 +743,17 @@ export function createReality({
     return digest(native.reads);
   }
 
-  async function readChangedFiles({ worktree, fromSha, toSha, signal }) {
+  async function readChangedFiles({ worktree, fromSha, toSha, signal, evidenceVersion }) {
     if (!fromSha || !toSha || fromSha === toSha) return [];
     if (!isSha(fromSha) || !isSha(toSha)) throw new Error('Changed files require exact revisions.');
+    if (evidenceVersion === 1) {
+      const measured = await exec('git', ['--no-pager', '--no-replace-objects', 'diff', '--name-only', '--no-renames',
+        '--ignore-submodules=none', '-z', fromSha, toSha, '--'],
+      { cwd: worktree, signal, measureStdout: bufferLimits.MAX_LENGTH, timeout: 0 });
+      assertMeasurement(measured, bufferLimits.MAX_LENGTH);
+      if (!measured.buffer) throw new Error('Exact changed-file inventory exceeds native Git byte buffer capacity.');
+      return exactInventory(measured.buffer);
+    }
     const raw = await git(worktree, ['diff', '--name-only', '--no-renames', '-z', fromSha, toSha, '--'], { signal });
     return raw.split('\0').filter(Boolean);
   }
@@ -533,33 +840,117 @@ export function createReality({
     return items;
   }
 
-  function detectValidationCommands(worktree, baseSha, explicitCommands) {
-    if (Array.isArray(explicitCommands) && explicitCommands.length) {
-      return explicitCommands;
-    }
-    const commands = [{ label: 'git diff --check', file: 'git', args: ['--no-pager', 'diff', '--check', baseSha] }];
-    const pkgPath = join(worktree, 'package.json');
-    if (existsSync(pkgPath)) {
-      try {
-        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
-        const npmCmd = (npmArgs) => process.platform === 'win32'
-          ? { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'npm', ...npmArgs] }
-          : { file: 'npm', args: npmArgs };
-        if (pkg.scripts?.validate) commands.push({ label: 'npm run validate', ...npmCmd(['run', 'validate']) });
-        if (pkg.scripts?.test) commands.push({ label: 'npm test', ...npmCmd(['test']) });
-      } catch { /* Fall back to whitespace check if package.json cannot be parsed. */ }
-    }
-    return commands;
+  async function readValidationInput({ worktree, revision, path, signal }) {
+    assert(isSha(revision), 'Validation inputs require exact Git revisions.');
+    const { stdout: text } = await exec('git', ['--no-pager', '--no-replace-objects', 'ls-tree', '--full-tree', '-z', revision, '--', `:(literal)${path}`],
+      { cwd: worktree, signal });
+    if (!text) return null;
+    const entry = /^(100644|100755) blob ([a-f0-9]{40})\t([^\0]+)\0$/.exec(text);
+    assert(entry?.[3] === path, `${path} must be a regular file at ${revision}.`);
+    const limit = reviewLimits.blobBytes;
+    const blob = await exec('git', ['--no-pager', '--no-replace-objects', 'cat-file', 'blob', entry[2]],
+      { cwd: worktree, signal, measureStdout: limit });
+    assertMeasurement(blob, limit);
+    assert(blob.buffer, `${path} exceeds the validation input limit.`);
+    assert(createHash('sha1').update(`blob ${blob.bytes}\0`).update(blob.buffer).digest('hex') === entry[2],
+      `${path} does not match its pinned Git blob.`);
+    return exactUtf8(blob.buffer);
   }
 
-  async function runValidation({ worktree, baseSha, commands: explicit, signal }) {
-    const commands = detectValidationCommands(worktree, baseSha, explicit);
+  async function resolveValidation({ worktree, headSha, baseSha, commands: explicit, signal }) {
+    const whitespace = { label: 'git diff --check', file: 'git', args: ['--no-pager', 'diff', '--check', baseSha] };
+    const npmCommand = (script, run = script !== 'test') => {
+      const args = run ? ['run', script] : ['test'];
+      return { label: ['npm', ...args].join(' '), ...(process.platform === 'win32'
+        ? { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'npm', ...args] }
+        : { file: 'npm', args }) };
+    };
+    const incomplete = (failedCommand, source, action) => ({
+      ok: false, incomplete: true, failedCommand, passed: [],
+      outputTail: `Required check ${failedCommand} (${source}) cannot be established. ${action}`,
+    });
+    const pinned = (revision, path) => readValidationInput({ worktree, revision, path, signal });
+    const policy = await pinned(baseSha, 'APPROVALS.md');
+    const required = [];
+    for (const match of (policy ?? '').matchAll(/All required local checks must pass:\s*([^\n]*(?:\r?\n[ \t]+[^\n]+)*)/gi)) {
+      const source = `APPROVALS.md:${policy.slice(0, match.index).split('\n').length} at ${baseSha}`;
+      const labels = [...match[1].matchAll(/`([^`\r\n]+)`/g)].map(([, label]) => label);
+      if (!labels.length || match[1].replace(/`[^`\r\n]+`|[.,\s]|\band\b/g, '')) {
+        return incomplete('local validation', source, 'Specify the exact required commands in the trusted base policy.');
+      }
+      for (const label of labels) {
+        const script = label === 'npm test' ? 'test' : /^npm run ([\w-]+)$/.exec(label)?.[1];
+        const command = label === whitespace.label ? whitespace : script && npmCommand(script, label !== 'npm test');
+        if (!command) return incomplete(label, source, 'Configure a supported exact command for this trusted base requirement.');
+        required.push({ command, source, ...(script && { script }) });
+      }
+    }
+
+    const hasOverride = explicit !== undefined && (!Array.isArray(explicit) || explicit.length > 0);
+    const defaultNpmChecks = ['validate', 'test'].map((name) => [name, npmCommand(name)]);
+    const manifest = !hasOverride || required.some(({ script }) => script) ||
+      Array.isArray(explicit) && explicit.some((entry) => defaultNpmChecks.some(([, cmd]) =>
+        entry?.label === cmd.label))
+      ? await pinned(headSha, 'package.json') : null;
+    let pkg;
+    if (manifest !== null) {
+      try { pkg = JSON.parse(manifest); }
+      catch { /* An unparseable candidate manifest cannot satisfy a required npm check. */ }
+    }
+    const scriptDefinition = (name) => Object.hasOwn(pkg?.scripts ?? {}, name) &&
+      typeof pkg.scripts[name] === 'string' && pkg.scripts[name].trim() ? pkg.scripts[name] : null;
+    const commands = hasOverride ? explicit : [whitespace, ...defaultNpmChecks
+      .filter(([name]) => scriptDefinition(name)).map(([, command]) => command)];
+    if (!Array.isArray(commands) || commands.length > 32 || commands.some((cmd) =>
+      typeof cmd?.label !== 'string' || !cmd.label.trim() || typeof cmd.file !== 'string' || !cmd.file.trim() ||
+      !Array.isArray(cmd.args) || cmd.args.some((arg) => typeof arg !== 'string'))) {
+      return incomplete('validation command specification', 'admitted Test configuration', 'Supply bounded executable, argument and label entries.');
+    }
+    const effective = commands.map(({ label, file, args }) => ({ label, file, args: [...args] }));
+    if (!hasOverride) {
+      for (const { command } of required) {
+        if (!effective.some(({ label }) => label === command.label)) effective.push(command);
+      }
+    }
+    if (effective.length > 32 || Buffer.byteLength(JSON.stringify({ effective, required })) > 8_000) {
+      return incomplete('validation command specification', 'admitted Test configuration and trusted base', 'Supply a smaller ordered suite.');
+    }
+    for (const { command, source, script } of required) {
+      if (script && !scriptDefinition(script)) {
+        return incomplete(command.label, source, `Restore a valid tracked package.json with a nonempty "${script}" script on the candidate.`);
+      }
+      const named = effective.filter(({ label }) => label === command.label);
+      if (named.length !== 1 || digest(named[0]) !== digest(command)) {
+        return incomplete(command.label, source, 'Run the exact required executable and arguments; remove any omitted, substituted or duplicate override.');
+      }
+    }
+    const npmChecks = [...new Map([
+      ...required.filter(({ script }) => script).map(({ command, source, script }) => [script, { label: command.label, source }]),
+      ...defaultNpmChecks.filter(([name, npm]) => !required.some(({ script }) => script === name) &&
+        effective.some((command) => digest(command) === digest(npm)))
+        .map(([name, { label }]) => [name, { label, source: 'resolved Test suite' }]),
+    ]).entries()];
+    if (npmChecks.length) {
+      const [[, { label, source }]] = npmChecks;
+      const pkgPath = join(worktree, 'package.json');
+      const info = await lstat(pkgPath).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+      const local = info?.isFile() && info.size <= reviewLimits.blobBytes ? await readFile(pkgPath, 'utf8') : null;
+      if (manifest === null || local?.replace(/\r\n/g, '\n') !== manifest.replace(/\r\n/g, '\n')) {
+        return incomplete(label, source, 'Restore the owned checkout of the tracked candidate package.json before running npm.');
+      }
+    }
+    return { ok: true, commands: effective, requirements: required,
+      scripts: npmChecks.map(([name]) => [name, ...['pre', '', 'post'].map((prefix) => scriptDefinition(`${prefix}${name}`))]) };
+  }
+
+  async function runValidation({ worktree, suite, signal }) {
     const passed = [];
-    for (const cmd of commands) {
+    for (const cmd of suite.commands) {
       try {
         await exec(cmd.file, cmd.args, { cwd: worktree, timeout: 600_000, signal });
         passed.push(cmd.label);
       } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') throw error;
         const combined = [error.stdout, error.stderr, error.message].filter(Boolean).join('\n');
         return {
           ok: false,
@@ -605,7 +996,7 @@ export function createReality({
     entry.user?.login?.toLowerCase() === actor.toLowerCase() && Number.isSafeInteger(entry.id) &&
     typeof entry.html_url === 'string' && entry.html_url.startsWith(`${githubRoot({ host, repository })}/`);
 
-  async function postCommentIdempotent({ number, marker, body, verify = false, signal }) {
+  async function postCommentIdempotent({ number, marker, body, verify = false, beforeWrite, signal }) {
     const safeBody = `${marker}\n${sanitizeText(body)}`;
     const comments = await ghApi(`${repoRoot}/issues/${number}/comments?per_page=100`, { paginate: true, signal });
     const existing = comments.find((c) => verify ? matchesPublication(c, safeBody) &&
@@ -614,6 +1005,7 @@ export function createReality({
     if (existing) {
       return { id: existing.id, url: existing.html_url, reused: true };
     }
+    await beforeWrite?.();
     const posted = await ghApi(`${repoRoot}/issues/${number}/comments`, {
       method: 'POST',
       body: { body: safeBody },
@@ -625,7 +1017,27 @@ export function createReality({
     return { id: posted.id, url: posted.html_url, reused: false };
   }
 
-  async function postReviewIdempotent({ pr, headSha, marker, body, verify = false, signal }) {
+  async function findPublishedProof({ number, marker, bodyHash, signal }) {
+    const comments = await ghApi(`${repoRoot}/issues/${number}/comments?per_page=100`, { paginate: true, signal });
+    const matching = comments.filter((entry) => entry.body?.startsWith(`${marker}\n`) &&
+      digest(entry.body) === bodyHash && matchesPublication(entry, entry.body) &&
+      entry.issue_url?.endsWith(`/${repoRoot}/issues/${number}`));
+    if (matching.length !== 1) return null;
+    const { id, html_url: url, body } = matching[0];
+    return { id, url, hash: digest(body) };
+  }
+
+  async function findPublishedReview({ pr, headSha, marker, bodyHash, signal }) {
+    const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal });
+    const matching = reviews.filter((entry) => typeof entry.body === 'string' &&
+      entry.body.startsWith(`${marker}\n`) && digest(entry.body.slice(marker.length + 1)) === bodyHash &&
+      entry.commit_id === headSha && entry.state === 'COMMENTED' && matchesPublication(entry, entry.body));
+    if (matching.length !== 1) return null;
+    const { id, html_url: url, body } = matching[0];
+    return { id, url, hash: digest(body) };
+  }
+
+  async function postReviewIdempotent({ pr, headSha, marker, body, verify = false, reconcileOnly = false, signal }) {
     const safeBody = `${marker}\n${sanitizeText(body)}`;
     const matchesReview = (review) => review?.commit_id === headSha &&
       review.state === 'COMMENTED' && matchesPublication(review, safeBody);
@@ -635,6 +1047,7 @@ export function createReality({
     if (existing) {
       return { id: existing.id, url: existing.html_url, reused: true };
     }
+    if (reconcileOnly) throw new Error('Review publication outcome is unverified; no write was replayed.');
     const posted = await ghApi(`${repoRoot}/pulls/${pr}/reviews`, {
       method: 'POST',
       body: { commit_id: headSha, event: 'COMMENT', body: safeBody },
@@ -1367,16 +1780,24 @@ export function createReality({
     verifyWorktree,
     syncBase,
     worktreeState,
+    readTree,
+    discoverPlanInputs,
     readDiff,
+    readReviewInventory,
+    readReviewContext,
+    readPlanContext,
     isAncestor,
     readReviewPolicy,
     readChangedFiles,
     readPrFeedback,
+    resolveValidation,
     runValidation,
     pushBranch,
     ensureDraftPr,
     postCommentIdempotent,
+    findPublishedProof,
     postReviewIdempotent,
+    findPublishedReview,
     verifyPublication,
     inspectCi,
     readDeliveryActor,
