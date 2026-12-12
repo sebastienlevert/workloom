@@ -711,22 +711,21 @@ test('v2 self-heals base merge conflicts, local test failures, long-prose review
     if (label.startsWith('v2:review:')) {
       if (label.includes(':security:')) reviewPass++;
       if (reviewPass === 1 && label.includes(':security:')) {
-        return {
+        return cleanReview({
           verdict: 'changes_requested',
           summary: 'Found an injection edge case.',
           blockingFindings: 'This detailed finding is intentionally well over 160 characters so we prove v2 passes complete prose findings directly to Address and redacts leaked tokens like ghp_1234567890abcdefghijklmnopqrstuvwx before publishing.',
           advisoryNotes: '',
           conflictDetail: '',
-        };
+        });
       }
-      return { verdict: 'clean', summary: 'Clean.', blockingFindings: '', advisoryNotes: '', conflictDetail: '',
-        dispositions: label.includes(':security:') ? resolveFindings(prompt, 'security') : [] };
+      return cleanReview({ dispositions: label.includes(':security:') ? resolveFindings(prompt, 'security') : [] });
     }
     throw new Error(`Unexpected label: ${label}`);
   });
 
   const out = await wf.run(ctx);
-  assert.equal(out.status, 'verified-ready');
+  assert.equal(out.status, 'verified-ready', out.blocker);
   assert.equal(out.endpoint, 'ready');
   assert.equal(state.readyCalls, 1);
   assert.equal(state.mergeCalls, 0);
@@ -807,7 +806,7 @@ test('v2 never links an unpublished successor or an ambiguous PR revision', asyn
       initial: {
         headSha,
         commitsAhead: 1,
-        pr: { number: 101, url: `${PUBLIC_ROOT}/pull/101`, state: 'open', headSha: HEAD_SHA_1,
+        pr: { number: 101, url: `${PUBLIC_ROOT}/pull/101`, state: 'open', isDraft: true, headSha: HEAD_SHA_1,
           headRepoFullName, baseRepoFullName },
       },
       runValidation: () => ({ ok: false, failedCommand: 'npm test', outputTail: `Unverified hash: ${INPUT_SHA}`, passed: [] }),
@@ -820,7 +819,7 @@ test('v2 never links an unpublished successor or an ambiguous PR revision', asyn
     if (name === 'unpublished local successor') {
       assert.ok(liveEvents(logs, out.report).some(([, phase, status]) => phase === 'Test' && status === 'Failed'));
       assert.ok(out.report.includes(`(\`${headSha.slice(0, 7)}\`)`));
-      assert.ok(out.report.includes(`Unverified hash: ${INPUT_SHA}`));
+      assert.ok((out.decision?.evidence.outputTail ?? out.report).includes(`Unverified hash: ${INPUT_SHA}`), out.blocker);
     } else {
       assert.match(out.blocker, /requires the exact admitted PR/);
     }
