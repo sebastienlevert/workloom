@@ -34,6 +34,7 @@ const messages = {
   'invalid-markdown': 'The document is not valid UTF-8 text.',
   unavailable: 'The configured storage is unavailable or changed during the operation.',
   conflict: 'The document changed or the requested destination already exists.',
+  'memory-format-conflict': 'Managed memory markers are incomplete or ambiguous. Read the raw Markdown before correcting them.',
   busy: 'Another write is active, or an interrupted write needs reconciliation.',
   'write-unverified': 'The write outcome could not be verified. Read the destination before retrying.',
 };
@@ -43,7 +44,7 @@ export class SecondBrainError extends Error {
     super(messages[code]);
     this.name = 'SecondBrainError';
     this.code = code;
-    this.status = code === 'disabled' ? 'disabled' : ['conflict', 'busy'].includes(code) ? 'conflict'
+    this.status = code === 'disabled' ? 'disabled' : ['conflict', 'busy', 'memory-format-conflict'].includes(code) ? 'conflict'
       : ['unavailable', 'write-unverified'].includes(code) ? 'unavailable' : 'error';
   }
 }
@@ -52,6 +53,43 @@ const fail = (code) => { throw new SecondBrainError(code); };
 const storageError = (error) => error instanceof SecondBrainError ? error : new SecondBrainError('unavailable');
 const stat = (path) => lstatSync(path, fileStat);
 const plainFile = (value) => value?.isFile() && value.nlink === 1n;
+
+const memoryId = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const memoryOpen = /^<!-- workloom:memory:v1:([a-z0-9][a-z0-9_-]{0,63}) -->$/;
+const memoryClose = '<!-- /workloom:memory -->';
+const memoryMarker = /^ {0,3}<!--\s*\/?workloom:memory\b/;
+const normalizedMemory = (text) => text.replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+
+function scanMemory(text) {
+  const entries = new Map();
+  let entry, fence;
+  for (const match of text.matchAll(/([^\r\n]*)(\r\n|\n|\r|$)/g)) {
+    const [line, content, eol] = match;
+    if (!line) break;
+    const trimmed = content.replace(/^\uFEFF/, '');
+    const code = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (fence) {
+      if (code?.[1][0] === fence[0] && code[1].length >= fence.length && !code[2].trim()) fence = undefined;
+      continue;
+    }
+    if (code && (code[1][0] === '~' || !code[2].includes('`'))) {
+      fence = code[1];
+      continue;
+    }
+    if (!memoryMarker.test(trimmed)) continue;
+    const opening = memoryOpen.exec(trimmed.trim());
+    if (opening && !entry && eol && !entries.has(opening[1])) {
+      entry = { id: opening[1], start: match.index + line.length, eol };
+    } else if (trimmed.trim() === memoryClose && entry) {
+      entries.set(entry.id, { ...entry, end: match.index, text: normalizedMemory(text.slice(entry.start, match.index)) });
+      entry = undefined;
+    } else {
+      fail('memory-format-conflict');
+    }
+  }
+  if (entry) fail('memory-format-conflict');
+  return { entries, fence };
+}
 
 function segments(value, code = 'invalid-request') {
   if (typeof value !== 'string' || !value.length || value.length > 2_048) fail(code);
@@ -309,6 +347,49 @@ export function openSecondBrain() {
       }
     }
 
+    const memoryPath = [...writeParts, 'memory.md'].join('/');
+    function readMemory() {
+      let file;
+      try { file = readDocument([...writeParts, 'memory.md']); }
+      catch (error) {
+        if (error?.code !== 'not-found') throw error;
+        file = { path: memoryPath, revision: null, text: '' };
+      }
+      return { file, ...scanMemory(file.text) };
+    }
+
+    function writeMemory(request, updating) {
+      if (!object(request) || typeof request.id !== 'string' || !memoryId.test(request.id) ||
+          (updating ? typeof request.expectedRevision !== 'string' || !/^[0-9a-f]{64}$/.test(request.expectedRevision)
+            : request.expectedRevision !== undefined)) fail('invalid-request');
+      const { id, expectedRevision } = request;
+      if (typeof request.text !== 'string' || !request.text.trim() || request.text.includes('\0') ||
+          !request.text.isWellFormed()) fail('invalid-markdown');
+      const text = normalizedMemory(request.text);
+      if (text.split('\n').some((line) => memoryMarker.test(line))) fail('invalid-markdown');
+      if (scanMemory(text).fence) fail('invalid-markdown');
+
+      const { file, entries, fence } = readMemory();
+      const entry = entries.get(id);
+      if (entry?.text === text) return { path: file.path, id, revision: file.revision, unchanged: true };
+      let proposed;
+      if (updating) {
+        if (!entry || file.revision !== expectedRevision) fail('conflict');
+        proposed = file.text.slice(0, entry.start) + text.replaceAll('\n', entry.eol) + entry.eol + file.text.slice(entry.end);
+      } else {
+        if (entry) fail('conflict');
+        if (fence) fail('memory-format-conflict');
+        const eol = /\r\n|\n|\r/.exec(file.text)?.[0] ?? '\n';
+        const prefix = file.revision === null ? '# Memory' : file.text;
+        const separator = !prefix ? '' : /[\r\n]$/.test(prefix) ? eol : eol + eol;
+        proposed = `${prefix}${separator}<!-- workloom:memory:v1:${id} -->${eol}` +
+          `${text.replaceAll('\n', eol)}${eol}${memoryClose}${eol}`;
+      }
+      const result = write({ path: memoryPath, text: proposed,
+        ...(file.revision !== null && { expectedRevision: file.revision }) }, file.revision !== null);
+      return { ...result, id };
+    }
+
     const operation = (fn) => (...args) => {
       try { return fn(...args); } catch (error) { throw storageError(error); }
     };
@@ -322,6 +403,12 @@ export function openSecondBrain() {
       search: operation(search),
       create: operation((request) => write(request, false)),
       update: operation((request) => write(request, true)),
+      memoryRead: operation(() => {
+        const { file, entries } = readMemory();
+        return { ...file, entries: [...entries.values()].map(({ id, text }) => ({ id, text })) };
+      }),
+      memoryAdd: operation((request) => writeMemory(request, false)),
+      memoryRevise: operation((request) => writeMemory(request, true)),
     });
   } catch (error) {
     throw storageError(error);

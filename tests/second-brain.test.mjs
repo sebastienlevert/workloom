@@ -69,6 +69,103 @@ test('second brain uses one explicit user configuration across working directori
   assert.equal(call({ action: 'read', path: 'My Note.md', root: a }).error, 'invalid-request');
 });
 
+test('durable memory initializes only on explicit add and a fresh caller can look up the same entry', (t) => {
+  const { configure, call, a, b, root } = fixture(t);
+  configure({ version: 1, secondBrain: { root, writeDirectory: 'Shared/Workloom' } });
+  const path = 'Shared/Workloom/memory.md';
+  assert.deepEqual(call({ action: 'memoryRead' }, a), { status: 'ok', path, revision: null, text: '', entries: [] });
+  assert(!existsSync(join(root, 'Shared')));
+  const add = { action: 'memoryAdd', id: 'migration-check', text: 'Run the smoke test.\n\n[Decision](https://example.com/2)' };
+  const created = call(add, a);
+  assert.equal(created.status, 'ok');
+  assert.equal(created.unchanged, false);
+  assert.deepEqual(call(add, b), { ...created, unchanged: true });
+  const document = call({ action: 'memoryRead' }, b);
+  assert.equal(document.revision, created.revision);
+  assert.deepEqual(document.entries, [{ id: add.id, text: add.text }]);
+  assert.equal(document.text, readFileSync(join(root, 'Shared', 'Workloom', 'memory.md'), 'utf8'));
+  assert.equal(document.text.match(/workloom:memory:v1:migration-check/g).length, 1);
+  assert.equal(call({ ...add, text: 'A conflicting claim.' }).error, 'conflict');
+});
+
+test('durable memory revises in place without rewriting human prose or other entries', (t) => {
+  const { configure, call, root } = fixture(t);
+  configure();
+  const folder = join(root, 'Workloom'), path = join(folder, 'memory.md');
+  mkdirSync(folder);
+  const prose = '# My notes\r\n\r\nFact written by a human.\r\n\r\n```md\r\n<!-- workloom:memory:v1:example -->\r\n```\r\n';
+  writeFileSync(path, prose);
+  const add = { action: 'memoryAdd', id: 'managed', text: 'Original.\n\nA second paragraph.' };
+  assert.equal(call(add).status, 'ok');
+  assert.equal(call({ ...add, id: 'other', text: 'Keep me.' }).status, 'ok');
+  const raw = readFileSync(path, 'utf8') + '\r\nManual footer.';
+  writeFileSync(path, raw);
+  const read = call({ action: 'memoryRead' });
+  assert.deepEqual(read.entries.map(({ id }) => id), ['managed', 'other']);
+  const edit = { action: 'memoryRevise', id: 'managed', text: 'Superseding decision.\n\n[Source](https://example.com/3)',
+    expectedRevision: read.revision };
+  const revised = call(edit);
+  assert.equal(revised.status, 'ok');
+  assert.equal(readFileSync(path, 'utf8'), raw.replace('Original.\r\n\r\nA second paragraph.',
+    'Superseding decision.\r\n\r\n[Source](https://example.com/3)'));
+  assert.deepEqual(call(edit), { ...revised, unchanged: true });
+  assert.deepEqual(call({ action: 'memoryRead' }).entries,
+    [{ id: 'managed', text: edit.text }, { id: 'other', text: 'Keep me.' }]);
+});
+
+test('durable memory rejects malformed entries without changing the raw file', (t) => {
+  const { configure, call, root } = fixture(t);
+  configure();
+  const folder = join(root, 'Workloom'), path = join(folder, 'memory.md');
+  mkdirSync(folder);
+  const marker = '<!-- workloom:memory:v1:duplicate -->\nvalue\n';
+  const close = '<!-- /workloom:memory -->\n';
+  for (const text of [marker, close, marker + marker + close, (marker + close).repeat(2)]) {
+    writeFileSync(path, text);
+    assert.equal(call({ action: 'memoryRead' }).error, 'memory-format-conflict');
+    assert.equal(call({ action: 'memoryAdd', id: 'new', text: 'New fact' }).status, 'conflict');
+    assert.equal(call({ action: 'read', path: 'Workloom/memory.md' }).text, text);
+  }
+  writeFileSync(path, '# Ordinary prose\n');
+  assert.equal(call({ action: 'memoryAdd', id: '../other', text: 'Invalid ID' }).error, 'invalid-request');
+  for (const text of [marker, '```md\nuncLOSED', ' \n']) {
+    assert.equal(call({ action: 'memoryAdd', id: 'new', text }).error, 'invalid-markdown');
+  }
+  assert.equal(readFileSync(path, 'utf8'), '# Ordinary prose\n');
+});
+
+test('durable memory preserves manual and unrelated edits when writers compete or retry', async (t) => {
+  const { configure, call, submit, root } = fixture(t);
+  configure();
+  const path = join(root, 'Workloom', 'memory.md');
+  const add = { action: 'memoryAdd', id: 'lesson', text: 'First version.' };
+  const first = call(add);
+  assert.equal(first.status, 'ok');
+  const edit = { action: 'memoryRevise', id: add.id, text: 'Second version.', expectedRevision: first.revision };
+  writeFileSync(path, readFileSync(path, 'utf8') + '\nBetween-call manual edit.\n');
+  assert.equal(call(edit).error, 'conflict');
+  assert.match(readFileSync(path, 'utf8'), /First version\.[\s\S]*Between-call manual edit/);
+  edit.expectedRevision = call({ action: 'memoryRead' }).revision;
+  const writes = await Promise.all([submit(edit), submit({ ...edit, text: 'Competing version.' })]);
+  const document = call({ action: 'memoryRead' });
+  assert.equal(writes.filter(({ status }) => status === 'ok').length, 1);
+  assert.equal(writes.filter(({ status }) => status === 'conflict').length, 1);
+  assert.equal(document.revision, writes.find(({ status }) => status === 'ok').revision);
+  assert.match(document.text, /Between-call manual edit/);
+  const lock = join(root, 'Workloom', '.workloom-write.lock');
+  const staged = join(root, 'Workloom', '.workloom-stage-memory-fixture.tmp');
+  const pending = { action: 'memoryAdd', id: 'next', text: 'After interruption.' };
+  writeFileSync(lock, '');
+  writeFileSync(staged, 'Unpublished write');
+  assert.equal(call(pending).error, 'busy');
+  assert.deepEqual(call({ action: 'memoryRead' }), document);
+  rmSync(staged);
+  rmSync(lock);
+  assert.equal(call(pending).status, 'ok');
+  assert.equal(call(pending).unchanged, true);
+  assert.deepEqual(call({ action: 'memoryRead' }).entries.map(({ id }) => id), ['lesson', 'next']);
+});
+
 test('second brain rejects invalid configuration and never substitutes another root', (t) => {
   const { configure, call, workspace, root } = fixture(t);
   for (const config of ['{', { version: 2 }, { version: 1, secondBrain: null },
