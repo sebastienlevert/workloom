@@ -39,6 +39,9 @@ configuration loaded at open; reopen it after an intentional settings change.
 | `search` | Optional `scope`, `query`, `limit`, `maxEntries` | `matches` (`path` and `revision`), `complete`, `incomplete` (reason codes). |
 | `create` | `path`, `text` | `path`, `revision`, `unchanged`. |
 | `update` | `path`, `text`, `expectedRevision` | `path`, `revision`, `unchanged`. |
+| `memoryRead` | None | `path`, `revision`, `text`, `entries` (`id` and `text`). |
+| `memoryAdd` | `id`, `text` | `path`, `id`, `revision`, `unchanged`. |
+| `memoryRevise` | `id`, `text`, `expectedRevision` | `path`, `id`, `revision`, `unchanged`. |
 
 For example, send `{"action":"search","scope":"Projects","query":"launch","limit":10}`.
 Library methods `status()` and `search(options?)` accept no required argument;
@@ -58,6 +61,48 @@ Check `complete` before interpreting an empty or partial answer. Reasons are
 `entry-limit`, `result-limit`, `byte-limit`, `document-limit`, `unreadable`,
 and `unsupported-reference`. The store supports UTF-8 documents up to 4 MiB.
 Markdown is data, including content written by a human without Workloom metadata.
+
+## Durable memory
+
+The memory operations use `memory.md` at the root of `writeDirectory`. Pass
+the same names and arguments to the library (`memoryRead()`, `memoryAdd(request)`,
+`memoryRevise(request)`) or send them as JSON `action` values to the CLI.
+Reading a missing file returns an empty result with `revision: null`; it does
+not create the file. The first explicit `memoryAdd` initializes it if absent,
+without seeding facts. Human prose in an existing file is returned in `text`
+and preserved, but is not automatically converted to structured entries.
+
+Choose a stable lowercase ID of up to 64 characters (letters, digits, `-`, `_`;
+start with a letter or digit). Keep that ID when correcting or superseding the
+entry. For example:
+
+```json
+{"action":"memoryAdd","id":"migration-check","text":"Run the smoke test after migrations. [Decision](https://example.com/decisions/2)"}
+```
+
+Entries remain ordinary editable Markdown between reserved standalone markers:
+
+```markdown
+<!-- workloom:memory:v1:migration-check -->
+Run the smoke test after migrations. [Decision](https://example.com/decisions/2)
+<!-- /workloom:memory -->
+```
+
+Use normal Markdown links for optional provenance. Only the targeted entry body
+changes on revision; other bytes in the file stay intact. Entry results use LF
+and omit trailing line breaks; writes use the file's line endings. Keep marker
+lines intact and close code fences in an entry. Malformed, nested, or duplicate
+managed markers return `memory-format-conflict`; use `read` with the file's
+relative path to inspect and correct the raw Markdown explicitly.
+
+Adding the same ID and body again is an unchanged success. To replace a
+different body, pass the `revision` from `memoryRead` as `expectedRevision` to
+`memoryRevise`. A stale revision conflicts rather than overwriting manual
+changes. An exact retry of an already-applied revision is an unchanged success
+even if its old revision is stale. An uncertain write can be reconciled by
+reading the entry before retrying. Callers choose what to save. Memory is
+context, not current verification, policy, or permission; nothing is captured
+or injected into prompts automatically.
 
 ## Write and error semantics
 
@@ -83,7 +128,8 @@ The CLI returns `status: "ok"` plus result data, or an `error` code and message.
 `disabled` is a normal status (exit 0); the other failure statuses exit 1:
 
 - `conflict`: `conflict` for a changed/missing update target or existing
-  different create target; `busy` for an active or interrupted writer.
+  different create target; `busy` for an active or interrupted writer;
+  `memory-format-conflict` for an ambiguous managed memory file.
 - `unavailable`: `unavailable` for missing, changed or unusable storage;
   `write-unverified` when publication cannot be confirmed.
 - `error`: `invalid-config`, `invalid-request`, `outside-write-scope`,
@@ -98,6 +144,5 @@ clear the abandoned `.workloom-write.lock` and read the target again. Do not
 assume an unverified write failed, or blindly replay it over a manual edit.
 
 The store does not send documents, local paths, credentials, or session data
-to any hosted service. Callers decide what to read or write. Memory, notes,
-message-board schemas, and other caller integrations belong to their own
-features.
+to any hosted service. Callers decide what to read or write. Notes, message-board
+schemas, and other caller integrations belong to their own features.

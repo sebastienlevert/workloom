@@ -6,6 +6,9 @@ const requests = {
   search: ['scope', 'query', 'limit', 'maxEntries'],
   create: ['path', 'text'],
   update: ['path', 'text', 'expectedRevision'],
+  memoryRead: [],
+  memoryAdd: ['id', 'text'],
+  memoryRevise: ['id', 'text', 'expectedRevision'],
 };
 
 async function stdinRequest() {
