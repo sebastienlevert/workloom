@@ -329,6 +329,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const planSettings = {
         maximum: args.maxPlanRounds ?? inheritedPlan?.maximum ?? 3,
         lenses: args.planReviewLenses ?? inheritedPlan?.lenses ?? reviewLenses ?? defaultReviewLenses,
+        ...(!predecessor || inheritedPlan?.contextProtocol === 1 ? { contextProtocol: 1 } : {}),
     };
     assert(Number.isSafeInteger(planSettings.maximum) && planSettings.maximum >= 1 && planSettings.maximum <= 5,
         'Plan rounds must be between 1 and 5.');
@@ -367,6 +368,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         predecessorRunIds,
       }),
       maxPlanRounds: planSettings.maximum,
+      ...(planSettings.contextProtocol && { planContextProtocol: planSettings.contextProtocol }),
       ...(reviewTopology && { reviewTopology }),
       ...(reviewLenses !== undefined ? { reviewLenses } : {}),
       planReviewLenses: planSettings.lenses,

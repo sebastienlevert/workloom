@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
+import { constants as bufferLimits } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { lstat, open, readlink } from 'node:fs/promises';
@@ -8,12 +9,13 @@ import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/se
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
-import { byteHash, exactUtf8, reviewLimits, sectionPatch } from './evidence.mjs';
+import { byteHash, exactUtf8, reviewLimits, sectionPatch, validContextPath } from './evidence.mjs';
 
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
 
 export class PlanDiscoveryError extends Error {}
+export class PlanSourceError extends Error {}
 
 function planInputKind(path) {
   if (/(?:^|\/)APPROVALS\.(?:md|ya?ml)$/i.test(path)) return 'merge-policy';
@@ -493,6 +495,39 @@ export function createReality({
     const text = lines.slice(start - 1, end).join('');
     if (Buffer.byteLength(text) > reviewLimits.contextBytes) throw new Error(`Pinned range exceeds ${reviewLimits.contextBytes} context bytes.`);
     return { revision, path, start, end, blobHash: blob.hash, text };
+  }
+
+  async function readPlanContext({ worktree, revision, path, start = 1, end, signal }) {
+    if (!isSha(revision) || !validContextPath(path) || !Number.isSafeInteger(start) || start < 1 ||
+        (end !== undefined && (!Number.isSafeInteger(end) || end < start))) {
+      throw new PlanSourceError('Plan context requires a repository-relative path and valid inclusive line coordinates.');
+    }
+    let blob;
+    try {
+      blob = await exec('git', ['--no-pager', 'cat-file', 'blob', `${revision}:${path}`],
+        { cwd: worktree, signal, measureStdout: bufferLimits.MAX_STRING_LENGTH });
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') throw error;
+      throw new PlanSourceError('The requested source blob is unavailable at the exact Plan base.');
+    }
+    try { assertMeasurement(blob, bufferLimits.MAX_STRING_LENGTH); }
+    catch { throw new PlanSourceError('The source blob did not pass complete byte verification.'); }
+    if (!blob.buffer) throw new PlanSourceError('The source blob exceeds the Node.js text decoding capacity.');
+    let source;
+    try { source = exactUtf8(blob.buffer); }
+    catch { throw new PlanSourceError('The requested source blob is not verifiable UTF-8 text.'); }
+    let totalLines = 0, from = 0, to = source.length;
+    for (let offset = 0; offset < source.length;) {
+      if (++totalLines === start) from = offset;
+      const newline = source.indexOf('\n', offset);
+      offset = newline < 0 ? source.length : newline + 1;
+      if (totalLines === end) to = offset;
+    }
+    if (start > totalLines && (totalLines || start !== 1 || end !== undefined)) {
+      throw new PlanSourceError('The requested source range starts after the end of the exact-base file.');
+    }
+    return { revision, path, start, end: Math.min(end ?? totalLines, totalLines),
+      totalLines, blobHash: blob.hash, text: source.slice(from, to) };
   }
 
   async function discoverPlanInputs({ worktree, revision, endpoint, signal }) {
@@ -1176,6 +1211,7 @@ export function createReality({
     discoverPlanInputs,
     readDiff,
     readReviewContext,
+    readPlanContext,
     isAncestor,
     readReviewPolicy,
     readChangedFiles,

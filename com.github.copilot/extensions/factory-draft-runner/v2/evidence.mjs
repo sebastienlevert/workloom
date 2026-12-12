@@ -47,8 +47,9 @@ export const reviewLimits = Object.freeze({
   blobBytes: 512_000, contextBytes: 24_000, findingBytes: 24_000,
 });
 export const byteHash = (bytes) => createHash('sha256').update(bytes).digest('hex');
-export const validContextRange = ({ path, start, end } = {}) => typeof path === 'string' && Buffer.byteLength(path) <= 1024 &&
-  !/[\0\\]/.test(path) && !path.split('/').some((part) => !part || part === '.' || part === '..') &&
+export const validContextPath = (path) => typeof path === 'string' &&
+  !/[\0\\]/.test(path) && !path.split('/').some((part) => !part || part === '.' || part === '..');
+export const validContextRange = ({ path, start, end } = {}) => validContextPath(path) && Buffer.byteLength(path) <= 1024 &&
   Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 1 && end >= start && end - start < reviewLimits.contextLines;
 export function exactUtf8(bytes) {
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
