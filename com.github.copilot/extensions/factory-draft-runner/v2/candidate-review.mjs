@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { digest } from '../journal.mjs';
-import { candidateEvidenceVersion, candidatePageId, candidateStageBinding, candidateStageWriter, exactDigest } from './candidate-store.mjs';
+import { candidateEvidenceVersion, candidatePageId, candidateStageBinding, candidateStageWriter, exactDigest, writeCandidateRequest } from './candidate-store.mjs';
 import { assessFindings, byteHash, formatFinding, mergeCandidateFinding, validSourceSelector } from './evidence.mjs';
 import { capacityError, splitContext } from './paging.mjs';
-import { candidatePageReviewerSchema } from './prompts.mjs';
+import { candidateEvidenceRequestSchema, candidatePageReviewerSchema } from './prompts.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
 export class CandidateEvidenceHold extends Error {}
@@ -76,7 +76,7 @@ function discharges(raw, outstanding, provisional, unit) {
 
 export async function reviewCandidateUnit({
   ctx, label, panel, itemKey, store, unit, dimensions, reviewerRole, diff, sections, ranges, requirements,
-  outstanding, readContext, send, finalVerdict, parseFindings, isHardAbort, getCapacity,
+  outstanding, readContext, requestInventory, prUrl, send, finalVerdict, parseFindings, isHardAbort, getCapacity,
 }) {
   const observations = [];
   const newFindings = new Map();
@@ -85,6 +85,26 @@ export async function reviewCandidateUnit({
   const sectioned = panel.layout === 'sectioned';
   const revisions = new Map([['from', panel.fromSha], ['head', panel.headSha], ['base', panel.baseSha]]);
   const opts = { schema: candidatePageReviewerSchema(Boolean(dimensions)), ...(reviewerRole && { agent: reviewerRole }) };
+  if (panel.onDemand) {
+    const prompt = [
+      `Request read-only candidate evidence for ${prUrl}.`,
+      `${panel.mode}: from ${panel.fromSha}, head ${panel.headSha}, base ${panel.baseSha}.`,
+      requirements,
+      ...(outstanding.length ? ['Open findings:', ...outstanding.filter(({ lens }) => lens === unit).map(formatFinding)] : []),
+      'The initial assignment contains no patch or inventory. Request both before reviewing: return requestInventory=true and requestPatch=true. Do not return a verdict here.',
+    ].join('\n\n');
+    const result = await send(`${label}:request-evidence`, prompt, { ...opts, schema: candidateEvidenceRequestSchema });
+    if (result?.requestInventory !== true || result.requestPatch !== true) {
+      hold('The candidate reviewer did not request the complete inventory and comparison.');
+    }
+    let inventoryHash;
+    try { inventoryHash = await requestInventory(); }
+    catch (error) {
+      if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+      hold('The requested GitHub inventory could not be verified against the exact candidate. Verify the PR revisions and complete file listing before review.');
+    }
+    writeCandidateRequest(store, itemKey, panel, unit, prompt, inventoryHash);
+  }
   const common = new Map([
     ['requirements', block('requirements', 'Review requirements and history', requirements)],
     ['inventory', block('inventory', 'Complete file inventory (ordered JSON)', JSON.stringify(diff.files), panel.inventory)],

@@ -159,6 +159,13 @@ checkout and repository write preflights still apply where required.
   reported separately. Review and proof are bound to live acceptance, the
   candidate, review policy and verified publication.
   All endpoints hold when branch protection or effective rules cannot be verified.
+- **On-demand candidate handoff:** The initial reviewer assignment identifies the
+  PR, exact comparison, lens, acceptance, and any outstanding findings without
+  including the patch or file inventory. The reviewer requests both from the
+  controller. The controller verifies complete GitHub file discovery and exact
+  candidate identity, and uses pinned Git objects for the actual patch,
+  repair-delta inventory and any requested source. The request is not itself
+  review coverage or a verdict.
 - **Candidate evidence paging:** The 48,000-byte delta and 160,000-byte full
   thresholds choose inline or sectioned presentation; they do not limit the
   evidence. The controller reads the exact Git patch and NUL-delimited path

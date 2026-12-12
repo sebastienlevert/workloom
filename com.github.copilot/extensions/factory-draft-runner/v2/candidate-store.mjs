@@ -72,7 +72,8 @@ export function writeCandidateIndex(store, itemKey, panel, files, ranges) {
 
 function verifyIndex(store, key, panel) {
   assert(panel?.evidenceVersion === candidateEvidenceVersion && count(panel.sequence) && panel.sequence > 0 &&
-    panel.manifest === undefined && count(panel.pr) && panel.pr > 0 && exactDigest(panel.inputs) &&
+    panel.manifest === undefined && [undefined, true].includes(panel.onDemand) &&
+    count(panel.pr) && panel.pr > 0 && exactDigest(panel.inputs) &&
     ['inline', 'sectioned'].includes(panel.layout) && ['full', 'delta'].includes(panel.mode) &&
     sha(panel.fromSha) && sha(panel.headSha) && sha(panel.baseSha) &&
     (panel.mode === 'full' ? panel.fromSha === panel.baseSha : count(panel.predecessor) && panel.predecessor < panel.sequence) &&
@@ -116,6 +117,12 @@ export function candidatePageId({ binding, previous, batch, batchRef, remaining,
 }
 
 export const candidateStageBinding = (itemKey, panel, unit, stage) => digest([panelKey(itemKey, panel), unit, stage]);
+
+export function writeCandidateRequest(store, itemKey, panel, unit, prompt, inventoryHash) {
+  assert(panel.onDemand === true && exactDigest(inventoryHash), 'Candidate inventory was not verified.');
+  const key = panelKey(itemKey, panel);
+  put(store, `${key}:request:${unit}`, { binding: digest([key, unit]), promptHash: digest(prompt), inventoryHash });
+}
 
 function verifyBlocks(panel, ranges, stage, blocks, first) {
   const primary = [];
@@ -227,6 +234,15 @@ export function readCandidatePanel(store, itemKey, panel) {
     const { files, ranges } = verifyIndex(store, key, panel);
     let complete = true, root = digest([key, 'coverage']);
     for (const unit of panel.reviewTopology === 'consolidated' ? ['@consolidated'] : panel.lenses) {
+      if (panel.onDemand === true) {
+        const request = store.read(`${key}:request:${unit}`);
+        if (!request) complete = false;
+        else {
+          assert(request.binding === digest([key, unit]) && exactDigest(request.promptHash) && exactDigest(request.inventoryHash),
+            'Candidate evidence request is not bound to the verified panel.');
+          root = digest([root, request]);
+        }
+      }
       for (const stage of stagesOf(panel)) {
         const tail = readStage(store, panel, ranges, unitKey(key, unit, stage), unit, stage,
           candidateStageBinding(itemKey, panel, unit, stage), findings);

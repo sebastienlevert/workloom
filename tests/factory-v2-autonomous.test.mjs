@@ -67,6 +67,9 @@ function makeFakeContext(args, agentHandler) {
       return value;
     },
     async agent(prompt, options = {}) {
+      if (options.label.endsWith(':request-evidence:try-1') && !args.fixtureEvidenceRequest) {
+        return { requestInventory: true, requestPatch: true };
+      }
       const memoKey = JSON.stringify({ prompt, options });
       if (agentMemo.has(memoKey)) return agentMemo.get(memoKey);
       let result = await agentHandler(prompt, options);
@@ -159,6 +162,9 @@ function makeFakeReality(overrides = {}) {
       };
     },
     async readDiff(params) { return overrides.readDiff ? overrides.readDiff(state, params) : state.diff; },
+    async readReviewInventory(params) {
+      return overrides.readReviewInventory ? overrides.readReviewInventory(state, params) : digest(params.files);
+    },
     async discoverPlanInputs(params) {
       state.discoveryCalls++;
       return overrides.discoverPlanInputs ? overrides.discoverPlanInputs(state, params) : {
@@ -2545,6 +2551,83 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
   }));
   const contextFollowup224 = [{ revision: 'head', path: 'src/empty.mjs' },
     { revision: 'head', path: 'src/source-0.mjs', start: 390, end: 600 }];
+
+  test('#208 small on-demand handoff does not accept a verdict or lose complete candidate evidence', async (t) => {
+    for (const mode of ['inline', 'sectioned', 'early verdict', 'inventory unavailable']) await t.test(mode, async (t) => {
+      const path = 'unique-candidate-inventory-path.mjs';
+      const source = largeFile(path, 'UNIQUE_PATCH_CONTENT\n' + 'x'.repeat(mode === 'sectioned' ? 161_000 : 12));
+      const reality = measuredReality(() => source, { files: [path] });
+      let requests = 0, inventories = 0, reviewCalls = 0;
+      const fx = beginRepairScenario({ modern: true, fixtureJournal: localJournal(t).journal,
+        readDiff: (_state, params) => reality.readDiff(params),
+        readReviewInventory(_state, params) {
+          inventories++;
+          assert.deepEqual(params.files, [path]);
+          assert.equal(params.headSha, HEAD_SHA_1);
+          if (mode === 'inventory unavailable') throw new Error('pagination unavailable');
+          return digest(params.files);
+        },
+      });
+      const start = await fx.start({ reviewTopology: 'consolidated' });
+      const lenses = fx.runs.get(start.runId).args.reviewLenses;
+      const out = await fx.run(start, (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.includes(':request-evidence:')) {
+          requests++;
+          assert.match(prompt, /https:\/\/github\.com\/octo\/demo\/pull\/101/);
+          assert.ok(prompt.includes(BASE_SHA) && prompt.includes(HEAD_SHA_1));
+          assert.doesNotMatch(prompt, /UNIQUE_PATCH_CONTENT|unique-candidate-inventory-path/);
+          return mode === 'early verdict' ? cleanReview() : { requestInventory: true, requestPatch: true };
+        }
+        reviewCalls++;
+        const reply = sectionClean({ lensCoverage: lenses, contextPage: pageId(prompt) });
+        if (reviewCalls === 1) {
+          assert.ok(prompt.includes(path));
+          assert.ok(prompt.length > 2_000);
+        }
+        return reply;
+      }, { fixtureEvidenceRequest: true, planHandler: candidatePlan224 });
+      assert.equal(requests, 1, out.blocker);
+      if (mode === 'inline' || mode === 'sectioned') {
+        assert.equal(out.status, 'verified-draft', out.blocker);
+        assert.equal(inventories, 1);
+        assert.ok(reviewCalls >= (mode === 'sectioned' ? 2 : 1));
+      } else {
+        assert.equal(out.status, 'blocked');
+        assert.equal(reviewCalls, 0);
+        assert.equal(inventories, mode === 'early verdict' ? 0 : 1);
+        assert.deepEqual(fx.state.reviews, []);
+        assert.deepEqual(fx.state.comments, []);
+      }
+    });
+  });
+
+  test('#208 GitHub inventory is host-qualified, exact and complete before evidence is supplied', async (t) => {
+    for (const mode of ['valid rename', 'missing page', 'moved head', 'different files', 'delta']) await t.test(mode, async () => {
+      let snapshots = 0;
+      const reality = createReality({ host: 'github.com', repository: 'octo/demo', actor: 'alice',
+        async exec(file, args) {
+          assert.equal(file, 'gh');
+          assert.deepEqual(args.slice(0, 3), ['api', '--hostname', 'github.com']);
+          if (args[3].includes('/files?')) {
+            assert.ok(args.includes('--paginate') && !args.includes('--slurp'));
+            assert.equal(args[args.indexOf('--jq') + 1], 'map({filename, status, previous_filename}) | @json');
+            return { stdout: JSON.stringify(mode === 'missing page' ? [] :
+              [{ status: 'renamed', filename: 'new.mjs', previous_filename: 'old.mjs' }]) + '\n' };
+          }
+          snapshots++;
+          return { stdout: JSON.stringify({ number: 101, state: 'open', changed_files: 1,
+            head: { sha: mode === 'moved head' && snapshots > 1 ? HEAD_SHA_2 : HEAD_SHA_1 },
+            base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'octo/demo' } } }) };
+        },
+      });
+      const result = reality.readReviewInventory({ pr: 101, base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1,
+        mode: mode === 'delta' ? 'delta' : 'full', files: mode === 'different files' || mode === 'delta' ? ['other.mjs'] : ['old.mjs', 'new.mjs'] });
+      if (mode === 'valid rename' || mode === 'delta') assert.match(await result, /^[a-f0-9]{64}$/);
+      else await assert.rejects(result, /changed|Incomplete|differs/);
+      assert.equal(snapshots, 2);
+    });
+  });
 
   test('#224 real Git context requests work in full and delta, inline, sectioned and synthesis', async (t) => {
     const repo = candidateGit224(t);

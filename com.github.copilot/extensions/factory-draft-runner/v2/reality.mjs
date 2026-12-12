@@ -505,6 +505,47 @@ export function createReality({
     } };
   }
 
+  async function readReviewInventory({ pr, base, baseSha, headSha, mode, files, signal }) {
+    const endpoint = `${repoRoot}/pulls/${pr}`;
+    const snapshot = async () => {
+      const live = await ghApi(endpoint, { signal });
+      assert(live?.number === pr && live.state === 'open' && live.head?.sha === headSha &&
+        live.base?.ref === base && live.base?.sha === baseSha &&
+        live.base?.repo?.full_name?.toLowerCase() === repository.toLowerCase(), 'Candidate changed during inventory read.');
+      assert(Number.isSafeInteger(live.changed_files) && live.changed_files >= 0 && live.changed_files <= 3000,
+        'GitHub file inventory is unavailable or exceeds native pagination capacity.');
+      return live.changed_files;
+    };
+    const expected = await snapshot();
+    const { stdout } = await exec('gh', ['api', '--hostname', host, `${endpoint}/files?per_page=100`, '--paginate',
+      '--jq', 'map({filename, status, previous_filename}) | @json'], { signal });
+    const pages = stdout.trimEnd().split(/\r?\n/).map((line) => parseJson(line, 'GitHub PR file page'));
+    assert(await snapshot() === expected && Array.isArray(pages) &&
+      pages.length === Math.max(1, Math.ceil(expected / 100)) &&
+      pages.every((page, i) => Array.isArray(page) && page.length === Math.min(100, expected - i * 100)),
+    'Incomplete GitHub PR file inventory.');
+    const seen = new Set();
+    const expanded = new Set();
+    const valid = (path) => typeof path === 'string' && path.length && !path.includes('\0');
+    const discovered = pages.flat().map(({ filename, status, previous_filename: previous }) => {
+      assert(valid(filename) && !seen.has(filename) &&
+        ['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged'].includes(status), 'Invalid GitHub PR file inventory.');
+      seen.add(filename);
+      expanded.add(filename);
+      if (status === 'renamed') {
+        assert(valid(previous) && previous !== filename, 'GitHub omitted the original path of a rename.');
+        expanded.add(previous);
+      }
+      return [filename, status, status === 'renamed' ? previous : null];
+    });
+    // The GitHub inventory describes the full PR; a repair delta can include a path reverted out of that inventory.
+    if (mode === 'full') {
+      assert(expanded.size === files.length && files.every((path) => expanded.has(path)),
+        'GitHub inventory differs from the verified full Git comparison.');
+    }
+    return digest([host, repository, pr, base, baseSha, headSha, mode, files, discovered]);
+  }
+
   async function readReviewContext({ worktree, revision, path, start, end, signal, evidenceVersion }) {
     if (evidenceVersion === 1) {
       if (!isSha(revision) || !validSourceSelector({ path, start, end })) throw new Error('Invalid pinned source selector.');
@@ -1381,6 +1422,7 @@ export function createReality({
     readTree,
     discoverPlanInputs,
     readDiff,
+    readReviewInventory,
     readReviewContext,
     readPlanContext,
     isAncestor,

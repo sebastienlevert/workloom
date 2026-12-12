@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import {
   addressPrompt,
   addressSchema,
@@ -1110,6 +1111,10 @@ export function defineAutonomousWorkflow({
           ? readCandidatePanel(candidateStore, candidateItemKey, dispatch).coverage
           : reviewCoverage(dispatch, (key) => item ? journal.read(`${item.key}:${key}`) : receipts.get(key));
         let capacity;
+        let inventory;
+        const requestInventory = () => inventory ??= reality.readReviewInventory({
+          pr: prObj.number, base: scope.base, baseSha, headSha, mode: dispatch.mode, files: diff.files, signal: ctx.signal,
+        });
         const observedFindings = new Map(reviewScope?.outstanding?.map((finding) => [finding.id, finding]));
         let findingHold;
         const store = (key, value) => {
@@ -1162,7 +1167,8 @@ export function defineAutonomousWorkflow({
                 ({ result: normalized, newFindings } = await reviewCandidateUnit({
                   ctx, label, panel: dispatch, itemKey: candidateItemKey, store: candidateStore, unit: lens,
                   dimensions, reviewerRole, diff, ...index, requirements: render(undefined, []),
-                  outstanding: reviewScope.outstanding, isHardAbort,
+                  outstanding: reviewScope.outstanding, isHardAbort, requestInventory,
+                  prUrl: `${githubRoot(scope)}/pull/${prObj.number}`,
                   send: (turn, prompt, opts, onCapacity) =>
                     sendReview(turn, prompt, { ...opts, ...cfg.modelOpts }, { capacityError: onCapacity }),
                   getCapacity: () => capacity ??= advertisedCapacity(cfg.modelOpts.model, 'max_prompt_bytes').catch((error) => {
@@ -1989,7 +1995,7 @@ export function defineAutonomousWorkflow({
           currentPanel = { sequence, ...range, inputs, reason: wideningReason, patchHash: patchHash(diff), lenses: reviewLenses,
             ...(consolidated && { reviewTopology }),
             ...(mode === 'delta' && { predecessor: baseline.sequence }),
-            ...(index ? { pr: pr.number, ...index.fields } : diff.sections && { manifest: patchManifest(diff) }) };
+            ...(index ? { pr: pr.number, onDemand: true, ...index.fields } : diff.sections && { manifest: patchManifest(diff) }) };
           if (index) await observed('Could not retain exact candidate index', async () =>
             writeCandidateIndex(candidateStore, candidateItemKey, currentPanel, diff.files, index.ranges));
           if (item) {

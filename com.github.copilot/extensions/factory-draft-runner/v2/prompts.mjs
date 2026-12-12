@@ -153,6 +153,10 @@ export const consolidatedCandidateReviewerSchema = withLensCoverage({
   properties: { ...candidateReviewerSchema.properties, contextRanges: sectionReviewerSchema.properties.contextRanges },
 }, { text: string });
 export const consolidatedSectionReviewerSchema = withLensCoverage(sectionReviewerSchema, { text: string });
+export const candidateEvidenceRequestSchema = {
+  type: 'object', required: ['requestInventory', 'requestPatch'],
+  properties: { requestInventory: { type: 'boolean' }, requestPatch: { type: 'boolean' } },
+};
 export function candidatePageReviewerSchema(consolidated) {
   const schema = consolidated ? consolidatedSectionReviewerSchema : sectionReviewerSchema;
   return { ...schema, required: ['relatedSections', 'contextRanges'], properties: { ...schema.properties,
