@@ -257,6 +257,11 @@ checkout and repository write preflights still apply where required.
   relying on model memory. Without named-role support the controller still
   uses one independent route for a consolidated panel, not a per-lens fallback.
   An unavailable configured reviewer or incomplete coverage holds.
+  During paged candidate review, `observations` returns the completed section
+  observations available so far, including an empty result before any section
+  completes. If an evidence selector is unavailable, the controller explains
+  the lookup result, delivers the rest of the request, and continues the same
+  panel. A lookup notice counts as neither source evidence nor final coverage.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`
   limit (or the explicit `maxIterations` override). Each dispatched corrective
   source batch, including conflicts or failed attempts, consumes one repair.
