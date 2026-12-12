@@ -141,21 +141,23 @@ function isHardAbort(error) {
     ['workflow_limit_reached', 'workflow_cancelled'].includes(error?.data?.code ?? error?.code);
 }
 
-async function callReadOnlyAgent(ctx, labelBase, prompt, options, maxRetries = 2, beforeAttempt, privateEvidence = false, capacityError) {
+async function callReadOnlyAgent(ctx, labelBase, prompt, options, { beforeAttempt, capacityError, onFailure, now }) {
   let lastError;
-  for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     ctx.signal?.throwIfAborted();
     beforeAttempt?.();
+    const started = now();
+    let status = 'No result';
     try {
       const result = await ctx.agent(prompt, { ...options, label: `${labelBase}:try-${attempt}` });
       if (result !== null && result !== undefined) return result;
-      ctx.log(`[v2] ${labelBase} returned empty/unparsed result (attempt ${attempt}/${maxRetries + 1}); retrying read-only.`);
     } catch (error) {
       if (isHardAbort(error) || capacityError?.(error)) throw error;
       lastError = error;
-      ctx.log(`[v2] ${labelBase} failed transiently (attempt ${attempt}/${maxRetries + 1})${privateEvidence ? '.' :
-        `: ${sanitizeText(error.message ?? String(error))}`}`);
+      status = 'Attempt failed';
     }
+    onFailure(`${status} (${attempt}/${maxAttempts})${attempt < maxAttempts ? '; retrying' : ''}`, now() - started);
   }
   if (lastError) {
     return { __failed: true, reason: sanitizeText(lastError.message ?? String(lastError)) };
@@ -227,7 +229,7 @@ function mergePanelFindings(outstanding, newFindings) {
   return [...ledger.values()];
 }
 
-async function reviewInline({ ctx, label, panel, diff, lens, dimensions, reviewerRole, render, modelOpts, readContext,
+async function reviewInline({ ctx, label, panel, diff, lens, dimensions, reviewerRole, render, modelOpts, readContext, readAgent,
   store, charge, outstanding, privateEvidence }) {
   const bytes = diff.bytes ?? Buffer.byteLength(diff.patch);
   const hold = (limit, detail) => reviewHold(panel, bytes, limit, `consolidated verdict${detail ? ` (${detail})` : ''}`);
@@ -238,9 +240,9 @@ async function reviewInline({ ctx, label, panel, diff, lens, dimensions, reviewe
     const open = mergePanelFindings(outstanding, newFindings);
     const prompt = render(undefined, open, [...context.values()]);
     if (Buffer.byteLength(prompt) > reviewLimits.inlinePromptBytes) stop(`${reviewLimits.inlinePromptBytes} inline prompt bytes`);
-    const raw = await callReadOnlyAgent(ctx, comparison ? `${label}:context-${comparison}` : label, prompt,
+    const raw = await readAgent(comparison ? `${label}:context-${comparison}` : label, prompt,
       { schema: consolidatedCandidateReviewerSchema, ...modelOpts, ...(reviewerRole && { agent: reviewerRole }) },
-      2, () => { if (!charge()) stop(`${reviewLimits.calls} panel calls including retries`); }, privateEvidence);
+      { beforeAttempt: () => { if (!charge()) stop(`${reviewLimits.calls} panel calls including retries`); } });
     const verdict = panelVerdict(raw, open, { lens, dimensions, newFindings, store, key: `inline-findings:${panel.sequence}:${comparison}`,
       hold: (error) => hold(`${reviewLimits.findingBytes} retained finding bytes`,
         privateEvidence ? 'complete finding evidence' : boundedText(error.message, 240)) });
@@ -263,7 +265,7 @@ async function reviewInline({ ctx, label, panel, diff, lens, dimensions, reviewe
   }
 }
 
-async function reviewSections({ ctx, label, panel, diff, lens, dimensions, reviewerRole, render, modelOpts, readContext,
+async function reviewSections({ ctx, label, panel, diff, lens, dimensions, reviewerRole, render, modelOpts, readContext, readAgent,
   store, charge, outstanding, privateEvidence }) {
   const observations = [];
   const newFindings = new Map();
@@ -283,11 +285,11 @@ async function reviewSections({ ctx, label, panel, diff, lens, dimensions, revie
       const prompt = render({ panel, files: diff.files, section, observations,
         related: [...related.values()], context: [...context.values()] }, currentFindings);
       if (Buffer.byteLength(prompt) > reviewLimits.promptBytes) stop(`${reviewLimits.promptBytes} prompt bytes`, 'joint evidence does not fit');
-      const raw = await callReadOnlyAgent(ctx, `${label}:section-${id}:read-${comparison}`, prompt,
+      const raw = await readAgent(`${label}:section-${id}:read-${comparison}`, prompt,
         { schema: dimensions ? consolidatedSectionReviewerSchema : sectionReviewerSchema, ...modelOpts,
-          ...(reviewerRole && { agent: reviewerRole }) }, 2, () => {
+          ...(reviewerRole && { agent: reviewerRole }) }, { beforeAttempt: () => {
           if (!charge()) stop(`${reviewLimits.calls} panel calls including retries`);
-        }, privateEvidence);
+        } });
       const verdict = panelVerdict(raw, currentFindings, { lens, dimensions, newFindings, store,
         key: `section-findings:${panel.sequence}:${lens}:${id}:${comparison}`,
         hold: (error) => reviewHold(panel, diff.bytes, `${reviewLimits.findingBytes} retained finding bytes`,
@@ -587,8 +589,19 @@ export function defineAutonomousWorkflow({
       const phaseOverrides = args.phases ?? {};
 
       const phaseCfg = (name) => resolvePhaseConfig(phaseOverrides, models, name);
+      const modelNames = new Map();
       const advertisedCapacity = async (model, unit) => {
         const catalog = await ctx.session?.rpc?.model?.list?.();
+        if (Array.isArray(catalog?.list)) {
+          const entries = new Map();
+          for (const entry of catalog.list) {
+            const { id, displayName, name } = entry ?? {};
+            if (typeof id !== 'string') continue;
+            const label = [displayName, name].find((value) => typeof value === 'string' && value.trim() && value.trim() !== id);
+            entries.set(id, entries.has(id) ? undefined : label);
+          }
+          for (const [id, label] of entries) modelNames.set(id, label);
+        }
         return catalog?.list?.find(({ id }) => id === model)?.capabilities?.limits?.[unit];
       };
       const observedHeads = new Map();
@@ -601,7 +614,23 @@ export function defineAutonomousWorkflow({
         }
       };
       const headRepository = (pr, sha) => observedHeads.get(headKey(pr, sha));
-      const reporter = createV2Reporter({ ctx, scope, headRepository, now });
+      const reporter = createV2Reporter({ ctx, scope, headRepository, modelName: (id) => modelNames.get(id), now });
+      const observeDisplayPr = (live, { number = live?.number, headSha = live?.headSha } = {}) => {
+        if (live && Number.isSafeInteger(number) && number > 0 && live.number === number &&
+            typeof headSha === 'string' && live.headSha === headSha &&
+            ['open', 'merged'].includes(live.state) && live.baseRef === scope.base &&
+            live.headRef === scope.branch && targetRepository(live.baseRepoFullName) && (!item || ownsPr(live))) {
+          reporter.observeVerifiedPr(number);
+          return true;
+        }
+        return false;
+      };
+      const readAgent = (phase, label, prompt, options, hooks) =>
+        callReadOnlyAgent(ctx, label, prompt, options, {
+          ...hooks, now, onFailure: (status, elapsedMs) => reporter.logDiagnostic(phase, status, {
+            model: options.model, reasoningEffort: options.reasoningEffort, elapsedMs, usage: 'complete',
+          }),
+        });
       const baseCommit = (sha) => reporter.formatCommit(sha, scope.repository);
       const prCommit = (pr, sha) => reporter.formatCommit(sha, headRepository(pr, sha));
       let itemEvidence;
@@ -692,18 +721,11 @@ export function defineAutonomousWorkflow({
       }
       if (consolidated && !reviewerRole) {
         if (ctx.agents) throw new CandidateHold('The configured independent reviewer role is unavailable.');
-        ctx.log('[v2] Named reviewer references are unavailable; using one independent review route with controller-supplied evidence for follow-ups.');
+        reporter.logDiagnostic('Review', 'Using fallback reviewer route');
       }
       const priorIters = item ? 0 : Math.max(0, ...[ctx.runId, ...(args.predecessorRunIds ?? [])]
         .map((runId) => readConsumedIterationCount(journal, runId)));
-      reporter.logEntry(
-        itemEvidence?.writes.length || priorIters > 0 ? 'resumed' : 'started',
-        itemEvidence
-          ? `Repairs: ${itemProgress(itemEvidence, item.maximum).repairs.consumed}/${item.maximum} consumed. Base ${scope.base}.`
-          : priorIters > 0
-          ? `Resuming after ${priorIters}/${maxIterations} previously consumed iteration(s).`
-          : `Base ${scope.base} (${scope.baseSha?.slice(0, 7) ?? 'live'}).`
-      );
+      reporter.logEntry(itemEvidence?.writes.length || priorIters > 0 ? 'Resumed' : 'Started');
 
       // 1. Discover live reality first
       ctx.phase('Discover');
@@ -746,7 +768,7 @@ export function defineAutonomousWorkflow({
       assert(planReviewLenses.length <= 8 && planReviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
         new Set(planReviewLenses).size === planReviewLenses.length, 'Plan review requires distinct, bounded independent lenses.');
       planReview = createPlanReview({ ctx, scope, issue, acceptance, journal, key: planKey, lenses: planReviewLenses, maximum: maxPlanRounds,
-        planner: phaseCfg('plan'), reviewer: phaseCfg('review'), reporter, readAgent: callReadOnlyAgent, reviewTopology, reviewerRole, contextProtocol,
+        planner: phaseCfg('plan'), reviewer: phaseCfg('review'), reporter, readAgent, now, reviewTopology, reviewerRole, contextProtocol,
         readContext: (request) => reality.readReviewContext({ ...checkout, ...request }),
         readPlanContext: (request) => reality.readPlanContext({ ...checkout, ...request }),
         promptCapacity: (model) => advertisedCapacity(model, 'max_prompt_tokens') });
@@ -815,7 +837,7 @@ export function defineAutonomousWorkflow({
         acceptance, actor: scope.actor, authority: scope.authorityRef, backend: scope.backend,
         base: scope.base, branch: scope.branch, worktree: scope.worktree,
       };
-      const testCandidate = async (wt, headSha, baseSha, pr) => {
+      const testCandidate = async (wt, headSha, baseSha) => {
         const current = await requireUnchangedCheckout(wt, baseSha, 'Test');
         if (!isCleanCheckout(current) || current.headSha !== headSha || !exactTree(current.headTree) || !exactTree(current.baseTree)) {
           throw new CandidateHold('Test requires an owned clean checkout with exact candidate and base tree identities.');
@@ -841,7 +863,7 @@ export function defineAutonomousWorkflow({
               !Array.isArray(retained.passed) || !sameLenses(retained.passed, labels)) {
             throw new CandidateHold('Retained Test receipt is incomplete or mismatched; reconcile it with the Test owner before publishing.');
           }
-          reporter.logPhase('Test', 'passed', `Reused verified Test result: ${labels.join(', ')}.`, { pr, headSha });
+          reporter.logPhase('Test', 'passed', `Reused verified Test result: ${labels.join(', ')}.`, { statusLabel: 'Reused Test result' });
           return { ok: true, passed: retained.passed, receipt: digest(retained) };
         }
         ctx.phase('Test');
@@ -851,7 +873,7 @@ export function defineAutonomousWorkflow({
         if (after.headTree !== current.headTree || after.baseTree !== current.baseTree) {
           throw new CandidateHold('Checkout tree changed during Test; reconcile before another write.');
         }
-        if (!result.ok) return result;
+        if (!result.ok) return { ...result, elapsedMs: now() - started };
         if (!Array.isArray(result.passed) || !sameLenses(result.passed, labels)) {
           throw new CandidateHold('Test did not account for every resolved check; no positive validation receipt was recorded.');
         }
@@ -860,7 +882,7 @@ export function defineAutonomousWorkflow({
           throw new CandidateHold('Complete Test result exceeds the journal bound; no positive validation receipt was recorded.');
         }
         candidateClaim(key, receipt);
-        reporter.logPhase('Test', 'passed', `Passed: ${labels.join(', ')}.`, { pr, headSha, elapsedMs: now() - started });
+        reporter.logPhase('Test', 'passed', `Passed: ${labels.join(', ')}.`, { elapsedMs: now() - started });
         return { ok: true, passed: labels, receipt: digest(receipt) };
       };
       let legacyWrite;
@@ -942,6 +964,7 @@ export function defineAutonomousWorkflow({
       if (legacyWrites) legacyWrite = legacyWrites.at(-1);
       const sourcePlan = (itemEvidence?.writes ?? legacyWrites)?.findLast(({ planRevision }) => planRevision);
       observePrHead(existingPr);
+      if (!item) observeDisplayPr(existingPr);
       if (item && existingPr && existingPr.state !== 'open' && existingPr.state !== 'merged') {
         throw new CandidateHold('The admitted branch has a closed PR; reconcile the original destination before another write.');
       }
@@ -954,14 +977,14 @@ export function defineAutonomousWorkflow({
             throw new CandidateHold('Merged PR could not be attributed to this admitted item.');
           }
           observePrHead(live, existingPr.number);
+          observeDisplayPr(live, { number: existingPr.number, headSha: existingPr.headSha });
           mergedPr = live;
         }
         const mergeRepository = mergedPr.number === existingPr.number && mergedPr.mergeCommitSha === existingPr.mergeCommitSha
           ? targetRepository(mergedPr.baseRepoFullName) : null;
         const mergeLabel = existingPr.mergeCommitSha ? reporter.formatCommit(existingPr.mergeCommitSha, mergeRepository) : 'verified';
         reporter.logPhase('Discover', 'passed', `PR #${existingPr.number} is already merged as ${mergeLabel}.`, {
-          pr: existingPr,
-          headSha: existingPr.headSha,
+          statusLabel: 'PR already merged',
           elapsedMs: now() - discoverStart,
         });
         return finish({
@@ -996,6 +1019,7 @@ export function defineAutonomousWorkflow({
             throw new CandidateHold('Existing PR ownership or head does not match the admitted item.');
           }
           observePrHead(live, existingPr.number);
+          observeDisplayPr(live, { number: existingPr.number, headSha: existingPr.headSha });
         }
         const uncertain = itemEvidence.writes.find((write) => {
           const outcome = itemEvidence.outcomes.get(write.ordinal);
@@ -1062,7 +1086,7 @@ export function defineAutonomousWorkflow({
         existingPr
           ? `Reusing open PR #${existingPr.number} (${initialWt.commitsAhead} commit(s) ahead of ${scope.base} @ ${baseCommit(initialSync.baseSha)}); sync=${initialSync.status}.`
           : `Worktree ready on ${scope.branch} (${initialWt.commitsAhead} commit(s) ahead of ${scope.base} @ ${baseCommit(initialSync.baseSha)}); sync=${initialSync.status}.`,
-        { pr: existingPr, headSha: initialWt.headSha, elapsedMs: now() - discoverStart }
+        { statusLabel: existingPr ? 'Reusing open PR' : 'Worktree ready', elapsedMs: now() - discoverStart }
       );
 
       async function runCandidatePanel({ labelPrefix, plan, prObj, headSha, baseSha, diff, lenses, history, reviewScope, dispatch, index }) {
@@ -1077,7 +1101,7 @@ export function defineAutonomousWorkflow({
           'started',
           consolidated ? `Launching one independent reviewer covering: ${lenses.join(', ')}.`
             : `Launching ${lenses.length} independent lens(es): ${lenses.join(', ')}.`,
-          { pr: prObj, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, record: false }
+          { ...cfg.modelOpts, statusLabel: 'Launching candidate review', usage: 'pending', record: false }
         );
 
         const receipts = new Map();
@@ -1131,14 +1155,16 @@ export function defineAutonomousWorkflow({
             });
             let normalized;
             let newFindings = [];
+            const sendReview = (turn, prompt, opts, hooks) =>
+              readAgent(`Review (${reviewUnitLabel(lens)})`, turn, prompt, opts, hooks);
             if (versioned) {
               try {
                 ({ result: normalized, newFindings } = await reviewCandidateUnit({
                   ctx, label, panel: dispatch, itemKey: candidateItemKey, store: candidateStore, unit: lens,
                   dimensions, reviewerRole, diff, ...index, requirements: render(undefined, []),
                   outstanding: reviewScope.outstanding, isHardAbort,
-                  send: (turn, prompt, opts, onCapacity) => callReadOnlyAgent(ctx, turn, prompt,
-                    { ...opts, ...cfg.modelOpts }, 2, undefined, true, onCapacity),
+                  send: (turn, prompt, opts, onCapacity) =>
+                    sendReview(turn, prompt, { ...opts, ...cfg.modelOpts }, { capacityError: onCapacity }),
                   getCapacity: () => capacity ??= advertisedCapacity(cfg.modelOpts.model, 'max_prompt_bytes').catch((error) => {
                     if (isHardAbort(error) || ctx.signal?.aborted) throw error;
                     return undefined;
@@ -1173,7 +1199,7 @@ export function defineAutonomousWorkflow({
               try {
                 const review = dispatch.manifest ? reviewSections : reviewInline;
                 ({ result: normalized, newFindings } = await review({
-                  ctx, label, panel: dispatch, diff, lens, dimensions, reviewerRole, render, modelOpts: cfg.modelOpts, store,
+                  ctx, label, panel: dispatch, diff, lens, dimensions, reviewerRole, render, modelOpts: cfg.modelOpts, store, readAgent: sendReview,
                   charge: () => {
                     if (findingHold) throw findingHold;
                     return ++calls <= reviewLimits.calls;
@@ -1194,9 +1220,9 @@ export function defineAutonomousWorkflow({
                   `${reviewLimits.inlinePromptBytes} inline prompt bytes`, `${lens} verdict`).message };
               }
               const requireDispositions = item || reviewScope?.outstanding?.length;
-              const raw = await callReadOnlyAgent(ctx, label, prompt,
+              const raw = await sendReview(label, prompt,
                 { schema: requireDispositions ? candidateReviewerSchema : reviewerSchema,
-                  ...cfg.modelOpts }, 2, undefined, Boolean(plan));
+                  ...cfg.modelOpts });
               normalized = requireDispositions ? candidateVerdict(raw, undefined, reviewScope.outstanding) : normalizeReviewResult(raw);
             }
             if (!versioned && sequence !== null && !dimensions && !dispatch?.manifest && hasBlockingFindings(normalized)) {
@@ -1216,7 +1242,8 @@ export function defineAutonomousWorkflow({
                 `Review (${reviewUnitLabel(lens)})`,
                 normalized.verdict === 'clean' ? 'passed' : normalized.verdict,
                 plan ? 'Private candidate review receipt retained.' : normalized.summary,
-                { pr: prObj, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, elapsedMs: now() - lensStart }
+                { ...cfg.modelOpts, usage: 'complete', elapsedMs: now() - lensStart,
+                  statusLabel: normalized.verdict === 'clean' ? 'Lens passed' : undefined }
               );
             }
             return { normalized, newFindings };
@@ -1317,6 +1344,7 @@ export function defineAutonomousWorkflow({
           candidateHold(`PR #${pr.number} identity, state, head or target branch changed.`);
         }
         observePrHead(live, pr.number);
+        observeDisplayPr(live, { number: pr.number, headSha });
         if (endpoint === 'draft' && item && live.isDraft !== true) {
           candidateHold(`PR #${pr.number} is no longer a draft; the selected endpoint was not verified.`);
         }
@@ -1375,7 +1403,7 @@ export function defineAutonomousWorkflow({
       }
 
       const logIntegratedBase = () => reporter.logPhase('Address (sync)', 'passed',
-        `Merged latest ${scope.base} (${baseCommit(baseSha)}) cleanly into ${scope.branch}.`, { pr, headSha });
+        `Merged latest ${scope.base} (${baseCommit(baseSha)}) cleanly into ${scope.branch}.`, { statusLabel: 'Base synced' });
       const transitionLimit = item ? maxTransitions : maxIterations;
       converge: for (let iter = priorIters + 1; iter <= transitionLimit; iter++) {
         ctx.signal?.throwIfAborted();
@@ -1385,7 +1413,7 @@ export function defineAutonomousWorkflow({
           'started',
           item ? `Transition ${iter}/${transitionLimit} (${nextTask ?? 'evaluate'}); ${itemProgress(itemEvidence, item.maximum).repairs.remaining} repair(s) remaining.`
             : `Iteration ${iter}/${maxIterations} (${nextTask ?? 'evaluate'}).`,
-          { pr, headSha, record: false }
+          { statusLabel: `${item ? 'Transition' : 'Iteration'} ${iter}/${transitionLimit}`, record: false }
         );
 
         // 3a. Inspect live PR comments against remote PR head BEFORE local syncBase advances HEAD
@@ -1414,7 +1442,7 @@ export function defineAutonomousWorkflow({
           } else if (sync.status === 'conflicts') {
             nextTask = 'resolve-conflicts';
             taskDetails = `Conflicted files after merging ${scope.base} (${baseSha.slice(0, 12)}):\n${sync.conflictFiles.join('\n')}`;
-            reporter.logPhase('Address (sync)', 'blocked', `Merge conflicts in: ${sync.conflictFiles.join(', ')}.`, { pr, headSha });
+            reporter.logPhase('Address (sync)', 'blocked', `Merge conflicts in: ${sync.conflictFiles.join(', ')}.`, { statusLabel: 'Base sync conflicts' });
           }
         }
 
@@ -1429,7 +1457,7 @@ export function defineAutonomousWorkflow({
           }
         }
         if (item && nextTask === 'fix-review' && repairInputs?.baseSha !== baseSha) {
-          reporter.logPhase('Review', 'pending', 'Base changed before repair; reassessing without a source dispatch.', { pr, headSha });
+          reporter.logPhase('Review', 'pending', 'Base changed before repair; reassessing without a source dispatch.', { statusLabel: 'Base changed; reassessing' });
           nextTask = null;
           taskDetails = '';
         }
@@ -1469,6 +1497,7 @@ export function defineAutonomousWorkflow({
               })) {
                 planUrl = posted.url;
                 reporter.logPhase('Plan', 'passed', 'Published accepted implementation plan.', {
+                 statusLabel: 'Plan published',
                   links: [{ label: 'Plan comment', url: planUrl }],
                 });
               } else {
@@ -1479,18 +1508,13 @@ export function defineAutonomousWorkflow({
           const phaseName = isBuild ? 'Build' : 'Address';
           const cfg = phaseCfg(isBuild ? 'build' : 'address');
           ctx.phase(phaseName);
-          const workStart = now();
-          reporter.logPhase(
-            isBuild ? 'Build' : `Address (${nextTask})`,
-            'started',
-            isBuild ? 'Implementing accepted plan in isolated worktree.' : `Addressing ${nextTask}.`,
-            { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, record: false }
-          );
+          let workElapsed;
+          let workMetadata = cfg.modelOpts;
 
           const label = item
             ? `v2:${isBuild ? 'build' : 'address'}:batch-${isBuild ? 0 : itemProgress(itemEvidence, item.maximum).repairs.consumed + 1}:${nextTask}`
             : `v2:${isBuild ? 'build' : 'address'}:iter-${iter}:${nextTask}`;
-          const dispatch = () => isBuild
+          const send = () => isBuild
             ? ctx.agent(
               builderPrompt({
                 issue,
@@ -1519,13 +1543,22 @@ export function defineAutonomousWorkflow({
               }),
               { label, schema: addressSchema, ...cfg.modelOpts }
             );
+          const dispatch = async () => {
+            reporter.logDiagnostic(phaseName, isBuild ? 'Implementing plan' : 'Applying repairs', { ...cfg.modelOpts, usage: 'pending' });
+            const workStart = now();
+            try {
+              return await send();
+            } finally {
+              workElapsed = now() - workStart;
+            }
+          };
           let workerResult;
           if (item) {
             lastCandidate = { issueUrl: issue.url, pr: pr?.number, prUrl: pr?.url, headSha, baseSha, planUrl, reviewUrl };
             const { repairs } = itemProgress(itemEvidence, item.maximum);
             const dispatchInputs = needsPlan ? null : await observed('Could not verify authority before source dispatch', readInputs);
             if (nextTask === 'fix-review' && repairInputs && dispatchInputs !== repairInputs.inputs) {
-              reporter.logPhase('Review', 'pending', 'Policy changed before repair; reassessing without a source dispatch.', { pr, headSha });
+              reporter.logPhase('Review', 'pending', 'Policy changed before repair; reassessing without a source dispatch.', { statusLabel: 'Policy changed; reassessing' });
               nextTask = null;
               taskDetails = '';
               continue;
@@ -1579,6 +1612,17 @@ export function defineAutonomousWorkflow({
                 if (workerCheckout !== sourceClaim.checkout) {
                   throw new Error('Checkout changed without an attributable source outcome.');
                 }
+                const [worker] = workers;
+                const { consumedNanoAiu, agentId, toolCallId } = worker;
+                const unambiguousUsage = !detail.agents.some((other) => other !== worker &&
+                  (agentId && other.agentId === agentId || toolCallId && other.toolCallId === toolCallId));
+                workElapsed = worker.completedAt - worker.startedAt;
+                workMetadata = {
+                  model: worker.model?.resolved ?? cfg.model,
+                  reasoningEffort: worker.reasoningEffort?.resolved ?? cfg.reasoningEffort,
+                  ...(unambiguousUsage && Number.isSafeInteger(consumedNanoAiu) && consumedNanoAiu >= 0 &&
+                    { aiCredits: consumedNanoAiu / 1_000_000_000 }),
+                };
               });
             }
             const status = dispatchError ? 'failed' : !workerResult ? 'empty' : workerResult.conflict ? 'conflict'
@@ -1611,10 +1655,10 @@ export function defineAutonomousWorkflow({
             } else workerResult = await dispatch();
           }
 
-          const workElapsed = now() - workStart;
+          const workProgress = { ...workMetadata, usage: 'complete', elapsedMs: workElapsed };
           if (!workerResult || item && workerResult.done !== true && !workerResult.blocked && !workerResult.conflict) {
             lastBlocker = `${phaseName} returned no usable result during ${nextTask} (iteration ${iter}).`;
-            reporter.logPhase(phaseName, 'blocked', lastBlocker, { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, elapsedMs: workElapsed });
+            reporter.logPhase(phaseName, 'blocked', lastBlocker, { ...workProgress, statusLabel: 'No usable worker result' });
             if (item) candidateHold(lastBlocker);
             consumeIteration('empty-worker-result');
             continue;
@@ -1622,7 +1666,7 @@ export function defineAutonomousWorkflow({
           if (workerResult.conflict) {
             const conflictReason = acceptedPlan ? 'See the private worker result for the competing constraints.'
               : sanitizeText(workerResult.reason || workerResult.summary || 'Address worker flagged contradictory review constraints.');
-            reporter.logPhase(phaseName, 'blocked', conflictReason, { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, elapsedMs: workElapsed });
+            reporter.logPhase(phaseName, 'blocked', conflictReason, { ...workProgress, statusLabel: 'Worker reported a conflict' });
             return finish({
               status: 'blocked',
               issueUrl: issue.url,
@@ -1639,7 +1683,7 @@ export function defineAutonomousWorkflow({
           if (workerResult.blocked) {
             const reason = acceptedPlan ? `${phaseName} reported a blocker; see the private worker result.`
               : workerResult.reason || `${phaseName} reported a blocker during ${nextTask}.`;
-            reporter.logPhase(phaseName, 'blocked', reason, { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, elapsedMs: workElapsed });
+            reporter.logPhase(phaseName, 'blocked', reason, workProgress);
             return finish({
               status: 'blocked',
               issueUrl: issue.url,
@@ -1664,7 +1708,7 @@ export function defineAutonomousWorkflow({
             isBuild ? 'Build' : `Address (${nextTask})`,
             'passed',
             !acceptedPlan && workerResult.summary || `Completed ${nextTask} (${wt.commitsAhead} commit(s) ahead).`,
-            { pr, headSha, model: cfg.model, reasoningEffort: cfg.reasoningEffort, elapsedMs: workElapsed }
+            { ...workProgress, statusLabel: isBuild ? 'Build completed' : 'Repairs completed' }
           );
 
           if (wt.conflictFiles.length || wt.mergeHead) {
@@ -1696,10 +1740,10 @@ export function defineAutonomousWorkflow({
         if (!pr && !hasAuthoredCandidate(wt)) {
           throw new PlanHold('checkout', 'No attributable authored candidate exists to validate or publish.');
         }
-        let validation = await testCandidate(wt, headSha, baseSha, pr);
+        let validation = await testCandidate(wt, headSha, baseSha);
         if (!validation.ok) {
-          reporter.logPhase('Test', 'failed', `${validation.incomplete ? validation.outputTail :
-            `Failed command: ${validation.failedCommand}.`} Routing to Address.`, { pr, headSha });
+          reporter.logPhase('Test', 'failed', `${pr ? `PR #${pr.number} (${prCommit(pr.number, headSha)}). ` : ''}${validation.incomplete ? validation.outputTail :
+            `Failed command: ${validation.failedCommand}.`} Routing to Address.`, { elapsedMs: validation.elapsedMs });
           nextTask = 'fix-tests';
           taskDetails = `Failed validation command: ${validation.failedCommand}\n\n${validation.outputTail}`;
           lastBlocker = `Validation failed (${validation.failedCommand}): ${validation.outputTail.slice(0, 400)}`;
@@ -1718,7 +1762,7 @@ export function defineAutonomousWorkflow({
           nextTask = 'resolve-conflicts';
           taskDetails = `Target ${scope.base} moved and conflicted in:\n${prePushSync.conflictFiles.join('\n')}`;
           lastBlocker = taskDetails;
-          reporter.logPhase('Address (sync)', 'blocked', `Target moved with conflicts in: ${prePushSync.conflictFiles.join(', ')}.`, { pr, headSha });
+          reporter.logPhase('Address (sync)', 'blocked', `Target moved with conflicts in: ${prePushSync.conflictFiles.join(', ')}.`, { statusLabel: 'Base sync conflicts' });
           consumeIteration('pre-push-conflicts');
           continue;
         }
@@ -1730,12 +1774,12 @@ export function defineAutonomousWorkflow({
         }
         if (prePushSync.status === 'merged' || headSha !== validatedHead || baseSha !== validatedBase) {
           if (prePushSync.status === 'merged') logIntegratedBase();
-          const postMergeVal = await testCandidate(item || !existingPr ? observedCheckout : await readCheckout(baseSha), headSha, baseSha, pr);
+          const postMergeVal = await testCandidate(item || !existingPr ? observedCheckout : await readCheckout(baseSha), headSha, baseSha);
           if (!postMergeVal.ok) {
             nextTask = 'fix-tests';
             taskDetails = `After merging latest ${scope.base} (${baseSha.slice(0, 12)}), failed command: ${postMergeVal.failedCommand}\n\n${postMergeVal.outputTail}`;
             lastBlocker = `Post-sync validation failed (${postMergeVal.failedCommand}): ${postMergeVal.outputTail.slice(0, 400)}`;
-            reporter.logPhase('Test', 'failed', lastBlocker, { pr, headSha });
+            reporter.logPhase('Test', 'failed', lastBlocker, { statusLabel: 'Post-sync Test failed', elapsedMs: postMergeVal.elapsedMs });
             consumeIteration('post-sync-test-failed');
             continue;
           }
@@ -1783,17 +1827,12 @@ export function defineAutonomousWorkflow({
         });
         const livePr = publishedCandidate ?? await reality.readPr(pr.number, ctx.signal);
         observePrHead(livePr, pr.number);
+        const verifiedPublication = observeDisplayPr(livePr, { number: pr.number, headSha });
         if (livePr?.headSha === headSha) pr = { ...pr, ...livePr };
         if (!item) pr = { ...pr, headSha };
         lastCandidate = { issueUrl: issue.url, pr: pr.number, prUrl: pr.url, headSha, baseSha, planUrl };
-        const pushedCommit = reporter.formatCommit(pushedHead, headRepository(pr.number, pushedHead) ?? scope.repository);
-        reporter.logPhase(
-          'Build',
-          'passed',
-          publishedCandidate ? `Verified ${pushedCommit} is already published on PR #${pr.number}.` :
-            pr.created ? `Pushed ${pushedCommit} and opened draft PR #${pr.number}.` : `Pushed ${pushedCommit} to PR #${pr.number}.`,
-          { pr, headSha, links: [{ label: `PR #${pr.number}`, url: pr.url }], record: false }
-        );
+        reporter.logDiagnostic('Build', !verifiedPublication ? 'Publication not verified'
+          : publishedCandidate ? 'Verified published candidate' : 'Published candidate');
 
         // 3f. Independent review: only a verified successor can use the repair delta.
         const beforePanel = await liveInputs(null, 'Could not verify live inputs before candidate review');
@@ -1958,7 +1997,8 @@ export function defineAutonomousWorkflow({
             refreshEvidence();
           }
           reporter.logPhase('Review', 'started', mode === 'full'
-            ? `Full candidate panel: ${wideningReason}.` : `Delta candidate panel from ${prCommit(pr.number, baseline.headSha)}.`, { pr, headSha });
+            ? `Full candidate panel: ${wideningReason}.` : `Delta candidate panel from ${prCommit(pr.number, baseline.headSha)}.`,
+            { statusLabel: mode === 'full' ? 'Full candidate panel' : 'Delta candidate panel' });
           panel = await runCandidatePanel({
             labelPrefix: item ? `v2:review:panel-${itemEvidence.panels.at(-1).sequence}:${headSha}` : `v2:review:iter-${iter}`,
             plan: acceptedPlan, prObj: pr, headSha, baseSha, diff, lenses: reviewLenses, history: reviewHistory,
@@ -2186,11 +2226,14 @@ export function defineAutonomousWorkflow({
           }
           : undefined;
         lastCandidate = { ...lastCandidate, reviewUrl };
+        const reviewNeedsChanges = blockingSections.length || conflictSections.length || blockedSections.length;
         reporter.logPhase('Review',
-          blockingSections.length || conflictSections.length || blockedSections.length ? 'changes_requested' : 'passed',
+          reviewNeedsChanges ? 'changes_requested' : 'passed',
           `${reused ? 'Reused verified' : 'Published'} ${item ? (baseline.mode + ' ') : ''}independent review${blockingSections.length
             ? ` with open P0/P1 findings from: ${blockingSections.map((r) => r.lens).join(', ')}` : ''}.`,
-          { pr, headSha, links: [{ label: 'Review', url: reviewUrl }] });
+          { statusLabel: reused ? 'Reused verified review' : reviewNeedsChanges ? 'Review needs changes' : 'Review passed',
+            ...(!reused && { ...phaseCfg('review').modelOpts, usage: 'complete', elapsedMs: panel.elapsedMs }),
+            links: [{ label: 'Review', url: reviewUrl }] });
 
         if (conflictSections.length) {
           return finish({
@@ -2223,7 +2266,7 @@ export function defineAutonomousWorkflow({
         if (blockingSections.length) {
           const oscillation = reused ? null : detectOscillation(reviewHistory, { includeProse: !privateReview });
           if (oscillation) {
-            reporter.logPhase('Review', 'blocked', oscillation.reason, { pr, headSha, links: [{ label: 'Review', url: reviewUrl }] });
+            reporter.logPhase('Review', 'blocked', oscillation.reason, { links: [{ label: 'Review', url: reviewUrl }] });
             return finish({
               status: 'blocked',
               issueUrl: issue.url,
@@ -2289,8 +2332,7 @@ export function defineAutonomousWorkflow({
         }
         proofUrl = proofRef.url;
         reporter.logPhase('Prove', 'passed', `${reusedProof ? 'Reused verified' : 'Published'} revision-bound delivery proof.`, {
-          pr,
-          headSha,
+          statusLabel: reusedProof ? 'Reused verified proof' : 'Proof published',
           elapsedMs: now() - proveStart,
           links: [{ label: 'Proof', url: proofUrl }],
         });
@@ -2322,11 +2364,7 @@ export function defineAutonomousWorkflow({
         let ciPauseCount = 0;
         while (ci.status === 'pending') {
           for (let poll = 0; ci.status === 'pending' && poll < ciMaxPolls; poll++) {
-            reporter.logPhase('Deliver', 'pending', `Waiting for CI checks on ${prCommit(pr.number, headSha)} (${poll + 1}/${ciMaxPolls}).`, {
-              pr,
-              headSha,
-              record: false,
-            });
+            reporter.logDiagnostic('Deliver', `Waiting for CI (${poll + 1}/${ciMaxPolls})`);
             await sleep(ciPollMs, ctx.signal);
             ci = await reality.inspectCi({ headSha, signal: ctx.signal });
           }
@@ -2334,8 +2372,7 @@ export function defineAutonomousWorkflow({
           if (typeof ctx.pause === 'function' && ciPauseCount < maxCiPauses) {
             ciPauseCount++;
             reporter.logPhase('Deliver', 'paused', `Pausing (${ciPauseCount}/${maxCiPauses}) while CI checks remain pending on ${prCommit(pr.number, headSha)}.`, {
-              pr,
-              headSha,
+              statusLabel: `Paused for CI (${ciPauseCount}/${maxCiPauses})`,
             });
             await ctx.pause(`pending-ci:${headSha.slice(0, 12)}:pause-${ciPauseCount}`);
             if ((await verifiedInputs(inputs, 'Could not verify live inputs after CI pause', { verifyProof: proofRef })).baseMoved) {
@@ -2355,7 +2392,7 @@ export function defineAutonomousWorkflow({
         }
         if (ci.status === 'failed') {
           const failedNames = ci.failedChecks.map((c) => `${c.name} (${c.conclusion})`).join(', ');
-          reporter.logPhase('Deliver', 'failed', `CI failed (${failedNames}). Routing to Address.`, { pr, headSha });
+          reporter.logPhase('Deliver', 'failed', `CI failed (${failedNames}). Routing to Address.`, { statusLabel: 'CI failed' });
           nextTask = 'fix-ci';
           taskDetails = `Failed CI checks: ${failedNames}\n\n${ci.logTail}`;
           lastBlocker = `CI failed (${ci.failedChecks.map((c) => c.name).join(', ')}).`;
@@ -2381,8 +2418,7 @@ export function defineAutonomousWorkflow({
         if (endpoint === 'ready') {
             await reality.markReady({ pr: pr.number, nodeId: pr.nodeId, headSha, base: scope.base, baseSha, signal: ctx.signal });
           reporter.logPhase('Deliver', 'passed', `Marked PR #${pr.number} ready for review.`, {
-            pr,
-            headSha,
+            statusLabel: 'PR marked ready',
             elapsedMs: now() - deliverStart,
             links: [{ label: `PR #${pr.number}`, url: pr.url }],
           });
@@ -2413,13 +2449,13 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         if (gate.baseMoved) {
-          reporter.logPhase('Deliver', 'pending', `Base moved to ${baseCommit(gate.liveBase)} at merge gate; syncing and re-verifying.`, { pr, headSha });
+          reporter.logPhase('Deliver', 'pending', `Base moved to ${baseCommit(gate.liveBase)} at merge gate; syncing and re-verifying.`, { statusLabel: 'Base moved; re-verifying' });
           lastBlocker = gate.reason;
           consumeIteration('base-moved-merge-gate');
           continue;
         }
         if (!gate.eligible) {
-          reporter.logPhase('Deliver', 'blocked', gate.reason, { pr, headSha, elapsedMs: now() - deliverStart });
+          reporter.logPhase('Deliver', 'blocked', gate.reason, { elapsedMs: now() - deliverStart });
           return finish({
             status: 'blocked',
             issueUrl: issue.url,
@@ -2456,15 +2492,14 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         if (mergeOutcome.baseMoved) {
-          reporter.logPhase('Deliver', 'pending', `Base moved to ${baseCommit(mergeOutcome.liveBase)} right before merge; syncing and re-verifying.`, { pr, headSha });
+          reporter.logPhase('Deliver', 'pending', `Base moved to ${baseCommit(mergeOutcome.liveBase)} right before merge; syncing and re-verifying.`, { statusLabel: 'Base moved; re-verifying' });
           lastBlocker = `Base ${scope.base} moved before merge submission.`;
           consumeIteration('base-moved-pre-merge');
           continue;
         }
         const mergeRepository = targetRepository(mergeOutcome.baseRepoFullName);
         reporter.logPhase('Deliver', 'passed', `Merged PR #${pr.number} as ${reporter.formatCommit(mergeOutcome.mergeCommitSha, mergeRepository)}.`, {
-          pr,
-          headSha,
+          statusLabel: 'PR merged',
           elapsedMs: now() - deliverStart,
           links: [{ label: `PR #${pr.number}`, url: pr.url }],
         });

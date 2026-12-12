@@ -287,7 +287,7 @@ const widenedAssessment = (delta, full) => ({
 });
 
 export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, lenses, maximum, planner, reviewer, reporter,
-  readAgent, readContext, readPlanContext, promptCapacity, reviewTopology, reviewerRole, contextProtocol }) {
+  readAgent, readContext, readPlanContext, promptCapacity, reviewTopology, reviewerRole, contextProtocol, now }) {
   const dimensions = reviewTopology === 'consolidated' ? lenses : undefined;
   const units = reviewUnits(lenses, reviewTopology);
   const mem = new Map();
@@ -463,17 +463,28 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     if (!contextProtocol) for (const lens of units) checkPrompt(planReviewPrompt({ ...params, lens }));
     store(`panel:${round}:${stage}`, dispatch);
     ctx.phase('Review');
-    reporter.logPhase('Review (plan)', 'started', `${review.mode} panel: ${review.reason}; ${dimensions ? 'one reviewer for ' : ''}lenses ${lenses.join(', ')}.`, { record: false });
+    reporter.logPhase('Review (plan)', 'started', '', {
+      ...reviewer.modelOpts, statusLabel: review.mode === 'full' ? 'Launching full Plan review' : 'Launching delta Plan review',
+      usage: 'pending', record: false,
+    });
     let capacity;
     const getCapacity = () => capacity ??= Promise.resolve().then(() => promptCapacity?.(reviewer.modelOpts.model)).catch(() => undefined);
     await ctx.parallel(units.map((lens) => async () => {
       const label = `v2:plan-review:r${round}:${lens}${stage === 'wide' ? ':wide' : ''}`;
+      const phase = `Review (plan: ${reviewUnitLabel(lens)})`;
+      const started = now();
+      let called = false;
+      const send = (prompt, suffix, capacityError) => readAgent(phase, `${label}${suffix}`, prompt, opts, {
+        beforeAttempt: () => { called = true; }, capacityError,
+      });
+      const logResult = (status, detail, statusLabel) => reporter.logPhase(phase, status, `Round ${round}: ${detail}`, {
+        ...(called && { ...reviewer.modelOpts, usage: 'complete' }), elapsedMs: now() - started, statusLabel,
+      });
       const render = (context) => planReviewPrompt({ ...params, lens, context });
       const opts = { schema: contextProtocol ? planContextReviewerSchema(Boolean(dimensions))
         : dimensions ? consolidatedPlanReviewerSchema : planReviewerSchema,
       ...reviewer.modelOpts, ...(reviewerRole && { agent: reviewerRole }) };
-      const ask = (suffix, context) => readAgent(ctx, `${label}${suffix}`, checkPrompt(planReviewPrompt({ ...params, lens, context })),
-        opts, 2, undefined, true);
+      const ask = (suffix, context) => send(checkPrompt(render(context)), suffix);
       let contextHash;
       try {
         if (contextProtocol) {
@@ -510,9 +521,8 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
             mergeFindings(findings, result.findings);
             if (result.malformedFindings) throw new PlanSourceError('Plan review contains malformed finding attribution.');
           };
-          const send = (prompt, suffix) => readAgent(ctx, `${label}${suffix}`, prompt, opts, 2, undefined, true, capacityError);
           let prompt = render();
-          let raw = await send(prompt, '');
+          let raw = await send(prompt, '', capacityError);
           let delivered;
           while (request(raw)) {
             retain(raw, prompt, delivered);
@@ -564,7 +574,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
                 if (Number.isSafeInteger(limit) && limit > 0 && Buffer.byteLength(prompt) > limit) {
                   throw Object.assign(new Error(), { code: 'context_length_exceeded' });
                 }
-                raw = await send(prompt, `:context:${index}:${page}`);
+                raw = await send(prompt, `:context:${index}:${page}`, capacityError);
               } catch (error) {
                 if (!capacityError(error)) throw error;
                 const parts = splitContext(current);
@@ -593,8 +603,8 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
           store(`lens:${round}:${stage}:${lens}`, { dispatch: dispatchHash, result });
           const invalid = 'The final independent Plan response has invalid coverage, findings, or dispositions.';
           if (!result.valid) store(`context-diagnostic:${round}:${stage}:${lens}`, { message: invalid });
-          reporter.logPhase(`Review (plan: ${reviewUnitLabel(lens)})`, result.valid ? result.verdict : 'blocked',
-            `Round ${round}: ${result.valid ? `${result.verdict}.` : invalid}`);
+          logResult(result.valid ? result.verdict : 'blocked', result.valid ? `${result.verdict}.` : invalid,
+            result.valid && result.verdict === 'clean' ? 'Plan lens passed' : undefined);
           return;
         }
         let raw = await ask('');
@@ -624,8 +634,8 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         assert(raw?.fullPlan === false && Array.isArray(raw.contextRanges) && raw.contextRanges.length === 0);
         const result = lensResult(raw, lens, snapshot.revision, review, open, contextHash, dimensions);
         store(`lens:${round}:${stage}:${lens}`, { dispatch: digest(dispatch), result });
-        reporter.logPhase(`Review (plan: ${reviewUnitLabel(lens)})`, result.valid ? result.verdict : 'blocked',
-          `Round ${round}: ${result.valid ? result.verdict : 'invalid coverage or disposition'}.`);
+        logResult(result.valid ? result.verdict : 'blocked', `${result.valid ? result.verdict : 'invalid coverage or disposition'}.`,
+          result.valid && result.verdict === 'clean' ? 'Plan lens passed' : undefined);
       } catch (error) {
         if (ctx.signal?.aborted || ['AbortError', 'WorkflowLimitError'].includes(error?.name) ||
             ['workflow_limit_reached', 'workflow_cancelled'].includes(error?.data?.code)) throw error;
@@ -634,10 +644,10 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
             : capacityError(error) ? 'The host cannot fit the Plan review prompt.'
               : 'The independent Plan response or context receipt could not be verified.';
           store(`context-diagnostic:${round}:${stage}:${lens}`, { message });
-          reporter.logPhase(`Review (plan: ${reviewUnitLabel(lens)})`, 'blocked', `Round ${round}: ${message}`);
+          logResult('blocked', message);
           return;
         }
-        reporter.logPhase(`Review (plan: ${reviewUnitLabel(lens)})`, 'blocked', `Round ${round}: no complete verified response within the private evidence bounds.`);
+        logResult('blocked', 'no complete verified response within the private evidence bounds.');
       }
     }));
     return readStage(round, stage, snapshot, review, open, binding);
@@ -682,13 +692,20 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         store(`inputs:${bindingHash}`, binding);
         store(`round:${round}`, { binding: bindingHash, runId: ctx.runId });
         ctx.phase('Plan');
-        reporter.logPhase('Plan', 'started', `Drafting plan (round ${round}/${maximum}).`, { ...planner.modelOpts, record: false });
-        const draft = await readAgent(ctx, `v2:plan:r${round}`, checkPrompt(plannerPrompt({
+        reporter.logPhase('Plan', 'started', '', {
+          ...planner.modelOpts, statusLabel: `Drafting plan (${round}/${maximum})`, usage: 'pending', record: false,
+        });
+        const prompt = checkPrompt(plannerPrompt({
           issue, repository: scope.repository, base: scope.base, baseSha: binding.baseSha, worktree: scope.worktree,
           endpoint: scope.endpoint ?? 'draft', discovery: binding.discovery, priorPlan: prior?.snapshot.plan,
           open, preflightCorrection, guidance: planner.guidance,
           ...(recovery && round === consumed + 1 && { recovery: { next: stopped.next, responses: prior?.snapshot.responses } }),
-        })), { schema: plannerSchema, ...planner.modelOpts }, 2, undefined, true);
+        }));
+        const started = now();
+        const draft = await readAgent('Plan', `v2:plan:r${round}`, prompt, { schema: plannerSchema, ...planner.modelOpts });
+        reporter.logDiagnostic('Plan', !draft || draft.__failed ? 'No usable plan' : draft.blocked ? 'Planner reported a blocker' : 'Plan drafted', {
+          ...planner.modelOpts, usage: 'complete', elapsedMs: now() - started,
+        });
         if (!draft || draft.__failed) stop('incomplete', 'Restore the missing private planner response before continuing.', null, round);
         if (draft.blocked === true) {
           store(`planner-impediment:${round}`, { reason: typeof draft.reason === 'string' && bytes(draft.reason) <= 2_000
@@ -741,7 +758,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         }
         store(`assessment:${round}`, assessment);
         progress = progressOf(round, assessment);
-        reporter.logPhase('Plan', 'observed', planProgressText(progress));
+        reporter.logPhase('Plan', 'observed', planProgressText(progress), { statusLabel: `Round ${round} assessed` });
         const terminal = assessment.outstanding.find(({ kind }) => kind === 'decision') ??
           assessment.outstanding.find(({ kind }) => kind === 'external');
         if (terminal) stop(terminal.kind, terminal.kind === 'decision'
@@ -750,7 +767,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         if (!assessment.complete) stop('incomplete', diagnostic ??
           'Restore the missing or invalid independent Plan receipts. Returned blockers remain open.', null, round);
         if (assessment.accepted) {
-          reporter.logPhase('Plan', 'passed', 'Every configured lens is accounted for on the exact accepted revision.');
+          reporter.logPhase('Plan', 'passed', 'Every configured lens is accounted for on the exact accepted revision.', { statusLabel: 'Plan accepted' });
           return snapshot.plan;
         }
         if (assessment.unchanged) stop('unchanged', 'The same blockers remain without a verified correction. Supply new evidence or a substantive correction.', assessment.outstanding[0], round);

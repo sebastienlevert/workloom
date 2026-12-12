@@ -219,9 +219,17 @@ checkout and repository write preflights still apply where required.
   Legacy items keep their original iteration accounting across other admissions;
   a follow-up holds if the original maximum cannot be verified. Status reports repair
   usage, full and delta panels, and reasons for widening separately.
-- **Rich host-session progress logs (`v2/progress.mjs`):** Start and resume
+- **Host-session progress logs (`v2/progress.mjs`):** Start and resume
   suppress standalone phase names; the active phase remains visible in
-  `status` and `overview`. Timestamped, secret-redacted milestones and the final
-  phase summary table link verified commits to their exact revisions on GitHub,
-  using the fork repository for a verified fork head. Local or otherwise
-  unverified hashes remain plain text. Logging errors never block delivery.
+  `status` and `overview`. Each secret-redacted milestone or diagnostic is one
+  line, for example:
+  `[2026-12-12T04:06:25Z] Issue #212 | none | Plan | Drafting plan (1/3) | GPT 6.2 Sol | High | — | Pending AIC |`
+  The PR field is `none` until verified. `Unknown` means the model or thinking
+  level is not known; `—` means no model metadata applies or no elapsed time was
+  measured for the event. Elapsed time uses `m:ss` or `h:mm:ss`. Credits are
+  measured, not estimated: `Pending AIC`, `Unavailable AIC`, and `No model call`
+  are distinct from measured `0 AIC`.
+  Details and verified GitHub links remain in the final phase summary and the
+  existing status surfaces. The summary links verified commits to exact
+  revisions, using the fork repository for a verified fork head. Local or
+  otherwise unverified hashes remain plain text. Logging errors never block delivery.
