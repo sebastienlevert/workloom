@@ -157,6 +157,9 @@ function verifyBlocks(panel, ranges, stage, blocks, first) {
       case 'open-findings':
       case 'observations':
         break;
+      case 'lookup-status':
+        assert(!first, 'Lookup status cannot replace initial candidate evidence.');
+        break;
       default:
         assert.fail('Unknown candidate evidence block.');
     }

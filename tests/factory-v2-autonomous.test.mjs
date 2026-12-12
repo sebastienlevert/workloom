@@ -4091,6 +4091,79 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     });
   });
 
+  test('#239 evidence lookup misses continue the same candidate panel', async (t) => {
+    const repo = candidateGit224(t);
+    for (const mode of ['inline', 'sectioned', 'invalid final']) await t.test(mode, async () => {
+      const journal = openJournal(join(repo.root, `lookup-${mode}`));
+      const fx = candidateScenario224(repo, { fixtureJournal: journal });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      const turns = new Map();
+      const unknown = 'PRIVATE_UNKNOWN_SELECTOR';
+      const result = await fx.run(admission, (prompt, { label, schema }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state, mode === 'sectioned' ? repo.sectioned : repo.inline);
+        assert.match(label, /^v2:review:panel-1:/, 'A lookup must not start another panel or repair');
+        const reply = (extra = {}) => sectionClean({ lensCoverage: dimensionsFor224, contextPage: pageId(prompt), ...extra });
+        const ask = (extra) => reply({ contextNote: 'Keep the exact evidence already reviewed.', ...extra });
+        const stage = /:section-(\w+)/.exec(label)?.[1] ?? 'inline';
+        const turn = turns.get(stage) ?? 0;
+        turns.set(stage, turn + 1);
+        const advertised = /^Use evidence selectors: ([^.]+)\./m.exec(prompt)?.[1];
+        assert.ok(advertised?.includes('observations'));
+        assert.equal(schema.properties.evidence.description, `Supported evidence selectors: ${advertised}.`);
+        assert.equal(schema.properties.evidence.items.enum, undefined, 'Service recoverable lookup misses, not schema errors');
+        assert.doesNotMatch(prompt, new RegExp(unknown));
+        if (mode === 'sectioned') {
+          if (turn === 0) return ask({ evidence: ['observations'] });
+          if (stage === '1') {
+            assert.match(prompt, /Lens observations \(no completed section observations yet\)[^\n]*\n\[\]/);
+            if (turn === 1) return ask({ evidence: ['observations'] });
+            assert.equal(turn, 2);
+            return reply({ summary: 'Verified first patch section.' });
+          }
+          assert.equal(turn, 1);
+          assert.match(prompt, /Lens observations \(not a substitute for source\)[\s\S]*Verified first patch section\./);
+          return reply();
+        }
+        if (turn === 0) {
+          return ask({ evidence: [unknown], ...(mode === 'invalid final' && {
+            findings: [{ text: candidateFinding224, lenses: ['architecture'] }],
+          }) });
+        }
+        assert.match(prompt, /Evidence lookup status[\s\S]*notice is not candidate evidence/);
+        if (mode === 'invalid final') {
+          assert.match(prompt, /Keep the exact evidence already reviewed/);
+          return reply({ lensCoverage: ['architecture'] });
+        }
+        if (turn === 1) return ask({ evidence: [unknown, 'observations', 'inventory'], relatedSections: [1],
+          contextRanges: [{ revision: 'head', path: 'src/source-0.mjs', start: 40, end: 42 }] });
+        assert.equal(turn, 2);
+        assert.match(prompt, /Lens observations \(no completed section observations yet\)[^\n]*\n\[\]/);
+        assert.match(prompt, /Complete file inventory \(ordered JSON\)/);
+        assert.match(prompt, /Exact patch section 1:/);
+        assert.match(prompt, /Pinned source .*"src\/source-0\.mjs" lines 40–42/);
+        assert.match(prompt, /file 0 line 42/);
+        return reply();
+      }, { planHandler: candidatePlan224 });
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      assert.equal(evidence.panels.length, 1);
+      assert.equal(result.repairs.consumed, 0);
+      if (mode === 'invalid final') {
+        assert.equal(result.status, 'blocked', result.blocker);
+        assert.match(result.blocker, /lacks valid coverage/);
+        assert.equal(evidence.candidatePanels.get(1).coverage, null);
+        assert.deepEqual(evidence.assessments[0].outstanding.map(({ text }) => text), [candidateFinding224]);
+        assert.deepEqual(fx.state.comments, []);
+      } else {
+        assert.equal(result.status, 'verified-draft', result.blocker);
+        assert.ok(evidence.candidatePanels.get(1).coverage);
+        assert.equal(evidence.reviews.length, 1);
+        if (mode === 'inline') assert.equal(turns.get('inline'), 3);
+        else assert.equal(turns.get('final'), 2);
+      }
+    });
+  });
+
   test('#224 native capacity pages initial inventory, patch and requested source to exact Git EOF', async (t) => {
       const repo = candidateGit224(t, { inventory: true });
       const fx = candidateScenario224(repo);
