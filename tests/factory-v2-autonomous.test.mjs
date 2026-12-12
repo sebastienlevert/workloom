@@ -2497,7 +2497,8 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
   });
 
   test('S217-2 mixed candidate replies carry sound blockers across continuation', async (t) => {
-    for (const mode of ['inline', 'sectioned']) await t.test(mode, async () => {
+    for (const [mode, fault] of [['inline', 'lens'], ['sectioned', 'lens'], ['inline', 'summary'],
+      ['sectioned', 'summary'], ['inline', 'disposition']]) await t.test(`${mode}: ${fault}`, async () => {
       const lenses = ['architecture', 'engineering', 'security'];
       const source = measuredReality((from) => mode === 'sectioned' && from === HEAD_SHA_1 ? largeDelta : fullPatch);
       const fx = beginRepairScenario({ readDiff: (_state, params) => source.readDiff(params) });
@@ -2513,13 +2514,16 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
           findings: [{ text: 'First valid candidate blocker', lenses: ['architecture'] }] });
         const prior = retained(prompt);
         assert.equal(prior.length, 1);
-        return reply({ verdict: 'changes_requested', dispositions: prior.map(disposition), findings: [
-          { text: 'Invalid candidate finding', lenses: ['unassigned'] },
+        return reply({ verdict: 'changes_requested', ...(fault === 'summary' && { summary: '  ' }),
+          dispositions: prior.map((id) => ({ ...disposition(id), ...(fault === 'disposition' && { evidence: '' }) })), findings: [
+          ...(fault === 'lens' ? [{ text: 'Invalid candidate finding', lenses: ['unassigned'] }] : []),
           { text: 'Second valid candidate blocker', lenses: ['security'] },
         ] });
       }, { planHandler });
       assert.equal(held.status, 'blocked');
-      assert.match(held.blocker, /valid lens attribution/);
+      assert.match(held.blocker, fault === 'lens' ? /valid lens attribution/ : /usable inline review response|malformed verdict/);
+      assert.equal(fx.journal.read(`${key}:inline-review:2`), undefined);
+      assert.deepEqual(fx.journal.keysWithPrefix(`${key}:section-review:2:`), []);
       assert.equal(fx.journal.read(`${key}:review:2`), undefined);
       assert.deepEqual(fx.state.comments, []);
       const continued = await fx.run(await fx.start({ reviewTopology: undefined }), (prompt, { label }) => {

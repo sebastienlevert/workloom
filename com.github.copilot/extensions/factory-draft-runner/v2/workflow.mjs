@@ -65,16 +65,20 @@ function boundCandidateResult(raw, normalized) {
   };
 }
 
-function candidateVerdict(raw, dimensions, outstanding) {
+function consolidatedFindings(raw, dimensions) {
+  if (raw?.__failed || !Array.isArray(raw?.findings)) return [];
+  return raw.findings.flatMap((item) => {
+    if (typeof item?.text !== 'string' || !validFindingLenses(item.lenses, dimensions)) return [];
+    const text = sanitizeText(item.text);
+    return text.trim() && text.length <= 4_000 ? [{ text: item.text, lenses: item.lenses }] : [];
+  });
+}
+
+function candidateVerdict(raw, dimensions, outstanding, findings) {
   const normalize = (response) => normalizeReviewResult(response?.verdict === 'changes_requested' && response?.findings?.length
     ? { ...response, blockingFindings: response.findings.join('\n') } : response);
   if (!dimensions || !raw || raw.__failed) return boundCandidateResult(raw, normalize(raw));
-  if (!Array.isArray(raw.findings)) return null;
-  const findings = raw.findings.filter((item) => {
-    if (typeof item?.text !== 'string' || !validFindingLenses(item.lenses, dimensions)) return false;
-    const text = sanitizeText(item.text);
-    return text.trim() && text.length <= 4_000;
-  });
+  if (!Array.isArray(raw.findings) || typeof raw.summary !== 'string' || !raw.summary.trim()) return null;
   const malformedFindings = findings.length !== raw.findings.length;
   const response = { ...raw, findings: findings.map(({ text }) => text) };
   const verdictConsistent = raw.verdict === 'clean' ? !raw.findings.length && typeof raw.blockingFindings === 'string' && !raw.blockingFindings.trim()
@@ -84,15 +88,15 @@ function candidateVerdict(raw, dimensions, outstanding) {
     response.blockingFindings = '';
   }
   const verdict = boundCandidateResult(response, normalize(response));
-  if (!verdict || !raw.summary.trim()) return null;
+  if (!verdict) return null;
   const openIds = new Set(outstanding.map(({ id }) => id));
   const validDispositions = raw.dispositions.every((entry) => openIds.delete(entry?.id) &&
     ['verified-resolved', 'open'].includes(entry.status) && typeof entry.evidence === 'string' &&
     (entry.status === 'open' || entry.evidence.trim())) &&
     Buffer.byteLength(JSON.stringify(raw.dispositions)) <= reviewLimits.findingBytes;
-  // An incomplete reply may preserve reported blockers, but cannot settle any finding.
-  const complete = !malformedFindings && verdictConsistent && exactLensCoverage(raw.lensCoverage, dimensions) && validDispositions;
-  return { ...verdict, findings: findings.map(({ text, lenses }) => ({ text, lenses })),
+  if (!validDispositions) return null;
+  const complete = !malformedFindings && verdictConsistent && exactLensCoverage(raw.lensCoverage, dimensions);
+  return { ...verdict, findings,
     dispositions: complete ? verdict.dispositions : [], lensCoverage: complete ? dimensions : null,
     ...(malformedFindings && { malformedFindings }) };
 }
@@ -170,11 +174,12 @@ async function addPinnedReviewContext({ requests, panel, context, readContext, s
   return added;
 }
 
-function retainPanelFindings({ verdict, lens, newFindings, store, key, dimensions, hold }) {
-  if (!hasBlockingFindings(verdict)) return;
+function retainPanelFindings({ verdict, findings, lens, newFindings, store, key, dimensions, hold }) {
+  const observation = dimensions ? findings.length && { findings } : hasBlockingFindings(verdict) && verdict;
+  if (!observation) return;
   let receipt;
   try {
-    const observed = assessFindings([{ ...verdict, lens, dispositions: [] }], []).outstanding;
+    const observed = assessFindings([{ ...observation, lens, dispositions: [] }], []).outstanding;
     receipt = { outstanding: observed };
   } catch (error) {
     receipt = { blocker: hold(error).message };
@@ -187,6 +192,15 @@ function retainPanelFindings({ verdict, lens, newFindings, store, key, dimension
   if (receipt.blocker || receipt.outstanding.length) store(key, receipt);
   if (receipt.blocker) throw new CandidateHold(receipt.blocker);
   for (const finding of receipt.outstanding) mergeCandidateFinding(newFindings, finding);
+}
+
+function panelVerdict(raw, outstanding, receipt) {
+  const { dimensions } = receipt;
+  const findings = dimensions ? consolidatedFindings(raw, dimensions) : undefined;
+  if (dimensions) retainPanelFindings({ ...receipt, findings });
+  const verdict = candidateVerdict(raw, dimensions, outstanding, findings);
+  if (!dimensions) retainPanelFindings({ ...receipt, verdict });
+  return verdict;
 }
 
 function mergePanelFindings(outstanding, newFindings) {
@@ -209,8 +223,7 @@ async function reviewInline({ ctx, label, panel, diff, lens, dimensions, reviewe
     const raw = await callReadOnlyAgent(ctx, comparison ? `${label}:context-${comparison}` : label, prompt,
       { schema: consolidatedCandidateReviewerSchema, ...modelOpts, ...(reviewerRole && { agent: reviewerRole }) },
       2, () => { if (!charge()) stop(`${reviewLimits.calls} panel calls including retries`); }, privateEvidence);
-    const verdict = candidateVerdict(raw, dimensions, open);
-    retainPanelFindings({ verdict, lens, dimensions, newFindings, store, key: `inline-findings:${panel.sequence}:${comparison}`,
+    const verdict = panelVerdict(raw, open, { lens, dimensions, newFindings, store, key: `inline-findings:${panel.sequence}:${comparison}`,
       hold: (error) => hold(`${reviewLimits.findingBytes} retained finding bytes`,
         privateEvidence ? 'complete finding evidence' : boundedText(error.message, 240)) });
     if (!verdict || verdict.__failed || !Array.isArray(raw.contextRanges)) stop('a usable inline review response');
@@ -257,8 +270,7 @@ async function reviewSections({ ctx, label, panel, diff, lens, dimensions, revie
           ...(reviewerRole && { agent: reviewerRole }) }, 2, () => {
           if (!charge()) stop(`${reviewLimits.calls} panel calls including retries`);
         }, privateEvidence);
-      const verdict = candidateVerdict(raw, dimensions, currentFindings);
-      retainPanelFindings({ verdict, lens, dimensions, newFindings, store,
+      const verdict = panelVerdict(raw, currentFindings, { lens, dimensions, newFindings, store,
         key: `section-findings:${panel.sequence}:${lens}:${id}:${comparison}`,
         hold: (error) => reviewHold(panel, diff.bytes, `${reviewLimits.findingBytes} retained finding bytes`,
           privateEvidence ? `${scope}: complete finding evidence` : `${scope}: ${boundedText(error.message, 240)}`) });
