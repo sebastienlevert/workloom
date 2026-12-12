@@ -60,6 +60,8 @@ the [executor contract](references/executor-contract.md), not another batch.
 /factory owner/repo --auto --parallel --max-agents 3 --limit 5
 /factory resume <batch-id>
 /factory status <batch-id>
+/factory release <batch-id> #<issue>
+/factory resume-member <batch-id> #<issue>
 /factory stop <batch-id>
 ```
 
@@ -128,6 +130,14 @@ commands, provide `scopes` or generated options, or use another backend.
 For `status <batch-id>` or `resume <batch-id>` on that route, pass the action,
 `engine: "v2"` and `batchId`. An exact member with `--runner --v2 --status` or
 `--resume` also locates the batch from its original session.
+For `release <batch-id> #<issue>` or `resume-member <batch-id> #<issue>` on that
+route, pass the action, `engine: "v2"`, `batchId`, and numeric `issue`. Use
+`release` only for an explicit request to remove a settled member from the
+sequence. The native runner confirms the exact removal without granting merge
+authority, preserves the original member history, and never counts removal as
+delivery. Use `resume-member` to recover that exact released task independently.
+An ordinary `resume` reconciles a settled active item in place and can renew
+lost confirmation; do not resubmit the list or edit the journal.
 To continue a verified draft from this same session, follow the
 [promotion contract](references/merge-runner.md#promote-a-verified-draft).
 Use `--mode draft` or `--mode ready` for an explicit non-merge endpoint.

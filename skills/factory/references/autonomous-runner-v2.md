@@ -37,11 +37,27 @@ CI wait, or queue entry is not a completed item.
 
 Use `/workloom:factory status <batch-id>` for the original and current orders,
 active issue/run/PR, and pending work. Use `/workloom:factory resume <batch-id>`
-in the original session to recheck a held item or recover after interruption;
-do not resubmit the list. Status and resume can also use an exact member with
+in the original session to recheck a held item or recover after interruption.
+If a reload lost the original native confirmation, the runner can ask once
+to continue the original repository, actor, issue set, and merge endpoint.
+It resumes an interrupted attempt when possible, otherwise admits one
+successor for an eligible settled hold using the same checkout, work, and
+budgets. A separately verified merge and issue closure may settle an item
+after its native attempt is quiescent and possible effects are reconciled.
+Do not resubmit the list. Status and resume can also use an exact member with
 `--runner --v2 --status` or `--runner --v2 --resume`. If a native start or
 delivery effect is unknown, Factory holds rather than replaying the write or
 skipping to the next issue.
+
+`/workloom:factory release <batch-id> #<issue>` explicitly removes a settled
+active member after confirming its identity and effects. This keeps its
+history and checkout and does not mark it delivered. Eligible independent
+items can continue; dependents wait for a verified merge of the prerequisite.
+`/workloom:factory resume-member <batch-id> #<issue>` recovers a released member
+using its own original task binding, not a second batch or checkout. Resume
+the original batch to observe its verified delivery and continue any
+dependents. Neither action accepts generated authority, new issue scope, or
+additional budget.
 
 ## Core split of responsibilities
 

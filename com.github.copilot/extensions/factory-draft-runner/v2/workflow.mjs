@@ -525,6 +525,7 @@ export function defineAutonomousWorkflow({
       assert(contextProtocol === undefined || contextProtocol === 1, 'Unsupported Plan context protocol.');
       const handoffProtocol = args.planHandoffProtocol;
       assert(handoffProtocol === undefined || handoffProtocol === 1, 'Unsupported Plan handoff protocol.');
+      const planRecovery = args.batchPlanRecovery;
       const ownsPr = (live) => live?.baseRef === scope.base && live.headRef === scope.branch &&
         live.headRepoFullName?.toLowerCase() === scope.repository.toLowerCase() &&
         live.baseRepoFullName?.toLowerCase() === scope.repository.toLowerCase();
@@ -736,6 +737,12 @@ export function defineAutonomousWorkflow({
           (!native || native.planSettings?.contextProtocol === contextProtocol), 'Plan context protocol differs from its admission.');
         assert(admission.planSettings?.handoffProtocol === handoffProtocol && current.planSettings?.handoffProtocol === handoffProtocol &&
           (!native || native.planSettings?.handoffProtocol === handoffProtocol), 'Plan handoff protocol differs from its admission.');
+        assert(digest(current.batchPlanRecovery ?? null) === digest(planRecovery ?? null) &&
+          (!native || digest(native.batchPlanRecovery ?? null) === digest(planRecovery ?? null)),
+        'Plan recovery does not match the verified successor admission.');
+        if (planRecovery) assert(batchMember && !handoffProtocol && Number.isSafeInteger(planRecovery.rounds) &&
+          planRecovery.rounds > 0 && planRecovery.rounds < maxPlanRounds && Array.isArray(planRecovery.outstanding),
+        'Plan recovery exceeds the original remaining allowance.');
         if (args.promotion) planScope = admission.scope;
         refreshEvidence();
         const [preceding] = item.predecessor ? priorNativeReceipts(item.predecessor) : [];
@@ -826,13 +833,14 @@ export function defineAutonomousWorkflow({
           decisionBoundary = null;
         }
       };
-      const planKey = `${item?.key ?? args.predecessorRunIds?.[0] ?? ctx.runId}:plan-v3`;
+      const planKey = `${item?.key ?? args.predecessorRunIds?.[0] ?? ctx.runId}:plan-v3${planRecovery ? ':batch-recovery' : ''}`;
       const discoveries = new Map();
       assert(planReviewLenses.length <= 8 && planReviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
         new Set(planReviewLenses).size === planReviewLenses.length, 'Plan review requires distinct, bounded independent lenses.');
-      planReview = createPlanReview({ ctx, scope: planScope, issue, acceptance, journal, key: planKey, lenses: planReviewLenses, maximum: maxPlanRounds,
+      planReview = createPlanReview({ ctx, scope: planScope, issue, acceptance, journal, key: planKey, lenses: planReviewLenses,
+        maximum: maxPlanRounds - (planRecovery?.rounds ?? 0), carriedFindings: planRecovery?.outstanding, priorRounds: planRecovery?.rounds,
         planner: phaseCfg('plan'), reviewer: phaseCfg('review'), reporter, readAgent, now, reviewTopology, reviewerRole,
-        contextProtocol, handoffProtocol,
+        contextProtocol, handoffProtocol: planRecovery ? 1 : handoffProtocol,
         readContext: (request) => reality.readReviewContext({ ...checkout, ...request }),
         readPlanContext: (request) => reality.readPlanContext({ ...checkout, ...request }),
         promptCapacity: (model) => advertisedCapacity(model, 'max_prompt_tokens') });
