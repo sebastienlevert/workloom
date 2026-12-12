@@ -17,6 +17,9 @@ Workloom to read the site.
 | An ordered list of issues | [`/factory`](skills/factory/SKILL.md) works through the list in order by default and delivers a draft PR per issue without Ship flags. |
 | An existing PR | [`/ship`](skills/ship/SKILL.md) targets merge by default, but only after the required gates pass. Use `--mode draft` to stop at draft delivery instead. |
 
+The optional [shared Markdown store](docs/second-brain.md) gives local callers
+one user-configured collection without requiring a Factory or Copilot session.
+
 ## Skills
 
 | Skill | What it does |

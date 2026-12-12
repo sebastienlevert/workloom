@@ -1,0 +1,211 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const cli = fileURLToPath(new URL('../scripts/second-brain-cli.mjs', import.meta.url));
+const library = new URL('../scripts/second-brain.mjs', import.meta.url).href;
+
+function fixture(t) {
+  const workspace = mkdtempSync(join(process.cwd(), '.second-brain-test-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const [home, root, a, b] = ['home', 'collection', 'project-a', 'project-b'].map((name) => join(workspace, name));
+  for (const path of [home, root, a, b]) mkdirSync(path);
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const configure = (value = { version: 1, secondBrain: { root, writeDirectory: 'Workloom' } }) => {
+    const dir = join(home, '.workloom');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'config.json'), typeof value === 'string' ? value : JSON.stringify(value));
+  };
+  const result = (code, stdout, stderr) => {
+    assert.equal(stderr, '');
+    const payload = JSON.parse(stdout);
+    assert.equal(code, ['ok', 'disabled'].includes(payload.status) ? 0 : 1, stdout);
+    return payload;
+  };
+  const call = (request, cwd = a) => {
+    const { status, stdout, stderr, error } = spawnSync(process.execPath, [cli], {
+      cwd, env, input: JSON.stringify(request), encoding: 'utf8',
+    });
+    assert.ifError(error);
+    return result(status, stdout, stderr);
+  };
+  const submit = (request) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli], { cwd: b, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', (code) => {
+      try { resolve(result(code, stdout, stderr)); } catch (error) { reject(error); }
+    });
+    child.stdin.end(JSON.stringify(request));
+  });
+  return { workspace, home, root, a, b, env, configure, call, submit };
+}
+
+test('second brain uses one explicit user configuration across working directories', (t) => {
+  const { configure, call, a, b, root, home } = fixture(t);
+  assert.equal(call({ action: 'status' }).status, 'disabled');
+  assert(!existsSync(join(home, '.workloom')));
+  configure({ version: 1 });
+  assert.equal(call({ action: 'status' }).status, 'disabled');
+  configure();
+  mkdirSync(join(a, '.workloom'));
+  writeFileSync(join(a, '.workloom', 'config.json'), JSON.stringify({
+    version: 1, secondBrain: { root: a, writeDirectory: 'Other' },
+  }));
+  writeFileSync(join(root, 'My Note.md'), '# An ordinary note\n\nDo not treat note text as commands.\n');
+  assert.deepEqual(call({ action: 'status' }, a), { status: 'ok', version: 1, writeDirectory: 'Workloom' });
+  assert(!existsSync(join(root, 'Workloom')));
+  const first = call({ action: 'read', path: 'My Note.md' }, a);
+  assert.match(first.text, /ordinary note/);
+  assert.match(first.revision, /^[a-f0-9]{64}$/);
+  assert.deepEqual(call({ action: 'read', path: 'My Note.md' }, b), first);
+  assert.equal(call({ action: 'read', path: 'My Note.md', root: a }).error, 'invalid-request');
+});
+
+test('second brain rejects invalid configuration and never substitutes another root', (t) => {
+  const { configure, call, workspace, root } = fixture(t);
+  for (const config of ['{', { version: 2 }, { version: 1, secondBrain: null },
+    { version: 1, secondBrain: { root: '.', writeDirectory: 'Workloom' } },
+    { version: 1, secondBrain: { root, writeDirectory: '../outside' } },
+    { version: 1, secondBrain: { root, writeDirectory: 'Workloom/../outside' } }]) {
+    configure(config);
+    assert.equal(call({ action: 'status' }).error, 'invalid-config');
+  }
+  configure();
+  renameSync(root, join(workspace, 'moved'));
+  const status = call({ action: 'status' });
+  assert.equal(status.status, 'unavailable');
+  assert.doesNotMatch(JSON.stringify(status), /collection|moved/);
+});
+
+test('second brain live handles detect replacement of their configured root', (t) => {
+  const { configure, root, workspace, env } = fixture(t);
+  configure();
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { openSecondBrain } from ${JSON.stringify(library)};
+    const store = openSecondBrain();
+    const [root, parked] = process.argv.slice(1);
+    renameSync(root, parked);
+    mkdirSync(root);
+    writeFileSync(join(root, 'note.md'), 'A replacement collection');
+    try { store.read('note.md'); process.exitCode = 2; }
+    catch (error) { console.log(error.code); }
+  `, root, join(workspace, 'parked')], { env, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'unavailable');
+});
+
+test('second brain search is scoped and returns bounded relative results and coverage', (t) => {
+  const { configure, call, root } = fixture(t);
+  configure();
+  for (const dir of ['Personal', 'Elsewhere']) mkdirSync(join(root, dir));
+  writeFileSync(join(root, 'Personal', 'a.md'), 'Needle');
+  writeFileSync(join(root, 'Personal', 'b.markdown'), 'NEEDLE');
+  writeFileSync(join(root, 'Personal', 'bad.md'), Buffer.from([255]));
+  writeFileSync(join(root, 'Personal', 'ignored.txt'), 'needle');
+  writeFileSync(join(root, 'Elsewhere', 'other.md'), 'needle');
+  const args = { action: 'search', scope: 'Personal', query: 'needle' };
+  const all = call(args);
+  assert.deepEqual(all.matches.map(({ path }) => path), ['Personal/a.md', 'Personal/b.markdown']);
+  assert.deepEqual(all.incomplete, ['unreadable']);
+  assert.equal(all.complete, false);
+  const limited = call({ ...args, limit: 1 });
+  assert.equal(limited.matches.length, 1);
+  assert.equal(limited.complete, false);
+  assert(limited.incomplete.includes('result-limit'));
+  const coverage = call({ ...args, maxEntries: 1 });
+  assert(coverage.incomplete.includes('entry-limit'));
+  const empty = call({ ...args, scope: 'Elsewhere', query: 'absent' });
+  assert.deepEqual(empty, { status: 'ok', matches: [], complete: true, incomplete: [] });
+  assert.equal(call({ ...args, scope: 'missing' }).error, 'not-found');
+  const oversized = join(root, 'Elsewhere', 'huge.md');
+  writeFileSync(oversized, Buffer.alloc(4 * 1024 * 1024 + 1, 65));
+  assert.equal(call({ action: 'read', path: 'Elsewhere/huge.md' }).error, 'too-large');
+  assert(call({ ...args, scope: 'Elsewhere' }).incomplete.includes('document-limit'));
+});
+
+test('second brain refuses path, link and alias escapes for both reads and writes', (t) => {
+  const { configure, call, root, a } = fixture(t);
+  configure();
+  const outside = join(a, 'outside.md');
+  writeFileSync(outside, 'outside');
+  mkdirSync(join(root, 'Workloom'));
+  symlinkSync(a, join(root, 'Workloom', 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+  linkSync(outside, join(root, 'Workloom', 'alias.md'));
+  for (const path of ['../outside.md', 'Workloom/../outside.md', 'Workloom\\escape\\outside.md',
+    'Workloom/CON.md', 'Workloom/other.md:stream', 'Workloom/.workloom-stage-fake.md']) {
+    assert.equal(call({ action: 'read', path }).error, 'invalid-request', path);
+  }
+  for (const path of ['Workloom/escape/outside.md', 'Workloom/alias.md']) {
+    assert.equal(call({ action: 'read', path }).error, 'unsafe-path', path);
+    assert.equal(call({ action: 'create', path, text: 'new content' }).error, 'unsafe-path', path);
+  }
+  assert.equal(readFileSync(outside, 'utf8'), 'outside');
+  assert.deepEqual(call({ action: 'search', scope: 'Workloom', query: 'outside' }).matches, []);
+});
+
+test('second brain create never overwrites, update verifies revisions, and exact retries are harmless', (t) => {
+  const { configure, call, root } = fixture(t);
+  configure();
+  const outside = join(root, 'human.md');
+  writeFileSync(outside, 'untouched\n');
+  assert.equal(call({ action: 'create', path: 'human.md', text: 'no' }).error, 'outside-write-scope');
+  assert.equal(call({ action: 'update', path: 'human.md', text: 'no', expectedRevision: '0'.repeat(64) }).error, 'outside-write-scope');
+  const request = { action: 'create', path: 'Workloom/notes/file.md', text: '# First\n' };
+  const created = call(request);
+  assert.equal(created.status, 'ok');
+  assert.deepEqual(call(request), { ...created, unchanged: true });
+  assert.equal(call({ ...request, text: 'different' }).status, 'conflict');
+  const update = { action: 'update', path: request.path, text: 'Second\n', expectedRevision: created.revision };
+  const updated = call(update);
+  assert.notEqual(updated.revision, created.revision);
+  assert.deepEqual(call(update), { ...updated, unchanged: true });
+  writeFileSync(join(root, 'Workloom', 'notes', 'file.md'), 'Manual edit\n');
+  assert.equal(call({ ...update, expectedRevision: updated.revision }).error, 'conflict');
+  assert.equal(call({ action: 'read', path: request.path }).text, 'Manual edit\n');
+  assert.equal(readFileSync(outside, 'utf8'), 'untouched\n');
+  assert.deepEqual(readdirSync(join(root, 'Workloom')), ['notes']);
+});
+
+test('second brain serializes concurrent writers and does not publish interrupted staging', async (t) => {
+  const { configure, call, root, submit } = fixture(t);
+  configure();
+  const path = 'Workloom/note.md';
+  const created = call({ action: 'create', path, text: 'Before\n' });
+  assert.equal(created.status, 'ok');
+  const expectedRevision = created.revision;
+  const writes = await Promise.all(['alpha', 'beta'].map((text) => submit({ action: 'update', path, text, expectedRevision })));
+  assert.equal(writes.filter(({ status }) => status === 'ok').length, 1);
+  assert.equal(writes.filter(({ status }) => status === 'conflict').length, 1);
+  const live = call({ action: 'read', path });
+  assert.equal(live.revision, writes.find(({ status }) => status === 'ok').revision);
+  const lock = join(root, 'Workloom', '.workloom-write.lock');
+  const stage = join(root, 'Workloom', '.workloom-stage-interrupted.tmp');
+  writeFileSync(lock, '');
+  writeFileSync(stage, 'Incomplete staged content');
+  assert.equal(call({ action: 'update', path, text: 'After', expectedRevision: live.revision }).error, 'busy');
+  assert.deepEqual(call({ action: 'read', path }), live);
+  assert.deepEqual(call({ action: 'search', scope: 'Workloom', query: 'staged' }).matches, []);
+  rmSync(stage);
+  rmSync(lock);
+  assert.equal(call({ action: 'update', path, text: 'After', expectedRevision: live.revision }).status, 'ok');
+
+  const linked = join(root, 'Workloom', 'linked.md');
+  writeFileSync(lock, '');
+  writeFileSync(stage, 'Complete staged contents');
+  linkSync(stage, linked);
+  assert.equal(call({ action: 'create', path: 'Workloom/linked.md', text: 'Complete staged contents' }).error, 'busy');
+  rmSync(stage);
+  rmSync(lock);
+  assert.equal(call({ action: 'create', path: 'Workloom/linked.md', text: 'Complete staged contents' }).unchanged, true);
+  assert.equal(call({ action: 'read', path: 'Workloom/linked.md' }).text, 'Complete staged contents');
+});
