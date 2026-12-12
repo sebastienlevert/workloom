@@ -175,7 +175,6 @@ async function callReadOnlyAgent(ctx, labelBase, prompt, options, { beforeAttemp
 }
 
 async function addPinnedReviewContext({ requests, panel, context, readContext, signal, stop, privateEvidence }) {
-  let added = false;
   const revisions = new Map([['from', panel.fromSha], ['head', panel.headSha], ['base', panel.baseSha]]);
   for (const request of requests) {
     const revision = revisions.get(request?.revision);
@@ -198,9 +197,7 @@ async function addPinnedReviewContext({ requests, panel, context, readContext, s
       stop('matching pinned source evidence', 'mismatched revision or range');
     }
     context.set(key, result);
-    added = true;
   }
-  return added;
 }
 
 function retainPanelFindings({ verdict, findings, lens, newFindings, store, key, dimensions, hold }) {
@@ -269,8 +266,8 @@ async function reviewInline({ ctx, label, panel, diff, lens, dimensions, reviewe
     }
     if (comparison >= reviewLimits.comparisons) stop(`${reviewLimits.comparisons} comparison reads per verdict`);
     if (raw.contextRanges.length > reviewLimits.contextRanges) stop(`${reviewLimits.contextRanges} pinned ranges per verdict`);
-    if (!await addPinnedReviewContext({ requests: raw.contextRanges, panel, context, readContext,
-      signal: ctx.signal, stop, privateEvidence })) stop('one usable verdict after receiving requested evidence', 'repeated comparison without progress');
+    await addPinnedReviewContext({ requests: raw.contextRanges, panel, context, readContext,
+      signal: ctx.signal, stop, privateEvidence });
   }
 }
 
@@ -337,18 +334,13 @@ async function reviewSections({ ctx, label, panel, diff, lens, dimensions, revie
       if (raw.relatedSections.length > reviewLimits.related || raw.contextRanges.length > reviewLimits.contextRanges) {
         stop(`${reviewLimits.related} related sections and ${reviewLimits.contextRanges} pinned ranges per verdict`);
       }
-      let added = false;
       for (const next of raw.relatedSections) {
         if (!Number.isSafeInteger(next) || !diff.sections[next - 1]) stop('only inventoried sections can be read', 'unknown section');
-        if (next !== section?.id && !related.has(next)) {
-          related.set(next, diff.sections[next - 1]);
-          added = true;
-        }
+        if (next !== section?.id) related.set(next, diff.sections[next - 1]);
       }
       if (related.size > reviewLimits.related) stop(`${reviewLimits.related} related sections per verdict`);
-      const addedContext = await addPinnedReviewContext({ requests: raw.contextRanges, panel, context, readContext,
+      await addPinnedReviewContext({ requests: raw.contextRanges, panel, context, readContext,
         signal: ctx.signal, stop, privateEvidence });
-      if (!added && !addedContext) stop('one usable verdict after receiving requested evidence', 'repeated comparison without progress');
     }
   }
 }

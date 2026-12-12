@@ -39,20 +39,6 @@ function sourceBlock(got, request, revision) {
     (request.end > got.end ? `; requested end ${request.end}, shortened at EOF` : ''), got.text, ref);
 }
 
-function addExtent(extents, start, end) {
-  if (extents.some(([first, last]) => first <= start && last >= end)) return false;
-  extents.push([start, end]);
-  extents.sort(([a], [b]) => a - b);
-  for (let i = 1; i < extents.length;) {
-    if (extents[i - 1][1] + 1 < extents[i][0]) i++;
-    else {
-      extents[i - 1][1] = Math.max(extents[i - 1][1], extents[i][1]);
-      extents.splice(i, 1);
-    }
-  }
-  return true;
-}
-
 function selections(raw) {
   if (!raw || raw.__failed) hold('The independent candidate reviewer returned no usable response.');
   const { relatedSections, contextRanges, evidence = [] } = raw;
@@ -150,9 +136,7 @@ export async function reviewCandidateUnit({
     if (open().length) mandatory.push(getEvidence('open-findings'));
     if (activeSection) mandatory.push(patchBlock(activeSection));
     if (stage === 'inline') for (const section of sections) mandatory.push(patchBlock(section));
-    // The first targeted reread can assemble portions that were on different initial pages.
-    const seen = new Set();
-    const seenSections = new Set();
+    // Remember blob identity across rereads without tracking which extents are new.
     const source = new Map();
     let inspectedJointEvidence = false;
     let previous = null, batch = 0, turn = 0, note = '';
@@ -257,25 +241,17 @@ export async function reviewCandidateUnit({
           continue;
         }
         const requested = new Map();
-        let progress = false;
         let unavailable = false;
-        let observationsPending = false;
         for (const kind of actions.evidence) {
           const evidenceBlock = getEvidence(kind);
           if (!evidenceBlock) {
             unavailable = true;
             continue;
           }
-          if (kind === 'observations' && !observations.length) observationsPending = true;
-          const key = kind === 'open-findings' || kind === 'observations' ? digest([kind, evidenceBlock.text]) : kind;
-          if (!seen.has(key)) progress = true;
-          seen.add(key);
-          requested.set(key, evidenceBlock);
+          requested.set(kind, evidenceBlock);
         }
         for (const id of actions.relatedSections) {
           if (!Number.isSafeInteger(id) || id < 1 || !sections[id - 1]) hold('Requested candidate patch section is not inventoried.');
-          if (!seenSections.has(id)) progress = true;
-          seenSections.add(id);
           requested.set(`section:${id}`, patchBlock(sections[id - 1]));
           inspectedJointEvidence = true;
         }
@@ -297,19 +273,17 @@ export async function reviewCandidateUnit({
           }
           const part = sourceBlock(got, request, revision);
           const key = digest([revision, request.path]);
-          const known = source.get(key) ?? { blobHash: got.blobHash, object: got.object, totalLines: got.totalLines, extents: [] };
-          if (known.blobHash !== got.blobHash || known.object !== got.object || known.totalLines !== got.totalLines) {
+          const known = source.get(key);
+          if (known && (known.blobHash !== got.blobHash || known.object !== got.object || known.totalLines !== got.totalLines)) {
             hold('Requested source evidence is stale or conflicts with the pinned blob.');
           }
-          if (addExtent(known.extents, got.start, got.end)) progress = true;
-          source.set(key, known);
+          if (!known) source.set(key, { blobHash: got.blobHash, object: got.object, totalLines: got.totalLines });
           requested.set(digest(part.ref), part);
           inspectedJointEvidence = true;
         }
         if (unavailable) requested.set('lookup-status', block('lookup-status', 'Evidence lookup status',
           `One or more requested evidence selectors are unavailable. Use ${selectors}, relatedSections, or pinned contextRanges, ` +
           'or finish if the available evidence suffices. This notice is not candidate evidence.'));
-        if (!progress && !unavailable && !observationsPending) hold('The candidate reviewer requested only evidence it already received (no progress).');
         pendingBlocks = [...requested.values()];
       }
       batch++;

@@ -298,7 +298,7 @@ export function planReviewPrompt({ issue, repository, baseSha, endpoint, discove
     `For every open ID ${dimensions ? 'assigned to the consolidated reviewer' : 'from your lens'}, report an open or evidenced verified-resolved disposition on this exact revision. Omission does not close it. ${dimensions ? '' : 'Do not dispose another lens’s findings. '}For an external response, independently observe the named evidence at its source, or keep the finding open if it is unavailable or unverifiable.`,
     ...(contextProtocol ? [
       'Request the exact-base evidence you need: fullPlan=true or contextRanges with a repository-relative path and optional 1-based inclusive start/end. A path alone requests the whole file; omitted end reads through EOF.',
-      'You can ask for more evidence on a later turn. Context-only responses do not need final coverage. Request new evidence, not material you have already received. Do not issue final coverage until you have enough evidence and all requested pages have arrived.',
+      'You can ask for more evidence or reread pinned evidence on a later turn. Context-only responses do not need final coverage. Do not issue final coverage until you have enough evidence and all requested pages have arrived.',
       ...(context ? ['## Requested exact context', ...context] : []),
     ] : [
       'For read-only context, request fullPlan=true or contextRanges (path, start, end pinned to the exact base) before the final verdict. Request necessary context together.',
