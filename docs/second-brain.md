@@ -42,6 +42,9 @@ configuration loaded at open; reopen it after an intentional settings change.
 | `memoryRead` | None | `path`, `revision`, `text`, `entries` (`id` and `text`). |
 | `memoryAdd` | `id`, `text` | `path`, `id`, `revision`, `unchanged`. |
 | `memoryRevise` | `id`, `text`, `expectedRevision` | `path`, `id`, `revision`, `unchanged`. |
+| `noteCreate` | `scope`, `id`, `type`, `producer`, `text` or `handoff`, optional `links` | Note metadata and `unchanged`. |
+| `noteList` | `scope` or `currentScope`, optional `limit`, `maxEntries` | `scope`, `items` (note metadata), `complete`, `incomplete` (reason codes). |
+| `noteRead` | `ref`, optional `expectedRevision` | Note metadata and `text`. |
 
 For example, send `{"action":"search","scope":"Projects","query":"launch","limit":10}`.
 Library methods `status()` and `search(options?)` accept no required argument;
@@ -104,6 +107,70 @@ reading the entry before retrying. Callers choose what to save. Memory is
 context, not current verification, policy, or permission; nothing is captured
 or injected into prompts automatically.
 
+## Issue and session notes
+
+Use the same `noteCreate(request)`, `noteList(request)`, and `noteRead(request)`
+methods through the library or CLI. Each successful create stores a separate
+Markdown file below `writeDirectory`:
+
+| Scope | Request value | Directory under `writeDirectory` |
+| --- | --- | --- |
+| Issue | `{"kind":"issue","host":"github.com","repository":"owner/repo","issue":123}` | `notes/issues/github.com/owner/repo/123/` |
+| Session | `{"kind":"session","sessionId":"my-local-task"}` | `notes/sessions/my-local-task/` |
+
+Issue scopes require an explicit canonical GitHub hostname; host and repository
+are normalized to lowercase. Issue numbers are positive integers. Choose
+portable lowercase session and note IDs of up to 64 characters (letters, digits,
+`-`, `_`; start with a letter or digit; no Windows device names). A session ID is
+an opaque value the caller retains, not a path, credential, or proof of agent
+identity. Issue notes do not depend on a session or worktree.
+
+Metadata returned by the operations includes `ref` (`{scope,id}`), `path`,
+`revision`, `type`, `producer` (`{name,provenance}`), `createdAt` (UTC ISO 8601),
+and `links` (an array of refs). For `finding`, `progress`, and `question`, provide
+`text` as nonempty Markdown. For `handoff`, supply three Markdown strings under
+`handoff.verified`, `handoff.reported`, and `handoff.pending` instead of `text`:
+
+```json
+{
+  "action": "noteCreate",
+  "scope": {"kind":"issue","host":"github.com","repository":"owner/repo","issue":123},
+  "id": "cli-handoff",
+  "type": "handoff",
+  "producer": "Local CLI",
+  "handoff": {
+    "verified": "Replayed the failure on a temporary collection.",
+    "reported": "Another caller reported a stale cache.",
+    "pending": "Check whether rebuilding the cache clears the failure."
+  }
+}
+```
+
+The local interface always labels the supplied producer name `caller-reported`;
+it does not authenticate that name or attest any claim, including a caller's
+description of verified work. Notes are context, not delivery proof or authority.
+The file starts with versioned front matter (a single JSON metadata object between
+`---` lines), followed by editable Markdown. Keep metadata and its location intact
+when editing the body. Raw reads can inspect an invalid managed note for repair.
+
+Keep the `ref` to read the note from another process or include it in a new
+note's optional `links` (up to 16 existing refs). To follow a link, pass it to
+`noteRead`; the new note stores only the reference, not a copy of the linked body.
+Pass `currentScope` to list the caller's known task scope; an explicit `scope`
+overrides it. There is no implicit current directory or all-scopes listing.
+An absent scope directory returns a complete empty list without creating it.
+Lists contain metadata only and are bounded to 25 items by default (maximum
+100), 2,000 entries by default (maximum 10,000), and 32 MiB scanned. Inspect
+`complete` and `incomplete`: a limit or invalid/unreadable file can yield a
+partial list. Sorting by ID applies only to returned items.
+
+Repeating the same create request with the same ID returns the original note
+and creation time with `unchanged: true`; a different record at that ID
+conflicts. A competing writer can return `busy`; retry the same request after
+it settles. A missing reference returns `not-found`; to detect a changed note,
+send its known `revision` as `expectedRevision` in `noteRead`. No notes are
+created from transcripts or saved automatically.
+
 ## Write and error semantics
 
 Create uses an atomic no-overwrite publication; update requires the exact
@@ -133,7 +200,7 @@ The CLI returns `status: "ok"` plus result data, or an `error` code and message.
 - `unavailable`: `unavailable` for missing, changed or unusable storage;
   `write-unverified` when publication cannot be confirmed.
 - `error`: `invalid-config`, `invalid-request`, `outside-write-scope`,
-  `unsafe-path`, `not-found`, `too-large`, or `invalid-markdown`.
+  `unsafe-path`, `not-found`, `too-large`, `invalid-markdown`, or `invalid-note`.
 
 After an interruption, do not remove the lock while any writer is active.
 After verifying quiescence, inspect the target and exact `.workloom-stage-*.tmp`
@@ -144,5 +211,5 @@ clear the abandoned `.workloom-write.lock` and read the target again. Do not
 assume an unverified write failed, or blindly replay it over a manual edit.
 
 The store does not send documents, local paths, credentials, or session data
-to any hosted service. Callers decide what to read or write. Notes, message-board
+to any hosted service. Callers decide what to read or write. Message-board
 schemas, and other caller integrations belong to their own features.

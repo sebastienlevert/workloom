@@ -5,9 +5,11 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { githubHost, isCanonicalGitHubRepository } from '../skills/setup-repo/scripts/github-target.mjs';
 
 const maxFileBytes = 4 * 1024 * 1024;
 const maxConfigBytes = 64 * 1024;
+const maxScanBytes = 32 * 1024 * 1024;
 const lockName = '.workloom-write.lock';
 const stagePrefix = '.workloom-stage-';
 const readFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
@@ -32,6 +34,7 @@ const messages = {
   'not-found': 'The Markdown document or scope does not exist.',
   'too-large': 'The input or document exceeds the supported size.',
   'invalid-markdown': 'The document is not valid UTF-8 text.',
+  'invalid-note': 'The note has invalid or mismatched metadata. Read the raw Markdown before correcting it.',
   unavailable: 'The configured storage is unavailable or changed during the operation.',
   conflict: 'The document changed or the requested destination already exists.',
   'memory-format-conflict': 'Managed memory markers are incomplete or ambiguous. Read the raw Markdown before correcting them.',
@@ -54,7 +57,7 @@ const storageError = (error) => error instanceof SecondBrainError ? error : new 
 const stat = (path) => lstatSync(path, fileStat);
 const plainFile = (value) => value?.isFile() && value.nlink === 1n;
 
-const memoryId = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const portableId = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const memoryOpen = /^<!-- workloom:memory:v1:([a-z0-9][a-z0-9_-]{0,63}) -->$/;
 const memoryClose = '<!-- /workloom:memory -->';
 const memoryMarker = /^ {0,3}<!--\s*\/?workloom:memory\b/;
@@ -105,6 +108,71 @@ function documentPath(value) {
   const parts = segments(value);
   if (!markdown.test(parts.at(-1))) fail('invalid-request');
   return parts;
+}
+
+const noteTypes = new Set(['finding', 'progress', 'handoff', 'question']);
+const onlyKeys = (value, keys) => object(value) && Object.keys(value).every((key) => keys.includes(key));
+
+function noteScope(input) {
+  if (input?.kind === 'session' && onlyKeys(input, ['kind', 'sessionId']) &&
+      typeof input.sessionId === 'string' && portableId.test(input.sessionId)) {
+    segments(input.sessionId);
+    return { kind: 'session', sessionId: input.sessionId };
+  }
+  if (input?.kind !== 'issue' || !onlyKeys(input, ['kind', 'host', 'repository', 'issue']) ||
+      typeof input.host !== 'string' || typeof input.repository !== 'string' || !/^[A-Za-z0-9_./-]+$/.test(input.repository) ||
+      !Number.isSafeInteger(input.issue) || input.issue < 1) fail('invalid-request');
+  let host;
+  try { host = githubHost(input.host); } catch { fail('invalid-request'); }
+  const repository = input.repository.toLowerCase();
+  if (!isCanonicalGitHubRepository(repository)) fail('invalid-request');
+  segments(`${host}/${repository}`);
+  return { kind: 'issue', host, repository, issue: input.issue };
+}
+
+function noteRef(input) {
+  if (!onlyKeys(input, ['scope', 'id']) || typeof input.id !== 'string' || !portableId.test(input.id)) fail('invalid-request');
+  segments(`${input.id}.md`);
+  return { scope: noteScope(input.scope), id: input.id };
+}
+
+function noteLinks(input) {
+  if (!Array.isArray(input) || input.length > 16) fail('invalid-request');
+  const links = Array.from(input, noteRef);
+  if (new Set(links.map((ref) => JSON.stringify(ref))).size !== links.length) fail('invalid-request');
+  return links;
+}
+
+const noteDirectory = (scope) => scope.kind === 'issue'
+  ? ['notes', 'issues', scope.host, ...scope.repository.split('/'), String(scope.issue)]
+  : ['notes', 'sessions', scope.sessionId];
+const noteProducer = (name) => typeof name === 'string' && name.length <= 200 &&
+  name === name.trim() && name.length > 0 && name.isWellFormed() && !/[\x00-\x1f\x7f]/.test(name);
+
+function noteText(text) {
+  if (typeof text !== 'string' || !text.trim() || text.includes('\0') || !text.isWellFormed()) fail('invalid-markdown');
+  if (Buffer.byteLength(text) > maxFileBytes) fail('too-large');
+  return text;
+}
+
+function handoffText(input) {
+  const sections = [['verified', 'Verified work (caller-described)'], ['reported', 'Reported findings'], ['pending', 'Pending work']];
+  if (!onlyKeys(input, sections.map(([key]) => key)) || !sections.every(([key]) => Object.hasOwn(input, key))) fail('invalid-request');
+  return sections.map(([key, label]) => `## ${label}\n\n${noteText(input[key]).replace(/\r\n?/g, '\n')
+    .split('\n').map((line) => line ? `> ${line}` : '>').join('\n')}`).join('\n\n');
+}
+
+function decodeNote(document, expectedRef) {
+  const prefix = /^---\r?\n([^\r\n]+)\r?\n---\r?\n\r?\n/.exec(document.text);
+  if (!prefix) fail('invalid-note');
+  try {
+    const { workloomNote, ref, type, producer, createdAt, links } = JSON.parse(prefix[1]);
+    if (workloomNote !== 1 || JSON.stringify(noteRef(ref)) !== JSON.stringify(expectedRef) || !noteTypes.has(type) ||
+        !noteProducer(producer) || typeof createdAt !== 'string' || new Date(createdAt).toISOString() !== createdAt) fail('invalid-note');
+    return { path: document.path, revision: document.revision, ref: expectedRef, type,
+      producer: { name: producer, provenance: 'caller-reported' }, createdAt, links: noteLinks(links),
+      text: noteText(document.text.slice(prefix[0].length)) };
+  } catch { fail('invalid-note'); }
 }
 
 function readBytes(path, observed, limit) {
@@ -217,7 +285,6 @@ export function openSecondBrain() {
       const incomplete = new Set();
       const pending = [{ parts: prefix, ...start }];
       let entries = 0, bytes = 0;
-      const maxScanBytes = 32 * 1024 * 1024;
       scan: while (pending.length) {
         const parent = pending.pop();
         let handle;
@@ -359,7 +426,7 @@ export function openSecondBrain() {
     }
 
     function writeMemory(request, updating) {
-      if (!object(request) || typeof request.id !== 'string' || !memoryId.test(request.id) ||
+      if (!object(request) || typeof request.id !== 'string' || !portableId.test(request.id) ||
           (updating ? typeof request.expectedRevision !== 'string' || !/^[0-9a-f]{64}$/.test(request.expectedRevision)
             : request.expectedRevision !== undefined)) fail('invalid-request');
       const { id, expectedRevision } = request;
@@ -390,6 +457,89 @@ export function openSecondBrain() {
       return { ...result, id };
     }
 
+    const noteParts = (ref) => [...writeParts, ...noteDirectory(ref.scope), `${ref.id}.md`];
+    function readNote(ref, expectedRevision) {
+      const document = readDocument(noteParts(ref));
+      if (expectedRevision !== undefined && expectedRevision !== document.revision) fail('conflict');
+      return decodeNote(document, ref);
+    }
+
+    function createNote(request) {
+      if (!object(request)) fail('invalid-request');
+      const { type, producer, links: rawLinks = [], text: rawText, handoff } = request;
+      const ref = noteRef({ scope: request.scope, id: request.id });
+      if (!noteTypes.has(type) || !noteProducer(producer) ||
+          (type === 'handoff' ? rawText !== undefined : handoff !== undefined)) fail('invalid-request');
+      const text = noteText(type === 'handoff' ? handoffText(handoff) : rawText);
+      const links = noteLinks(rawLinks);
+      const retry = () => {
+        let note;
+        try { note = readNote(ref); } catch (error) {
+          if (error.code === 'not-found') return;
+          if (error.code === 'invalid-note') fail('conflict');
+          throw error;
+        }
+        const { text: storedText, ...summary } = note;
+        if (type !== note.type || producer !== note.producer.name || storedText !== text ||
+            JSON.stringify(links) !== JSON.stringify(note.links)) fail('conflict');
+        return { ...summary, unchanged: true };
+      };
+      const existing = retry();
+      if (existing) return existing;
+      for (const link of links) readNote(link);
+      const createdAt = new Date().toISOString();
+      const metadata = { workloomNote: 1, ref, type, producer, createdAt, links };
+      try {
+        const result = write({ path: noteParts(ref).join('/'), text: `---\n${JSON.stringify(metadata)}\n---\n\n${text}` }, false);
+        return { ...result, ref, type, producer: { name: producer, provenance: 'caller-reported' }, createdAt, links };
+      } catch (error) {
+        if (error.code === 'conflict') {
+          const settled = retry();
+          if (settled) return settled;
+        }
+        throw error;
+      }
+    }
+
+    function listNotes(request) {
+      if (!object(request)) fail('invalid-request');
+      const { scope, currentScope, limit = 25, maxEntries = 2_000 } = request;
+      const selected = noteScope(scope === undefined ? currentScope : scope);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
+          !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 10_000) fail('invalid-request');
+      const items = [], incomplete = new Set();
+      let parent;
+      try { parent = directory([...writeParts, ...noteDirectory(selected)]); } catch (error) {
+        if (error.code === 'not-found') return { scope: selected, items, complete: true, incomplete: [] };
+        throw error;
+      }
+      let entries = 0, bytes = 0;
+      verifyDirectory(parent.path, parent.info);
+      const handle = opendirSync(parent.path);
+      try {
+        for (let entry; (entry = handle.readSync());) {
+          if (++entries > maxEntries) { incomplete.add('entry-limit'); break; }
+          const id = entry.name.endsWith('.md') ? entry.name.slice(0, -3) : '';
+          if (!portableId.test(id)) continue;
+          if (bytes + maxFileBytes > maxScanBytes) { incomplete.add('byte-limit'); break; }
+          try {
+            const ref = noteRef({ scope: selected, id });
+            const document = readDocument(noteParts(ref));
+            bytes += Buffer.byteLength(document.text);
+            const { text: _text, ...summary } = decodeNote(document, ref);
+            if (items.length === limit) { incomplete.add('result-limit'); break; }
+            items.push(summary);
+          } catch (error) {
+            if (error.code === 'unavailable') throw error;
+            incomplete.add(error.code === 'invalid-note' ? 'invalid-note' : 'unreadable');
+          }
+        }
+      } finally { handle.closeSync(); }
+      verifyDirectory(parent.path, parent.info);
+      items.sort((a, b) => a.ref.id < b.ref.id ? -1 : a.ref.id > b.ref.id ? 1 : 0);
+      return { scope: selected, items, complete: !incomplete.size, incomplete: [...incomplete] };
+    }
+
     const operation = (fn) => (...args) => {
       try { return fn(...args); } catch (error) { throw storageError(error); }
     };
@@ -409,6 +559,13 @@ export function openSecondBrain() {
       }),
       memoryAdd: operation((request) => writeMemory(request, false)),
       memoryRevise: operation((request) => writeMemory(request, true)),
+      noteCreate: operation(createNote),
+      noteList: operation(listNotes),
+      noteRead: operation((request) => {
+        if (!object(request) || (request.expectedRevision !== undefined &&
+            (typeof request.expectedRevision !== 'string' || !/^[0-9a-f]{64}$/.test(request.expectedRevision)))) fail('invalid-request');
+        return readNote(noteRef(request.ref), request.expectedRevision);
+      }),
     });
   } catch (error) {
     throw storageError(error);
