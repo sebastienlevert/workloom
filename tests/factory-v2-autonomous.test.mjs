@@ -1399,7 +1399,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       native.result = result;
       return result;
     };
-    return { state, runs, journal, start, run, action, reviewerName: Object.keys(workflow.meta.agents)[0] };
+    return { state, runs, journal, start, run, action, workflow, reviewerName: Object.keys(workflow.agents)[0] };
   }
 
   const cleanReview = (extra = {}) => ({
@@ -2209,6 +2209,50 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       assert.ok(args.includes('--stat'));
       return { stdout: 'Fixture stat' };
     },
+  });
+
+  test('#218 declared reviewer registration reaches consolidated Plan and candidate review', async (t) => {
+    for (const available of [true, false]) await t.test(available ? 'registered role' : 'missing role', async () => {
+      const fx = beginRepairScenario();
+      const admission = await fx.start({ reviewTopology: undefined });
+      const lenses = fx.runs.get(admission.runId).args.reviewLenses;
+      const role = Object.freeze({});
+      const registered = Object.fromEntries(Object.keys(fx.workflow.agents ?? {}).map((name) => [name, role]));
+      const calls = { plan: 0, review: 0, build: 0 };
+      const result = await fx.run(admission, (prompt, { label, agent }) => {
+        if (label.startsWith('v2:build:')) {
+          calls.build++;
+          assert.equal(agent, undefined);
+          return buildHead(fx.state);
+        }
+        calls.review++;
+        assert.equal(agent, role);
+        assert.ok(prompt.includes(`Required lens coverage (return these names in lensCoverage): ${JSON.stringify(lenses)}`));
+        return cleanReview({ lensCoverage: lenses, contextRanges: [] });
+      }, {
+        afterContext(ctx) { ctx.agents = available ? registered : {}; },
+        planHandler(_prompt, { label, agent }) {
+          calls.plan++;
+          if (label.startsWith('v2:plan:')) {
+            assert.equal(agent, undefined);
+            return planDraft();
+          }
+          assert.equal(agent, role);
+          return { verdict: 'clean', lensCoverage: lenses };
+        },
+      });
+      if (available) {
+        assert.equal(result.status, 'verified-draft', result.blocker);
+        assert.deepEqual(calls, { plan: 2, review: 1, build: 1 });
+      } else {
+        assert.equal(result.status, 'blocked');
+        assert.match(result.blocker, /configured independent reviewer role is unavailable/);
+        assert.deepEqual(calls, { plan: 0, review: 0, build: 0 });
+        assert.equal(fx.state.pr, null);
+        assert.equal(fx.state.validateCalls, 0);
+        assert.deepEqual(fx.state.comments, []);
+      }
+    });
   });
 
   test('#216 default admission uses one independent reviewer through Plan and candidate corrections', async () => {
