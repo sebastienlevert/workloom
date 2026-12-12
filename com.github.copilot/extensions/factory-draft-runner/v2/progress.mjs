@@ -2,6 +2,29 @@ import { stripVTControlCharacters } from 'node:util';
 import { githubRoot, isCanonicalGitHubRepository } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { localTimestamp } from '../progress.mjs';
 import { sanitizeText } from './sanitize.mjs';
+import { decisionInvocation, describeDecision } from './decision.mjs';
+
+export function formatDecisionStatus(decision) {
+  const states = {
+    pending: 'No verified delivery yet.',
+    unconfirmed: 'Delivery could not be confirmed; no answer was accepted.',
+    unavailable: 'Trusted native developer input is unavailable; no answer was accepted.',
+    cancelled: 'Native input was cancelled; no answer was accepted.',
+    invalid: 'Native input did not contain a valid selection; no answer was accepted.',
+    stale: 'The exact candidate or its evidence could not be verified; no answer was accepted.',
+    answered: 'Verified native selection recorded; no successor implied.',
+    held: 'The developer chose to leave the work held.',
+  };
+  return sanitizeText([
+    describeDecision(decision),
+    `Developer input: ${states[decision.state]}`,
+    ...(decision.deliveryReason ? [decision.deliveryReason] : []),
+    `Status: workloom_factory_runner ${JSON.stringify(decisionInvocation(decision, 'status'))}`,
+    ...(decision.state === 'held' ? [] : [
+      `In the original parent session, to reopen or continue when native input is available: workloom_factory_runner ${JSON.stringify(decisionInvocation(decision, 'continue'))}`,
+    ]),
+  ].join('\n\n'));
+}
 
 const thinkingLabels = {
   none: 'None',
@@ -207,6 +230,7 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
     if (outcome.blocker) {
       table.push('', `Blocker: ${sanitizeText(outcome.blocker)}`);
     }
+    if (outcome.decision) table.push('', formatDecisionStatus(outcome.decision));
     return sanitizeText([...header, ...table].join('\n'));
   }
 

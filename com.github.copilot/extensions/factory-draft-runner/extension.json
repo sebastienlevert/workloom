@@ -4,7 +4,7 @@
   "tools": [
     {
       "name": "workloom_factory_runner",
-      "description": "List active Workloom workflows in this session, start, inspect or resume an exact run, retry an eligible settled Triage, Plan Critique, private base-drift or no-effect Implement preflight hold, export/adopt a proof checkpoint, or promote a verified single-issue draft under fresh explicit merge authority.",
+      "description": "List active Workloom workflows, start, inspect or resume an exact run, retry an eligible settled hold, export/adopt a proof checkpoint, reopen a Factory v2 developer decision, or promote a verified single-issue draft under fresh explicit merge authority.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
@@ -12,6 +12,11 @@
         "properties": {
           "action": { "type": "string", "enum": ["overview", "start", "status", "resume", "retry", "checkpoint", "continue", "promote"] },
           "checkpoint": { "type": "object" },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "Only for action continue with engine v2 and the exact host, repository and issue. Reopens the journaled decision through native developer input; never supply an answer."
+          },
           "retryEvidence": {
             "type": "object",
             "additionalProperties": false,

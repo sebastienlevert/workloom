@@ -6,9 +6,11 @@ import { digest } from '../journal.mjs';
 import { executionModeHold } from '../human-input.mjs';
 import { workflowV2Name } from './workflow.mjs';
 import { sanitizeText } from './sanitize.mjs';
-import { deliveryLedger, outstandingDelivery } from './evidence.mjs';
+import { defaultReviewLenses, deliveryLedger, itemProgress, outstandingDelivery, readItemEvidence } from './evidence.mjs';
+import { askDecision, decisionStatus, readDecision, readDecisionAnswer, uncertainDecisionPublication,
+  verifyDecisionCandidate, v2IssueKey } from './decision.mjs';
+import { formatDecisionStatus } from './progress.mjs';
 import { createReality } from './reality.mjs';
-import { defaultReviewLenses, itemProgress, readItemEvidence } from './evidence.mjs';
 import { canContinuePlanHold, planProgressText } from './plan.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
@@ -51,10 +53,7 @@ function bindV2Scope(input) {
   };
 }
 
-export function v2IssueKey({ host, repository, issue }) {
-  const stored = storedGitHubHost(host);
-  return `v2:kickoff:${stored ? `host-${digest([stored, repository])}` : repository}#${issue}`;
-}
+export { v2IssueKey };
 
 function attemptReservationKey(baseKey, attempt) {
   return `${baseKey}:attempt-${attempt}:reserve`;
@@ -259,6 +258,7 @@ export function formatV2Status(native, record, journal) {
       : native.status === 'running'
         ? `Active phase: ${currentPhase}.`
         : `Status: ${statusLabel}${iterInfo}`;
+  const decision = decisionStatus(journal, readDecision(journal, record.runId));
   let ownerAction;
   if (res.planHold && journal && Number.isSafeInteger(res.planHold.round)) {
     const key = `${record.repairItem?.key ?? record.predecessorRunIds?.[0] ?? record.runId}:plan-v3`;
@@ -293,15 +293,40 @@ export function formatV2Status(native, record, journal) {
     ...(res.planHold && canContinuePlanHold(res.planHold.kind, res.planHold.round, record.planSettings?.maximum)
       ? ['After supplying the missing evidence or correction, start a same-item continuation to use the remaining Plan rounds.']
       : []),
+    ...(record.decisionSuccessor ? [`Continued from developer request ${record.decisionSuccessor.requestId}; finite allowance added: ${record.decisionSuccessor.increment}.`] : []),
+    ...(decision ? ['', formatDecisionStatus(decision)] : []),
   ].join('\n');
 }
 
-export async function handleV2Action({ session, journal, workflowV2, args, invocation, models,
+async function admit({ session, journal, workflowV2, baseKey, attempt, workflowArgs, record }) {
+  const { scope } = record;
+  const admitted = await session.workflow.start(workflowV2 ?? workflowV2Name, {
+    args: workflowArgs, notifyOnComplete: true, logPhaseNames: false,
+  });
+  assert(typeof admitted?.runId === 'string' && admitted.runId, 'Workflow start did not return a verified runId');
+  record = { version: 2, engine: 'v2', attempt, ...record, runId: admitted.runId, workflowArgs, createdAt: Date.now() };
+  assert(journal.claim(attemptNativeKey(baseKey, attempt), record), 'Native run receipt already claimed');
+  return reportRun(admitted, record, journal);
+}
+
+function reportRun(native, record, journal) {
+  return {
+    engine: 'v2', runId: native.runId, nativeStatus: native.status,
+    issue: `${githubRoot(record.scope)}/issues/${record.scope.issue}`, endpoint: record.scope.endpoint,
+    result: native.result ?? null,
+    ...(record.decisionSuccessor && { continuation: record.decisionSuccessor }),
+    ...(readDecision(journal, record.runId) && { decision: decisionStatus(journal, readDecision(journal, record.runId)) }),
+    report: formatV2Status(native, record, journal),
+  };
+}
+
+export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality,
   observeRequest = observeV2Request,
   verifyActor = (scope, signal) => createReality(scope).readDeliveryActor({ signal }),
 }) {
   const action = args.action;
-  assert(['start', 'status', 'resume', 'promote'].includes(action), `Unsupported Factory v2 action "${action}"`);
+  assert(['start', 'status', 'resume', 'promote', 'continue'].includes(action), `Unsupported Factory v2 action "${action}"`);
+  if (action !== 'continue') assert(args.requestId === undefined, 'Decision request IDs require explicit continuation');
 
   if (action === 'start' || action === 'promote') {
     const scope = bindV2Scope(args.scope);
@@ -331,6 +356,16 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       const native = previousNative = await session.workflow.getRun(latest.record.runId);
       assert(native?.runId === latest.record.runId, 'Native run identity differs from the admission receipt');
       assert(!native.workflowName || native.workflowName === workflowV2Name, 'Native run is not the bound Factory v2 workflow.');
+      if (readDecision(journal, native.runId)) return reportRun(native, latest.record, journal);
+      const attemptKey = `${baseKey}:attempt-${latest.attempt}`;
+      if (latest.record.decisionSuccessor && (!journal.read(`${attemptKey}:decision-boundary-passed`) ||
+          uncertainDecisionPublication(journal, attemptKey))) {
+        return reportRun(native, latest.record, journal);
+      }
+      if (latest.record.decisionSuccessor && !latest.record.repairItem &&
+          !['verified-draft', 'verified-ready', 'pending-ci', 'merged'].includes(native.result?.status)) {
+        return reportRun(native, latest.record, journal);
+      }
       const isTerminal = ['completed', 'cancelled'].includes(native.status);
       const alreadyMerged = native.status === 'completed' && native.result?.status === 'merged';
       if (!isTerminal || alreadyMerged) {
@@ -417,8 +452,10 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
             engine: 'v2', runId: native.runId, nativeStatus: native.status, result: native.result,
             report: formatV2Status(native, record, journal),
           };
+          const allowance = record.legacyAllowance ?? 0;
           const recorded = [record.legacyMaximum, reservation?.legacyMaximum,
-            native.result?.iterationMaximum, native.args?.maxIterations].filter((value) => value !== undefined);
+            native.result?.iterationMaximum === undefined ? undefined : native.result.iterationMaximum - allowance,
+            native.args?.maxIterations === undefined ? undefined : native.args.maxIterations - allowance].filter((value) => value !== undefined);
           if (!maxima.size && !recorded.length) {
             return holdLegacy('the original legacy iteration maximum is missing, invalid, or inconsistent');
           }
@@ -475,7 +512,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       ...(admission ? { admission } : {}),
       ...(promotion ? { promotion } : {}),
       ...(reconcileOnly ? { reconcileOnly } : {}),
-      ...(repairItem ? { repairItem } : { legacyMaximum, predecessorRunIds }),
+      ...(repairItem ? { repairItem } : { legacyMaximum, legacyAllowance: predecessor?.legacyAllowance ?? 0, predecessorRunIds }),
     };
     assert(args.reviewTopology === undefined || ['consolidated', 'separate'].includes(args.reviewTopology),
       'Review topology must be consolidated or separate.');
@@ -539,7 +576,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       ...(args.repoDir ? { repoDir: args.repoDir } : {}),
       publishPlan: args.publishPlan === true,
       ...(repairItem ? { repairItem } : {
-        maxIterations: legacyMaximum,
+        maxIterations: legacyMaximum + (predecessor?.legacyAllowance ?? 0),
         predecessorRunIds,
       }),
       maxPlanRounds: planSettings.maximum,
@@ -549,38 +586,111 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       planReviewLenses: planSettings.lenses,
       ...(phaseSettings ? { phases: phaseSettings } : {}),
       models: models ?? defaultModels(),
+      ...(predecessor?.workflowArgs?.productDecisionRunId && { productDecisionRunId: predecessor.workflowArgs.productDecisionRunId }),
     };
-    const admitted = await session.workflow.start(workflowV2 ?? workflowV2Name, {
-      args: workflowArgs,
-      notifyOnComplete: true,
-      logPhaseNames: false,
-    });
-    assert(typeof admitted?.runId === 'string' && admitted.runId, 'Workflow start did not return a verified runId');
-    const record = { version: 2, engine: 'v2', attempt: nextAttempt, runId: admitted.runId, ...binding, planSettings,
-      ...(reviewTopology && { reviewTopology }),
-      ...(repairItem ? { repairItem, ...(reviewLenses ? { reviewLenses } : {}), ...(phaseSettings ? { phaseSettings } : {}) } :
-        { legacyMaximum, predecessorRunIds }), createdAt: Date.now() };
-    assert(journal.claim(attemptNativeKey(baseKey, nextAttempt), record), 'Native run receipt already claimed');
-    return {
-      engine: 'v2',
-      runId: admitted.runId,
-      nativeStatus: admitted.status,
-      issue: `${githubRoot(scope)}/issues/${scope.issue}`,
-      endpoint: scope.endpoint,
-      result: admitted.result ?? null,
-      report: formatV2Status(admitted, record, journal),
-    };
+    return admit({ session, journal, workflowV2, baseKey, attempt: nextAttempt, workflowArgs, record: {
+      ...binding, planSettings, ...(reviewTopology && { reviewTopology }),
+      ...(repairItem && { ...(reviewLenses && { reviewLenses }), ...(phaseSettings && { phaseSettings }) }),
+    } });
   }
 
   const target = { repository: args.repository, issue: args.issue, host: storedGitHubHost(args.host) };
   assert(isCanonicalGitHubRepository(target.repository) && Number.isSafeInteger(target.issue) && target.issue > 0,
     'Exact repository and issue are required');
-  const latest = latestV2Attempt(readV2Attempts(journal, v2IssueKey(target)));
-  if (!latest.record) return null;
+  const baseKey = v2IssueKey(target);
+  const attempts = readV2Attempts(journal, baseKey);
+  const latest = latestV2Attempt(attempts);
+  if (!latest.record) return latest.reservation ? {
+    engine: 'v2', status: 'admission-uncertain',
+    report: `Factory v2 attempt ${latest.attempt} has no verified native receipt. Inspect session runs; do not retry an uncertain start.`,
+  } : null;
 
   const native = await session.workflow.getRun(latest.record.runId);
   assert(native?.runId === latest.record.runId, 'Native run identity differs from the admission receipt');
+  if (action === 'continue') {
+    assert(args.engine === 'v2' && typeof args.host === 'string' && /^[a-f0-9]{64}$/.test(args.requestId ?? '') &&
+      Object.keys(args).every((key) => ['action', 'engine', 'host', 'repository', 'issue', 'requestId'].includes(key)),
+    'Decision continuation accepts only the exact engine, host, issue and request ID, never an answer or execution options.');
+    const request = readDecision(journal, native.runId);
+    assert(request?.id === args.requestId && digest(request.scope) === digest(latest.record.scope) &&
+      request.sessionId && request.sessionId === session.sessionId &&
+      invocation?.sessionId === session.sessionId && !invocation.agentId,
+    'Decision is stale, mismatched, already continued or not owned by this root session.');
+    const originalAdmission = latest.record.admission;
+    const verifyOriginalAuthority = async () => {
+      assert(latest.reservation && digest(latest.reservation.scope) === digest(request.scope) &&
+        digest(latest.reservation.admission ?? null) === digest(originalAdmission ?? null) &&
+        !latest.record.reconcileOnly && !latest.record.promotion,
+      'The decision predecessor does not have a valid original reservation.');
+      if (!originalAdmission) {
+        assert(request.scope.endpoint === 'draft', 'Legacy continuation cannot grant ready or merge authority.');
+        return;
+      }
+      const original = originalAdmission.request;
+      assert(original.sessionId === session.sessionId, 'Decision predecessor belongs to another owning session.');
+      const observed = await observeRequest({ session, scope: request.scope, action: original.action, original });
+      const actor = await verifyActor(request.scope, invocation.signal);
+      assert(digest(observed) === digest(original) && actor?.id === originalAdmission.actor.id &&
+        actor.login.toLowerCase() === request.scope.actor.toLowerCase(),
+      'Original request or executing actor changed before decision continuation.');
+    };
+    await verifyOriginalAuthority();
+    const hold = await executionModeHold(session);
+    if (hold) return hold;
+    const detail = await session.workflow.getRunDetail(native.runId);
+    if (['paused', 'halted', 'error'].includes(native.status) && detail?.runId === native.runId &&
+        detail.status === native.status && detail.liveAgentCount === 0) {
+      invocation.signal?.throwIfAborted();
+      const resumed = await session.workflow.resume(native.runId, { notifyOnComplete: true, logPhaseNames: false });
+      assert(resumed?.runId === native.runId, 'Resumed decision boundary differs from the original run.');
+      const reported = reportRun(resumed, latest.record, journal);
+      return { ...reported, report: `${reported.report}\n\nReopened only to settle the durable boundary after interruption. Invoke continue again once settled.` };
+    }
+    assert((native.status === 'completed' && native.result?.decision?.id === request.id ||
+      native.status === 'cancelled' && !native.result) &&
+      detail?.runId === native.runId && detail.status === native.status && detail.liveAgentCount === 0,
+    'Decision predecessor is not verifiably settled.');
+    const previousArgs = latest.record.workflowArgs ?? native.args;
+    assert(previousArgs && digest(previousArgs.scope) === digest(request.scope), 'Predecessor execution settings are missing or changed.');
+    const reality = realityFactory({ ...request.scope, repoDir: previousArgs.repoDir });
+    const verify = async () => {
+      await verifyOriginalAuthority();
+      return verifyDecisionCandidate(request, { reality, scope: request.scope, signal: invocation.signal });
+    };
+    await askDecision({ session, journal, request, signal: invocation.signal, verify });
+    const answer = readDecisionAnswer(journal, request);
+    if (!answer || answer.selection === 'hold') return reportRun(native, latest.record, journal);
+    try { await verify(); } catch (error) {
+      invocation.signal?.throwIfAborted();
+      return { ...reportRun(native, latest.record, journal), status: 'stale-decision', reason: sanitizeText(error.message) };
+    }
+    invocation.signal?.throwIfAborted();
+    const attempt = latest.attempt + 1;
+    const increment = answer.selection === 'grant-one' && request.kind === 'exhaustion' ? 1 : 0;
+    const decisionSuccessor = { fromRunId: native.runId, requestId: request.id, increment, attempt };
+    const { scope, repairItem: priorItem, reviewLenses, planSettings, reviewTopology, phaseSettings } = latest.record;
+    const repairItem = priorItem && { ...priorItem, predecessor: native.runId, attempt, maximum: priorItem.maximum + increment };
+    const legacyMaximum = repairItem ? undefined : latest.record.legacyMaximum ?? request.budget.maximum;
+    const legacyAllowance = repairItem ? undefined : (latest.record.legacyAllowance ?? 0) + increment;
+    const predecessorRunIds = repairItem ? undefined : [...new Set([...(previousArgs.predecessorRunIds ?? []), native.runId])];
+    assert(request.budget.maximum === (priorItem?.maximum ?? legacyMaximum + legacyAllowance - increment),
+      'Decision budget differs from its predecessor admission.');
+    const admission = originalAdmission && { ...originalAdmission, attempt };
+    const record = { scope, decisionSuccessor, ...(admission && { admission }), planSettings,
+      ...(reviewTopology && { reviewTopology }), ...(phaseSettings && { phaseSettings }),
+      ...(repairItem ? { repairItem, reviewLenses }
+      : { legacyMaximum, legacyAllowance, predecessorRunIds }) };
+    if (!journal.claim(attemptReservationKey(baseKey, attempt), { version: 2, engine: 'v2', attempt,
+      ...record, reservedAt: Date.now() })) {
+      return { engine: 'v2', status: 'admission-conflict', report: 'This decision already reserved a successor. Inspect exact issue status.' };
+    }
+    const workflowArgs = { ...previousArgs, scope, decisionSuccessor, ...(admission && { admission }),
+      ...(request.kind === 'tradeoff' && { productDecisionRunId: request.runId }),
+      ...(repairItem ? { repairItem } : { maxIterations: legacyMaximum + legacyAllowance, predecessorRunIds }) };
+    return admit({ session, journal, workflowV2, baseKey, attempt, workflowArgs, record });
+  }
   if (action === 'resume') {
+    if (readDecision(journal, native.runId)) return reportRun(native, latest.record, journal);
     assert(['paused', 'halted', 'error'].includes(native.status), `Factory v2 run ${latest.record.runId} is ${native.status}, not resumable`);
     const { scope, admission } = latest.record;
     assert(latest.reservation && digest(latest.reservation.scope) === digest(scope) &&
@@ -603,15 +713,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     };
   }
 
-  return {
-    engine: 'v2',
-    runId: native.runId,
-    nativeStatus: native.status,
-    issue: `${githubRoot(latest.record.scope)}/issues/${latest.record.scope.issue}`,
-    endpoint: latest.record.scope.endpoint,
-    result: native.result ?? null,
-    report: formatV2Status(native, latest.record, journal),
-  };
+  return reportRun(native, latest.record, journal);
 }
 
 export function findV2Record(journal, target) {

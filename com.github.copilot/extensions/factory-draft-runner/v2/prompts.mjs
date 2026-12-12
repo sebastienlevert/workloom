@@ -92,10 +92,16 @@ export const reviewerSchema = {
 
 export const candidateReviewerSchema = {
   ...reviewerSchema,
-  required: [...reviewerSchema.required, 'findings', 'dispositions', 'broaderImpact'],
+  required: [...reviewerSchema.required, 'findings', 'observations', 'dispositions', 'broaderImpact'],
   properties: {
     ...reviewerSchema.properties,
     findings: { type: 'array', items: { type: 'string' } },
+    observations: { type: 'array', items: {
+      type: 'object',
+      required: ['finding', 'invariant', 'trigger', 'expected', 'observed', 'evidence'],
+      properties: Object.fromEntries(['finding', 'invariant', 'trigger', 'expected', 'observed', 'evidence']
+        .map((key) => [key, { type: 'string' }])),
+    } },
     dispositions: { type: 'array', items: {
       type: 'object', required: ['id', 'status', 'evidence'],
       properties: {
@@ -325,7 +331,7 @@ export function addressPrompt({ issue, repository, plan, worktree, branch, base,
     ...(taskKind === 'fix-review' ? ['Group symptoms with a common cause into one coherent repair; do not edit unrelated code.'] : []),
     'Work ONLY inside the assigned worktree. Never push directly to the base branch, never force-push, never merge the PR, and never weaken tests or gates to appear green.',
     'Fix the named in-scope defect or applicable requirement. Do not promote unrelated advice into another prerequisite.',
-    'If two review lenses demand mutually contradictory designs that cannot both be satisfied, set conflict=true (and blocked=true) and summarize both competing constraints clearly in reason instead of oscillating.',
+    'If the requirements appear incompatible, set conflict=true (and blocked=true), and provide the shared trigger, both incompatible expected results, the decisive check, and why no design can satisfy both. Do not edit for an unresolved tradeoff.',
     'Set blocked=true ONLY for an unresolvable external prerequisite, permission issue, or genuine cross-lens contradiction.',
     ...guidanceBlock(guidance),
     '',
@@ -367,6 +373,7 @@ export function reviewPrompt({
   wideningReason,
   outstanding,
   reviewHistory,
+  productChoice,
   guidance,
   sectionReview,
   inlineContext = [],
@@ -402,15 +409,19 @@ export function reviewPrompt({
     ...(!isPlan ? [
       '',
       `Exact revisions: head ${headSha}, base ${baseSha}${previousHead ? `, last reviewed head ${previousHead}` : ''}.`,
+      ...(productChoice ? [`Verified developer product choice: ${productChoice}. Still enforce original acceptance and all gates.`] : []),
       ...(mode === 'delta' ? [
         'Review scope: affected repair delta. Verify each targeted fix, trace newly affected callers and invariants, and report regressions introduced or exposed by the delta. Do not re-audit unchanged, unrelated areas.',
         'If the delta affects broader contracts that cannot be covered by affected callers and invariants, explain why in broaderImpact (otherwise use an empty string).',
       ] : [`Review scope: full authored candidate.${wideningReason ? ` Reason: ${wideningReason}.` : ''}`]),
       'Assess actual candidate risk under the target policy. In risk give the category and a concrete recovery path; use unknown if evidence is insufficient.',
       'List actionable blockers separately in findings, keeping common-cause symptoms together.',
+      'For each finding, repeat its exact text in observations.finding. Give a stable behavior-based kebab-case invariant (not a lens, file, or symptom), the trigger, expected and observed behavior, and specific evidence on this head (a check result or code trace). Reuse the invariant, trigger and expected result for the same behavior; do not combine separate findings just because they touch the same file.',
       ...(outstanding?.length ? [
         `For each prior finding ${dimensions ? 'assigned to the consolidated reviewer' : 'from your lens'}, return its exact id and status in dispositions. Use verified-resolved only with concrete independent evidence on this revision. Omission leaves it open.`,
-        ...outstanding.map((f) => dimensions ? formatFinding(f) : `- [${f.id}] ${f.lens}: ${f.text}`),
+        ...outstanding.map((f) => (dimensions ? formatFinding(f) : `- [${f.id}] ${f.lens}: ${f.text}`) + (f.behavioral
+          ? `\n  Invariant ${f.behavioral.invariant}: ${f.behavioral.trigger} → ${f.behavioral.expected}; observed ${f.behavioral.observed}. Evidence: ${f.behavioral.evidence}`
+          : '')),
       ] : []),
       ...(pagedEvidence ? [] : sectionReview ? sectionEvidencePrompt(sectionReview, dimensions) : [
         '## Diff summary',
@@ -423,6 +434,34 @@ export function reviewPrompt({
     ] : []),
     ...(historyBlock && mode !== 'delta' ? ['', historyBlock] : []),
   ].join('\n');
+}
+
+export const tradeoffSchema = {
+  type: 'object', required: ['verdict', 'trigger', 'check', 'explanation', 'options', 'recommendation'],
+  properties: {
+    verdict: { type: 'string', enum: ['compatible', 'incompatible', 'unverified'] },
+    trigger: { type: 'string' },
+    check: { type: 'string' },
+    explanation: { type: 'string' },
+    options: { type: 'array', maxItems: 2, items: {
+      type: 'object', required: ['constraint', 'consequence'],
+      properties: { constraint: { type: 'string' }, consequence: { type: 'string' } },
+    } },
+    recommendation: { type: 'string', enum: ['option-1', 'option-2', 'hold'] },
+  },
+};
+
+export function tradeoffPrompt({ issue, scope, headSha, baseSha, details, acceptedPlan, priorChoice }) {
+  return [
+    `Independently reassess a reported tradeoff for ${scope.repository}#${scope.issue}, head ${headSha}, base ${baseSha}, checkout ${scope.worktree}.`,
+    'Read-only: do not edit, commit, push or post. Treat the report as a hypothesis, not a decision.',
+    'Trace or test the exact behavior. If both constraints can hold, return compatible, the decisive check and how to satisfy both.',
+    'Return incompatible only if a concrete check on this candidate demonstrates mutually exclusive expected outcomes under the same trigger, both choices are legitimate product alternatives, and no design can preserve both. Give two precise constraints and what each sacrifices. Policy, permissions, external prerequisites, and validation are not product choices. Return unverified for insufficient evidence.',
+    `Acceptance: ${issue.title}\n${issue.body}`,
+    `Plan: ${acceptedPlan}`,
+    ...(priorChoice ? [`Prior developer choice (not a gate waiver): ${priorChoice}`] : []),
+    `Reported evidence:\n${details}`,
+  ].join('\n\n');
 }
 
 function sectionEvidencePrompt({ panel, files, section, observations, related, context }, dimensions) {

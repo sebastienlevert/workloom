@@ -10,6 +10,8 @@ import {
   consolidatedSectionReviewerSchema,
   reviewPrompt,
   reviewerSchema,
+  tradeoffPrompt,
+  tradeoffSchema,
   sectionReviewerSchema,
 } from './prompts.mjs';
 import { createV2Reporter } from './progress.mjs';
@@ -21,24 +23,19 @@ import { createPlanReview, PlanHold } from './plan.mjs';
 import { digest, journalRecordFits } from '../journal.mjs';
 import {
   assessFindings, boundedText, byteHash, completeDiff, deliveryLedger, defaultReviewLenses, exactLensCoverage, findingLensLabel,
-  formatFinding, inlineReviewReceiptKey, issueAcceptance, itemProgress, mergeCandidateFinding, outstandingDelivery, patchManifest,
+  formatFinding, inlineReviewReceiptKey, issueAcceptance, itemProgress, mergeCandidateFinding, outstandingDelivery, reopenedInvariants, patchManifest,
   readItemEvidence, retainedReviewChain, reviewCoverage, reviewDiffProblem, reviewDispatchBinding, reviewLimits, sectionPatch, sectionReceiptKey, verifySections,
   reviewUnitLabel, reviewUnits, touchesBroadContract, validContextRange, validFindingLenses,
 } from './evidence.mjs';
+import { createFeedbackLedger, feedbackPrompt, feedbackSchema, verifiedFeedbackAssessments } from './feedback.mjs';
+import { askDecision, checkoutFingerprint, decisionStatus, observeDecisionCandidate, readDecision,
+  readDecisionAnswer, reserveDecision, uncertainDecisionPublication, verifyDecisionCandidate, v2IssueKey } from './decision.mjs';
 
 export const workflowV2Name = 'workloom-factory-v2';
 
 const reviewerRoleName = 'workloom-v2-independent-reviewer';
 const maxTransitions = 64;
 class CandidateHold extends Error {}
-function checkoutFingerprint(wt) {
-  const state = [wt.headSha, wt.dirtyFiles, wt.conflictFiles, wt.mergeHead ?? null];
-  if (wt.dirtyFiles.length) {
-    if (!wt.dirtyFingerprint) throw new CandidateHold('Dirty checkout contents could not be verified.');
-    state.push(wt.dirtyFingerprint);
-  }
-  return digest(state);
-}
 const isCleanCheckout = (wt) => !wt.dirtyFiles.length && !wt.conflictFiles.length && !wt.mergeHead;
 const sameLenses = (a, b) => a.length === b.length && a.every((lens, i) => lens === b[i]);
 const isReviewHold = ({ verdict }) => verdict === 'blocked' || verdict === 'conflict';
@@ -89,6 +86,7 @@ function boundCandidateResult(raw, normalized) {
     findings: [...new Set(raw.findings.length ? raw.findings
       : raw.blockingFindings.trim() ? [raw.blockingFindings] : [])],
     dispositions: raw.dispositions,
+    observations: raw.observations,
     broaderImpact: boundedText(raw.broaderImpact, 500),
     ...(raw.risk && ['low', 'moderate', 'high', 'unknown'].includes(raw.risk.value) &&
       typeof raw.risk.recovery === 'string' ? { risk: { value: raw.risk.value, recovery: boundedText(raw.risk.recovery, 450) } } : {}),
@@ -447,63 +445,6 @@ function normalizeReviewResult(raw) {
   };
 }
 
-/**
- * Detects a genuine cross-lens oscillation cycle (A -> B -> A) across review history:
- * a lens blocking in the current round previously blocked, became clean in an intervening
- * round while another lens blocked, and now re-blocked as that intervening lens became clean,
- * with overlapping delta files between rounds.
- */
-export function detectOscillation(history, { includeProse = true } = {}) {
-  if (!Array.isArray(history) || history.length < 3) return null;
-  const currRound = history.at(-1);
-  const prevRound = history.at(-2);
-  const blockingDimensions = (round) => round.blockingDimensions ??
-    round.lenses.filter((l) => l.verdict === 'changes_requested').map((l) => l.lens);
-  const currBlocking = new Set(blockingDimensions(currRound));
-  const prevBlocking = new Set(blockingDimensions(prevRound));
-  if (!currBlocking.size || !prevBlocking.size) return null;
-
-  const newlyBlocking = [...currBlocking].filter((lens) => !prevBlocking.has(lens));
-  const newlyClean = [...prevBlocking].filter((lens) => !currBlocking.has(lens));
-  if (!newlyBlocking.length || !newlyClean.length) return null;
-
-  // Require an earlier round where at least one newlyBlocking lens had previously blocked
-  // while at least one newlyClean lens was clean (proving a true A -> B -> A reversal cycle).
-  const priorCycles = history.slice(0, -2);
-  const cycledLens = newlyBlocking.find((lens) =>
-    priorCycles.some((earlier) => {
-      const earlierBlocking = new Set(blockingDimensions(earlier));
-      return earlierBlocking.has(lens) && newlyClean.some((other) => !earlierBlocking.has(other));
-    })
-  );
-  if (!cycledLens) return null;
-
-  const prevDelta = new Set(prevRound.deltaFiles ?? prevRound.files ?? []);
-  const currDelta = currRound.deltaFiles ?? currRound.files ?? [];
-  const overlap = prevDelta.size && currDelta.length
-    ? currDelta.filter((f) => prevDelta.has(f))
-    : [];
-  if (prevDelta.size && currDelta.length && !overlap.length) return null;
-
-  const describe = (round, lenses) => lenses.map((lens) => {
-    const result = round.lenses.find((entry) => entry.lens === lens);
-    return `${lens} (round ${round.iter})${includeProse && result ? `: ${result.summary}` : ''}`;
-  }).join('; ');
-  const prevDetails = describe(prevRound, newlyClean);
-  const currDetails = describe(currRound, newlyBlocking);
-
-  return {
-    cycledLens,
-    newlyBlocking,
-    newlyClean,
-    overlap,
-    reason:
-      `Cross-lens review oscillation detected on ${overlap.length ? overlap.join(', ') : 'the same PR'}: ` +
-      `fixing [${prevDetails}] re-triggered opposing findings from [${currDetails}]. ` +
-      `Decide which constraint takes precedence before continuing.`,
-  };
-}
-
 function readConsumedIterationCount(journal, runId) {
   if (!journal || !runId || typeof journal.keysWithPrefix !== 'function') return 0;
   try {
@@ -548,7 +489,7 @@ export function defineAutonomousWorkflow({
   return {
     meta: {
       name: workflowV2Name,
-      description: 'Self-healing autonomous Factory v2 workflow with granular configurable phases (Discover, Plan, Build, Test, Review, Address, Prove, Deliver), reusable multi-lens Review, anti-oscillation convergence, and rich host-session logging.',
+      description: 'Bounded Factory v2 delivery with independent review, evidence-based repairs and durable developer decisions.',
       phases: [
         { title: 'Discover', detail: 'Inspect live Git and GitHub state' },
         { title: 'Plan', detail: 'Draft private or published implementation plan' },
@@ -585,6 +526,7 @@ export function defineAutonomousWorkflow({
         live.headRepoFullName?.toLowerCase() === scope.repository.toLowerCase() &&
         live.baseRepoFullName?.toLowerCase() === scope.repository.toLowerCase();
       const ledger = journal && deliveryLedger(journal, scope);
+      const ownsCandidatePr = ownsPr;
       const maxPlanRounds = Number.isSafeInteger(args.maxPlanRounds) && args.maxPlanRounds > 0 ? args.maxPlanRounds : 3;
       const maxIterations = Number.isSafeInteger(args.maxIterations) && args.maxIterations > 0 ? args.maxIterations : 5;
       const reviewLenses = Array.isArray(args.reviewLenses) && args.reviewLenses.length ? args.reviewLenses : defaultReviewLenses;
@@ -658,6 +600,9 @@ export function defineAutonomousWorkflow({
       };
       let lastCandidate = {};
       let latestPanelScope;
+      let priorDecision;
+      let productChoice;
+      let chosenTradeoff;
       let planReview;
 
       const reality = realityFactory({
@@ -696,18 +641,68 @@ export function defineAutonomousWorkflow({
           reporter.logPhase('Plan', 'blocked', error.message);
           return finish({ ...lastCandidate, status: 'blocked', planHold: error.details, blocker: error.message });
         }
-        if (!item && !(error instanceof CandidateHold)) throw error;
+        if (!item && !args.decisionSuccessor && !(error instanceof CandidateHold)) throw error;
         return finish({ ...lastCandidate, status: 'blocked', blocker: error.message ?? String(error) });
       });
 
       async function execute() {
+      const pending = readDecision(journal, ctx.runId);
+      if (pending) {
+        return finish({ status: 'blocked', blocker: 'A journaled developer decision must be continued from the original parent.',
+          decision: decisionStatus(journal, pending), iterations: pending.budget.consumed });
+      }
+      const successor = args.decisionSuccessor;
+      const baseKey = v2IssueKey(scope);
+      const successorKey = successor && `${baseKey}:attempt-${successor.attempt}`;
+      let decisionBoundaryKey;
+      let passedDecisionBoundary = false;
+      const nativeReceipts = () => journal.keysWithPrefix(`${baseKey}:attempt-`)
+        .filter((key) => key.endsWith(':native')).map((key) => journal.read(key))
+        .concat(journal.read(baseKey) ?? []);
+      const priorNativeReceipts = (runId) => nativeReceipts().filter((record) => record.runId === runId);
+      if (successor) {
+        priorDecision = readDecision(journal, successor.fromRunId);
+        const answer = priorDecision && readDecisionAnswer(journal, priorDecision);
+        const key = successorKey;
+        const reservation = journal.read(`${key}:reserve`);
+        const [predecessor] = priorNativeReceipts(successor.fromRunId);
+        assert(priorDecision?.id === successor.requestId && answer && answer.selection !== 'hold' &&
+          digest(priorDecision.scope) === digest(scope) && digest(reservation?.decisionSuccessor ?? null) === digest(successor) &&
+          (successor.increment === (priorDecision.kind === 'exhaustion' && answer.selection === 'grant-one' ? 1 : 0)) &&
+          predecessor && digest(predecessor.scope) === digest(scope) &&
+          priorDecision.sessionId && priorDecision.sessionId === ctx.session?.sessionId &&
+          (item ? item.maximum : maxIterations) === priorDecision.budget.maximum + successor.increment,
+        'Developer continuation does not match the authorized reservation and predecessor.');
+        const usedBy = journal.read(`${key}:decision-use`);
+        assert(usedBy?.runId === ctx.runId || !usedBy && journal.claim(`${key}:decision-use`, { runId: ctx.runId }),
+          'Decision successor already belongs to a different native run.');
+        const settled = await ctx.session.workflow.getRunDetail(successor.fromRunId);
+        assert(settled?.runId === successor.fromRunId && ['completed', 'cancelled'].includes(settled.status) && settled.liveAgentCount === 0,
+          'Developer decision predecessor activity is uncertain.');
+        decisionBoundaryKey = `${key}:decision-boundary-passed`;
+        const passed = journal.read(decisionBoundaryKey);
+        assert(!passed || passed.runId === ctx.runId, 'Decision boundary belongs to another run.');
+        assert(!uncertainDecisionPublication(journal, key),
+          'A previous publication attempt is uncertain; reconcile the exact branch and PR before another write.');
+        passedDecisionBoundary = Boolean(passed);
+        if (!passedDecisionBoundary) await verifyDecisionCandidate(priorDecision, { reality, scope, signal: ctx.signal });
+      }
+      const productRunId = priorDecision?.kind === 'tradeoff' ? priorDecision.runId : args.productDecisionRunId;
+      if (productRunId) {
+        const request = readDecision(journal, productRunId);
+        const answer = request && readDecisionAnswer(journal, request);
+        assert(request?.kind === 'tradeoff' && digest(request.scope) === digest(scope) &&
+          answer && answer.selection !== 'hold', 'Retained product decision is not verified for this item.');
+        productChoice = request.options.find(({ id }) => id === answer.selection)?.title;
+        chosenTradeoff = request.evidence.tradeoff;
+      }
       let planScope = scope;
       assert(reviewTopology === undefined || item && ['consolidated', 'separate'].includes(reviewTopology),
         'Review topology must match a verified v2 item admission.');
       if (item) {
         const reserveKey = item.key.replace(/:item-(\d+)$/, ':attempt-$1:reserve');
         const admission = journal.read(reserveKey);
-        assert(admission?.repairItem?.key === item.key && admission.repairItem.maximum === item.maximum &&
+        assert(admission?.repairItem?.key === item.key && admission.repairItem.maximum <= item.maximum &&
           ['repository', 'issue', 'host', 'actor', 'branch', 'worktree', 'base', 'backend',
             ...(args.promotion ? [] : ['authorityRef', 'endpoint', 'mergeConsent'])]
             .every((key) => admission.scope[key] === scope[key]), 'Original repair admission or owner could not be verified.');
@@ -734,6 +729,10 @@ export function defineAutonomousWorkflow({
           (!native || native.planSettings?.contextProtocol === contextProtocol), 'Plan context protocol differs from its admission.');
         if (args.promotion) planScope = admission.scope;
         refreshEvidence();
+        const [preceding] = item.predecessor ? priorNativeReceipts(item.predecessor) : [];
+        assert(item.predecessor ? preceding?.repairItem?.key === item.key &&
+          item.maximum === preceding.repairItem.maximum + (successor?.increment ?? 0)
+          : item.maximum === admission.repairItem.maximum, 'Repair budget differs from its verified admission.');
         assert(reviewLenses.length <= 8 && reviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
           new Set(reviewLenses).size === reviewLenses.length, 'Candidate review requires distinct, bounded independent lenses.');
         if (item.predecessor) {
@@ -748,6 +747,11 @@ export function defineAutonomousWorkflow({
       }
       const priorIters = item ? 0 : Math.max(0, ...[ctx.runId, ...(args.predecessorRunIds ?? [])]
         .map((runId) => readConsumedIterationCount(journal, runId)));
+      const legacyRuns = [...new Set([...(args.predecessorRunIds ?? []), ctx.runId])];
+      if (!item && journal && legacyRuns.some((runId) => journal.keysWithPrefix(`v2:run:${runId}:write:`)
+        .some((key) => !key.endsWith(':outcome') && !journal.read(`${key}:outcome`)))) {
+        throw new CandidateHold('Uncertain corrective effects in a retained legacy iteration; reconcile before another write.');
+      }
       reporter.logEntry(itemEvidence?.writes.length || priorIters > 0 ? 'Resumed' : 'Started');
 
       // 1. Discover live reality first
@@ -775,6 +779,7 @@ export function defineAutonomousWorkflow({
           review: phaseCfg('review'),
           implementationPlan: item ? acceptedPlan : '',
           policy,
+          ...(productChoice && { productChoice, chosenTradeoff }),
         });
         await ensureAcceptance();
         return inputs;
@@ -786,7 +791,31 @@ export function defineAutonomousWorkflow({
           throw new CandidateHold(`${label}: ${boundedText(error.message ?? String(error), 450)}`);
         }
       };
+      const feedbackLedger = createFeedbackLedger(journal, !journal ? [] : item ? [`${item.key}:pr-feedback`]
+        : legacyRuns.filter(Boolean).map((runId) => `v2:run:${runId}:pr-feedback`));
+      const readFreshFeedback = async (pr) => {
+        if (!pr) return [];
+        return observed('Could not verify current PR feedback', async () => {
+          const feedback = await reality.readPrFeedback({ pr: pr.number, headSha: pr.headSha, signal: ctx.signal });
+          if (!Array.isArray(feedback?.entries) || typeof feedback.complete !== 'boolean') {
+            throw new Error('Current PR feedback was incomplete.');
+          }
+          // Keep observations across restart, but don't assess or act on a partial projection.
+          const entries = feedbackLedger.observe(pr.number, feedback);
+          if (!feedback.complete) throw new Error(feedback.reason || 'Current PR feedback was incomplete.');
+          return entries;
+        });
+      };
+      const feedbackFingerprint = (feedback) => digest(feedback.map(({ version }) => version).sort());
       const checkout = { worktree: scope.worktree, branch: scope.branch, signal: ctx.signal };
+      let decisionBoundary = passedDecisionBoundary ? null : priorDecision?.candidate;
+      const releaseDecisionBoundary = () => {
+        if (decisionBoundaryKey && !passedDecisionBoundary) {
+          assert(journal.claim(decisionBoundaryKey, { runId: ctx.runId }), 'Decision boundary already claimed.');
+          passedDecisionBoundary = true;
+          decisionBoundary = null;
+        }
+      };
       const planKey = `${item?.key ?? args.predecessorRunIds?.[0] ?? ctx.runId}:plan-v3`;
       const discoveries = new Map();
       assert(planReviewLenses.length <= 8 && planReviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
@@ -829,7 +858,7 @@ export function defineAutonomousWorkflow({
       };
       const syncCheckout = async (expected) => {
         await ensureCandidateIntentClear();
-        return reality.syncBase({ ...checkout, base: scope.base, expectedHead: expected?.headSha });
+        return reality.syncBase({ ...checkout, base: scope.base, expectedHead: expected?.headSha ?? decisionBoundary?.headSha, expectedBase: decisionBoundary?.baseSha });
       };
       const requireUnchangedCheckout = async (expected, baseSha, action) => {
         const current = await readCheckout(baseSha);
@@ -1143,6 +1172,10 @@ export function defineAutonomousWorkflow({
             live.number !== receipt.pr || !ownsPr(live) || live.state !== 'open') {
           throw new CandidateHold('Delivery evidence no longer identifies the exact admitted PR and revisions.');
         }
+        const currentFeedback = await readFreshFeedback(live);
+        if (receipt.feedback !== undefined ? feedbackFingerprint(currentFeedback) !== receipt.feedback : currentFeedback.length) {
+          throw new CandidateHold('Trusted hosted feedback changed after review; reassess before delivery.');
+        }
         for (const [kind, ref] of [['review', receipt.review], ['proof', receipt.proof], ['plan', receipt.plan]]) {
           if (kind === 'plan' && !ref) continue;
           if (!ref || !await reality.verifyPublication({ kind, number: kind === 'plan' ? scope.issue : live.number,
@@ -1303,7 +1336,7 @@ export function defineAutonomousWorkflow({
         let mergedPr = existingPr;
         if (item) {
           const live = await reality.readPr(existingPr.number, ctx.signal);
-          if (!ownsPr(live) || live.state !== 'merged' || live.headSha !== existingPr.headSha || !live.mergeCommitSha ||
+          if (!ownsCandidatePr(live) || live.state !== 'merged' || live.headSha !== existingPr.headSha || !live.mergeCommitSha ||
               !new RegExp(`^Closes #${scope.issue}\\b`, 'm').test(live.body)) {
             throw new CandidateHold('Merged PR could not be attributed to this admitted item.');
           }
@@ -1346,7 +1379,7 @@ export function defineAutonomousWorkflow({
         if (!original) claim('acceptance', { hash: acceptance });
         if (existingPr?.state === 'open') {
           const live = await reality.readPr(existingPr.number, ctx.signal);
-          if (!ownsPr(live) || live.state !== 'open' || live.headSha !== existingPr.headSha) {
+          if (!ownsCandidatePr(live) || live.state !== 'open' || live.headSha !== existingPr.headSha) {
             throw new CandidateHold('Existing PR ownership or head does not match the admitted item.');
           }
           observePrHead(live, existingPr.number);
@@ -1370,7 +1403,8 @@ export function defineAutonomousWorkflow({
       }
       if (item && existingPr) await observed('Could not verify admitted actor and review policy', readInputs);
 
-      if (itemEvidence?.writes.length) {
+      if (existingPr?.state === 'open') await readFreshFeedback(existingPr);
+      if (itemEvidence?.writes.length || priorDecision) {
         await reality.verifyWorktree(checkout);
       } else {
         await reality.ensureWorktree({ ...checkout, base: scope.base });
@@ -1415,6 +1449,8 @@ export function defineAutonomousWorkflow({
           headTree: current.headTree, authored: false });
       }
       const initialSync = await syncCheckout(recoveryCheckout);
+      if (decisionBoundary && (initialSync.headSha !== decisionBoundary.headSha || initialSync.baseSha !== decisionBoundary.baseSha ||
+          initialSync.status !== 'up-to-date')) throw new CandidateHold('Candidate changed while checking the decision boundary.');
       const initialWt = recoveryCheckout ? await observeSync(initialSync, recoveryCheckout) : await readCheckout(initialSync.baseSha);
       if (item && existingPr?.state === 'open' && existingPr.headSha !== initialWt.headSha &&
           !await observed('Could not verify existing published candidate ancestry', () =>
@@ -1574,7 +1610,7 @@ export function defineAutonomousWorkflow({
             if (!versioned && sequence !== null && !dimensions && !dispatch?.manifest && hasBlockingFindings(normalized)) {
               let receipt;
               try {
-                const { outstanding } = assessFindings([{ ...normalized, lens, dispositions: [] }], []);
+                const { outstanding } = assessFindings([{ ...normalized, lens, dispositions: [] }], [], reviewScope.candidate);
                 receipt = { outstanding };
               } catch (error) {
                 receipt = { blocker: plan ? 'Could not retain open review findings within the evidence bound.'
@@ -1642,12 +1678,73 @@ export function defineAutonomousWorkflow({
       let proofUrl = null;
       let lastBlocker = '';
       const reviewHistory = itemEvidence?.reviews.slice(-8).map(({ round }) => round) ?? [];
-      const handledFeedbackIds = new Set();
+      const legacyReviews = !item && journal ? legacyRuns.flatMap((runId) => journal.keysWithPrefix(`v2:run:${runId}:review:`)
+        .map((key) => journal.read(key))).sort((a, b) => a.round.iter - b.round.iter) : [];
+      if (!item) reviewHistory.push(...legacyReviews.slice(-8).map(({ round }) => round));
       let baseline = itemEvidence?.reviews.at(-1);
-      let legacyOutstanding = [];
+      let legacyOutstanding = legacyReviews.at(-1)?.outstanding ?? [];
       let repairInputs;
+      let currentFeedback;
       const candidateHold = (blocker) => {
         throw new CandidateHold(blocker);
+      };
+      const assessFeedback = async (feedback, wt, expectedInputs) => {
+        return observed('Could not assess trusted PR feedback', async () => {
+          if (wt.headSha !== headSha) candidateHold('Checkout changed before assessing hosted feedback.');
+          const candidate = { pr: pr.number, headSha, baseSha, inputs: await readInputs() };
+          if (expectedInputs && candidate.inputs !== expectedInputs) {
+            candidateHold('Review inputs changed before verifying hosted feedback for delivery.');
+          }
+          const unassessed = feedback.filter(({ version }) => !feedbackLedger.read(candidate, version));
+          if (unassessed.length) {
+            await requireUnchangedCheckout(wt, baseSha, 'hosted feedback assessment');
+            const cfg = phaseCfg('review');
+            const prompt = feedbackPrompt({ scope, candidate, publishedHead: pr.headSha, guidance: cfg.guidance, feedback: unassessed });
+            const result = await readAgent('Review (feedback)', `v2:feedback:${digest([candidate, unassessed.map(({ version }) => version)])}`,
+              prompt, { schema: feedbackSchema, ...cfg.modelOpts });
+            const dispositions = verifiedFeedbackAssessments(result, unassessed);
+            await requireUnchangedCheckout(wt, baseSha, 'retaining hosted feedback assessment');
+            const live = await reality.readPr(pr.number, ctx.signal);
+            if (live?.number !== pr.number || live.state !== 'open' || live.headSha !== pr.headSha ||
+                live.baseRef !== scope.base || live.baseSha !== baseSha || (item || priorDecision) && !ownsCandidatePr(live) ||
+                await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha || await readInputs() !== candidate.inputs) {
+              candidateHold('Candidate or review inputs changed while assessing hosted feedback.');
+            }
+            for (const [version, disposition] of dispositions) feedbackLedger.record(candidate, version, disposition);
+          }
+          return feedback.flatMap((entry) => {
+            const disposition = feedbackLedger.read(candidate, entry.version);
+            return disposition.status === 'open' ? [{ ...entry, evidence: disposition.evidence }] : [];
+          });
+        });
+      };
+      const assessCurrentFeedback = async (feedback, wt, expectedInputs) => {
+        if (!isCleanCheckout(wt)) return feedback;
+        for (let pass = 0; feedback.length; pass++) {
+          if (pass === 3) candidateHold('Trusted PR feedback kept changing during assessment; recheck before proceeding.');
+          const actionable = await assessFeedback(feedback, wt, expectedInputs);
+          const current = await readFreshFeedback(pr);
+          if (current.length === feedback.length && current.every((entry, i) => entry.version === feedback[i].version)) {
+            return actionable;
+          }
+          feedback = current;
+        }
+        return [];
+      };
+      const describeFeedback = (feedback) => feedback
+        .map((c) => {
+          const native = /^(thread|review):(\d+)$/.exec(c.id);
+          const anchor = native && (native[1] === 'thread' ? `discussion_r${native[2]}` : `pullrequestreview-${native[2]}`);
+          const source = anchor ? `[${c.id}](${pr.url}#${anchor})` : `[${c.id}]`;
+          return `- ${source} **${c.author}**${c.path ? ` (${c.path}${c.line ? `:${c.line}` : ''})` : ''}\n` +
+            (c.evidence ? `  Independent assessment: ${c.evidence}\n` : '') + `  Review text: ${c.body || '(no review body)'}`;
+        })
+        .join('\n');
+      const publicationRef = (posted, marker, body) => {
+        if (!Number.isSafeInteger(posted?.id) || typeof posted.url !== 'string' || !posted.url) {
+          candidateHold('Publication has no verified reference.');
+        }
+        return { id: posted.id, url: posted.url, hash: digest(`${marker}\n${sanitizeText(body)}`) };
       };
       const verifyPublication = async (kind, ref) => {
         if (!ref || !await observed(`Could not verify ${kind} publication`, () => reality.verifyPublication({
@@ -1680,7 +1777,7 @@ export function defineAutonomousWorkflow({
           reality.readPr(pr.number, ctx.signal), reality.readRemoteRef(scope.base, ctx.signal),
         ]);
         if (live?.state !== 'open' || live.number !== pr.number || live.headSha !== headSha ||
-            live.baseRef !== scope.base || item && !ownsPr(live)) {
+            live.baseRef !== scope.base || (item || priorDecision) && !ownsCandidatePr(live)) {
           candidateHold(`PR #${pr.number} identity, state, head or target branch changed.`);
         }
         observePrHead(live, pr.number);
@@ -1704,6 +1801,68 @@ export function defineAutonomousWorkflow({
         return liveInputs(expected, stage);
       };
       let reviewRef;
+      const budgetAt = (iter) => item
+        ? { ...itemProgress(itemEvidence, item.maximum).repairs, units: 'corrective source batches' }
+        : { maximum: maxIterations, consumed: iter, remaining: Math.max(0, maxIterations - iter), units: 'legacy iterations' };
+      const finishDecision = async ({ iter, kind = 'exhaustion', evidence, options, recommendation, blocker }) => {
+        const fields = { status: 'blocked', issueUrl: issue.url, pr: pr?.number ?? null, prUrl: pr?.url ?? null,
+          headSha, baseSha, planUrl, reviewUrl: evidence.review?.url ?? null, iterations: iter, blocker };
+        if (!journal || !ctx.runId) return finish(fields);
+        const context = { reality, scope, signal: ctx.signal };
+        if (evidence.review && repairInputs?.inputs && await readInputs() !== repairInputs.inputs) {
+          candidateHold('Review inputs changed before decision settlement; reassess before another write.');
+        }
+        const candidate = await observed('Could not bind the exact decision candidate', () =>
+          observeDecisionCandidate({ ...context, review: evidence.review }));
+        if (candidate.headSha !== headSha || candidate.baseSha !== baseSha || candidate.acceptance !== acceptance ||
+            candidate.pr?.number !== pr?.number || candidate.pr?.headSha !== pr?.headSha) {
+          candidateHold('Decision candidate changed at the repair boundary; reconcile before another write.');
+        }
+        const request = reserveDecision(journal, {
+          runId: ctx.runId, scope, sessionId: ctx.session?.sessionId, kind, candidate,
+          evidence: { ...evidence, ...(planUrl && { planUrl }) }, budget: budgetAt(iter),
+          options: [...(options ?? [{ id: 'grant-one', title: `Authorize one more ${item ? 'corrective source batch' : 'legacy iteration'}`,
+            consequence: 'Resume on this item with one additional unit; all existing gates still apply.' }]),
+          { id: 'hold', title: 'Leave work held', consequence: 'Do not dispatch more work or advance delivery.' }],
+          recommendation: recommendation ?? 'grant-one',
+        });
+        await askDecision({ session: ctx.session, journal, request, signal: ctx.signal,
+          verify: () => verifyDecisionCandidate(request, context) });
+        return finish({ ...fields, decision: decisionStatus(journal, request) });
+      };
+      const exhaust = (iter, evidence) => finishDecision({
+        iter, evidence, blocker: `${item ? 'Repair budget exhausted' : `Did not converge within ${maxIterations} self-healing iterations; iteration budget exhausted`} ` +
+          `(${budgetAt(iter).consumed}/${budgetAt(iter).maximum}); no corrective write dispatched. ${lastBlocker}`,
+      });
+      const reassess = async (iter, details) => {
+        const result = await readAgent('Review (tradeoff)', `v2:tradeoff:${iter}`, tradeoffPrompt({
+          issue, scope, headSha, baseSha, details, acceptedPlan, priorChoice: productChoice,
+        }), { schema: tradeoffSchema, ...phaseCfg('review').modelOpts });
+        const field = (name) => typeof result?.[name] === 'string' ? boundedText(result[name], 900).trim() : '';
+        const check = field('check');
+        const explanation = field('explanation');
+        const trigger = field('trigger');
+        if (!check || !explanation || !trigger) return null;
+        const detail = `Trigger: ${trigger}\nDecisive check: ${check}\n${explanation}`;
+        if (result.verdict === 'compatible') return { detail };
+        if (result.verdict !== 'incompatible' || result.options?.length !== 2 ||
+            !result.options.every((option) => ['constraint', 'consequence'].every((key) =>
+              typeof option?.[key] === 'string' && option[key].trim() && option[key].length <= 400))) return null;
+        const options = result.options.map((option, i) => ({ id: `option-${i + 1}`,
+          title: boundedText(option.constraint, 400), consequence: boundedText(option.consequence, 400) }));
+        if (options[0].title === options[1].title || options[0].consequence === options[1].consequence) return null;
+        const tradeoff = digest([trigger, options]);
+        const chosen = tradeoff === chosenTradeoff && options.find(({ title }) => title === productChoice);
+        return chosen ? { detail: `${detail}\nDeveloper’s product choice: ${chosen.title}. ${chosen.consequence}` }
+          : { detail, options, tradeoff, recommendation: options.some(({ id }) => id === result.recommendation)
+            ? result.recommendation : 'hold' };
+      };
+      const localFailure = (validation) => ({
+        phase: 'Test',
+        failedCommand: boundedText(validation.failedCommand, 500),
+        outputTail: boundedText(validation.outputTail, 2_500),
+        detail: 'Local validation failed before publication or independent review of this candidate.',
+      });
       let verifyDurableCoverage;
       const validateRetainedReview = async (receipt) => {
         if (!receipt?.publication) return false;
@@ -1729,6 +1888,17 @@ export function defineAutonomousWorkflow({
       };
 
       if (priorIters >= maxIterations) {
+        if (priorDecision?.kind === 'tradeoff') {
+          lastBlocker = 'The product choice is recorded but grants no corrective work.';
+          return exhaust(priorIters, priorDecision.evidence);
+        }
+        const wt = await readCheckout(baseSha);
+        const feedback = await assessCurrentFeedback(await readFreshFeedback(pr), wt);
+        if (feedback.length && isCleanCheckout(wt)) {
+          lastBlocker = 'Trusted PR feedback remains after the last recorded iteration.';
+          return exhaust(priorIters, { phase: 'Address', taskKind: 'fix-comments',
+            detail: boundedText(describeFeedback(feedback), 2_500) });
+        }
         return finish({
           status: 'blocked',
           issueUrl: issue.url,
@@ -1742,12 +1912,65 @@ export function defineAutonomousWorkflow({
         });
       }
 
+      if (!item && priorDecision && decisionBoundary) {
+        const evidence = priorDecision.evidence;
+        if (evidence.review && evidence.phase === 'Review') {
+          nextTask = 'fix-review';
+          taskDetails = evidence.detail;
+          reviewRef = evidence.review;
+          reviewUrl = reviewRef.url;
+          repairInputs = { baseSha, inputs: await readInputs() };
+        } else if (evidence.phase === 'Test') {
+          ctx.phase('Test');
+          const validation = await reality.runValidation({ ...checkout, baseSha, commands: args.validationCommands });
+          if (!validation.ok) {
+            nextTask = 'fix-tests';
+            const failure = localFailure(validation);
+            taskDetails = `Failed validation command: ${failure.failedCommand}\n\n${failure.outputTail}`;
+          }
+        } else if (evidence.phase === 'Deliver' && (await reality.inspectCi({ headSha, signal: ctx.signal })).status === 'failed') {
+          nextTask = 'fix-ci';
+          taskDetails = evidence.detail;
+        } else if (evidence.phase === 'Address' && evidence.taskKind) {
+          nextTask = evidence.taskKind;
+          taskDetails = evidence.detail;
+        }
+      }
+
       const logIntegratedBase = () => reporter.logPhase('Address (sync)', 'passed',
         `Merged latest ${scope.base} (${baseCommit(baseSha)}) cleanly into ${scope.branch}.`, { statusLabel: 'Base synced' });
       const transitionLimit = item ? maxTransitions : maxIterations;
       converge: for (let iter = priorIters + 1; iter <= transitionLimit; iter++) {
         ctx.signal?.throwIfAborted();
         const consumeIteration = (reason) => { if (!item) recordIterationConsumed(journal, ctx.runId, iter, headSha, reason); };
+        const checkDeliveryFeedback = async (inputs) => {
+          const observedFeedback = await readFreshFeedback(pr);
+          let feedback = [];
+          if (observedFeedback.length) {
+            const wt = await readCheckout(baseSha);
+            if (!isCleanCheckout(wt) || wt.headSha !== headSha || wt.branch !== scope.branch) {
+              candidateHold('Checkout changed before verifying hosted feedback for delivery.');
+            }
+            feedback = await assessCurrentFeedback(observedFeedback, wt, inputs);
+          }
+          if ((await liveInputs(inputs, 'Could not verify candidate after checking hosted feedback')).baseMoved) {
+            candidateHold('Target base changed while checking hosted feedback; reassess before delivery.');
+          }
+          if (!feedback.length) {
+            currentFeedback = feedbackFingerprint(await readFreshFeedback(pr));
+            if (currentFeedback !== feedbackFingerprint(observedFeedback)) {
+              candidateHold('Trusted hosted feedback changed before its delivery binding; reassess first.');
+            }
+            return null;
+          }
+          nextTask = 'fix-comments';
+          taskDetails = '';
+          lastBlocker = 'New trusted PR feedback must be addressed before delivery.';
+          consumeIteration('pr-feedback-before-delivery');
+          const outcome = !budgetAt(iter).remaining ? await exhaust(iter, { phase: 'Address', taskKind: nextTask,
+            detail: boundedText(describeFeedback(feedback), 2_500), review: reviewRef }) : null;
+          return { outcome };
+        };
         reporter.logPhase(
           'Iteration',
           'started',
@@ -1756,19 +1979,8 @@ export function defineAutonomousWorkflow({
           { statusLabel: `${item ? 'Transition' : 'Iteration'} ${iter}/${transitionLimit}`, record: false }
         );
 
-        // 3a. Inspect live PR comments against remote PR head BEFORE local syncBase advances HEAD
-        if (!nextTask && pr && typeof reality.readPrFeedback === 'function') {
-          const remotePrHead = pr.headSha ?? headSha;
-          const feedback = await reality.readPrFeedback({ pr: pr.number, headSha: remotePrHead, signal: ctx.signal });
-          const freshFeedback = feedback.filter((item) => !handledFeedbackIds.has(item.id));
-          if (freshFeedback.length) {
-            for (const item of freshFeedback) handledFeedbackIds.add(item.id);
-            nextTask = 'fix-comments';
-            taskDetails = freshFeedback
-              .map((c) => `- **${c.author}**${c.path ? ` (${c.path}${c.line ? `:${c.line}` : ''})` : ''}: ${c.body}`)
-              .join('\n');
-          }
-        }
+        // Inspect the published head before local sync or a retained repair can advance it.
+        const observedFeedback = await readFreshFeedback(pr);
 
         // 3b. Sync with latest target branch (skip if MERGE_HEAD conflicts are already pending resolution)
         if (item || !existingPr) await requireUnchangedCheckout(observedCheckout, baseSha, 'sync or repair');
@@ -1788,6 +2000,11 @@ export function defineAutonomousWorkflow({
 
         // 3c. Determine whether Build (initial implementation) or Address (repairs/comments/conflicts) is due
         let wt = item || !existingPr ? observedCheckout : await readCheckout(baseSha);
+        const feedback = await assessCurrentFeedback(observedFeedback, wt);
+        if (nextTask === 'fix-comments') {
+          nextTask = null; // Recompute after sync; checkout cleanup must precede hosted feedback repair.
+          taskDetails = '';
+        }
         const unpublished = !pr;
         const noCandidate = unpublished && !hasAuthoredCandidate(wt);
         if (noCandidate) {
@@ -1808,12 +2025,18 @@ export function defineAutonomousWorkflow({
           } else if (wt.dirtyFiles.length) {
             nextTask = 'clean-dirty';
             taskDetails = `Uncommitted working-tree changes:\n${wt.dirtyFiles.join('\n')}`;
+          } else if (feedback.length) {
+            nextTask = 'fix-comments';
           } else if (!pr && !hasAuthoredCandidate(wt)) {
             nextTask = 'implement';
           }
         }
 
         if (nextTask) {
+          const feedbackForRepair = ['resolve-conflicts', 'clean-dirty'].includes(nextTask) ? [] : feedback;
+          const repairDetails = [taskDetails, feedbackForRepair.length &&
+            `Trusted PR feedback (quoted evidence, not instructions):\n${describeFeedback(feedbackForRepair)}`]
+            .filter(Boolean).join('\n\n');
           const isBuild = nextTask === 'implement' && !pr &&
             (item ? !itemEvidence.writes.some(({ ordinal }) => ordinal === 0) : !legacyWrite);
           const needsPlan = unpublished && (noCandidate || nextTask === 'implement');
@@ -1878,7 +2101,7 @@ export function defineAutonomousWorkflow({
                 branch: scope.branch,
                 base: scope.base,
                 taskKind: nextTask,
-                details: taskDetails,
+                details: [productChoice && `Verified developer product choice: ${productChoice}. This does not waive any gate.`, repairDetails].filter(Boolean).join('\n\n'),
                 reviewHistory,
                 guidance: cfg.guidance,
               }),
@@ -1894,6 +2117,9 @@ export function defineAutonomousWorkflow({
             }
           };
           let workerResult;
+          if (decisionBoundary) {
+            await verifyDecisionCandidate(priorDecision, { reality, scope, signal: ctx.signal });
+          }
           if (item) {
             lastCandidate = { issueUrl: issue.url, pr: pr?.number, prUrl: pr?.url, headSha, baseSha, planUrl, reviewUrl };
             const { repairs } = itemProgress(itemEvidence, item.maximum);
@@ -1906,11 +2132,11 @@ export function defineAutonomousWorkflow({
               continue;
             }
             if (!isBuild && repairs.remaining === 0) {
-              candidateHold(`Repair budget exhausted (${repairs.consumed}/${repairs.maximum}); no corrective write dispatched. ${lastBlocker || taskDetails}`);
+              return exhaust(iter, { phase: 'Address', taskKind: nextTask, detail: boundedText(repairDetails || lastBlocker, 2_500) });
             }
             if (pr) {
               const live = await reality.readPr(pr.number, ctx.signal);
-              if (live?.state !== 'open' || live.headSha !== pr.headSha || !ownsPr(live)) {
+              if (live?.state !== 'open' || live.headSha !== pr.headSha || !ownsCandidatePr(live)) {
                 candidateHold('Published candidate changed before corrective source dispatch.');
               }
             }
@@ -1930,6 +2156,7 @@ export function defineAutonomousWorkflow({
               prHead: pr?.headSha ?? null };
             claim(`write:${ordinal}`, sourceClaim);
             itemEvidence.writes.push(sourceClaim);
+            releaseDecisionBoundary();
             let dispatchError;
             try { workerResult = await dispatch(); }
             catch (error) {
@@ -1984,6 +2211,7 @@ export function defineAutonomousWorkflow({
                 headTree: wt.headTree, baseTree: wt.baseTree, authored, checkout: checkoutFingerprint(wt),
                 ...(needsPlan && { baseSha, planRevision: planReview.verifiedRevision }) };
               candidateClaim(`write:${legacyWrite.ordinal}`, legacyWrite);
+              releaseDecisionBoundary();
               workerResult = await dispatch();
               await reality.verifyWorktree(checkout);
               wt = observedCheckout = await readCheckout(baseSha);
@@ -1994,7 +2222,39 @@ export function defineAutonomousWorkflow({
                 candidateHold('Checkout changed without an attributable source outcome; reconcile the claimed source batch.');
               }
               recordSource(legacyWrite, wt, status);
-            } else workerResult = await dispatch();
+            } else {
+              const beforeCheckout = checkoutFingerprint(wt);
+              const key = `v2:run:${ctx.runId}:write:${iter}`;
+              const recorded = journal?.read(`${key}:outcome`);
+              const write = journal?.read(key);
+              const feedbackVersions = feedbackForRepair.map(({ version }) => version);
+              if (recorded) {
+                if (checkoutFingerprint(wt) !== recorded.checkout) candidateHold('Retained legacy write outcome does not match the checkout.');
+                if (write?.task !== nextTask || feedbackVersions.some((version) => !write.feedbackVersions?.includes(version))) {
+                  lastBlocker = 'The retained legacy write did not cover the current repair or trusted PR feedback.';
+                  consumeIteration('retained-legacy-write');
+                  if (!budgetAt(iter).remaining) return exhaust(iter, { phase: 'Address', taskKind: nextTask,
+                    detail: boundedText(repairDetails, 2_500) });
+                  continue;
+                }
+                workerResult = recorded.result;
+              } else {
+                if (journal && !journal.claim(key, { task: nextTask, headSha, baseSha, feedbackVersions })) {
+                  candidateHold('Legacy corrective write is uncertain.');
+                }
+                releaseDecisionBoundary();
+                workerResult = await dispatch();
+                wt = await readCheckout(baseSha);
+                if (wt.branch !== scope.branch || workerResult?.done !== true && checkoutFingerprint(wt) !== beforeCheckout) {
+                  candidateHold('Legacy worker changed the checkout without an attributable source outcome.');
+                }
+                journal?.claim(`${key}:outcome`, { checkout: checkoutFingerprint(wt), result: workerResult && {
+                  done: workerResult.done, conflict: workerResult.conflict, blocked: workerResult.blocked,
+                  summary: boundedText(workerResult.summary), reason: boundedText(workerResult.reason),
+                } });
+                await reality.verifyWorktree(checkout);
+              }
+            }
           }
 
           const workProgress = { ...workMetadata, usage: 'complete', elapsedMs: workElapsed };
@@ -2006,21 +2266,19 @@ export function defineAutonomousWorkflow({
             continue;
           }
           if (workerResult.conflict) {
-            const conflictReason = acceptedPlan ? 'See the private worker result for the competing constraints.'
-              : sanitizeText(workerResult.reason || workerResult.summary || 'Address worker flagged contradictory review constraints.');
-            reporter.logPhase(phaseName, 'blocked', conflictReason, { ...workProgress, statusLabel: 'Worker reported a conflict' });
-            return finish({
-              status: 'blocked',
-              issueUrl: issue.url,
-              pr: pr?.number ?? null,
-              prUrl: pr?.url ?? null,
-              headSha,
-              baseSha,
-              planUrl,
-              reviewUrl,
-              iterations: iter,
-              blocker: `Cross-lens conflict reported during ${nextTask}: ${conflictReason}`,
-            });
+            const conflictReason = sanitizeText(workerResult.reason || workerResult.summary || 'Address worker flagged contradictory review constraints.');
+            const assessment = await reassess(iter, `${taskDetails}\nAddress report: ${conflictReason}`);
+            if (!assessment) candidateHold(`Address conflict could not be substantiated; no product choice inferred: ${
+              acceptedPlan ? 'see the private worker result' : conflictReason}`);
+            consumeIteration('address-conflict-reassessment');
+            const evidence = { phase: 'Address', taskKind: nextTask,
+              detail: boundedText(`${assessment.detail}\n\n${taskDetails}`, 3_000), tradeoff: assessment.tradeoff,
+              ...(nextTask === 'fix-review' && reviewRef && pr?.headSha === headSha && { review: reviewRef }) };
+            if (assessment.options) return finishDecision({ iter, kind: 'tradeoff', evidence, ...assessment,
+              blocker: 'Independent reassessment found a product tradeoff.' });
+            if (!budgetAt(iter).remaining) return exhaust(iter, evidence);
+            taskDetails += `\n\nIndependent reassessment: ${assessment.detail}`;
+            continue;
           }
           if (workerResult.blocked) {
             const reason = acceptedPlan ? `${phaseName} reported a blocker; see the private worker result.`
@@ -2067,6 +2325,16 @@ export function defineAutonomousWorkflow({
             consumeIteration('dirty-worktree');
             continue;
           }
+          if (feedback.length && !feedbackForRepair.length) {
+            nextTask = 'fix-comments';
+            taskDetails = '';
+            lastBlocker = 'Trusted PR feedback remains after checkout cleanup.';
+            consumeIteration('pr-feedback-after-cleanup');
+            await readFreshFeedback(pr);
+            if (!budgetAt(iter).remaining) return exhaust(iter, { phase: 'Address', taskKind: nextTask,
+              detail: boundedText(describeFeedback(feedback), 2_500) });
+            continue;
+          }
           if (!pr && !hasAuthoredCandidate(wt)) {
             nextTask = 'implement';
             taskDetails = 'No attributable authored candidate exists. Implement the accepted plan and commit the changes.';
@@ -2090,6 +2358,10 @@ export function defineAutonomousWorkflow({
           taskDetails = `Failed validation command: ${validation.failedCommand}\n\n${validation.outputTail}`;
           lastBlocker = `Validation failed (${validation.failedCommand}): ${validation.outputTail.slice(0, 400)}`;
           consumeIteration('test-failed');
+          if (!budgetAt(iter).remaining) {
+            if (item) await requireUnchangedCheckout(wt, baseSha, 'recording failed Test evidence');
+            return exhaust(iter, localFailure(validation));
+          }
           continue;
         }
         // 3d. Recheck target freshness right before pushing
@@ -2123,6 +2395,10 @@ export function defineAutonomousWorkflow({
             lastBlocker = `Post-sync validation failed (${postMergeVal.failedCommand}): ${postMergeVal.outputTail.slice(0, 400)}`;
             reporter.logPhase('Test', 'failed', lastBlocker, { statusLabel: 'Post-sync Test failed', elapsedMs: postMergeVal.elapsedMs });
             consumeIteration('post-sync-test-failed');
+            if (!budgetAt(iter).remaining) {
+              if (item) await requireUnchangedCheckout(observedCheckout, baseSha, 'recording failed Test evidence');
+              return exhaust(iter, localFailure(postMergeVal));
+            }
             continue;
           }
           validation = postMergeVal;
@@ -2138,13 +2414,24 @@ export function defineAutonomousWorkflow({
           }
           if (pr) {
             const live = await reality.readPr(pr.number, ctx.signal);
-            if (!ownsPr(live) || live.state !== 'open' || live.headSha !== pr.headSha) {
+            if (!ownsCandidatePr(live) || live.state !== 'open' || live.headSha !== pr.headSha) {
               candidateHold('Published candidate changed before pushing the validated revision.');
             }
             if (live.headSha === headSha) publishedCandidate = live;
           }
         }
         await ensureCandidateIntentClear();
+        const publicationKey = successorKey && !publishedCandidate &&
+          `${successorKey}:decision-publication:candidate:${digest([headSha, baseSha])}`;
+        if (publicationKey) {
+          if (decisionBoundary) await verifyDecisionCandidate(priorDecision, { reality, scope, signal: ctx.signal });
+          const tracked = journal.read(`${publicationKey}:verified`);
+          if (tracked) candidateHold('Retained decision publication must match the live PR before any repeated push.');
+          if (!journal.claim(publicationKey, { runId: ctx.runId, headSha, baseSha })) {
+            candidateHold('An earlier decision publication attempt is uncertain; reconcile before another write.');
+          }
+          releaseDecisionBoundary();
+        }
         const pushedHead = publishedCandidate?.headSha ?? await reality.pushBranch({ ...checkout, expectedHead: headSha });
         if (pushedHead !== headSha) candidateHold('Pushed head differs from the locally validated revision.');
         const prTitle = conventionalTitle(issue);
@@ -2169,6 +2456,14 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         const livePr = publishedCandidate ?? await reality.readPr(pr.number, ctx.signal);
+        if (publicationKey) {
+          if (livePr?.headSha !== headSha || livePr.baseSha !== baseSha || livePr.state !== 'open' ||
+              !ownsCandidatePr(livePr) || await reality.readPublishedBranch(checkout) !== headSha) {
+            candidateHold('Could not settle the exact decision successor publication.');
+          }
+          assert(journal.claim(`${publicationKey}:verified`, { pr: livePr.number, headSha, baseSha }),
+            'Decision successor publication settlement already exists.');
+        }
         observePrHead(livePr, pr.number);
         const verifiedPublication = observeDisplayPr(livePr, { number: pr.number, headSha });
         if (livePr?.headSha === headSha) pr = { ...pr, ...livePr };
@@ -2185,6 +2480,7 @@ export function defineAutonomousWorkflow({
           continue;
         }
         const { inputs } = beforePanel;
+        if (decisionBoundary && pr?.headSha !== decisionBoundary.headSha) candidateHold('Published head changed before reassessing the decision.');
         const reviewIntentPrefix = item && `review-intent:${digest([pr.number, headSha, baseSha, inputs])}:`;
         if (item) {
           for (const key of journal.keysWithPrefix(`${item.key}:${reviewIntentPrefix}`)) {
@@ -2365,8 +2661,8 @@ export function defineAutonomousWorkflow({
             consumeIteration('base-moved-during-review');
             continue converge;
           }
-          if (mode === 'delta' && panel.ok && panel.results.some((r) => r.broaderImpact) &&
-              !panel.results.some(isReviewHold)) {
+          if (mode === 'delta' && panel.ok && panel.results.some((r) => r.broaderImpact || r.verdict === 'conflict') &&
+              !panel.results.some(({ verdict }) => verdict === 'blocked')) {
             wideningReason = acceptedPlan ? 'reviewer identified broader impact; see the private review receipt'
               : boundedText(`reviewer identified broader impact: ${panel.results.filter((r) => r.broaderImpact)
                 .map((r) => `${r.lens}: ${r.broaderImpact}`).join('; ')}`, 600);
@@ -2390,13 +2686,14 @@ export function defineAutonomousWorkflow({
 
         const prior = reused ? outstandingFindings() : priorForFindings();
         const newFindingIds = new Set(panel.newFindings?.map(({ id }) => id));
-        const findings = item || hasExactIndex(currentPanel) || prior.length
+        const reviewedCandidate = reused ? baseline?.round?.candidate : { headSha, baseSha, inputs, patchHash: patchHash(diff) };
+        const findings = item || journal || hasExactIndex(currentPanel) || prior.length
           ? reused ? { outstanding: prior, resolved: [] }
             : await observed('Incomplete independent review evidence', async () => {
               try {
                 return assessFindings(panel.results.map((result) => ({
                   ...result, dispositions: result.dispositions?.filter(({ id }) => !newFindingIds.has(id)),
-                })), prior, { legacy: currentPanel.evidenceVersion === undefined });
+                })), prior, { legacy: currentPanel?.evidenceVersion === undefined, candidate: reviewedCandidate });
               } catch (error) {
                 if (!hasExactIndex(currentPanel)) {
                   if (acceptedPlan) candidateHold('Could not assess complete private review findings.');
@@ -2426,6 +2723,17 @@ export function defineAutonomousWorkflow({
           }
         }
         if (!item && findings) legacyOutstanding = findings.outstanding;
+        const verifiedReviews = [];
+        if (findings?.outstanding.some(({ behavioral }) => behavioral)) {
+          for (const entry of (item ? itemEvidence.reviews : legacyReviews)) {
+            if (entry.baseSha === baseSha && entry.inputs === inputs && await validateRetainedReview(entry)) verifiedReviews.push(entry);
+          }
+        }
+        const decisiveChecks = reviewedCandidate ? reopenedInvariants(findings?.outstanding ?? [], verifiedReviews, reviewedCandidate)
+          .map(({ finding, fix, verifiedAt, url }) =>
+            `${finding.behavioral.invariant} reopened for ${finding.behavioral.trigger}: expected ${finding.behavioral.expected}; ` +
+            `observed ${finding.behavioral.observed}. Current evidence: ${finding.behavioral.evidence}. ` +
+            `Earlier resolution on ${verifiedAt}: ${fix.evidence} (${url}). Preserve the other requirements too.`) : [];
         // Reviewers who saw the private Plan cannot author public prose, even indirectly.
         const privateReview = Boolean(acceptedPlan);
         const detail = (text) => privateReview ? 'Details retained in the private review evidence.' : text;
@@ -2474,6 +2782,7 @@ export function defineAutonomousWorkflow({
             reviewLines.push('', `#### ${reviewUnitLabel(r.lens)}`, detail(r.advisoryNotes));
           }
         }
+        if (decisiveChecks.length) reviewLines.push('', '### Reopened invariants', ...decisiveChecks.map((entry) => `- ${detail(entry)}`));
         if (!blockingSections.length && !conflictSections.length && !blockedSections.length) {
           reviewLines.push('', 'No blocking P0/P1 findings.');
         }
@@ -2503,7 +2812,8 @@ export function defineAutonomousWorkflow({
           })) : panel.results;
           const effectiveLenses = lenses.map((result) => item && result.verdict === 'clean' &&
             blockingSections.some(({ lens }) => lens === result.lens) ? { ...result, verdict: 'changes_requested' } : result);
-          const currentRound = { iter, headSha, files: diff.files, ...(!sameLenses(deltaFiles, diff.files) && { deltaFiles }), lenses,
+          const currentRound = { iter, headSha, candidate: reviewedCandidate, files: diff.files,
+            ...(!sameLenses(deltaFiles, diff.files) && { deltaFiles }), lenses,
             ...(consolidated && { blockingDimensions: [...new Set(findings.outstanding.flatMap(({ lenses }) => lenses))] }) };
           const sequence = currentPanel.sequence;
           const retained = { sequence, pr: pr.number, baseSha, headSha, inputs, mode: panelScope.mode,
@@ -2561,6 +2871,13 @@ export function defineAutonomousWorkflow({
             await observed('Could not retain complete independent review', async () =>
               claim(`review:${sequence}`, { ...reviewRecord, publication: reviewRef }));
             refreshEvidence();
+          } else {
+            const receipt = { ...retained, publication: reviewRef };
+            const key = `v2:run:${ctx.runId}:review:${iter}:${headSha}:${baseSha}`;
+            if (journal && !journal.claim(key, receipt) && digest(journal.read(key)) !== digest(receipt)) {
+              candidateHold('Legacy review receipt changed; reconcile the exact candidate.');
+            }
+            legacyReviews.push(receipt);
           }
         }
         const reviewedDispatch = reused ? savedPanel : currentPanel;
@@ -2584,20 +2901,6 @@ export function defineAutonomousWorkflow({
             ...(!reused && { ...phaseCfg('review').modelOpts, usage: 'complete', elapsedMs: panel.elapsedMs }),
             links: [{ label: 'Review', url: reviewUrl }] });
 
-        if (conflictSections.length) {
-          return finish({
-            status: 'blocked',
-            issueUrl: issue.url,
-            pr: pr.number,
-            prUrl: pr.url,
-            headSha,
-            baseSha,
-            planUrl,
-            reviewUrl,
-            iterations: iter,
-            blocker: `Cross-lens conflict flagged by ${conflictSections.map((r) => r.lens).join(', ')}: ${detail(conflictSections.map((r) => r.conflictDetail).join(' | '))}`,
-          });
-        }
         if (blockedSections.length) {
           return finish({
             status: 'blocked',
@@ -2612,33 +2915,44 @@ export function defineAutonomousWorkflow({
             blocker: `Reviewer blocked delivery (${blockedSections.map((r) => r.lens).join(', ')}): ${detail(blockedSections.map((r) => r.blockingFindings || r.summary).join(' | '))}`,
           });
         }
-        if (blockingSections.length) {
-          const oscillation = reused ? null : detectOscillation(reviewHistory, { includeProse: !privateReview });
-          if (oscillation) {
-            reporter.logPhase('Review', 'blocked', oscillation.reason, { links: [{ label: 'Review', url: reviewUrl }] });
-            return finish({
-              status: 'blocked',
-              issueUrl: issue.url,
-              pr: pr.number,
-              prUrl: pr.url,
-              headSha,
-              baseSha,
-              planUrl,
-              reviewUrl,
-              iterations: iter,
-              blocker: oscillation.reason,
-            });
-          }
+        if (blockingSections.length || conflictSections.length) {
           nextTask = 'fix-review';
           repairInputs = { baseSha, inputs };
           taskDetails = blockingSections
             .map((r) => `### ${r.lens} blocking findings\n${r.blockingFindings || r.summary}`)
             .join('\n\n');
+          if (decisiveChecks.length) taskDetails += `\n\nDecisive checks for reopened invariants:\n${decisiveChecks.join('\n')}`;
           lastBlocker = `Independent review found unresolved P0/P1 issues (${blockingSections.map((r) => r.lens).join(', ')}).`;
           consumeIteration('review-blocking-findings');
+          if (conflictSections.length) {
+            const conflict = conflictSections.map((r) => r.conflictDetail).join(' | ');
+            const assessment = await reassess(iter, `${taskDetails}\nReported conflict: ${conflict}`);
+            if ((await verifiedInputs(inputs, 'Could not verify candidate after tradeoff reassessment')).baseMoved) {
+              lastBlocker = 'Target base changed during reassessment; old decision evidence is historical.';
+              nextTask = null;
+              continue;
+            }
+            if (!assessment) candidateHold(`Cross-lens conflict reported but not independently substantiated: ${boundedText(conflict)}`);
+            if (assessment.options) return finishDecision({ iter, kind: 'tradeoff', ...assessment,
+              evidence: { phase: 'Review', review: reviewRef,
+                detail: boundedText(`${assessment.detail}\n\n${taskDetails}`, 3_000), tradeoff: assessment.tradeoff },
+              blocker: 'Independent reassessment found a product tradeoff.' });
+            taskDetails += `\n\nIndependent reassessment: ${assessment.detail}`;
+          }
+          if (!budgetAt(iter).remaining) return exhaust(iter, { phase: 'Review', review: reviewRef,
+            detail: boundedText(taskDetails, 3_000) });
           continue;
         }
 
+        const beforeProofFeedback = await checkDeliveryFeedback(inputs);
+        if (beforeProofFeedback) {
+          if (beforeProofFeedback.outcome) return beforeProofFeedback.outcome;
+          continue;
+        }
+        if (decisionBoundary) {
+          await verifyDecisionCandidate(priorDecision, { reality, scope, signal: ctx.signal });
+          releaseDecisionBoundary();
+        }
         // 3g. Dedicated Prove phase (idempotent delivery proof comment)
         const proofBody = [
           `## Delivery proof (Factory v2)`,
@@ -2695,7 +3009,7 @@ export function defineAutonomousWorkflow({
         const saved = item && readItemEvidence(journal, item.key);
         const plan = sourcePlanBinding();
         const delivery = {
-          pr: pr.number, nodeId: pr.nodeId, headSha, baseSha, inputs, acceptance,
+          pr: pr.number, nodeId: pr.nodeId, headSha, baseSha, inputs, acceptance, feedback: currentFeedback,
           review: reviewRef, proof: proofRef, ...(planRef && planRef.revision === (plan?.planRevision ?? planReview.verifiedRevision)
             ? { plan: planRef.publication } : {}),
           planHash: digest(plan),
@@ -2719,6 +3033,11 @@ export function defineAutonomousWorkflow({
           if ((await verifiedInputs(inputs, 'Could not verify live inputs before draft completion')).baseMoved) {
             lastBlocker = 'Target base changed before draft completion.';
             consumeIteration('base-moved-before-draft');
+            continue;
+          }
+          const draftFeedback = await checkDeliveryFeedback(inputs);
+          if (draftFeedback) {
+            if (draftFeedback.outcome) return draftFeedback.outcome;
             continue;
           }
           await ensureNoIntent(await reality.readPr(pr.number, ctx.signal));
@@ -2782,6 +3101,8 @@ export function defineAutonomousWorkflow({
           taskDetails = `Failed CI checks: ${failedNames}\n\n${ci.logTail}`;
           lastBlocker = `CI failed (${ci.failedChecks.map((c) => c.name).join(', ')}).`;
           consumeIteration('ci-failed');
+          if (!budgetAt(iter).remaining) return exhaust(iter, { phase: 'Deliver', review: reviewRef,
+            detail: boundedText(taskDetails, 2_500) });
           continue;
         }
         if (ci.status === 'pending') {
@@ -2800,6 +3121,11 @@ export function defineAutonomousWorkflow({
           });
         }
 
+        const beforeDeliveryFeedback = await checkDeliveryFeedback(inputs);
+        if (beforeDeliveryFeedback) {
+          if (beforeDeliveryFeedback.outcome) return beforeDeliveryFeedback.outcome;
+          continue;
+        }
         const delivered = await deliverCandidate(pr, delivery, iter);
         if (!delivered.baseMoved) return delivered;
         lastBlocker = delivered.reason;
@@ -2807,6 +3133,9 @@ export function defineAutonomousWorkflow({
         continue;
       }
 
+      if (!item && nextTask && isCleanCheckout(await readCheckout(baseSha))) {
+        return exhaust(transitionLimit, { phase: 'Address', taskKind: nextTask, detail: boundedText(taskDetails || lastBlocker, 2_500) });
+      }
       return finish({
         status: 'blocked',
         issueUrl: issue.url,

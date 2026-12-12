@@ -220,6 +220,15 @@ export function createReality({
     return sha;
   }
 
+  async function readPublishedBranch({ worktree, branch, signal }) {
+    const ref = `refs/heads/${branch}`;
+    const output = await git(worktree, ['ls-remote', '--refs', 'origin', ref], { signal });
+    if (!output) return null;
+    const [sha, observed, extra] = output.split('\t');
+    if (!isSha(sha) || observed !== ref || extra !== undefined) throw new Error('Published branch could not be verified.');
+    return sha;
+  }
+
   async function findPrByBranch(branch, signal) {
     const list = await ghApi(`${repoRoot}/pulls?state=all&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=10`, { signal });
     if (!Array.isArray(list) || !list.length) return null;
@@ -327,12 +336,13 @@ export function createReality({
     return { worktree, reused: false };
   }
 
-  async function syncBase({ worktree, branch, base, expectedHead, signal }) {
+  async function syncBase({ worktree, branch, base, expectedHead, expectedBase, signal }) {
     await verifyWorktree({ worktree, branch, signal });
     await git(worktree, ['fetch', 'origin', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
     const baseSha = await git(worktree, ['rev-parse', `refs/remotes/origin/${base}`], { signal });
     let headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
     if (expectedHead && headSha !== expectedHead) throw new Error('Checkout head changed before base sync.');
+    if (expectedBase && baseSha !== expectedBase) throw new Error('Target base changed before decision continuation.');
     const mergeHead = await readMergeHead(worktree, signal);
     if (mergeHead) {
       if (mergeHead !== baseSha) throw new Error('Unfinished merge targets an earlier base; reconcile it before continuing.');
@@ -759,85 +769,166 @@ export function createReality({
   }
 
   const trustedAssociations = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+  const knownAssociations = new Set([...trustedAssociations, 'CONTRIBUTOR', 'FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR', 'MANNEQUIN', 'NONE']);
+  const hasReviewerIdentity = (login, type, association) =>
+    typeof login === 'string' && login.trim() && typeof type === 'string' && type.trim() && knownAssociations.has(association);
+  const isTrustedReviewer = (login, type, association) =>
+    type !== 'Bot' && login.toLowerCase() !== actor.toLowerCase() && trustedAssociations.has(association);
+  const hasFeedbackBody = (body) => typeof body === 'string' && body.trim() &&
+    !/^<!-- workloom:v2-[\w:-]+ -->$/.test(body.trim());
 
-  async function readPrFeedback({ pr, headSha, signal }) {
-    const items = [];
-    // 1. Query unresolved, non-outdated review threads via GraphQL; require trusted collaborator & exclude actor/bots.
-    try {
-      const [repoOwner, repoName] = repository.split('/');
-      const data = await ghGraphql(
-        `query($owner:String!,$name:String!,$number:Int!){
-          repository(owner:$owner,name:$name){
-            pullRequest(number:$number){
-              reviewThreads(first:50){
-                nodes{
-                  isResolved
-                  isOutdated
-                  path
-                  line
-                  comments(last:10){
-                    nodes{
-                      databaseId
-                      body
-                      author{ login __typename }
-                      authorAssociation
-                      commit{ oid }
-                    }
+  async function readPrFeedback({ pr, headSha, requireComplete = false, signal }) {
+    let reason;
+    const incomplete = (error) => {
+      if (requireComplete || signal?.aborted || error?.name === 'AbortError') throw error;
+      reason ??= error?.message || 'PR feedback could not be verified.';
+    };
+    const [repoOwner, repoName] = repository.split('/');
+    const target = { owner: repoOwner, name: repoName, number: pr };
+    const feedbackFields = 'id fullDatabaseId body author{ login __typename } authorAssociation';
+    const sourceId = (node) => /^\d+$/.test(node.fullDatabaseId ?? '') ? String(node.fullDatabaseId) : node.id;
+    const hasId = (id) => typeof id === 'string' && id.length > 0;
+    const readConnection = (page, label) => {
+      if (!Array.isArray(page?.nodes) || page.nodes.some((node) => !node) || typeof page.pageInfo?.hasNextPage !== 'boolean') {
+        incomplete(new Error(`${label} page could not be verified.`));
+        return [];
+      }
+      if (page.pageInfo.hasNextPage) {
+        incomplete(new Error(`${label} exceeds the single-response bound; GitHub does not provide a consistent snapshot across feedback pages.`));
+      }
+      return page.nodes;
+    };
+    const readSnapshot = async () => {
+      const entries = [];
+      const fingerprint = createHash('sha256');
+      const record = (...fields) => fingerprint.update(digest(fields));
+      let pull;
+      try {
+        // Independently fetched pages can present the same mixed state on every traversal.
+        pull = (await ghGraphql(
+          `query($owner:String!,$name:String!,$number:Int!){
+            repository(owner:$owner,name:$name){
+              pullRequest(number:$number){
+                headRefOid
+                reviewThreads(first:100){
+                  pageInfo{ hasNextPage }
+                  nodes{
+                    id isResolved isOutdated path line
+                    comments(first:100){ pageInfo{ hasNextPage } nodes{ ${feedbackFields} } }
                   }
+                }
+                reviews(first:100){
+                  pageInfo{ hasNextPage }
+                  nodes{ ${feedbackFields} state submittedAt commit{ oid } }
                 }
               }
             }
+          }`, target, signal))?.repository?.pullRequest;
+        if (!isSha(headSha) || pull?.headRefOid !== headSha) {
+          throw new Error('Review feedback could not be verified on the exact PR head.');
+        }
+      } catch (error) {
+        incomplete(error);
+        return { entries };
+      }
+      const threadIds = new Set();
+      const commentIds = new Set();
+      for (const thread of readConnection(pull.reviewThreads, 'Review thread')) {
+        if (!hasId(thread.id) || threadIds.has(thread.id) ||
+            typeof thread.isResolved !== 'boolean' || typeof thread.isOutdated !== 'boolean') {
+          incomplete(new Error('Review thread identity or state could not be verified.'));
+          continue;
+        }
+        threadIds.add(thread.id);
+        record('thread', thread.id, thread.isResolved, thread.isOutdated, thread.path, thread.line);
+        if (thread.isResolved) continue;
+        // Applicability follows the live thread, not the comment's original commit or latest reply.
+        for (const comment of readConnection(thread.comments, 'Review comment')) {
+          const id = sourceId(comment);
+          const { login, __typename: type } = comment.author ?? {};
+          const association = comment.authorAssociation;
+          if (!hasId(id) || commentIds.has(id) || !hasReviewerIdentity(login, type, association) || typeof comment.body !== 'string') {
+            incomplete(new Error('Review comment identity, reviewer identity or body could not be verified.'));
+            continue;
           }
-        }`,
-        { owner: repoOwner, name: repoName, number: pr },
-        signal
-      );
-      const threads = data?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
-      for (const thread of threads) {
-        if (thread.isResolved || thread.isOutdated) continue;
-        const comments = thread.comments?.nodes ?? [];
-        const latest = comments.at(-1);
-        if (!latest || typeof latest.body !== 'string' || !latest.body.trim()) continue;
-        if (latest.body.includes('<!-- workloom:v2-')) continue;
-        const login = latest.author?.login ?? '';
-        if (!login || latest.author?.__typename === 'Bot') continue;
-        if (login.toLowerCase() === actor.toLowerCase()) continue;
-        if (!trustedAssociations.has(latest.authorAssociation)) continue;
-        if (headSha && latest.commit?.oid && latest.commit.oid !== headSha) continue;
-        items.push({
-          id: `thread:${latest.databaseId ?? `${thread.path}:${thread.line}`}`,
-          author: login,
-          path: thread.path ?? null,
-          line: thread.line ?? null,
-          body: sanitizeText(latest.body).slice(0, 1200),
-        });
+          commentIds.add(id);
+          record('comment', id, login, type, association, comment.body);
+          if (!isTrustedReviewer(login, type, association) || !hasFeedbackBody(comment.body)) continue;
+          entries.push({
+            id: `thread:${id}`,
+            author: login,
+            path: thread.path ?? null,
+            line: thread.line ?? null,
+            ...(thread.isOutdated && { outdated: true }),
+            body: sanitizeText(comment.body),
+          });
+        }
       }
-    } catch { /* Fall through to review-level check if GraphQL threads are unavailable. */ }
 
-    // 2. Include active CHANGES_REQUESTED reviews bound to headSha from trusted collaborators (excluding actor/bots).
-    const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal }).catch(() => []);
-    const latestByUser = new Map();
-    for (const r of Array.isArray(reviews) ? reviews : []) {
-      const login = r.user?.login?.toLowerCase();
-      if (!login || r.user?.type === 'Bot' || login === actor.toLowerCase()) continue;
-      if (!trustedAssociations.has(r.author_association)) continue;
-      if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) {
-        latestByUser.set(login, r);
+      const latestOpinionByUser = new Map();
+      const commentedReviews = [];
+      const reviewIds = new Set();
+      for (const review of readConnection(pull.reviews, 'Review-level feedback')) {
+        const id = sourceId(review);
+        const { state, body, submittedAt, authorAssociation: association } = review;
+        if (!hasId(id) || reviewIds.has(id) ||
+            !['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED', 'PENDING'].includes(state)) {
+          incomplete(new Error('Review-level feedback identity or state could not be verified.'));
+          continue;
+        }
+        reviewIds.add(id);
+        // Dismissal retracts this review even when the author no longer exists.
+        if (state === 'DISMISSED') {
+          record('review', id, state);
+          continue;
+        }
+        const { login, __typename: type } = review.author ?? {};
+        if (!hasReviewerIdentity(login, type, association) || body !== null && typeof body !== 'string') {
+          incomplete(new Error('Review-level feedback body or reviewer identity could not be verified.'));
+          continue;
+        }
+        const commit = review.commit?.oid;
+        record('review', id, state, login, type, association, commit, body, submittedAt);
+        if (!isTrustedReviewer(login, type, association)) continue;
+        const entry = {
+          id: `review:${id}`,
+          author: login,
+          path: null,
+          line: null,
+          state,
+          reviewedHead: isSha(commit) ? commit : null,
+          body: sanitizeText(body),
+        };
+        if (state === 'APPROVED' || state === 'CHANGES_REQUESTED') {
+          const timestamp = typeof submittedAt === 'string' ? Date.parse(submittedAt) : NaN;
+          if (!Number.isFinite(timestamp)) {
+            incomplete(new Error('Review submission order could not be verified.'));
+            continue;
+          }
+          const author = login.toLowerCase();
+          const latest = latestOpinionByUser.get(author);
+          if (!latest || timestamp > latest.timestamp) latestOpinionByUser.set(author, { timestamp, entries: [entry] });
+          // A same-second approval does not prove which opinion came last.
+          else if (timestamp === latest.timestamp) latest.entries.push(entry);
+        } else if (state === 'COMMENTED' && hasFeedbackBody(body)) {
+          commentedReviews.push(entry);
+        }
+      }
+      const activeRequests = [...latestOpinionByUser.values()].flatMap((opinion) => opinion.entries)
+        .filter((entry) => entry.state === 'CHANGES_REQUESTED');
+      entries.push(...commentedReviews, ...activeRequests);
+      return { entries, fingerprint: fingerprint.digest('hex') };
+    };
+    const first = await readSnapshot();
+    const entries = first.entries;
+    if (!reason) {
+      const second = await readSnapshot();
+      if (reason || first.fingerprint !== second.fingerprint) {
+        incomplete(new Error('PR feedback changed while verifying the bounded scan.'));
+        entries.push(...second.entries);
       }
     }
-    for (const r of latestByUser.values()) {
-      if (r.state !== 'CHANGES_REQUESTED') continue;
-      if (headSha && r.commit_id && r.commit_id !== headSha) continue;
-      if (typeof r.body !== 'string' || !r.body.trim() || r.body.includes('<!-- workloom:v2-')) continue;
-      items.push({
-        id: `review:${r.id}`,
-        author: r.user?.login ?? 'reviewer',
-        path: null,
-        line: null,
-        body: sanitizeText(r.body).slice(0, 1200),
-      });
-    }
-    return items;
+    return { entries, complete: reason === undefined, ...(reason && { reason }) };
   }
 
   async function readValidationInput({ worktree, revision, path, signal }) {
@@ -1774,6 +1865,7 @@ export function createReality({
     actor,
     readIssue,
     readRemoteRef,
+    readPublishedBranch,
     findPrByBranch,
     readPr,
     ensureWorktree,
