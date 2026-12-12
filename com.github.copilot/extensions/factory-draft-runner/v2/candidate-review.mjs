@@ -222,6 +222,10 @@ export async function reviewCandidateUnit({
                 !activeSection && !discharges(raw, outstanding, newFindings, unit)) {
               hold('The final candidate response lacks valid coverage, findings, or outstanding dispositions.');
             }
+            if (stage === 'final' && observations.some(({ risk }) => risk?.value === 'high') &&
+                verdict.risk?.value !== 'high') {
+              hold('Final synthesis must retain the high risk identified in the section reviews.');
+            }
             if (stage === 'final' && !inspectedJointEvidence &&
                 raw.dispositions.some(({ status }) => status === 'verified-resolved')) {
               hold('Final dispositions lack independently inspected pinned patch or source evidence.');
@@ -242,7 +246,7 @@ export async function reviewCandidateUnit({
           if (verdict.broaderImpact) broader.add(verdict.broaderImpact);
           if (activeSection) {
             observations.push({ id: stage, verdict: verdict.verdict, summary: verdict.summary, advisoryNotes: verdict.advisoryNotes,
-              broaderImpact: verdict.broaderImpact });
+              broaderImpact: verdict.broaderImpact, ...(verdict.risk && { risk: verdict.risk }) });
             if (['blocked', 'conflict'].includes(verdict.verdict)) held ??= verdict;
           } else result = held ?? verdict;
           continue;

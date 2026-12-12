@@ -105,6 +105,10 @@ export const candidateReviewerSchema = {
       },
     } },
     broaderImpact: { type: 'string' },
+    risk: { type: 'object', required: ['value', 'recovery'], properties: {
+      value: { type: 'string', enum: ['low', 'moderate', 'high', 'unknown'] },
+      recovery: { type: 'string' },
+    } },
   },
 };
 
@@ -402,6 +406,7 @@ export function reviewPrompt({
         'Review scope: affected repair delta. Verify each targeted fix, trace newly affected callers and invariants, and report regressions introduced or exposed by the delta. Do not re-audit unchanged, unrelated areas.',
         'If the delta affects broader contracts that cannot be covered by affected callers and invariants, explain why in broaderImpact (otherwise use an empty string).',
       ] : [`Review scope: full authored candidate.${wideningReason ? ` Reason: ${wideningReason}.` : ''}`]),
+      'Assess actual candidate risk under the target policy. In risk give the category and a concrete recovery path; use unknown if evidence is insufficient.',
       'List actionable blockers separately in findings, keeping common-cause symptoms together.',
       ...(outstanding?.length ? [
         `For each prior finding ${dimensions ? 'assigned to the consolidated reviewer' : 'from your lens'}, return its exact id and status in dispositions. Use verified-resolved only with concrete independent evidence on this revision. Omission leaves it open.`,

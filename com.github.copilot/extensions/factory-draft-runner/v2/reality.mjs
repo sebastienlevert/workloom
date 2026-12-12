@@ -9,7 +9,7 @@ import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/se
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
-import { byteHash, exactUtf8, reviewLimits, sectionPatch, validContextPath, validSourceSelector } from './evidence.mjs';
+import { byteHash, exactUtf8, issueAcceptance, reviewLimits, sectionPatch, validContextPath, validSourceSelector } from './evidence.mjs';
 
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
@@ -126,6 +126,12 @@ function isSha(value) {
   return typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 }
 
+function nulRecords(raw, name, emptyAllowed = false) {
+  if (raw === '' && emptyAllowed) return [];
+  if (typeof raw !== 'string' || !raw.endsWith('\0') || /\uFFFD/.test(raw)) throw new Error('Invalid or incomplete ' + name + '.');
+  return raw.slice(0, -1).split('\0');
+}
+
 function exactInventory(buffer) {
   const files = [];
   for (let offset = 0; offset < buffer.length;) {
@@ -154,17 +160,19 @@ export function createReality({
   repoDir,
   exec = defaultExec,
   readNativeRules = readNativeRuleAccess,
+  ownedQueue,
 } = {}) {
   const host = githubHost(rawHost);
   const repoRoot = `repos/${repository}`;
   const [owner] = repository.split('/');
+  const gitEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' };
 
   async function git(cwd, args, options = {}) {
-    const { stdout } = await exec('git', ['--no-pager', ...args], { cwd, ...options });
+    const { stdout } = await exec('git', ['--no-pager', ...args], { cwd, env: gitEnv, ...options });
     return stdout.trim();
   }
 
-  async function ghApi(endpoint, { method = 'GET', body, paginate = false, signal } = {}) {
+  async function ghApi(endpoint, { method = 'GET', body, paginate = false, rawPages = false, signal } = {}) {
     const args = ['api', '--hostname', host, endpoint, '--method', method];
     if (paginate) args.push('--paginate', '--slurp');
     let input;
@@ -174,7 +182,11 @@ export function createReality({
     }
     const { stdout } = await exec('gh', args, { input, signal });
     const parsed = parseJson(stdout, `gh api ${endpoint}`);
-    return paginate && Array.isArray(parsed) ? parsed.flat() : parsed;
+    if (!paginate) return parsed;
+    if (!Array.isArray(parsed) || !parsed.length || !rawPages && parsed.some((page) => !Array.isArray(page))) {
+      throw new Error('Incomplete paginated response from ' + endpoint + '.');
+    }
+    return rawPages ? parsed : parsed.flat();
   }
 
   async function ghGraphql(query, variables = {}, signal) {
@@ -231,6 +243,7 @@ export function createReality({
   }
 
   async function readPr(prNumber, signal) {
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1) throw new Error('Exactly one PR number is required.');
     const pr = await ghApi(`${repoRoot}/pulls/${prNumber}`, { signal });
     return {
       number: pr.number,
@@ -248,9 +261,13 @@ export function createReality({
       headRepoFullName: pr.head?.repo?.full_name ?? null,
       baseRepoFullName: pr.base?.repo?.full_name ?? null,
       author: pr.user?.login ?? null,
-      authorType: pr.user?.type ?? 'User',
+      authorType: pr.user?.type ?? null,
       authorAssociation: pr.author_association ?? null,
       mergeCommitSha: pr.merge_commit_sha ?? null,
+      commits: pr.commits,
+      changedFiles: pr.changed_files,
+      additions: pr.additions,
+      deletions: pr.deletions,
     };
   }
 
@@ -1093,318 +1110,662 @@ export function createReality({
     };
   }
 
-  async function evaluateMergeGate({ worktree, base, baseSha, headSha, pr, issue, reviewUrl, hasMergeConsent, signal }) {
-    if (!hasMergeConsent) {
-      return { eligible: false, reason: 'Explicit merge consent (--runner --merge) is required to merge.' };
+  async function collaborator(login, signal) {
+    if (typeof login !== 'string' || !/^[a-z0-9_-]+(?:\[bot\])?$/i.test(login)) throw new Error('Unverified GitHub login.');
+    const data = await ghApi(repoRoot + '/collaborators/' + encodeURIComponent(login) + '/permission', { signal });
+    if (data.user?.login?.toLowerCase() !== login.toLowerCase() ||
+        !['none', 'read', 'triage', 'write', 'maintain', 'admin'].includes(data.role_name)) {
+      throw new Error('Could not verify repository role for ' + login + '.');
     }
-    const liveBase = await readRemoteRef(base, signal);
-    if (liveBase !== baseSha) {
-      return { eligible: false, baseMoved: true, liveBase, reason: `Base branch ${base} moved to ${liveBase.slice(0, 12)}` };
-    }
-    const livePr = await readPr(pr, signal);
-    if (livePr.state !== 'open' || livePr.headSha !== headSha || livePr.baseRef !== base) {
-      return { eligible: false, reason: `PR #${pr} state (${livePr.state}), head (${livePr.headSha}), or base (${livePr.baseRef} != ${base}) changed.` };
-    }
-    if (!new RegExp(`^Closes #${issue}\\b`, 'm').test(livePr.body)) {
-      return { eligible: false, reason: `PR #${pr} body is missing standalone "Closes #${issue}".` };
-    }
-
-    const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal });
-    // Evaluate latest decisive review state per reviewer so a newer approval supersedes an older request.
-    const latestByReviewer = new Map();
-    for (const review of reviews) {
-      const reviewer = review.user?.login?.toLowerCase();
-      if (!reviewer) continue;
-      if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) {
-        latestByReviewer.set(reviewer, review);
-      }
-    }
-    if ([...latestByReviewer.values()].some((r) => r.state === 'CHANGES_REQUESTED')) {
-      return { eligible: false, reason: 'PR has an active CHANGES_REQUESTED review.' };
-    }
-
-    // Native branch rules check (both legacy branch protection and repository rulesets)
-    let nativeRules;
-    try {
-      nativeRules = readNativeRules({ host, repository, branch: base });
-    } catch (error) {
-      return { eligible: false, reason: `Could not verify native branch rules: ${error.message}` };
-    }
-    if (nativeRules.status === 'blocked') {
-      return { eligible: false, reason: 'Native branch protection or write access could not be verified.' };
-    }
-    if (nativeRules.login && nativeRules.login.toLowerCase() !== actor.toLowerCase()) {
-      return { eligible: false, reason: `Authenticated GitHub login "${nativeRules.login}" does not match bound actor "${actor}".` };
-    }
-
-    const reads = Array.isArray(nativeRules.reads) ? nativeRules.reads : [];
-    const protection = reads.find((r) => r.api === 'branch-protection')?.data;
-    const effectiveRules = reads.find((r) => r.api === 'effective-rules')?.data;
-    const rulesList = Array.isArray(effectiveRules) ? effectiveRules : [];
-
-    if (rulesList.some((rule) => rule.type === 'merge_queue')) {
-      return { eligible: false, reason: 'Branch rules require native merge queue submission instead of direct squash merge.' };
-    }
-
-    let requiredApprovals = protection?.required_pull_request_reviews?.required_approving_review_count ?? 0;
-    for (const rule of rulesList) {
-      if (rule.type === 'pull_request') {
-        const count = rule.parameters?.required_approving_review_count ?? 0;
-        if (count > requiredApprovals) requiredApprovals = count;
-      }
-    }
-    const currentApprovals = new Set(
-      [...latestByReviewer.values()]
-        .filter((r) => r.state === 'APPROVED' && r.commit_id === headSha &&
-          r.user?.login?.toLowerCase() !== actor.toLowerCase() && r.user?.type !== 'Bot')
-        .map((r) => r.user.login.toLowerCase())
-    ).size;
-    if (requiredApprovals > currentApprovals) {
-      return { eligible: false, reason: `Branch rules require ${requiredApprovals} independent approval(s); ${currentApprovals} present.` };
-    }
-
-    // Required status checks from both legacy branch protection and effective rulesets
-    const requiredContexts = new Set();
-    for (const ctxName of protection?.required_status_checks?.contexts ?? []) {
-      if (typeof ctxName === 'string' && ctxName) requiredContexts.add(ctxName);
-    }
-    for (const check of protection?.required_status_checks?.checks ?? []) {
-      if (typeof check?.context === 'string' && check.context) requiredContexts.add(check.context);
-    }
-    for (const rule of rulesList) {
-      if (rule.type === 'required_status_checks') {
-        for (const check of rule.parameters?.required_status_checks ?? []) {
-          if (typeof check?.context === 'string' && check.context) requiredContexts.add(check.context);
-        }
-      }
-    }
-    if (requiredContexts.size > 0) {
-      const ci = await inspectCi({ headSha, signal });
-      const passedNames = new Set(
-        ci.checks.filter((c) => c.status === 'completed' && c.conclusion === 'success').map((c) => c.name)
-      );
-      const missing = [...requiredContexts].filter((name) => !passedNames.has(name));
-      if (missing.length) {
-        return { eligible: false, reason: `Required status checks not yet green on ${headSha.slice(0, 12)}: ${missing.join(', ')}.` };
-      }
-    }
-
-    // Inspect exact file modes (block symlinks/submodules from autonomous merge)
-    const rawDiff = await git(worktree, ['diff', '--raw', '--no-abbrev', baseSha, headSha], { signal });
-    const modesByPath = new Map();
-    const modeKind = (mode) => mode === '120000' ? 'symlink' : mode === '160000' ? 'submodule' : mode === '000000' ? undefined : 'file';
-    for (const line of rawDiff.split(/\r?\n/).filter(Boolean)) {
-      const match = /^:(\d{6}) (\d{6}) [a-f0-9]+ [a-f0-9]+ [A-Z]\d*\t(.+)$/.exec(line);
-      if (!match) continue;
-      const paths = match[3].split('\t');
-      const entry = { previousKind: modeKind(match[1]) ?? 'file', kind: modeKind(match[2]) ?? 'file' };
-      modesByPath.set(paths.at(-1), entry);
-      if (entry.kind === 'symlink' || entry.kind === 'submodule' ||
-        entry.previousKind === 'symlink' || entry.previousKind === 'submodule') {
-        return { eligible: false, reason: `High-risk diff blocked autonomous merge: ${entry.kind}/${entry.previousKind} change in ${paths.at(-1)}.` };
-      }
-    }
-
-    // Discover trusted base policy files (root APPROVALS.yml/.yaml + nested policies) cleanly via git ls-tree
-    let treePaths = [];
-    try {
-      const treeRaw = await git(worktree, ['ls-tree', '-r', '--name-only', baseSha], { signal });
-      treePaths = treeRaw ? treeRaw.split(/\r?\n/).filter(Boolean) : [];
-    } catch {
-      treePaths = [];
-    }
-    const rootPolicyPath = treePaths.find((p) => /^APPROVALS\.yml$/i.test(p)) ??
-      treePaths.find((p) => /^APPROVALS\.yaml$/i.test(p)) ??
-      null;
-    const nestedPolicies = treePaths.filter((p) => p !== rootPolicyPath && /(?:^|\/)APPROVALS\.ya?ml$/i.test(p));
-    if (nestedPolicies.length > 0 && !rootPolicyPath) {
-      return {
-        eligible: false,
-        reason: `Nested APPROVALS policy file(s) present without a root policy (${nestedPolicies.join(', ')}); autonomous merge blocked.`,
-      };
-    }
-
-    let policyYaml = null;
-    if (rootPolicyPath) {
-      try {
-        policyYaml = await git(worktree, ['show', `${baseSha}:${rootPolicyPath}`], { signal });
-      } catch (error) {
-        return { eligible: false, reason: `Could not read trusted base ${rootPolicyPath}: ${sanitizeText(error.message ?? String(error))}` };
-      }
-    } else if (treePaths.length === 0) {
-      // Fallback when ls-tree is unavailable in mocks or shallow environments
-      for (const candidate of ['APPROVALS.yml', 'APPROVALS.yaml']) {
-        try {
-          policyYaml = await git(worktree, ['show', `${baseSha}:${candidate}`], { signal });
-          break;
-        } catch { /* Verified absent. */ }
-      }
-    }
-
-    if (policyYaml !== null) {
-      let parsePolicy, evaluatePolicy;
-      try {
-        ({ parsePolicy, evaluatePolicy } = await import('../../../../skills/approve/scripts/approval-policy.mjs'));
-      } catch (error) {
-        return {
-          eligible: false,
-          reason: `APPROVALS.yml is present on ${base} but the deterministic policy evaluator could not be loaded: ${sanitizeText(error.message ?? String(error))}`,
-        };
-      }
-      const filesRaw = await ghApi(`${repoRoot}/pulls/${pr}/files?per_page=100`, { paginate: true, signal });
-      const commitsRaw = await ghApi(`${repoRoot}/pulls/${pr}/commits?per_page=100`, { paginate: true, signal });
-      const files = filesRaw.map((f) => {
-        const modes = modesByPath.get(f.filename) ?? { kind: 'file', previousKind: 'file' };
-        return {
-          path: f.filename,
-          ...(f.previous_filename ? { previousPath: f.previous_filename } : {}),
-          status: f.status,
-          additions: f.additions,
-          deletions: f.deletions,
-          kind: modes.kind,
-          previousKind: modes.previousKind,
-        };
-      });
-
-      const isFork = Boolean(livePr.headRepoFullName && livePr.baseRepoFullName &&
-        livePr.headRepoFullName.toLowerCase() !== livePr.baseRepoFullName.toLowerCase());
-      const openerLogin = livePr.author ?? actor;
-      const openerWrite = openerLogin.toLowerCase() === actor.toLowerCase() ||
-        ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(livePr.authorAssociation);
-
-      const authorMap = new Map();
-      authorMap.set(openerLogin.toLowerCase(), {
-        login: openerLogin,
-        kind: livePr.authorType === 'Bot' ? 'bot' : 'human',
-        writeAccess: openerWrite,
-      });
-      let authorsComplete = Array.isArray(commitsRaw) && commitsRaw.length > 0;
-      let latestCommitAuthor = openerLogin;
-      for (const commit of Array.isArray(commitsRaw) ? commitsRaw : []) {
-        const login = commit?.author?.login;
-        if (!login) {
-          authorsComplete = false;
-          continue;
-        }
-        const key = login.toLowerCase();
-        if (!authorMap.has(key)) {
-          authorMap.set(key, {
-            login,
-            kind: commit.author?.type === 'Bot' ? 'bot' : 'human',
-            writeAccess: key === actor.toLowerCase(),
-          });
-        }
-        if (commit.sha === headSha) latestCommitAuthor = login;
-      }
-      const authors = [...authorMap.values()];
-      const outsideContributor = isFork || !openerWrite || authors.some((a) => !a.writeAccess);
-
-      const highRiskPathPattern = /(?:^|\/)(?:APPROVALS\.(?:md|ya?ml)|AGENTS\.md|CODEOWNERS|\.git[^/]*)$|^\.github\//i;
-      const totalDiffLines = files.reduce((sum, f) => sum + (f.additions ?? 0) + (f.deletions ?? 0), 0);
-      const isTextOnly = files.length > 0 && files.every((f) => /\.(?:md|txt)$/i.test(f.path));
-      const touchesPolicyOrCi = files.some((f) => highRiskPathPattern.test(f.path) || (f.previousPath && highRiskPathPattern.test(f.previousPath)));
-      const changeRisk = touchesPolicyOrCi || outsideContributor
-        ? 'high'
-        : isTextOnly && files.length <= 10 && totalDiffLines <= 300
-          ? 'low'
-          : 'moderate';
-
-      let evaluation;
-      try {
-        const policy = parsePolicy(policyYaml);
-        evaluation = evaluatePolicy(policy, {
-          headSha,
-          baseSha,
-          base,
-          filesComplete: true,
-          authorsComplete,
-          approvalsComplete: true,
-          isFork,
-          outsideContributor,
-          files,
-          authors,
-          openedBy: openerLogin,
-          latestCommit: { authorLogin: latestCommitAuthor, pusherLogin: actor },
-          approvals: [...latestByReviewer.values()].map((r) => {
-            const login = r.user?.login ?? '';
-            const writeAccess = login.toLowerCase() === actor.toLowerCase() ||
-              ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(r.author_association);
-            return {
-              login,
-              kind: r.user?.type === 'Bot' ? 'bot' : 'human',
-              writeAccess,
-              state: r.state,
-              commitId: r.commit_id,
-            };
-          }),
-          evaluatedAt: new Date().toISOString(),
-          nestedPolicies,
-          classifiers: {
-            'copilot/code_review': { headSha, baseSha, status: 'complete', value: 'pass', source: reviewUrl ?? `Exact-head review on ${headSha}` },
-            'repo/change_risk': { headSha, baseSha, status: 'complete', value: changeRisk, values: ['low', 'moderate', 'high', 'unknown'], source: `Factory v2 deterministic risk classifier (${files.length} files, ${totalDiffLines} lines)` },
-            'repo/maintainer_signoff': { headSha, baseSha, status: 'complete', value: 'pass', values: ['pass', 'absent'], source: 'Explicit --runner --merge conditional consent from verified maintainer.' },
-          },
-        });
-      } catch (error) {
-        return {
-          eligible: false,
-          reason: `APPROVALS.yml evaluation failed closed: ${sanitizeText(error.message ?? String(error))}`,
-        };
-      }
-      if (!evaluation.policySatisfied) {
-        return { eligible: false, reason: `APPROVALS.yml blocked merge: ${evaluation.reasons.join('; ')}` };
-      }
-    }
-
-    return { eligible: true, pr: livePr };
+    return { role: data.role_name, writeAccess: ['write', 'maintain', 'admin'].includes(data.role_name) };
   }
 
-  async function markReady({ pr, nodeId, headSha, base, baseSha, signal }) {
-    const live = await readPr(pr, signal);
-    if (live.state !== 'open' || live.headSha !== headSha || (nodeId && live.nodeId !== nodeId) ||
-        (base && live.baseRef !== base) || (baseSha && live.baseSha !== baseSha)) {
-      throw new Error(`PR #${pr} changed before marking ready`);
+  async function readDeliveryActor({ signal } = {}) {
+    const data = await ghApi('user', { signal });
+    if (data.login?.toLowerCase() !== actor.toLowerCase() || data.type !== 'User' || !Number.isSafeInteger(data.id)) {
+      throw new Error('Authenticated GitHub actor does not match the admitted human account.');
     }
-    if (!live.isDraft) return live;
-    await ghGraphql(
+    const access = await collaborator(data.login, signal);
+    if (!access.writeAccess) throw new Error('Admitted GitHub actor does not have verified repository write access.');
+    return { login: data.login, id: data.id, ...access };
+  }
+
+  const queueFields = 'id headCommit{oid} baseCommit{oid} enqueuer{login} pullRequest{id} state';
+  async function readDeliveryIntent({ pr, nodeId, headSha, baseSha, signal }) {
+    const data = await ghGraphql(
+      'query($id:ID!){node(id:$id){... on PullRequest{id number headRefOid baseRefOid isDraft state ' +
+      'headRefName baseRefName headRepository{nameWithOwner} baseRepository{nameWithOwner} ' +
+      'closingIssuesReferences(first:100){totalCount nodes{number repository{nameWithOwner}} pageInfo{hasNextPage}} ' +
+      'reviews(first:1){totalCount} autoMergeRequest{enabledAt} mergeQueueEntry{' + queueFields + '}}}}',
+      { id: nodeId }, signal);
+    const value = data.node;
+    if (!value || value.id !== nodeId || value.number !== pr || value.headRefOid !== headSha ||
+        value.baseRefOid !== baseSha || typeof value.isDraft !== 'boolean' || !['OPEN', 'MERGED', 'CLOSED'].includes(value.state) ||
+        value.baseRepository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase() ||
+        !Object.hasOwn(value, 'autoMergeRequest') || !Object.hasOwn(value, 'mergeQueueEntry')) {
+      throw new Error('Live auto-merge and queue intent could not be verified on the exact PR.');
+    }
+    return { autoMerge: value.autoMergeRequest !== null, entry: value.mergeQueueEntry === null ? null :
+      queueEntry(value.mergeQueueEntry, nodeId), pr: value };
+  }
+
+  function queueEntry(entry, nodeId) {
+    if (!entry?.id || !entry.enqueuer?.login || entry.pullRequest?.id !== nodeId ||
+        !isSha(entry.headCommit?.oid) || !isSha(entry.baseCommit?.oid) || typeof entry.state !== 'string') {
+      throw new Error('Native queue entry identity, owner or candidate is unknown.');
+    }
+    return { id: entry.id, actor: entry.enqueuer.login, headSha: entry.headCommit.oid,
+      baseSha: entry.baseCommit.oid, nodeId, state: entry.state };
+  }
+
+  async function readResolvedDiscussions({ pr, nodeId, headSha, baseSha, signal }) {
+    const cursors = new Set();
+    const seen = new Map();
+    let after = null;
+    let total;
+    do {
+      const data = await ghGraphql(
+        'query($id:ID!,$after:String){node(id:$id){... on PullRequest{id number headRefOid baseRefOid ' +
+        'reviewThreads(first:100,after:$after){totalCount nodes{id isResolved} pageInfo{hasNextPage endCursor}}}}}',
+        { id: nodeId, after }, signal);
+      const value = data.node;
+      const threads = value?.reviewThreads;
+      if (value?.id !== nodeId || value.number !== pr || value.headRefOid !== headSha ||
+          value.baseRefOid !== baseSha || !Number.isSafeInteger(threads?.totalCount) || threads.totalCount < 0 ||
+          total !== undefined && threads.totalCount !== total || !Array.isArray(threads.nodes) ||
+          threads.nodes.length > 100 || typeof threads.pageInfo?.hasNextPage !== 'boolean') {
+        throw new Error('Required discussion evidence is unavailable or changed during pagination.');
+      }
+      total = threads.totalCount;
+      for (const thread of threads.nodes) {
+        if (typeof thread?.id !== 'string' || !thread.id || typeof thread.isResolved !== 'boolean' || seen.has(thread.id)) {
+          throw new Error('Required discussion disposition is unknown or page repeated.');
+        }
+        seen.set(thread.id, thread.isResolved);
+      }
+      if (!threads.pageInfo.hasNextPage) break;
+      after = threads.pageInfo.endCursor;
+      if (typeof after !== 'string' || !after || cursors.has(after) || !threads.nodes.length || seen.size >= total || cursors.size >= 99) {
+        throw new Error('Required discussion pagination is incomplete.');
+      }
+      cursors.add(after);
+    } while (true);
+    if (seen.size !== total) throw new Error('Required discussion pages did not contain every thread.');
+    if ([...seen.values()].some((resolved) => !resolved)) throw new Error('Required review discussion remains unresolved.');
+    return [...seen.keys()].sort();
+  }
+
+  async function listWithCount(path, field, signal) {
+    const pages = await ghApi(path, { paginate: true, rawPages: true, signal });
+    if (!Array.isArray(pages) || !pages.length || pages.some((page) =>
+      !Number.isSafeInteger(page?.total_count) || page.total_count !== pages[0].total_count || !Array.isArray(page[field]))) {
+      throw new Error('Incomplete GitHub evidence: ' + field + '.');
+    }
+    const rows = pages.flatMap((page) => page[field]);
+    if (rows.length !== pages[0].total_count || rows.length >= 1000 ||
+        new Set(rows.map((row) => row.id)).size !== rows.length || rows.some((row) => !Number.isSafeInteger(row?.id))) {
+      throw new Error('GitHub evidence is incomplete or at its API cap: ' + field + '.');
+    }
+    return rows;
+  }
+
+  async function readPolicyPins({ worktree, baseSha, files, signal }) {
+    const options = { cwd: worktree, signal, env: gitEnv };
+    const run = async (args) => (await exec('git', ['--no-pager', ...args], options)).stdout;
+    const raw = await run(['ls-tree', '-r', '-t', '--full-tree', '-z', baseSha]);
+    const records = nulRecords(raw, 'exact base policy tree', true).map((line) => {
+      const entry = /^(\d{6}) (blob|tree|commit) ([a-f0-9]{40})\t(.+)$/s.exec(line);
+      if (!entry) throw new Error('Malformed entry in verified base policy tree.');
+      const [, mode, type, oid, path] = entry;
+      return { mode, type, oid, path };
+    });
+    const policies = records.filter(({ path }) => /(?:^|\/)APPROVALS\.(?:md|ya?ml)$/i.test(path));
+    const nested = policies.filter(({ path }) => {
+      const slash = path.lastIndexOf('/');
+      const dir = path.slice(0, slash + 1);
+      return slash >= 0 && (!files || files.some((file) => file.path.startsWith(dir) || file.previousPath?.startsWith(dir)));
+    });
+    if (nested.length) throw new Error('Applicable nested APPROVALS hierarchy is not supported: ' + nested.map(({ path }) => path).join(', '));
+    const exact = (name) => {
+      const matches = policies.filter(({ path }) => path.toLowerCase() === name.toLowerCase());
+      if (matches.length > 1 || matches[0] && matches[0].path !== name) throw new Error('Ambiguous trusted policy path: ' + name);
+      return matches[0] ?? null;
+    };
+    const md = exact('APPROVALS.md');
+    const yml = exact('APPROVALS.yml');
+    const yaml = yml ? undefined : exact('APPROVALS.yaml');
+    async function read(entry) {
+      if (!entry) return null;
+      if (entry.type !== 'blob' || !['100644', '100755'].includes(entry.mode)) {
+        throw new Error('Unsupported trusted policy file type: ' + entry.path + '.');
+      }
+      const blob = await run(['cat-file', 'blob', entry.oid]);
+      const oid = createHash('sha1').update('blob ' + Buffer.byteLength(blob) + '\0').update(blob).digest('hex');
+      if (oid !== entry.oid || !blob.trim() || /[\u0000\uFFFD]/.test(blob)) {
+        throw new Error('Invalid or unreadable trusted policy blob: ' + entry.path + '.');
+      }
+      return blob;
+    }
+    return { fingerprint: digest([md, yml, yaml]), markdown: md, markdownBody: await read(md),
+      sidecar: yml ?? yaml, yaml: await read(yml ?? yaml) };
+  }
+
+  async function readAuthoredModes({ worktree, baseSha, headSha, signal }) {
+    const { stdout } = await exec('git', ['--no-pager', 'diff', '--raw', '--no-abbrev', '-z', '-M',
+      '--no-ext-diff', '--ignore-submodules=none', baseSha, headSha, '--'], { cwd: worktree, signal, env: gitEnv });
+    const rows = nulRecords(stdout, 'authored diff');
+    const files = [];
+    for (let index = 0; index < rows.length;) {
+      const entry = /^:(\d{6}) (\d{6}) [a-f0-9]{40} [a-f0-9]{40} ([ADMR]\d*)$/.exec(rows[index++]);
+      const firstPath = rows[index++];
+      const rename = entry?.[3][0] === 'R';
+      const path = rename ? rows[index++] : firstPath;
+      if (!entry || !firstPath || !path || files.some((file) => file.path === path)) throw new Error('Incomplete or unsupported authored diff.');
+      const modes = [entry[1], entry[2]];
+      if (modes.some((mode) => !['000000', '100644', '100755'].includes(mode)) ||
+          [firstPath, path].some((name) => /(?:^|\/)\.gitattributes$/i.test(name))) {
+        throw new Error('High-risk diff has an unsupported mode or attributes change: ' + path + '.');
+      }
+      files.push({ path, ...(rename ? { previousPath: firstPath } : {}), oldMode: entry[1], newMode: entry[2],
+        status: { A: 'added', D: 'removed', M: 'modified', R: 'renamed' }[entry[3][0]] });
+    }
+    return files;
+  }
+
+  async function readPusher({ headRef, headSha, signal }) {
+    const rows = await ghApi(repoRoot + '/activity?ref=' + encodeURIComponent('refs/heads/' + headRef) + '&per_page=100', { signal });
+    if (!Array.isArray(rows) || rows.some((row) => typeof row?.ref !== 'string' || typeof row?.timestamp !== 'string')) {
+      throw new Error('Branch activity cannot establish last-push ownership.');
+    }
+    if (rows.some((row, index) => !Number.isFinite(Date.parse(row.timestamp)) ||
+        index > 0 && Date.parse(rows[index - 1].timestamp) < Date.parse(row.timestamp))) {
+      throw new Error('Unordered branch activity cannot establish last-push ownership.');
+    }
+    const [latest, preceding] = rows.filter((row) => row.ref === 'refs/heads/' + headRef);
+    if (!latest || latest.after !== headSha || !['push', 'force_push', 'branch_creation'].includes(latest.activity_type) ||
+        preceding?.timestamp === latest.timestamp ||
+        !latest.actor?.login || !['User', 'Bot'].includes(latest.actor.type)) {
+      throw new Error('No verified branch activity for the exact latest push.');
+    }
+    return latest.actor;
+  }
+
+  async function verifyPackaging(headSha, checks, signal) {
+    const candidates = checks.filter((check) => check.name === 'packaging');
+    if (candidates.length !== 1) throw new Error('Required packaging check is missing or ambiguous.');
+    const check = candidates[0];
+    const prefix = githubRoot({ host, repository }) + '/actions/runs/';
+    const details = check.details_url?.startsWith(prefix) && /^(\d+)\/job\/(\d+)(?:\?.*)?$/.exec(check.details_url.slice(prefix.length));
+    if (!details || check.app?.slug !== 'github-actions' || check.conclusion !== 'success' || check.status !== 'completed') {
+      throw new Error('Required packaging check is not a successful GitHub Actions job from this repository.');
+    }
+    const [, runId, jobId] = details;
+    const [run, job] = await Promise.all([
+      ghApi(repoRoot + '/actions/runs/' + runId, { signal }), ghApi(repoRoot + '/actions/jobs/' + jobId, { signal }),
+    ]);
+    if (String(run.id) !== runId || String(job.id) !== jobId || String(job.run_id) !== runId ||
+        run.name !== 'Validate marketplace' || run.path !== '.github/workflows/validate-marketplace.yml' ||
+        run.head_sha !== headSha || job.head_sha !== headSha || job.name !== 'packaging' ||
+        !job.check_run_url?.endsWith('/check-runs/' + check.id) ||
+        job.status !== 'completed' || job.conclusion !== 'success' || job.run_attempt !== run.run_attempt ||
+        run.repository?.full_name?.toLowerCase() !== repository.toLowerCase()) {
+      throw new Error('The required packaging result is not from the current Validate marketplace workflow attempt.');
+    }
+    return [run.id, run.run_attempt, job.id];
+  }
+
+  async function evaluateMergeGate(candidate) {
+    const { worktree, base, baseSha, headSha, pr, nodeId, branch, issue, evidence, operation, signal } = candidate;
+    const deny = (reason) => ({ eligible: false, reason });
+    try {
+      if (!['ready', 'merge'].includes(operation)) return deny('Explicit selected delivery operation is required.');
+      const liveBase = await readRemoteRef(base, signal);
+      if (liveBase !== baseSha) return { ...deny('Target branch moved before delivery.'), baseMoved: true, liveBase };
+      const livePr = await readPr(pr, signal);
+      if (livePr.number !== pr || livePr.nodeId !== nodeId || livePr.state !== 'open' || livePr.headSha !== headSha ||
+          livePr.baseSha !== baseSha || livePr.baseRef !== base || livePr.headRef !== branch ||
+          livePr.baseRepoFullName?.toLowerCase() !== repository.toLowerCase() ||
+          livePr.headRepoFullName?.toLowerCase() !== repository.toLowerCase() ||
+          (operation === 'merge' && livePr.isDraft) || livePr.mergeable !== true) {
+        return deny('Exact PR, repositories, revisions, draft state or clean mergeability could not be verified.');
+      }
+      if (!new RegExp('^Closes #' + issue + '[ \\t]*\\r?$', 'm').test(livePr.body)) return deny('Standalone closing issue clause is missing.');
+      const intent = await readDeliveryIntent({ pr, nodeId, headSha, baseSha, signal });
+      if (intent.autoMerge || intent.entry && intent.entry.id !== candidate.ownedEntry) return deny('External native delivery intent is present.');
+      const target = intent.pr.closingIssuesReferences;
+      if (intent.pr.state !== 'OPEN' || intent.pr.isDraft !== livePr.isDraft || intent.pr.headRefName !== branch ||
+          intent.pr.baseRefName !== base || intent.pr.headRepository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase() ||
+          target?.totalCount !== 1 || target.pageInfo?.hasNextPage !== false || target.nodes?.length !== 1 ||
+          target.nodes[0]?.number !== issue || target.nodes[0].repository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase()) {
+        return deny('Exact PR closing-issue linkage or candidate identity is not verified.');
+      }
+      const currentIssue = await readIssue(issue, signal);
+      if (!evidence?.fingerprint || !evidence.review?.id || !evidence.proof?.id || !evidence.validation?.length ||
+          currentIssue.state !== 'open' || issueAcceptance(currentIssue, issue) !== evidence.acceptance) {
+        return deny('Current issue acceptance, substantive review, validation and proof are required.');
+      }
+      const approvers = await ghApi(repoRoot + '/pulls/' + pr + '/reviews?per_page=100', { paginate: true, signal });
+      if (!Array.isArray(approvers) || approvers.length !== intent.pr.reviews?.totalCount || approvers.length >= 1000 ||
+          new Set(approvers.map(({ id }) => id)).size !== approvers.length ||
+          approvers.some((row) => !Number.isSafeInteger(row?.id) || !row.user?.login ||
+            !['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED', 'PENDING'].includes(row.state) ||
+            row.state !== 'PENDING' && !Number.isFinite(Date.parse(row.submitted_at)))) {
+        return deny('Complete ordered pull request reviews could not be verified.');
+      }
+      const latest = new Map();
+      for (const review of approvers.sort((a, b) => Date.parse(a.submitted_at) - Date.parse(b.submitted_at) || a.id - b.id)) {
+        if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) latest.set(review.user.login.toLowerCase(), review);
+      }
+      if ([...latest.values()].some(({ state }) => state === 'CHANGES_REQUESTED')) return deny('PR has an active CHANGES_REQUESTED review.');
+
+      const files = await readAuthoredModes({ worktree, baseSha, headSha, signal });
+      const pins = await readPolicyPins({ worktree, baseSha, files, signal });
+      if (candidate.policyPin && candidate.policyPin !== pins.fingerprint) return deny('Trusted base policy changed; renewed explicit authority is required.');
+      const workloomPolicy = pins.markdown?.oid === 'd4eae34a19a90056bd7bfad0de24ea2c2795d93c';
+      if (pins.markdown && !workloomPolicy) return deny('Present trusted Markdown policy has no supported deterministic interpretation.');
+      if (workloomPolicy && (!pins.sidecar || base !== 'main')) return deny('Trusted Markdown policy requires its sidecar and the main target.');
+
+      const native = await readNativeRules({ host, repository, branch: base });
+      if (!native?.identityVerified || !native.writeAccessVerified || native.login?.toLowerCase() !== actor.toLowerCase() ||
+          native.status === 'blocked' || native.reads?.length !== 2) return deny('Native branch rules or actor write access could not be verified.');
+      const protection = native.reads.find(({ api }) => api === 'branch-protection');
+      const rules = native.reads.find(({ api }) => api === 'effective-rules');
+      if (!['available', 'not-protected', 'feature-unavailable'].includes(protection?.availability) ||
+          !['available', 'feature-unavailable'].includes(rules?.availability) ||
+          protection.availability === 'available' && !protection.data ||
+          rules.availability === 'available' && !Array.isArray(rules.data)) return deny('Complete legacy and inherited branch rule reads are required.');
+      if ((pins.markdown || pins.sidecar) && native.reads.some(({ availability }) => availability === 'feature-unavailable')) {
+        return deny('Present trusted policy does not permit the private-plan native inspection exception.');
+      }
+      const legacy = protection.data ?? {};
+      const pullRules = [legacy.required_pull_request_reviews, ...(rules.data ?? [])
+        .filter(({ type }) => type === 'pull_request').map(({ parameters }) => parameters)].filter(Boolean);
+      const nativeChecks = [legacy.required_status_checks, ...(rules.data ?? [])
+        .filter(({ type }) => type === 'required_status_checks').map(({ parameters }) => parameters)].filter(Boolean);
+      const queue = (rules.data ?? []).filter(({ type }) => type === 'merge_queue');
+      const supported = new Set(['creation', 'deletion', 'non_fast_forward', 'required_linear_history',
+        'pull_request', 'required_status_checks', 'merge_queue']);
+      const other = (rules.data ?? []).find(({ type }) => !supported.has(type));
+      if (other) return deny('Cannot verify effective ' + other.type + ' rule from ' +
+        (other.ruleset_source ?? other.ruleset_id ?? 'inherited ruleset') + '.');
+      if (legacy.required_signatures?.enabled || legacy.lock_branch?.enabled || legacy.restrictions) {
+        return deny('Cannot verify legacy branch signatures, lock, or restricted-push condition.');
+      }
+      if (queue.length > 1) return deny('Multiple effective native merge queue rules are ambiguous.');
+      if (pullRules.some((rule) => rule.require_extra_approval_for_unattributed_changes)) {
+        return deny('Cannot verify effective pull_request approval for unattributed changes.');
+      }
+      const strict = nativeChecks.some((rule) => rule.strict || rule.strict_required_status_checks_policy);
+      if (strict && !queue.length && !await isAncestor({ worktree, fromSha: baseSha, toSha: headSha, signal })) {
+        return deny('Strict native checks require current target ancestry.');
+      }
+      const needsDiscussion = Boolean(pins.markdown || pins.sidecar || legacy.required_conversation_resolution?.enabled ||
+        pullRules.some((rule) => rule.required_review_thread_resolution));
+      const discussions = needsDiscussion ? await readResolvedDiscussions({ pr, nodeId, headSha, baseSha, signal }) : [];
+
+      const needsPusher = pullRules.some((rule) => rule.require_last_push_approval);
+      const needsOwners = pullRules.some((rule) => rule.require_code_owner_reviews || rule.require_code_owner_review);
+      const teamRules = pullRules.flatMap((rule) => rule.required_reviewers ?? []).filter((rule) => rule.minimum_approvals > 0);
+      let pusher;
+      if (needsPusher) pusher = await readPusher({ headRef: branch, headSha, signal });
+      const approvalsNeeded = Math.max(0, ...pullRules.map((rule) => rule.required_approving_review_count ?? 0));
+      const admin = await readDeliveryActor({ signal });
+      const access = new Map([[admin.login.toLowerCase(), admin]]);
+      const role = async (login) => {
+        if (!access.has(login.toLowerCase())) access.set(login.toLowerCase(), await collaborator(login, signal));
+        return access.get(login.toLowerCase());
+      };
+      if (!livePr.author || !['User', 'Bot'].includes(livePr.authorType)) return deny('Native PR opener identity is unknown.');
+      const approvals = [];
+      if (approvalsNeeded || needsPusher || needsOwners || teamRules.length || pins.sidecar) {
+        for (const review of latest.values()) {
+          if (review.state !== 'APPROVED' || review.commit_id !== headSha ||
+              review.user.login.toLowerCase() === livePr.author.toLowerCase()) continue;
+          if (!['User', 'Bot'].includes(review.user.type)) return deny('Native reviewer identity is unknown.');
+          const permission = await role(review.user.login);
+          approvals.push({ login: review.user.login, kind: review.user.type === 'User' ? 'human' : 'bot',
+            writeAccess: permission.writeAccess, role: permission.role, state: review.state, commitId: headSha,
+            submittedAt: review.submitted_at });
+        }
+      }
+      const independent = approvals.filter((review) => review.writeAccess && review.kind === 'human');
+      if (independent.length < approvalsNeeded) return deny('Native branch rules require more current independent approvals.');
+      if (needsPusher && !independent.some((review) => review.login.toLowerCase() !== pusher.login.toLowerCase())) {
+        return deny('Native rules require current approval independent of the last pusher.');
+      }
+      const teamEvidence = [];
+      const teamsByPerson = new Map();
+      const resolveTeam = async (slug, login) => {
+        if (!/^[\w-]+\/[\w-]+$/.test(slug)) throw new Error('Unsupported team identity: ' + slug);
+        const key = login.toLowerCase() + ':' + slug.toLowerCase();
+        if (!teamsByPerson.has(key)) {
+          const [org, team] = slug.split('/');
+          // A denied or ambiguous 404 cannot prove that a private team has no membership.
+          const membership = await ghApi('orgs/' + org + '/teams/' + team + '/memberships/' + encodeURIComponent(login), { signal });
+          if (!['active', 'pending'].includes(membership.state) || !['member', 'maintainer'].includes(membership.role)) {
+            throw new Error('Could not establish required team membership: ' + slug + '.');
+          }
+          teamsByPerson.set(key, membership.state === 'active');
+          teamEvidence.push([slug, login, membership.state, membership.role]);
+        }
+        return teamsByPerson.get(key);
+      };
+      const authoredPaths = files.flatMap((file) => [file.path, ...(file.previousPath ? [file.previousPath] : [])]);
+      if (needsOwners || teamRules.length) {
+        const { default: picomatch } = await import('picomatch');
+        const matchPath = (pattern, path, mode) => {
+          if (typeof pattern !== 'string' || !pattern || /[!\[\]{}\\]/.test(pattern)) {
+            throw new Error('Unsupported native path matcher: ' + pattern);
+          }
+          const core = pattern.replace(/^\//, '');
+          const glob = (mode === 'ruleset' || pattern.startsWith('/') || core.includes('/') && !core.endsWith('/') ? '' : '**/') +
+            core + (core.endsWith('/') ? '**' : '');
+          const options = { dot: true, noext: true, nobrace: true };
+          return picomatch.isMatch(path, glob, options) || mode === 'codeowners' && !core.endsWith('/') &&
+            picomatch.isMatch(path, glob + '/**', options);
+        };
+        if (needsOwners) {
+          const rows = await ghApi(repoRoot + '/codeowners/errors?ref=' + baseSha, { signal });
+          if (!Array.isArray(rows.errors) || rows.errors.length) return deny('Trusted native CODEOWNERS syntax is unavailable or invalid.');
+          const options = { cwd: worktree, signal, env: gitEnv };
+          const paths = ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS'];
+          const { stdout } = await exec('git', ['--no-pager', 'ls-tree', '-r', '-t', '-z', baseSha, '--', ...paths], options);
+          const entries = nulRecords(stdout, 'trusted CODEOWNERS', true);
+          const row = paths.map((path) => entries.find((entry) => entry.endsWith('\t' + path))).find(Boolean);
+          if (row) {
+            const oid = /^100(?:644|755) blob ([a-f0-9]{40})\t/.exec(row)?.[1];
+            if (!oid) return deny('Unsupported trusted native CODEOWNERS file type.');
+            const { stdout: body } = await exec('git', ['--no-pager', 'cat-file', 'blob', oid], options);
+            if (Buffer.byteLength(body) >= 3 * 1024 * 1024 || /[\u0000\uFFFD]/.test(body)) return deny('Unreadable native CODEOWNERS.');
+            const owners = body.split(/\r?\n/).map((line) => line.replace(/\s*#.*$/, '').trim()).filter(Boolean)
+              .map((line) => line.split(/\s+/));
+            for (const path of authoredPaths) {
+              const rule = owners.findLast(([pattern]) => matchPath(pattern, path, 'codeowners'));
+              if (!rule?.slice(1).length) continue;
+              let satisfied = false;
+              for (const name of rule.slice(1)) {
+                if (!/^@[\w-]+(?:\/[\w-]+)?$/.test(name)) return deny('Unsupported native CODEOWNER account for ' + path + '.');
+                for (const reviewer of independent) {
+                  if (name.slice(1).toLowerCase() === reviewer.login.toLowerCase() ||
+                      name.includes('/') && await resolveTeam(name.slice(1), reviewer.login)) {
+                    satisfied = true;
+                    break;
+                  }
+                }
+                if (satisfied) break;
+              }
+              if (!satisfied) return deny('Native CODEOWNER approval is missing for ' + path + '.');
+            }
+          }
+        }
+        for (const rule of teamRules) {
+          if (!rule.file_patterns.some((pattern) => authoredPaths.some((path) => matchPath(pattern, path, 'ruleset')))) continue;
+          const team = await ghApi('teams/' + rule.reviewer.id, { signal });
+          if (team.id !== rule.reviewer.id || !team.organization?.login || !team.slug) return deny('Native required reviewer team identity is unverified.');
+          let count = 0;
+          for (const reviewer of independent) {
+            if (await resolveTeam(team.organization.login + '/' + team.slug, reviewer.login)) count++;
+          }
+          if (count < rule.minimum_approvals) return deny('Native required path/team approvals are missing for ' + team.slug + '.');
+        }
+      }
+
+      const requirements = nativeChecks.flatMap((rule) => {
+        const bound = [...(rule.checks ?? []), ...(rule.required_status_checks ?? [])];
+        return [...bound, ...(rule.contexts ?? []).filter((name) => !bound.some((check) => check.context === name))
+          .map((context) => ({ context }))];
+      });
+      const [checks, statuses] = await Promise.all([
+        listWithCount(repoRoot + '/commits/' + headSha + '/check-runs?per_page=100&filter=latest', 'check_runs', signal),
+        requirements.length ? listWithCount(repoRoot + '/commits/' + headSha + '/status?per_page=100', 'statuses', signal) : [],
+      ]);
+      if (checks.some((check) => check.head_sha !== headSha) || checks.some((check) => check.status !== 'completed' ||
+        !['success', 'neutral', 'skipped'].includes(check.conclusion))) return deny('Current head check evidence is not green.');
+      for (const required of requirements) {
+        const id = required.integration_id ?? required.app_id;
+        const matching = checks.filter((check) => check.name === required.context && (!(id > 0) || check.app?.id === id));
+        const legacyStatus = !(id > 0) && statuses.filter((status) => status.context === required.context);
+        if (!(matching.length === 1 && matching[0].conclusion === 'success' && (!legacyStatus || !legacyStatus.length) ||
+            matching.length === 0 && legacyStatus?.length === 1 && legacyStatus[0].state === 'success')) {
+          return deny('Native required check is missing, ambiguous or failed: ' + required.context + '.');
+        }
+      }
+      const packaging = workloomPolicy ? await verifyPackaging(headSha, checks, signal) : null;
+      if (workloomPolicy && ['git diff --check', 'npm test', 'npm run validate'].some((cmd) => !evidence.validation.includes(cmd))) {
+        return deny('Workloom policy requires all three exact-candidate local checks.');
+      }
+      const meta = await ghApi(repoRoot, { signal });
+      if (meta.full_name?.toLowerCase() !== repository.toLowerCase()) return deny('Repository merge configuration is unknown.');
+      const allowed = ['squash', 'merge', 'rebase'].filter((method) => meta['allow_' + method + '_merge'] === true &&
+        pullRules.every((rule) => !rule.allowed_merge_methods || rule.allowed_merge_methods.includes(method)) &&
+        (method !== 'merge' || !(legacy.required_linear_history?.enabled || (rules.data ?? []).some((rule) => rule.type === 'required_linear_history'))));
+      const selectedMethod = queue.length ? queue[0].parameters?.merge_method?.toLowerCase() :
+        allowed.includes('squash') ? 'squash' : !workloomPolicy && allowed.length === 1 ? allowed[0] : null;
+      if (!selectedMethod || !allowed.includes(selectedMethod) || workloomPolicy && selectedMethod !== 'squash') {
+        return deny('No unambiguous permitted native merge method.');
+      }
+      if (queue.length && !await queueCapabilities(signal)) return deny('Required merge queue lacks head-bound admission or entry-bound withdrawal.');
+
+      const [filesRaw, commitsRaw, revs] = await Promise.all([
+        ghApi(repoRoot + '/pulls/' + pr + '/files?per_page=100', { paginate: true, signal }),
+        ghApi(repoRoot + '/pulls/' + pr + '/commits?per_page=100', { paginate: true, signal }),
+        git(worktree, ['rev-list', baseSha + '..' + headSha, '--'], { signal }),
+      ]);
+      const byPath = new Map(files.map((file) => [file.path, file]));
+      if (!Array.isArray(filesRaw) || filesRaw.length !== livePr.changedFiles || filesRaw.length !== files.length ||
+          new Set(filesRaw.map((file) => file.filename)).size !== files.length || files.length >= 2000 ||
+          filesRaw.some((file) => !byPath.has(file.filename) || byPath.get(file.filename).status !== file.status ||
+            byPath.get(file.filename).previousPath !== file.previous_filename || !Number.isSafeInteger(file.additions) ||
+            !Number.isSafeInteger(file.deletions) || file.additions < 0 || file.deletions < 0) ||
+          filesRaw.reduce((sum, file) => sum + file.additions, 0) !== livePr.additions ||
+          filesRaw.reduce((sum, file) => sum + file.deletions, 0) !== livePr.deletions) {
+        return deny('Complete authored paths, modes and diff counts could not be reconciled.');
+      }
+      const commits = new Set(revs.split(/\r?\n/));
+      if (!Array.isArray(commitsRaw) || commitsRaw.length !== livePr.commits || commitsRaw.length !== commits.size ||
+          commitsRaw.length >= 250 || !commits.has(headSha) || new Set(commitsRaw.map(({ sha }) => sha)).size !== commits.size ||
+          commitsRaw.some(({ sha, author }) => !commits.has(sha) || !author?.login || !['User', 'Bot'].includes(author.type))) {
+        return deny('Complete authored commits and actor identities could not be verified.');
+      }
+      const people = [ { login: livePr.author, type: livePr.authorType }, ...commitsRaw.map(({ author }) => author) ];
+      const authors = [];
+      for (const [login, person] of new Map(people.map((person) => [person.login.toLowerCase(), person]))) {
+        if (people.some((row) => row.login.toLowerCase() === login && row.type !== person.type)) return deny('Conflicting author identities.');
+        authors.push({ login: person.login, kind: person.type === 'User' ? 'human' : 'bot', ...await role(person.login) });
+      }
+      const opener = authors.find(({ login }) => login.toLowerCase() === livePr.author.toLowerCase());
+      const latestCommitAuthor = commitsRaw.find(({ sha }) => sha === headSha).author;
+      const outsideContributor = authors.some(({ writeAccess }) => !writeAccess);
+      // An unknown push actor does not supply an author seat; independent eligible reviews can still fill seats.
+      if (pins.sidecar && !pusher && opener.writeAccess && !outsideContributor) {
+        try { pusher = await readPusher({ headRef: branch, headSha, signal }); }
+        catch (error) { if (signal?.aborted) throw error; }
+      }
+      const policyFiles = filesRaw.map((file) => ({ ...byPath.get(file.filename), additions: file.additions,
+        deletions: file.deletions, kind: 'file', previousKind: 'file' }));
+      const diffLines = policyFiles.reduce((sum, file) => sum + file.additions + file.deletions, 0);
+      const protectedPath = /(?:^|\/)(?:APPROVALS\.(?:md|ya?ml)|AGENTS\.md|CODEOWNERS|\.git[^/]*)$|^\.github\/|^skills\/(?:approve|merge|ship|review|watch|pr|implement|plan-issue|factory|address|setup-repo|init|queue|session)\//i;
+      const paths = policyFiles.flatMap(({ path, previousPath }) => previousPath ? [path, previousPath] : [path]);
+      const textOnly = paths.every((path) => /^(?:README\.md|(?:docs|skills)\/.+\.(?:md|txt))$/.test(path) && !protectedPath.test(path));
+      const risky = paths.some((path) => /(?:^|\/)(?:APPROVALS\.(?:md|ya?ml)|CODEOWNERS|\.git[^/]*)$|^\.github\//i.test(path));
+      const risk = risky || evidence.risk?.value === 'high' ? 'high' :
+        textOnly && files.length <= 10 && diffLines <= 300 && !evidence.broadImpact && evidence.risk?.value === 'low' ? 'low' :
+        evidence.risk?.value === 'moderate' && evidence.risk.recovery ? 'moderate' : 'unknown';
+      const signoff = workloomPolicy && candidate.endpoint === 'merge' && evidence.authority &&
+        ['maintain', 'admin'].includes(admin.role);
+      if (workloomPolicy && (['unknown', 'high'].includes(risk) || risk === 'moderate' && !signoff)) {
+        return deny('Trusted Markdown risk, recovery or maintainer sign-off conditions are not satisfied.');
+      }
+      if (candidate.endpoint === 'merge' && ['unknown', 'high'].includes(risk)) {
+        return deny('Candidate risk or recovery is not verified for autonomous merge.');
+      }
+      const policyEvidence = { files: policyFiles, authors, commits: commitsRaw.map(({ sha, author }) =>
+        [sha, author.login, author.type]), pusher: pusher ?? null, risk, signoff };
+      if (pins.sidecar) {
+        const { parsePolicy, evaluatePolicy } = await import('../../../../skills/approve/scripts/approval-policy.mjs');
+        const parsed = parsePolicy(pins.yaml);
+        const referencedTeams = new Set();
+        const addTeams = (value) => {
+          if (typeof value === 'string') {
+            for (const match of value.matchAll(/(?:^|[\s\[,'(!])!?(?!(?:pr|repo|rule|copilot)\/)([\w-]+\/[\w-]+)(?=$|[\s\],')])/g)) {
+              referencedTeams.add(match[1]);
+            }
+          } else if (value && typeof value === 'object') {
+            Object.entries(value).filter(([key]) => !['paths', 'purpose'].includes(key)).forEach(([, item]) => addTeams(item));
+          }
+        };
+        addTeams(parsed);
+        for (const person of [...authors, ...approvals].filter((person) => person.writeAccess)) {
+          const teams = [];
+          for (const slug of referencedTeams) {
+            if (await resolveTeam(slug, person.login)) teams.push(slug);
+          }
+          person.teams = teams;
+        }
+        const classifier = (value, source, values) => ({ status: 'complete', headSha, baseSha, value, source, ...(values ? { values } : {}) });
+        const evaluation = evaluatePolicy(parsed, {
+          headSha, baseSha, base, filesComplete: true, authorsComplete: true, approvalsComplete: true,
+          isFork: false, outsideContributor, files: policyFiles, authors, openedBy: opener.login,
+          latestCommit: { authorLogin: latestCommitAuthor.login,
+            ...(pusher?.type === latestCommitAuthor.type ? { pusherLogin: pusher.login } : {}) },
+          approvals, findingsEvidence: { headSha, baseSha, source: evidence.review.url }, classifiers: {
+            'copilot/code_review': classifier('pass', evidence.review.url),
+            'repo/change_risk': classifier(risk, evidence.fingerprint, ['low', 'moderate', 'high', 'unknown']),
+            'repo/maintainer_signoff': classifier(signoff ? 'pass' : 'absent', evidence.authority ?? 'No eligible consent', ['pass', 'absent']),
+          },
+        });
+        if (!evaluation.policySatisfied || evaluation.mode !== 'enforce') return deny('Trusted sidecar blocked delivery: ' + evaluation.reasons.join('; '));
+        policyEvidence.rules = evaluation.rules;
+      }
+      const currentBase = await readRemoteRef(base, signal);
+      if (currentBase !== baseSha) return { ...deny('Target moved at the end of the delivery gate.'), baseMoved: true, liveBase: currentBase };
+      const currentIntent = await readDeliveryIntent(candidate);
+      if (currentIntent.autoMerge || currentIntent.entry?.id !== intent.entry?.id ||
+          currentIntent.pr.isDraft !== intent.pr.isDraft || currentIntent.pr.state !== 'OPEN' ||
+          digest(currentIntent.pr.closingIssuesReferences) !== digest(target)) {
+        return deny('PR identity, issue linkage or native delivery intent changed during the gate.');
+      }
+      return { eligible: true, pr: livePr, policyPin: pins.fingerprint, method: selectedMethod, queue: Boolean(queue.length), actor: admin,
+        fingerprint: digest([evidence.fingerprint, pins.fingerprint, native.reads, discussions, approvers, approvals,
+          checks, statuses, packaging, policyEvidence, teamEvidence, selectedMethod, Boolean(queue.length), intent.entry?.id ?? null,
+          admin, livePr.title, livePr.body, target]) };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return deny('Could not verify complete delivery evidence: ' + sanitizeText(error.message));
+    }
+  }
+
+  // GitHub's PR-ID-only dequeue cannot compare the entry ID at dispatch.
+  // An exact-entry owner must be available before supporting native enqueue.
+  async function queueCapabilities(signal) {
+    if (typeof ownedQueue?.available !== 'function' || typeof ownedQueue?.withdrawExact !== 'function' ||
+        typeof ownedQueue?.observeExactOutcome !== 'function') return false;
+    const data = await ghGraphql(
+      '{__type(name:"EnqueuePullRequestInput"){inputFields{name type{kind name ofType{kind name}}}}}', {}, signal);
+    return data.__type?.inputFields?.some((field) => field.name === 'expectedHeadOid' &&
+      (field.type?.name ?? field.type?.ofType?.name) === 'GitObjectID') &&
+      await ownedQueue.available({ host, repository, signal });
+  }
+
+  async function beforeDelivery(candidate, operation) {
+    const { pr, nodeId, headSha, base, baseSha, branch, issue, signal } = candidate;
+    const liveBase = await readRemoteRef(base, signal);
+    if (liveBase !== baseSha) throw new Error('Target moved at the native delivery boundary.');
+    const live = await readPr(pr, signal);
+    if (live.number !== pr || live.state !== 'open' || live.nodeId !== nodeId || live.headSha !== headSha ||
+        live.headRef !== branch || live.baseRef !== base || live.baseSha !== baseSha ||
+        live.baseRepoFullName?.toLowerCase() !== repository.toLowerCase() ||
+        live.headRepoFullName?.toLowerCase() !== repository.toLowerCase() ||
+        live.isDraft !== (operation === 'ready') || !new RegExp('^Closes #' + issue + '[ \\t]*\\r?$', 'm').test(live.body)) {
+      throw new Error('PR changed at the native delivery boundary.');
+    }
+    const intent = await readDeliveryIntent(candidate);
+    if (intent.autoMerge || intent.entry || intent.pr.isDraft !== live.isDraft || intent.pr.state !== 'OPEN') {
+      throw new Error('Conflicting or changed native delivery intent.');
+    }
+    if (typeof candidate.beforeDispatch !== 'function') throw new Error('Controller-owned delivery guard is missing.');
+  }
+
+  async function markReady(candidate) {
+    const { pr, nodeId, headSha, base, baseSha, signal } = candidate;
+    await beforeDelivery(candidate, 'ready');
+    await candidate.beforeDispatch('ready');
+    const changed = await ghGraphql(
       'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id isDraft headRefOid}}}',
-      { id: nodeId ?? live.nodeId },
-      signal
-    );
+      { id: nodeId }, signal);
+    const result = changed.markPullRequestReadyForReview?.pullRequest;
+    if (result?.id !== nodeId || result.headRefOid !== headSha || result.isDraft !== false) {
+      throw new Error('Native ready response did not confirm the intended transition.');
+    }
     const verified = await readPr(pr, signal);
-    if (verified.isDraft || verified.state !== 'open' || verified.headSha !== headSha ||
-        (base && verified.baseRef !== base) || (baseSha && verified.baseSha !== baseSha)) {
-      throw new Error(`PR #${pr} ready transition could not be verified`);
+    if (verified.nodeId !== nodeId || verified.isDraft || verified.state !== 'open' || verified.headSha !== headSha ||
+        verified.baseRef !== base || verified.baseSha !== baseSha) {
+      throw new Error('PR ready transition could not be verified.');
     }
     return verified;
   }
 
-  async function squashMerge({ pr, headSha, base, baseSha, issue, title, signal }) {
-    const liveBase = await readRemoteRef(base, signal);
-    if (liveBase !== baseSha) {
-      return { merged: false, baseMoved: true, liveBase };
-    }
-    await ghApi(`${repoRoot}/pulls/${pr}/merge`, {
+  async function squashMerge(candidate) {
+    const { pr, nodeId, headSha, issue, title, method, signal } = candidate;
+    if (!['squash', 'rebase', 'merge'].includes(method)) throw new Error('No verified direct merge method.');
+    await beforeDelivery(candidate, 'merge');
+    await candidate.beforeDispatch('merge');
+    const response = await ghApi(repoRoot + '/pulls/' + pr + '/merge', {
       method: 'PUT',
-      body: {
-        sha: headSha,
-        merge_method: 'squash',
-        commit_title: title,
-        commit_message: `Closes #${issue}\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`,
-      },
+      body: { sha: headSha, merge_method: method, commit_title: title,
+        commit_message: 'Closes #' + issue + '\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>' },
       signal,
     });
     const verifiedPr = await readPr(pr, signal);
     const verifiedIssue = await readIssue(issue, signal);
-    if (verifiedPr.state !== 'merged' || !verifiedPr.mergeCommitSha) {
-      throw new Error(`PR #${pr} merge could not be verified after submission`);
+    if (response.merged !== true || !isSha(response.sha) || verifiedPr.nodeId !== nodeId ||
+        verifiedPr.state !== 'merged' || verifiedPr.headSha !== headSha || verifiedPr.mergeCommitSha !== response.sha ||
+        verifiedIssue.state !== 'closed' ||
+        verifiedPr.baseRepoFullName?.toLowerCase() !== repository.toLowerCase()) {
+      throw new Error('Verified exact-head merge and original issue closure are not both available.');
     }
-    return {
-      merged: true,
-      mergeCommitSha: verifiedPr.mergeCommitSha,
-      baseRepoFullName: verifiedPr.baseRepoFullName,
-      issueClosed: verifiedIssue.state === 'closed',
-    };
+    return { merged: true, mergeCommitSha: response.sha, baseRepoFullName: verifiedPr.baseRepoFullName, issueClosed: true };
+  }
+
+  async function enqueue(candidate) {
+    const { nodeId, headSha, baseSha, signal } = candidate;
+    if (!await queueCapabilities(signal)) throw new Error('Required exact native queue capability is unavailable.');
+    await beforeDelivery(candidate, 'enqueue');
+    await candidate.beforeDispatch('enqueue');
+    const data = await ghGraphql(
+      'mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head})' +
+      '{mergeQueueEntry{' + queueFields + '}}}', { id: nodeId, head: headSha }, signal);
+    const entry = queueEntry(data.enqueuePullRequest?.mergeQueueEntry, nodeId);
+    const verified = await readDeliveryIntent(candidate);
+    if (!verified.entry || verified.entry.id !== entry.id || entry.headSha !== headSha ||
+        entry.baseSha !== baseSha || entry.actor.toLowerCase() !== actor.toLowerCase() || verified.autoMerge) {
+      throw new Error('Owned native queue admission could not be verified.');
+    }
+    return entry;
+  }
+
+  async function withdraw(candidate) {
+    const state = await readDeliveryIntent(candidate);
+    if (state.entry?.id !== candidate.entry.id || state.entry.headSha !== candidate.entry.headSha ||
+        state.entry.actor.toLowerCase() !== actor.toLowerCase() || state.autoMerge ||
+        !ownedQueue || !await ownedQueue.available({ host, repository, signal: candidate.signal })) {
+      throw new Error('Exact owned queue entry cannot safely be withdrawn.');
+    }
+    await candidate.beforeDispatch('withdraw');
+    const result = await ownedQueue.withdrawExact({ host, repository, entry: candidate.entry, signal: candidate.signal });
+    const verified = await readDeliveryIntent(candidate);
+    if (result?.removedEntryId !== candidate.entry.id || verified.entry || verified.autoMerge || verified.pr.state !== 'OPEN') {
+      throw new Error('Native queue withdrawal outcome is outstanding.');
+    }
+    return { removedEntryId: result.removedEntryId };
+  }
+
+  async function verifyQueueOutcome({ intent, entry, live, signal }) {
+    if (!ownedQueue?.observeExactOutcome) return null;
+    const result = await ownedQueue.observeExactOutcome({ host, repository, entry, signal });
+    if (result?.entryId !== entry.id || result.nodeId !== intent.nodeId || result.headSha !== intent.headSha) return null;
+    if (result.status === 'merged' && isSha(result.mergeCommitSha) && result.mergeCommitSha === live.mergeCommitSha) return 'merged';
+    return result.status === 'ejected' && live.state === 'open' ? 'ejected' : null;
   }
 
   return {
@@ -1439,8 +1800,14 @@ export function createReality({
     findPublishedReview,
     verifyPublication,
     inspectCi,
+    readDeliveryActor,
+    readDeliveryIntent,
+    readPolicyPins,
     evaluateMergeGate,
     markReady,
     squashMerge,
+    enqueue,
+    withdraw,
+    verifyQueueOutcome,
   };
 }

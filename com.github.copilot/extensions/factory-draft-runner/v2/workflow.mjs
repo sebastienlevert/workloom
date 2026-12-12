@@ -20,8 +20,8 @@ import { sanitizeText } from './sanitize.mjs';
 import { createPlanReview, PlanHold } from './plan.mjs';
 import { digest, journalRecordFits } from '../journal.mjs';
 import {
-  assessFindings, boundedText, byteHash, completeDiff, defaultReviewLenses, exactLensCoverage, findingLensLabel,
-  formatFinding, inlineReviewReceiptKey, issueAcceptance, itemProgress, mergeCandidateFinding, patchManifest,
+  assessFindings, boundedText, byteHash, completeDiff, deliveryLedger, defaultReviewLenses, exactLensCoverage, findingLensLabel,
+  formatFinding, inlineReviewReceiptKey, issueAcceptance, itemProgress, mergeCandidateFinding, outstandingDelivery, patchManifest,
   readItemEvidence, retainedReviewChain, reviewCoverage, reviewDiffProblem, reviewDispatchBinding, reviewLimits, sectionPatch, sectionReceiptKey, verifySections,
   reviewUnitLabel, reviewUnits, touchesBroadContract, validContextRange, validFindingLenses,
 } from './evidence.mjs';
@@ -42,6 +42,14 @@ function checkoutFingerprint(wt) {
 const isCleanCheckout = (wt) => !wt.dirtyFiles.length && !wt.conflictFiles.length && !wt.mergeHead;
 const sameLenses = (a, b) => a.length === b.length && a.every((lens, i) => lens === b[i]);
 const isReviewHold = ({ verdict }) => verdict === 'blocked' || verdict === 'conflict';
+const fullPatchLimit = 160_000;
+function publicationRef(posted, marker, body) {
+  if (!Number.isSafeInteger(posted?.id) || typeof posted.url !== 'string' || !posted.url) {
+    throw new CandidateHold('Publication has no verified reference.');
+  }
+  return { id: posted.id, url: posted.url, hash: digest(`${marker}\n${sanitizeText(body)}`) };
+}
+
 const patchHash = (diff) => diff.hash ?? byteHash(Buffer.from(diff.patch));
 const hasCoverageReceipt = (panel) => Boolean(panel?.evidenceVersion !== undefined || panel?.manifest || panel?.reviewTopology === 'consolidated');
 const hasExactIndex = (panel) => Boolean(panel?.evidenceVersion !== undefined || panel?.manifest);
@@ -82,6 +90,8 @@ function boundCandidateResult(raw, normalized) {
       : raw.blockingFindings.trim() ? [raw.blockingFindings] : [])],
     dispositions: raw.dispositions,
     broaderImpact: boundedText(raw.broaderImpact, 500),
+    ...(raw.risk && ['low', 'moderate', 'high', 'unknown'].includes(raw.risk.value) &&
+      typeof raw.risk.recovery === 'string' ? { risk: { value: raw.risk.value, recovery: boundedText(raw.risk.recovery, 450) } } : {}),
   };
 }
 
@@ -531,6 +541,7 @@ export function defineAutonomousWorkflow({
   realityFactory = createReality,
   sleep = defaultSleep,
   journal = null,
+  authorizeDelivery,
   now = Date.now,
   legacyCandidateProtocol = false,
 } = {}) {
@@ -573,7 +584,7 @@ export function defineAutonomousWorkflow({
       const ownsPr = (live) => live?.baseRef === scope.base && live.headRef === scope.branch &&
         live.headRepoFullName?.toLowerCase() === scope.repository.toLowerCase() &&
         live.baseRepoFullName?.toLowerCase() === scope.repository.toLowerCase();
-      const hasMergeConsent = endpoint === 'merge' && scope.mergeConsent === '--runner --merge';
+      const ledger = journal && deliveryLedger(journal, scope);
       const maxPlanRounds = Number.isSafeInteger(args.maxPlanRounds) && args.maxPlanRounds > 0 ? args.maxPlanRounds : 3;
       const maxIterations = Number.isSafeInteger(args.maxIterations) && args.maxIterations > 0 ? args.maxIterations : 5;
       const reviewLenses = Array.isArray(args.reviewLenses) && args.reviewLenses.length ? args.reviewLenses : defaultReviewLenses;
@@ -655,6 +666,10 @@ export function defineAutonomousWorkflow({
         actor: scope.actor,
         repoDir: args.repoDir,
       });
+      const authorize = (operation, cleanup = false) => {
+        if (typeof authorizeDelivery !== 'function') throw new CandidateHold('No supported source of current scoped delivery authority.');
+        return authorizeDelivery({ ctx, reality, operation, cleanup });
+      };
 
       const finish = (fields, mergeRepository) => {
         const outcome = {
@@ -686,19 +701,25 @@ export function defineAutonomousWorkflow({
       });
 
       async function execute() {
+      let planScope = scope;
       assert(reviewTopology === undefined || item && ['consolidated', 'separate'].includes(reviewTopology),
         'Review topology must match a verified v2 item admission.');
       if (item) {
         const reserveKey = item.key.replace(/:item-(\d+)$/, ':attempt-$1:reserve');
         const admission = journal.read(reserveKey);
         assert(admission?.repairItem?.key === item.key && admission.repairItem.maximum === item.maximum &&
-          ['repository', 'issue', 'host', 'actor', 'authorityRef', 'branch', 'worktree', 'base', 'backend']
+          ['repository', 'issue', 'host', 'actor', 'branch', 'worktree', 'base', 'backend',
+            ...(args.promotion ? [] : ['authorityRef', 'endpoint', 'mergeConsent'])]
             .every((key) => admission.scope[key] === scope[key]), 'Original repair admission or owner could not be verified.');
         const currentKey = reserveKey.replace(/:attempt-\d+:reserve$/, `:attempt-${item.attempt}:reserve`);
         const current = journal.read(currentKey);
         const native = journal.read(currentKey.replace(/:reserve$/, ':native'));
         assert(current && digest(current.scope) === digest(scope) && digest(current.repairItem) === digest(item) &&
-          (!native || native.runId === ctx.runId), 'Current attempt does not match its reservation or native receipt.');
+          digest(current.admission ?? null) === digest(args.admission ?? null) &&
+          digest(current.promotion ?? null) === digest(args.promotion ?? null) &&
+          Boolean(current.reconcileOnly) === Boolean(args.reconcileOnly) &&
+          (!native || native.runId === ctx.runId && digest(native.scope) === digest(scope)),
+        'Current attempt does not match its reservation or native receipt.');
         assert(admission.reviewTopology === reviewTopology && current.reviewTopology === reviewTopology &&
           (!native || native.reviewTopology === reviewTopology) &&
           (!reviewTopology || [admission, current, ...(native ? [native] : [])].every((record) =>
@@ -711,6 +732,7 @@ export function defineAutonomousWorkflow({
         }
         assert(admission.planSettings?.contextProtocol === contextProtocol && current.planSettings?.contextProtocol === contextProtocol &&
           (!native || native.planSettings?.contextProtocol === contextProtocol), 'Plan context protocol differs from its admission.');
+        if (args.promotion) planScope = admission.scope;
         refreshEvidence();
         assert(reviewLenses.length <= 8 && reviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
           new Set(reviewLenses).size === reviewLenses.length, 'Candidate review requires distinct, bounded independent lenses.');
@@ -736,6 +758,7 @@ export function defineAutonomousWorkflow({
       const acceptance = issueAcceptance(issue, scope.issue);
       let acceptedPlan = '';
       let planUrl = null;
+      let planRef;
       const ensureAcceptance = async () => {
         const current = await reality.readIssue(scope.issue, ctx.signal);
         if (current.state !== 'open' || issueAcceptance(current, scope.issue) !== acceptance) {
@@ -768,7 +791,7 @@ export function defineAutonomousWorkflow({
       const discoveries = new Map();
       assert(planReviewLenses.length <= 8 && planReviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
         new Set(planReviewLenses).size === planReviewLenses.length, 'Plan review requires distinct, bounded independent lenses.');
-      planReview = createPlanReview({ ctx, scope, issue, acceptance, journal, key: planKey, lenses: planReviewLenses, maximum: maxPlanRounds,
+      planReview = createPlanReview({ ctx, scope: planScope, issue, acceptance, journal, key: planKey, lenses: planReviewLenses, maximum: maxPlanRounds,
         planner: phaseCfg('plan'), reviewer: phaseCfg('review'), reporter, readAgent, now, reviewTopology, reviewerRole, contextProtocol,
         readContext: (request) => reality.readReviewContext({ ...checkout, ...request }),
         readPlanContext: (request) => reality.readPlanContext({ ...checkout, ...request }),
@@ -800,7 +823,14 @@ export function defineAutonomousWorkflow({
         }
       };
       const readCheckout = (baseSha) => reality.worktreeState({ ...checkout, baseSha, includeDirtyContent: true });
-      const syncCheckout = (expected) => reality.syncBase({ ...checkout, base: scope.base, expectedHead: expected?.headSha });
+      const ensureCandidateIntentClear = async () => {
+        const found = await reality.findPrByBranch(scope.branch, ctx.signal);
+        if (found) await ensureNoIntent(await reality.readPr(found.number, ctx.signal));
+      };
+      const syncCheckout = async (expected) => {
+        await ensureCandidateIntentClear();
+        return reality.syncBase({ ...checkout, base: scope.base, expectedHead: expected?.headSha });
+      };
       const requireUnchangedCheckout = async (expected, baseSha, action) => {
         const current = await readCheckout(baseSha);
         if (current.branch !== scope.branch || checkoutFingerprint(current) !== checkoutFingerprint(expected)) {
@@ -964,8 +994,308 @@ export function defineAutonomousWorkflow({
         .sort((a, b) => a.ordinal - b.ordinal);
       if (legacyWrites) legacyWrite = legacyWrites.at(-1);
       const sourcePlan = (itemEvidence?.writes ?? legacyWrites)?.findLast(({ planRevision }) => planRevision);
+      function sourcePlanBinding() {
+        if (!item) return null;
+        const source = readItemEvidence(journal, item.key).writes.findLast(({ planRevision }) => planRevision);
+        if (!source) return null;
+        const { planRevision, baseSha } = source;
+        const plan = planReview.restore(planRevision, baseSha);
+        return { plan, planRevision, baseSha };
+      }
       observePrHead(existingPr);
       if (!item) observeDisplayPr(existingPr);
+      const recovered = await reconcileDelivery(existingPr, issue);
+      if (recovered) return recovered;
+      if (args.reconcileOnly) throw new CandidateHold('Queue reconciled read-only; there is no verified current authority for a new effect.');
+      if (args.promotion) return promoteDraft(existingPr);
+
+      async function nativeIntent(live) {
+        if (!live || !ownsPr(live)) throw new CandidateHold('Native delivery intent requires the exact admitted PR.');
+        return observed('Could not verify native delivery intent', () => reality.readDeliveryIntent({
+          pr: live.number, nodeId: live.nodeId, headSha: live.headSha, baseSha: live.baseSha, signal: ctx.signal,
+        }));
+      }
+
+      async function ensureNoIntent(live) {
+        const intent = await nativeIntent(live);
+        if (intent.autoMerge || intent.entry) throw new CandidateHold('Foreign or unreconciled native auto-merge/queue intent; no candidate mutations are allowed.');
+        return intent;
+      }
+
+      async function reconcileDelivery(existing, currentIssue) {
+        const rows = ledger?.read() ?? [];
+        const unsettled = outstandingDelivery(rows);
+        if (unsettled) {
+          try {
+            const live = await reality.readPr(unsettled.intent.pr, ctx.signal);
+            if (live?.nodeId === unsettled.intent.nodeId) await nativeIntent(live);
+          } catch (error) {
+            if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+          }
+          throw new CandidateHold('Outstanding native ' + unsettled.intent.operation +
+            ' intent has no verified outcome; do not replay, repair, or adopt an external action.');
+        }
+        const queued = rows.filter(({ intent, outcome, settlement }) => intent.operation === 'enqueue' && outcome.status === 'queued' &&
+          !(settlement?.status === 'ejected' && settlement.intent === digest(intent) && settlement.entryId === outcome.entry.id) &&
+          !rows.some((row) => row.intent.operation === 'withdraw' && row.intent.entryId === outcome.entry.id &&
+            row.outcome?.status === 'withdrawn'));
+        if (queued.length > 1 || queued.length && !existing) {
+          throw new CandidateHold('Outstanding queue ownership could not be tied to the exact PR.');
+        }
+        if (!existing || !rows.length && existing.state === 'merged') return null;
+        const live = await reality.readPr(existing.number, ctx.signal);
+        const state = await nativeIntent(live);
+        if (state.autoMerge) throw new CandidateHold('External auto-merge intent; no candidate mutations are allowed.');
+        if (!queued.length) {
+          if (state.entry) throw new CandidateHold('External native queue entry; no candidate mutations are allowed.');
+          if (live.state !== 'merged' && rows.some(({ intent }) => intent.operation === 'enqueue' && intent.authority === args.admission?.request.id)) {
+            throw new CandidateHold('The original queue entry settled; any redelivery requires a fresh scoped merge request.');
+          }
+          const submitted = rows.find(({ intent }) => intent.nodeId === live.nodeId && intent.operation === 'merge');
+          if (submitted && (live.state !== 'merged' || live.headSha !== submitted.intent.headSha ||
+            live.mergeCommitSha !== submitted.outcome.mergeCommitSha || currentIssue.state !== 'closed')) {
+            throw new CandidateHold('Original native merge outcome no longer matches the live PR and issue.');
+          }
+          return null;
+        }
+        const { intent, outcome } = queued[0];
+        const entry = outcome.entry;
+        const fields = { pr: live.number, prUrl: live.url, headSha: intent.headSha, baseSha: intent.baseSha, queueEntryId: entry.id };
+        if (intent.nodeId !== live.nodeId) throw new CandidateHold('Original owned queue PR differs from the discovered PR.');
+        if (live.state === 'merged' && live.headSha === intent.headSha && live.mergeCommitSha && currentIssue.state === 'closed' &&
+            !state.entry && await reality.verifyQueueOutcome?.({ intent, entry, live, signal: ctx.signal }) === 'merged') {
+          ledger.settleQueue(intent, { status: 'merged', entryId: entry.id, mergeCommitSha: live.mergeCommitSha });
+          return finish({ ...fields, status: 'merged', mergeCommit: live.mergeCommitSha, issueClosed: true }, live.baseRepoFullName);
+        }
+        if (!state.entry) {
+          if (await reality.verifyQueueOutcome?.({ intent, entry, live, signal: ctx.signal }) === 'ejected') {
+            ledger.settleQueue(intent, { status: 'ejected', entryId: entry.id });
+            return finish({ ...fields, status: 'blocked', blocker: 'Owned native entry was ejected; fresh active authority and delivery gates are required.' });
+          }
+          return finish({ ...fields, status: 'blocked', blocker: 'Owned queue entry disappeared without attributable native settlement; intent remains outstanding.' });
+        }
+        if (state.entry.id !== entry.id || state.entry.nodeId !== entry.nodeId || state.entry.headSha !== entry.headSha ||
+            state.entry.actor.toLowerCase() !== entry.actor.toLowerCase()) {
+          return finish({ ...fields, status: 'blocked', blocker: 'Native queue entry was replaced or ownership changed; do not withdraw or adopt it.' });
+        }
+        let invalid;
+        try {
+          await authorize('enqueue');
+          if (args.reconcileOnly || currentIssue.state !== 'open' || live.headSha !== intent.headSha || live.baseSha !== intent.baseSha ||
+              await reality.readRemoteRef(scope.base, ctx.signal) !== intent.baseSha) {
+            throw new Error('Queued candidate, base, policy or review inputs changed.');
+          }
+          await verifyDeliveryEvidence(live, intent.candidate);
+          const gate = await reality.evaluateMergeGate({ ...deliveryCandidate(live, intent.candidate, 'merge'),
+            policyPin: intent.policyPin, ownedEntry: entry.id });
+          if (!gate.eligible || !gate.queue || gate.method !== intent.method) {
+            throw new Error(gate.reason ?? 'Native queue mode or method changed.');
+          }
+        } catch (error) {
+          if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+          invalid = boundedText(error.message, 350);
+        }
+        if (!invalid) return finish({ ...fields, status: 'queued' });
+        if (intent.authority !== args.admission?.request.id) {
+          return finish({ ...fields, status: 'blocked', blocker: 'Queue hold: cleanup belongs to the original authority; ' + invalid });
+        }
+        try {
+          let conclude;
+          const removed = await reality.withdraw({ pr: live.number, branch: scope.branch, nodeId: live.nodeId,
+            headSha: live.headSha, baseSha: live.baseSha, entry, signal: ctx.signal,
+            beforeDispatch: async () => {
+              const owner = await authorize('withdraw', true);
+              if (intent.ownerId !== null && owner.id !== intent.ownerId) {
+                throw new CandidateHold('The original queue owner is no longer verified.');
+              }
+              conclude = ledger.reserve({ ...intent, runId: ctx.runId, attempt: args.admission?.attempt ?? null,
+                nativeAttempt: owner?.nativeAttempt ?? null, operation: 'withdraw', entryId: entry.id,
+                fingerprint: digest([intent.fingerprint, invalid]) });
+            },
+          });
+          conclude({ status: 'withdrawn', removedEntryId: removed.removedEntryId });
+          return finish({ ...fields, status: 'blocked', blocker: 'Verified withdrawal of the exact owned entry: ' + invalid });
+        } catch (error) {
+          if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+          const current = await reality.readPr(live.number, ctx.signal);
+          if (current.state === 'merged' && current.headSha === intent.headSha && current.mergeCommitSha &&
+              current.nodeId === intent.nodeId && ownsPr(current) &&
+              (await reality.readIssue(scope.issue, ctx.signal)).state === 'closed' &&
+              await reality.verifyQueueOutcome?.({ intent, entry, live: current, signal: ctx.signal }) === 'merged') {
+            ledger.settleQueue(intent, { status: 'merged', entryId: entry.id, mergeCommitSha: current.mergeCommitSha });
+            return finish({ ...fields, status: 'merged', mergeCommit: current.mergeCommitSha, issueClosed: true }, current.baseRepoFullName);
+          }
+          if (current.state === 'open' && current.nodeId === intent.nodeId && ownsPr(current) &&
+              await reality.verifyQueueOutcome?.({ intent, entry, live: current, signal: ctx.signal }) === 'ejected') {
+            const currentIntent = await nativeIntent(current);
+            if (!currentIntent.entry && !currentIntent.autoMerge) {
+              ledger.settleQueue(intent, { status: 'ejected', entryId: entry.id });
+              return finish({ ...fields, status: 'blocked', blocker: 'Verified native ejection while reconciling the exact owned entry.' });
+            }
+          }
+          return finish({ ...fields, status: 'blocked',
+            blocker: 'Outstanding native queue intent (withdrawal unverified): ' + boundedText(error.message, 350) });
+        }
+      }
+
+      async function verifyDeliveryEvidence(live, receipt) {
+        if (live.headSha !== receipt.headSha || live.baseSha !== receipt.baseSha || live.nodeId !== receipt.nodeId ||
+            live.number !== receipt.pr || !ownsPr(live) || live.state !== 'open') {
+          throw new CandidateHold('Delivery evidence no longer identifies the exact admitted PR and revisions.');
+        }
+        for (const [kind, ref] of [['review', receipt.review], ['proof', receipt.proof], ['plan', receipt.plan]]) {
+          if (kind === 'plan' && !ref) continue;
+          if (!ref || !await reality.verifyPublication({ kind, number: kind === 'plan' ? scope.issue : live.number,
+            headSha: live.headSha, ref, signal: ctx.signal })) {
+            throw new CandidateHold('Retained ' + kind + ' publication no longer matches its verified content.');
+          }
+        }
+        const plan = sourcePlanBinding();
+        if (plan) acceptedPlan = plan.plan;
+        if (await readInputs() !== receipt.inputs || receipt.planHash !== digest(plan)) {
+          throw new CandidateHold('Issue acceptance, plan or applicable review inputs changed; delivery evidence is historical.');
+        }
+        if (item) {
+          const retained = readItemEvidence(journal, item.key);
+          const review = retained.reviews.at(-1), panel = retained.panels.at(-1);
+          if (!review || !panel || receipt.reviewHash !== digest(review) || receipt.panelHash !== digest(panel) ||
+              review.pr !== live.number || review.headSha !== receipt.headSha || review.baseSha !== receipt.baseSha ||
+              panel.headSha !== receipt.headSha || panel.baseSha !== receipt.baseSha || panel.inputs !== receipt.inputs ||
+              review.inputs !== receipt.inputs || digest(review.publication) !== digest(receipt.review) ||
+              journal.read(item.key + ':acceptance')?.hash !== receipt.acceptance ||
+              retained.assessments.at(-1)?.sequence !== review.sequence || retained.assessments.at(-1)?.outstanding?.length ||
+              review.outstanding.length || review.round.lenses.some(({ verdict }) => verdict !== 'clean')) {
+            throw new CandidateHold('Substantive independent review or dispositions cannot be verified for this candidate.');
+          }
+          const worktree = await readCheckout(receipt.baseSha);
+          if (!isCleanCheckout(worktree) || worktree.headSha !== receipt.headSha || worktree.branch !== scope.branch) {
+            throw new CandidateHold('The validated worktree no longer matches the exact published candidate.');
+          }
+
+        }
+        const diff = await reality.readDiff({ worktree: scope.worktree, baseSha: receipt.baseSha,
+          headSha: receipt.headSha, maxBytes: fullPatchLimit, evidenceVersion: receipt.evidenceVersion, signal: ctx.signal });
+        if (!completeDiff(diff) || digest(diff) !== receipt.diffHash) {
+          throw new CandidateHold('Complete authored patch no longer matches delivery evidence.');
+        }
+      }
+
+      function deliveryCandidate(live, receipt, operation) {
+        const { pr, nodeId, headSha, baseSha } = receipt;
+        return { pr, nodeId, headSha, baseSha, base: scope.base, branch: scope.branch, worktree: scope.worktree,
+          issue: scope.issue, endpoint, operation, title: live.title, evidence: { ...receipt, fingerprint: digest(receipt),
+            authority: args.admission?.request.id }, signal: ctx.signal };
+      }
+
+      async function promoteDraft(existing) {
+        const promotion = args.promotion;
+        const receipt = journal.read(item.key + ':draft:' + promotion.runId);
+        assert(receipt?.planHash && sourcePlanBinding() && receipt?.policyPin && existing?.number === promotion.result.pr &&
+          existing.headSha === promotion.result.headSha && existing.isDraft &&
+          receipt.headSha === existing.headSha && receipt.baseSha === promotion.result.baseSha &&
+          receipt.review.url === promotion.result.reviewUrl && receipt.proof.url === promotion.result.proofUrl,
+        'Promotion requires retained evidence for the unchanged verified draft.');
+        await reality.verifyWorktree(checkout);
+        const result = await deliverCandidate(existing, receipt, promotion.result.iterations);
+        if (result.baseMoved) throw new CandidateHold('Target moved; promotion cannot alter the verified draft.');
+        return result;
+      }
+
+      async function deliverCandidate(original, receipt, iterations) {
+        const started = now();
+        const fields = { issueUrl: issue.url, pr: original.number, prUrl: original.url, headSha: receipt.headSha,
+          baseSha: receipt.baseSha, planUrl: receipt.plan?.url ?? null, reviewUrl: receipt.review.url,
+          proofUrl: receipt.proof.url, iterations };
+        lastCandidate = fields;
+        if (args.promotion) ctx.phase('Deliver');
+        const gate = async (operation, pin) => observed('Current delivery gate held', async () => {
+          const live = await reality.readPr(original.number, ctx.signal);
+          const target = await reality.readRemoteRef(scope.base, ctx.signal);
+          if (target !== receipt.baseSha) return { baseMoved: true, reason: 'Target moved before delivery.', liveBase: target };
+          await verifyDeliveryEvidence(live, receipt);
+          const candidate = { ...deliveryCandidate(live, receipt, operation), policyPin: pin };
+          const result = await reality.evaluateMergeGate(candidate);
+          if (!result.eligible) {
+            if (result.baseMoved) return result;
+            throw new CandidateHold(result.reason);
+          }
+          if (result.pr && (result.pr.isDraft !== live.isDraft || result.pr.nodeId !== live.nodeId)) {
+            throw new CandidateHold('Live draft state changed during the delivery gate.');
+          }
+          return { ...result, live, candidate };
+        });
+        const effect = async (operation, decision, fn) => {
+          let conclude;
+          const value = await observed('Native delivery held', () => fn({
+            ...decision.candidate, method: decision.method,
+            beforeDispatch: async (actual) => {
+              assert(actual === operation, 'Delivery dispatch operation does not match the verified gate.');
+              const refreshed = await gate(operation === 'ready' ? 'ready' : 'merge', decision.policyPin);
+              if (!refreshed.eligible || refreshed.fingerprint !== decision.fingerprint ||
+                  refreshed.method !== decision.method || Boolean(refreshed.queue) !== Boolean(decision.queue)) {
+                throw new CandidateHold('Native delivery evidence changed after preflight; no effect was submitted.');
+              }
+              const { nativeAttempt, ...owner } = await authorize(operation);
+              if (refreshed.actor && digest(owner) !== digest(refreshed.actor)) {
+                throw new CandidateHold('The executing GitHub actor or role changed at the delivery boundary.');
+              }
+              const intent = { runId: ctx.runId, attempt: args.admission?.attempt ?? null, nativeAttempt: nativeAttempt ?? null,
+                owner: owner.login ?? scope.actor, ownerId: owner.id ?? null,
+                authority: args.admission?.request.id ?? scope.authorityRef, operation, nodeId: receipt.nodeId, pr: receipt.pr,
+                headSha: receipt.headSha, baseSha: receipt.baseSha, method: decision.method, policyPin: decision.policyPin,
+                fingerprint: decision.fingerprint, ...(operation === 'enqueue' ? { candidate: receipt } : {}) };
+              if (!ledger) throw new CandidateHold('Durable delivery journal unavailable.');
+              conclude = ledger.reserve(intent);
+            },
+          }));
+          if (!conclude) throw new CandidateHold('Native delivery did not use the controller-owned boundary.');
+          conclude(operation === 'ready' ? { status: 'ready' } :
+            operation === 'enqueue' ? { status: 'queued', entry: value } : { status: 'merged', mergeCommitSha: value.mergeCommitSha });
+          return value;
+        };
+        const before = await reality.readPr(original.number, ctx.signal);
+        let ready;
+        if (before.isDraft || endpoint === 'ready') {
+          ready = await gate('ready', receipt.policyPin);
+          if (ready.baseMoved) return ready;
+          if (ready.live.isDraft) {
+            await effect('ready', ready, (candidate) => reality.markReady(candidate));
+          }
+        }
+        if (endpoint === 'ready') {
+          const confirmed = await gate('ready', ready.policyPin);
+          if (confirmed.baseMoved || confirmed.live.isDraft) throw new CandidateHold('Ready-only readback changed; the endpoint was not verified.');
+          await ensureNoIntent(confirmed.live);
+          await observed('Ready endpoint authority could not be verified', () => authorize('ready'));
+          reporter.logPhase('Deliver', 'passed', 'Verified ready PR #' + original.number + '.', {
+            statusLabel: 'PR ready', pr: original, headSha: receipt.headSha, elapsedMs: now() - started,
+          });
+          return finish({ ...fields, status: 'verified-ready' });
+        }
+
+        const final = await gate('merge', ready?.policyPin ?? receipt.policyPin);
+        if (final.baseMoved) {
+          if (ready?.live.isDraft || args.promotion) throw new CandidateHold('Target moved after ready; the merge gate was not satisfied.');
+          return final;
+        }
+        if (ready?.live.isDraft && final.fingerprint !== ready.fingerprint) {
+          throw new CandidateHold('Delivery evidence changed across the ready transition; re-establish the candidate decision.');
+        }
+        if (final.queue) {
+          const entry = await effect('enqueue', final, (candidate) => reality.enqueue(candidate));
+          reporter.logPhase('Deliver', 'passed', 'Verified owned queue entry for PR #' + original.number + '.', {
+            statusLabel: 'PR queued', pr: original, headSha: receipt.headSha, elapsedMs: now() - started,
+          });
+          return finish({ ...fields, status: 'queued', queueEntryId: entry.id });
+        }
+        const merged = await effect('merge', final, (candidate) => reality.squashMerge(candidate));
+        const repo = targetRepository(merged.baseRepoFullName);
+        reporter.logPhase('Deliver', 'passed', 'Merged PR #' + original.number + ' as ' +
+          reporter.formatCommit(merged.mergeCommitSha, repo) + '.', {
+          statusLabel: 'PR merged', pr: original, headSha: receipt.headSha, elapsedMs: now() - started,
+        });
+        return finish({ ...fields, status: 'merged', mergeCommit: merged.mergeCommitSha, issueClosed: merged.issueClosed }, repo);
+      }
       if (item && existingPr && existingPr.state !== 'open' && existingPr.state !== 'merged') {
         throw new CandidateHold('The admitted branch has a closed PR; reconcile the original destination before another write.');
       }
@@ -1044,6 +1374,16 @@ export function defineAutonomousWorkflow({
         await reality.verifyWorktree(checkout);
       } else {
         await reality.ensureWorktree({ ...checkout, base: scope.base });
+      }
+      const policyKey = item && args.admission && endpoint !== 'draft' &&
+        item.key + ':delivery-policy:' + args.admission.request.id;
+      if (policyKey && !journal.read(policyKey)) {
+        const authorized = await reality.readPolicyPins({ worktree: scope.worktree, baseSha: scope.baseSha,
+          files: [], signal: ctx.signal });
+        journal.claim(policyKey, { fingerprint: authorized.fingerprint });
+        if (journal.read(policyKey)?.fingerprint !== authorized.fingerprint) {
+          throw new CandidateHold('Original trusted policy pin is ambiguous.');
+        }
       }
 
       let recoveryCheckout;
@@ -1309,12 +1649,6 @@ export function defineAutonomousWorkflow({
       const candidateHold = (blocker) => {
         throw new CandidateHold(blocker);
       };
-      const publicationRef = (posted, marker, body) => {
-        if (!Number.isSafeInteger(posted?.id) || typeof posted.url !== 'string' || !posted.url) {
-          candidateHold('Publication has no verified reference.');
-        }
-        return { id: posted.id, url: posted.url, hash: digest(`${marker}\n${sanitizeText(body)}`) };
-      };
       const verifyPublication = async (kind, ref) => {
         if (!ref || !await observed(`Could not verify ${kind} publication`, () => reality.verifyPublication({
           kind, number: pr.number, headSha, ref, signal: ctx.signal,
@@ -1502,6 +1836,7 @@ export function defineAutonomousWorkflow({
                 kind: 'plan', number: scope.issue, ref: publicationRef(posted, marker, body), signal: ctx.signal,
               })) {
                 planUrl = posted.url;
+                planRef = { revision: planReview.verifiedRevision, publication: publicationRef(posted, marker, body) };
                 reporter.logPhase('Plan', 'passed', 'Published accepted implementation plan.', {
                  statusLabel: 'Plan published',
                   links: [{ label: 'Plan comment', url: planUrl }],
@@ -1562,6 +1897,7 @@ export function defineAutonomousWorkflow({
           if (item) {
             lastCandidate = { issueUrl: issue.url, pr: pr?.number, prUrl: pr?.url, headSha, baseSha, planUrl, reviewUrl };
             const { repairs } = itemProgress(itemEvidence, item.maximum);
+            await ensureCandidateIntentClear();
             const dispatchInputs = needsPlan ? null : await observed('Could not verify authority before source dispatch', readInputs);
             if (nextTask === 'fix-review' && repairInputs && dispatchInputs !== repairInputs.inputs) {
               reporter.logPhase('Review', 'pending', 'Policy changed before repair; reassessing without a source dispatch.', { statusLabel: 'Policy changed; reassessing' });
@@ -1808,6 +2144,7 @@ export function defineAutonomousWorkflow({
             if (live.headSha === headSha) publishedCandidate = live;
           }
         }
+        await ensureCandidateIntentClear();
         const pushedHead = publishedCandidate?.headSha ?? await reality.pushBranch({ ...checkout, expectedHead: headSha });
         if (pushedHead !== headSha) candidateHold('Pushed head differs from the locally validated revision.');
         const prTitle = conventionalTitle(issue);
@@ -1887,6 +2224,10 @@ export function defineAutonomousWorkflow({
         const heldBaseline = sameReviewInputs && baseline.round.lenses.some(isReviewHold);
         const chain = sameReviewInputs && !heldBaseline
           ? retainedReviewChain(savedPanel, (key) => journal.read(`${item.key}:${key}`), itemEvidence.panels, itemEvidence) : null;
+        const inheritedRisk = chain?.flatMap(({ review }) => review.round.lenses) ?? [];
+        const needsFullRisk = candidateVersion !== undefined && endpoint !== 'draft' &&
+          (savedPanel?.mode === 'delta' || baseline?.headSha !== headSha) &&
+          inheritedRisk.some(({ risk }) => !risk || ['high', 'unknown'].includes(risk.value) || !risk.recovery);
         let verifiedBaseline = Boolean(chain) &&
           !chain.some(({ panel }) => itemEvidence.rejectedReviews.has(panel.sequence));
         for (const { panel: retainedPanel, review: retainedReview } of (verifiedBaseline ? chain : [])) {
@@ -1902,7 +2243,7 @@ export function defineAutonomousWorkflow({
           refreshEvidence();
           verifiedBaseline = false;
         }
-        if (verifiedBaseline && baseline.headSha === headSha) {
+        if (verifiedBaseline && baseline.headSha === headSha && !needsFullRisk) {
           reused = true;
           panel = { ok: true, results: baseline.round.lenses };
           reviewUrl = baseline.publication.url;
@@ -1915,6 +2256,7 @@ export function defineAutonomousWorkflow({
           else if (baseline.inputs !== inputs) wideningReason = 'review inputs or applicable policy changed';
           else if (heldBaseline) wideningReason = 'prior panel was blocked or conflicted';
           else if (!verifiedBaseline) wideningReason = 'saved panel evidence or publication is incomplete';
+          else if (needsFullRisk) wideningReason = 'complete current risk and recovery assessment is required for delivery';
           else {
             let ancestor = false;
             try {
@@ -2154,8 +2496,9 @@ export function defineAutonomousWorkflow({
               return diff.files;
             })
             : diff.files;
-          const lenses = item ? panel.results.map(({ findings: _findings, dispositions: _dispositions, broaderImpact: _impact, ...result }) => ({
+          const lenses = item ? panel.results.map(({ findings: _findings, dispositions: _dispositions, broaderImpact, ...result }) => ({
             ...result,
+            ...(broaderImpact && { broadImpact: true }),
             blockingFindings: boundedText(result.blockingFindings, 600),
           })) : panel.results;
           const effectiveLenses = lenses.map((result) => item && result.verdict === 'clean' &&
@@ -2337,6 +2680,35 @@ export function defineAutonomousWorkflow({
           candidateClaim(`${proofKey}:published`, proofRef);
         }
         proofUrl = proofRef.url;
+        const fullDiff = await reality.readDiff({ worktree: scope.worktree, baseSha, headSha,
+          maxBytes: fullPatchLimit, evidenceVersion: candidateVersion, signal: ctx.signal });
+        if (!completeDiff(fullDiff)) candidateHold('Complete authored patch is unavailable for delivery.');
+        const pins = await observed('Could not pin trusted base policy', () =>
+          reality.readPolicyPins({ worktree: scope.worktree, baseSha, files: fullDiff.files.map((path) => ({ path })), signal: ctx.signal }));
+        const riskResults = reviewedDispatch?.mode === 'delta' && verifiedBaseline ? [...inheritedRisk, ...panel.results] : panel.results;
+        const risk = riskResults.some(({ risk: assessment }) => assessment?.value === 'high') ? { value: 'high' } :
+          riskResults.every(({ risk: assessment }) => ['low', 'moderate'].includes(assessment?.value) && assessment.recovery)
+            ? { value: riskResults.some(({ risk: assessment }) => assessment.value === 'moderate') ? 'moderate' : 'low',
+              recovery: [...new Map(riskResults.map(({ lens, risk: assessment }) =>
+                [digest([lens, assessment.recovery]), [lens, assessment.recovery]])).values()] }
+            : null;
+        const saved = item && readItemEvidence(journal, item.key);
+        const plan = sourcePlanBinding();
+        const delivery = {
+          pr: pr.number, nodeId: pr.nodeId, headSha, baseSha, inputs, acceptance,
+          review: reviewRef, proof: proofRef, ...(planRef && planRef.revision === (plan?.planRevision ?? planReview.verifiedRevision)
+            ? { plan: planRef.publication } : {}),
+          planHash: digest(plan),
+          validation: validation.passed, risk,
+          broadImpact: Boolean(fullDiff.broadImpact || riskResults.some((result) => result.broaderImpact || result.broadImpact)),
+          diffHash: digest(fullDiff),
+          ...(candidateVersion !== undefined && { evidenceVersion: candidateVersion }),
+          ...(item ? { reviewHash: digest(saved.reviews.at(-1)), panelHash: digest(saved.panels.at(-1)) } : {}),
+          policyPin: pins.fingerprint,
+        };
+        if (policyKey && journal.read(policyKey)?.fingerprint !== pins.fingerprint) {
+          candidateHold('Trusted base policy changed; renewed explicit authority is required.');
+        }
         reporter.logPhase('Prove', 'passed', `${reusedProof ? 'Reused verified' : 'Published'} revision-bound delivery proof.`, {
           statusLabel: reusedProof ? 'Reused verified proof' : 'Proof published',
           elapsedMs: now() - proveStart,
@@ -2348,6 +2720,13 @@ export function defineAutonomousWorkflow({
             lastBlocker = 'Target base changed before draft completion.';
             consumeIteration('base-moved-before-draft');
             continue;
+          }
+          await ensureNoIntent(await reality.readPr(pr.number, ctx.signal));
+          if (item) {
+            const key = 'draft:' + ctx.runId;
+            const prior = journal.read(item.key + ':' + key);
+            if (!prior) claim(key, delivery);
+            else if (digest(prior) !== digest(delivery)) candidateHold('Prior draft receipt no longer matches the candidate.');
           }
           return finish({
             status: 'verified-draft',
@@ -2421,108 +2800,11 @@ export function defineAutonomousWorkflow({
           });
         }
 
-        if (endpoint === 'ready') {
-            await reality.markReady({ pr: pr.number, nodeId: pr.nodeId, headSha, base: scope.base, baseSha, signal: ctx.signal });
-          reporter.logPhase('Deliver', 'passed', `Marked PR #${pr.number} ready for review.`, {
-            statusLabel: 'PR marked ready',
-            elapsedMs: now() - deliverStart,
-            links: [{ label: `PR #${pr.number}`, url: pr.url }],
-          });
-          return finish({
-            status: 'verified-ready',
-            issueUrl: issue.url,
-            pr: pr.number,
-            prUrl: pr.url,
-            headSha,
-            baseSha,
-            planUrl,
-            reviewUrl,
-            proofUrl,
-            iterations: iter,
-          });
-        }
-
-        // endpoint === 'merge'
-        const gate = await reality.evaluateMergeGate({
-          worktree: scope.worktree,
-          base: scope.base,
-          baseSha,
-          headSha,
-          pr: pr.number,
-          issue: issue.number,
-          reviewUrl,
-          hasMergeConsent,
-          signal: ctx.signal,
-        });
-        if (gate.baseMoved) {
-          reporter.logPhase('Deliver', 'pending', `Base moved to ${baseCommit(gate.liveBase)} at merge gate; syncing and re-verifying.`, { statusLabel: 'Base moved; re-verifying' });
-          lastBlocker = gate.reason;
-          consumeIteration('base-moved-merge-gate');
-          continue;
-        }
-        if (!gate.eligible) {
-          reporter.logPhase('Deliver', 'blocked', gate.reason, { elapsedMs: now() - deliverStart });
-          return finish({
-            status: 'blocked',
-            issueUrl: issue.url,
-            pr: pr.number,
-            prUrl: pr.url,
-            headSha,
-            baseSha,
-            planUrl,
-            reviewUrl,
-            proofUrl,
-            iterations: iter,
-            blocker: gate.reason,
-          });
-        }
-
-        if ((await verifiedInputs(inputs, 'Could not verify live inputs before readying for merge', { verifyProof: proofRef })).baseMoved) {
-          lastBlocker = 'Target base changed before readying for merge.';
-          consumeIteration('base-moved-before-ready');
-          continue;
-        }
-        await reality.markReady({ pr: pr.number, nodeId: pr.nodeId, headSha, base: scope.base, baseSha, signal: ctx.signal });
-        if ((await verifiedInputs(inputs, 'Could not verify live inputs immediately before merge', { verifyProof: proofRef })).baseMoved) {
-          lastBlocker = 'Target base changed before merge.';
-          consumeIteration('base-moved-before-merge');
-          continue;
-        }
-        const mergeOutcome = await reality.squashMerge({
-          pr: pr.number,
-          headSha,
-          base: scope.base,
-          baseSha,
-          issue: issue.number,
-          title: pr.title,
-          signal: ctx.signal,
-        });
-        if (mergeOutcome.baseMoved) {
-          reporter.logPhase('Deliver', 'pending', `Base moved to ${baseCommit(mergeOutcome.liveBase)} right before merge; syncing and re-verifying.`, { statusLabel: 'Base moved; re-verifying' });
-          lastBlocker = `Base ${scope.base} moved before merge submission.`;
-          consumeIteration('base-moved-pre-merge');
-          continue;
-        }
-        const mergeRepository = targetRepository(mergeOutcome.baseRepoFullName);
-        reporter.logPhase('Deliver', 'passed', `Merged PR #${pr.number} as ${reporter.formatCommit(mergeOutcome.mergeCommitSha, mergeRepository)}.`, {
-          statusLabel: 'PR merged',
-          elapsedMs: now() - deliverStart,
-          links: [{ label: `PR #${pr.number}`, url: pr.url }],
-        });
-        return finish({
-          status: 'merged',
-          issueUrl: issue.url,
-          pr: pr.number,
-          prUrl: pr.url,
-          headSha,
-          baseSha,
-          mergeCommit: mergeOutcome.mergeCommitSha,
-          issueClosed: mergeOutcome.issueClosed,
-          planUrl,
-          reviewUrl,
-          proofUrl,
-          iterations: iter,
-        }, mergeRepository);
+        const delivered = await deliverCandidate(pr, delivery, iter);
+        if (!delivered.baseMoved) return delivered;
+        lastBlocker = delivered.reason;
+        consumeIteration('base-moved-delivery-gate');
+        continue;
       }
 
       return finish({

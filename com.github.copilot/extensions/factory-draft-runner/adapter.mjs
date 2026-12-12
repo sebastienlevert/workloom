@@ -2283,7 +2283,7 @@ export function createController({ session, journal, workflow, workflowV2,
   profileReaders, resolveProfile = (target) => pinProfile(session.rpc?.model, undefined, { ...profileReaders, target }),
   feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = critiqueRoundsVersion, phaseStartProtocol = 1,
   baseMovement = baseMovementVersion, workerRecoveryProtocol = workerRecoveryVersion, capabilityProtocol = capabilityVersion,
-  schedulePanels = true, coordinationEnabled = true, nativeAssessmentSupport, now = Date.now }) {
+  schedulePanels = true, coordinationEnabled = true, nativeAssessmentSupport, v2RequestObserver, v2VerifyActor, now = Date.now }) {
   assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
   assert([0, 1, privateCritiqueVersion, critiqueRoundsVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
   assert(workerRecoveryProtocol === 0 || workerRecoveryProtocol === workerRecoveryVersion, 'Unknown worker recovery protocol');
@@ -2294,15 +2294,20 @@ export function createController({ session, journal, workflow, workflowV2,
       assert(Object.keys(args).length === 1, 'Factory overview accepts no target or execution options');
       return overview(session.workflow, journal, invocation.signal, now);
     }
-    if (args?.engine === 'v2') {
-      const handled = await handleV2Action({ session, journal, workflowV2, args, invocation });
+    const v2Target = args?.action === 'promote' ? args.scope :
+      { repository: args?.repository, issue: args?.issue, host: storedGitHubHost(args?.host) };
+    const v2Options = { session, journal, workflowV2, args, invocation,
+      observeRequest: v2RequestObserver, verifyActor: v2VerifyActor };
+    if (args?.engine === 'v2' || args?.engine === undefined && args?.action === 'promote' &&
+        findV2Record(journal, v2Target) && !journal.read(issueKey(v2Target))) {
+      const handled = await handleV2Action(v2Options);
       return handled ?? { status: 'not-found', engine: 'v2' };
     }
     if (args?.engine === undefined && ['status', 'resume'].includes(args?.action) &&
       args.repository && Number.isSafeInteger(args.issue) &&
       !journal.read(issueKey({ repository: args.repository, issue: args.issue, host: storedGitHubHost(args.host) })) &&
       findV2Record(journal, { repository: args.repository, issue: args.issue, host: storedGitHubHost(args.host) })) {
-      return handleV2Action({ session, journal, workflowV2, args, invocation });
+      return handleV2Action(v2Options);
     }
     assert(['start', 'status', 'resume', 'retry', 'checkpoint', 'continue', 'promote'].includes(args?.action), 'Unknown runner action');
     assert(args.critiquePage === undefined || args.action === 'status' &&

@@ -8,7 +8,7 @@ a fresh start with `engine: "v2"` (or `/factory owner/repo#123 --runner --v2`).
 
 | Layer | Owns |
 |---|---|
-| **Deterministic controller (`v2/reality.mjs`, `v2/plan.mjs`, `v2/workflow.mjs`)** | Live Git and GitHub facts, private Plan snapshots and panel receipts, worktree creation/reuse, `origin/<base>` merging and conflict detection, local validation (`git diff --check`, `npm run validate`, `npm test`), idempotent PR/comment/review creation, CI polling and failed-log extraction, trusted `APPROVALS.yml` and native branch-rule enforcement, and exact-`HEAD` guarded squash merge. |
+| **Deterministic controller (`v2/reality.mjs`, `v2/plan.mjs`, `v2/workflow.mjs`)** | Live Git and GitHub facts, private Plan snapshots and panel receipts, worktree creation/reuse, `origin/<base>` merging and conflict detection, local validation (`git diff --check`, `npm run validate`, `npm test`), idempotent PR/comment/review creation, CI polling and failed-log extraction, original request and endpoint binding, trusted `APPROVALS.yml` and native branch-rule enforcement, and exact-`HEAD` guarded squash merge. |
 | **Agent workers (`v2/prompts.mjs`)** | Engineering judgment in focused roles, including Planner, independent Plan Reviewer, Builder, and independent Candidate Reviewer. Workers cite exact-revision evidence and return structured coverage and finding dispositions. |
 
 Workers never echo SHA-256 phase tokens, parse internal `events.jsonl` logs, or
@@ -48,9 +48,41 @@ and optional `guidance`):
    movement, failing local tests, P0/P1 blocking review findings, live human PR
    comments, and failing hosted CI logs.
 7. **Prove:** Publishes the idempotent revision-bound delivery proof comment.
-8. **Deliver:** Monitors CI (with bounded monotonic `ctx.pause`), rechecks target
-   freshness, evaluates trusted `APPROVALS.yml` and native branch rules, marks
-   ready, and submits exact-`HEAD` squash merge.
+8. **Deliver:** Monitors CI (with bounded monotonic `ctx.pause`) and checks the
+   exact candidate against trusted policy and both native rule sources. Draft
+   submits no ready or merge; ready-only verifies the ready transition and
+   stops. Merge runs the full gate again on the non-draft PR immediately
+   before submitting. The expected head is enforced by the native merge API;
+   the target base and evidence are freshly checked, not atomically pinned
+   by that head guard.
+
+## Delivery authority and recovery
+
+- Use the exact qualified issue with the user-invoked Factory skill and
+  `--runner --v2` (use a full issue URL for GitHub Enterprise). The host must expose the original skill invocation as
+  directly user-invoked with its arguments. Generated flags, a saved authority
+  reference, or a worker's report are not consent. If the host cannot prove
+  the request is current, the runner holds. Same-item continuations preserve
+  the endpoint, owner, original request, branch, checkout, and repair budget.
+- The runner pins supported regular root policy files and verified absences
+  from the exact base tree. It evaluates supported sidecars with the bundled
+  evaluator and enforces the supported Workloom Markdown policy by blob
+  identity, alongside the sidecar it requires. Unknown Markdown, unsupported
+  applicable hierarchy, unreadable blobs and changed policy do not fall back
+  to Simple approvals. Policy renewal is an explicit owner decision.
+- Required review threads are read separately from advisory feedback, to the
+  last page on the exact candidate. Check results must come from the expected
+  integration, including the repository's **Validate marketplace** workflow
+  for Workloom's required `packaging` check. Unimplemented native conditions
+  hold rather than relying on a recognized rule shape.
+- Before candidate recovery and each delivery effect, reconcile native
+  auto-merge and queue intent. An uncertain ready, merge, enqueue or withdrawal
+  remains an outstanding native effect across attempts, even if the PR is
+  open or the queue entry is absent. Never replay it automatically. Queue
+  admission requires both expected-head support and native observation and
+  withdrawal by exact entry identity. A host whose dequeue takes only a PR
+  ID cannot safely remove an owned entry while excluding a replacement, so
+  this runner holds before admission on that host. There is no direct fallback.
 
 ## Evidence at phase handoffs
 

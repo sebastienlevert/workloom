@@ -3,6 +3,7 @@ import { openJournal } from './journal.mjs';
 import { createController, defineDraftWorkflow } from './adapter.mjs';
 import { nativeAssessmentVersion } from './phase-start.mjs';
 import { defineAutonomousWorkflow } from './v2/workflow.mjs';
+import { guardV2Delivery, observeV2Request } from './v2/controller.mjs';
 import manifest from './extension.json' with { type: 'json' };
 
 let journal, handle;
@@ -21,7 +22,10 @@ const journalAccess = {
 };
 const nativeAssessmentSupport = nativeAssessmentVersion;
 const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model, { nativeAssessmentSupport }));
-const workflowV2 = defineWorkflow(defineAutonomousWorkflow({ journal: journalAccess }));
+const workflowV2 = defineWorkflow(defineAutonomousWorkflow({
+  journal: journalAccess,
+  authorizeDelivery: (inputs) => guardV2Delivery({ ...inputs, journal: journalAccess, observeRequest: observeV2Request }),
+}));
 const session = await joinSession({
   workflows: [workflow, workflowV2],
   tools: [{
@@ -39,4 +43,5 @@ const session = await joinSession({
 });
 if (!session.workspacePath) throw new Error('Session-local durable Factory storage is unavailable');
 journal = openJournal(session.workspacePath);
-handle = createController({ session, journal, workflow, workflowV2, nativeAssessmentSupport });
+handle = createController({ session, journal, workflow, workflowV2, nativeAssessmentSupport,
+  v2RequestObserver: observeV2Request });
