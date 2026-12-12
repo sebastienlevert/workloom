@@ -166,6 +166,105 @@ test('durable memory preserves manual and unrelated edits when writers compete o
   assert.deepEqual(call({ action: 'memoryRead' }).entries.map(({ id }) => id), ['lesson', 'next']);
 });
 
+const issueNotes = { kind: 'issue', host: 'github.com', repository: 'demo_team/example.repo', issue: 123 };
+const sessionNotes = { kind: 'session', sessionId: 'reader-17' };
+const noteRequest = { action: 'noteCreate', id: 'evidence', type: 'finding', producer: 'Local CLI', text: 'An isolated observation.' };
+
+test('shared notes recover a handoff from a fresh caller and resolve issue and session links without copying', (t) => {
+  const { configure, call, a, b, root } = fixture(t);
+  configure({ version: 1, secondBrain: { root, writeDirectory: 'Shared/Workloom' } });
+  const missing = call({ action: 'noteList', currentScope: issueNotes }, a);
+  assert.deepEqual(missing, { status: 'ok', scope: issueNotes, items: [], complete: true, incomplete: [] });
+  assert(!existsSync(join(root, 'Shared')));
+  const handoff = { action: 'noteCreate', scope: { ...issueNotes, host: 'GITHUB.COM', repository: 'Demo_Team/Example.repo' },
+    id: 'handoff', type: 'handoff', producer: 'First caller',
+    handoff: { verified: 'Fixture replay passed.', reported: 'Stale cache reported by a caller.', pending: 'Inspect the cache.' } };
+  const first = call(handoff, a);
+  assert.equal(first.status, 'ok');
+  assert.equal(first.unchanged, false);
+  assert.equal(first.path, 'Shared/Workloom/notes/issues/github.com/demo_team/example.repo/123/handoff.md');
+  assert.deepEqual(first.ref, { scope: issueNotes, id: 'handoff' });
+  const { items } = call({ action: 'noteList', currentScope: issueNotes }, b);
+  assert.deepEqual(items, [Object.fromEntries(Object.entries(first).filter(([key]) => !['status', 'unchanged'].includes(key)))]);
+  const fromFreshCaller = call({ action: 'noteRead', ref: items[0].ref }, b);
+  assert.deepEqual(fromFreshCaller.producer, { name: 'First caller', provenance: 'caller-reported' });
+  assert.equal(new Date(fromFreshCaller.createdAt).toISOString(), first.createdAt);
+  assert.match(fromFreshCaller.text, /Verified work \(caller-described\)\n\n> Fixture replay passed\.[\s\S]*Reported findings[\s\S]*Pending work/);
+
+  const session = call({ ...noteRequest, scope: sessionNotes, links: [first.ref] }, b);
+  assert.equal(session.path, 'Shared/Workloom/notes/sessions/reader-17/evidence.md');
+  const listedSession = call({ action: 'noteList', currentScope: issueNotes, scope: sessionNotes }, a);
+  assert.deepEqual(listedSession.items.map(({ ref }) => ref), [session.ref]);
+  assert.deepEqual(call({ action: 'noteRead', ref: listedSession.items[0].ref }, a).links, [first.ref]);
+  assert.equal(call({ action: 'noteRead', ref: session.links[0] }, a).text, fromFreshCaller.text);
+  const linkedBack = call({ ...noteRequest, scope: issueNotes, links: [session.ref] }, a);
+  assert.equal(call({ action: 'noteRead', ref: linkedBack.links[0] }, b).text, noteRequest.text);
+  assert.doesNotMatch(call({ action: 'read', path: session.path }, b).text, /Fixture replay passed/);
+});
+
+test('shared notes isolate hosts and preserve independently created records when writers compete or retry', async (t) => {
+  const { configure, call, submit } = fixture(t);
+  configure();
+  const internal = { ...issueNotes, host: 'git.example.com' };
+  const writes = [{ ...noteRequest, scope: issueNotes }, { ...noteRequest, scope: internal, text: 'Enterprise observation.' },
+    { ...noteRequest, scope: issueNotes, id: 'follow-up', producer: 'Second caller' }];
+  const initial = await Promise.all(writes.map(submit));
+  assert(initial.some(({ status }) => status === 'ok'));
+  const stored = initial.map((result, index) => {
+    if (result.status === 'ok') return result;
+    assert.equal(result.error, 'busy');
+    const recovered = call(writes[index]);
+    assert.equal(recovered.status, 'ok');
+    return recovered;
+  });
+  for (const [index, note] of stored.entries()) {
+    assert.deepEqual(call(writes[index]), { ...note, unchanged: true });
+    assert.equal(call({ action: 'noteRead', ref: note.ref }).text, writes[index].text);
+  }
+  assert.equal(call({ ...writes[0], text: 'Different observation.' }).error, 'conflict');
+  assert.equal(call({ ...writes[0], producer: 'Different caller' }).error, 'conflict');
+  assert.deepEqual(call({ action: 'noteList', scope: issueNotes }).items.map(({ ref }) => ref.id), ['evidence', 'follow-up']);
+  assert.deepEqual(call({ action: 'noteList', scope: internal }).items.map(({ ref }) => ref.id), ['evidence']);
+  const bounded = call({ action: 'noteList', scope: issueNotes, limit: 1 });
+  assert.equal(bounded.items.length, 1);
+  assert.equal(bounded.complete, false);
+  assert.deepEqual(bounded.incomplete, ['result-limit']);
+});
+
+test('shared notes fail clearly on untrusted scope, stale or malformed records, and unavailable storage', (t) => {
+  const { configure, call, root, workspace } = fixture(t);
+  configure();
+  const request = { ...noteRequest, scope: sessionNotes };
+  assert.equal(call({ action: 'noteList' }).error, 'invalid-request');
+  for (const scope of [{ ...issueNotes, host: undefined }, { ...issueNotes, host: 'github.com/path' },
+    { ...issueNotes, repository: 'demo_team/..' }, { kind: 'session', sessionId: '../other' }]) {
+    assert.equal(call({ ...request, scope }).error, 'invalid-request');
+  }
+  assert.equal(call({ ...request, producer: { name: 'Host', provenance: 'verified' } }).error, 'invalid-request');
+  assert.equal(call({ ...request, text: undefined, type: 'handoff',
+    handoff: { reported: 'Missing the other sections.' } }).error, 'invalid-request');
+  const missing = { scope: issueNotes, id: 'missing' };
+  assert.equal(call({ action: 'noteRead', ref: missing }).error, 'not-found');
+  assert.equal(call({ ...request, links: [missing] }).error, 'not-found');
+  const saved = call(request);
+  assert.equal(saved.status, 'ok');
+  const path = join(root, saved.path);
+  const raw = readFileSync(path, 'utf8');
+  writeFileSync(path, raw + '\n\nA human edit.');
+  assert.equal(call({ action: 'noteRead', ref: saved.ref, expectedRevision: saved.revision }).error, 'conflict');
+  assert.match(call({ action: 'noteRead', ref: saved.ref }).text, /A human edit/);
+  writeFileSync(join(root, 'Workloom', 'notes', 'sessions', sessionNotes.sessionId, 'renamed.md'), raw);
+  const malformed = { scope: sessionNotes, id: 'renamed' };
+  assert.equal(call({ action: 'noteRead', ref: malformed }).error, 'invalid-note');
+  assert.equal(call({ ...request, id: 'renamed' }).error, 'conflict');
+  const listing = call({ action: 'noteList', scope: sessionNotes });
+  assert.equal(listing.complete, false);
+  assert.deepEqual(listing.incomplete, ['invalid-note']);
+  assert.deepEqual(listing.items.map(({ ref }) => ref), [saved.ref]);
+  renameSync(root, join(workspace, 'moved'));
+  assert.equal(call({ action: 'noteList', scope: sessionNotes }).status, 'unavailable');
+});
+
 test('second brain rejects invalid configuration and never substitutes another root', (t) => {
   const { configure, call, workspace, root } = fixture(t);
   for (const config of ['{', { version: 2 }, { version: 1, secondBrain: null },

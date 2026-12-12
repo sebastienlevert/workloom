@@ -9,6 +9,9 @@ const requests = {
   memoryRead: [],
   memoryAdd: ['id', 'text'],
   memoryRevise: ['id', 'text', 'expectedRevision'],
+  noteCreate: ['scope', 'id', 'type', 'producer', 'text', 'handoff', 'links'],
+  noteList: ['scope', 'currentScope', 'limit', 'maxEntries'],
+  noteRead: ['ref', 'expectedRevision'],
 };
 
 async function stdinRequest() {
