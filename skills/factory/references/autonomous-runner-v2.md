@@ -59,11 +59,19 @@ and optional `guidance`):
 ## Delivery authority and recovery
 
 - Use the exact qualified issue with the user-invoked Factory skill and
-  `--runner --v2` (use a full issue URL for GitHub Enterprise). The host must expose the original skill invocation as
-  directly user-invoked with its arguments. Generated flags, a saved authority
-  reference, or a worker's report are not consent. If the host cannot prove
-  the request is current, the runner holds. Same-item continuations preserve
-  the endpoint, owner, original request, branch, checkout, and repair budget.
+  `--runner --v2` (use a full issue URL for GitHub Enterprise). A full
+  host-verified invocation needs no second confirmation. When the CLI omits
+  the arguments on a directly user-invoked skill, a matching explicit merge
+  command can route one native confirmation for the exact issue and actor.
+  Use `/workloom-factory owner/repo#123 --runner --v2 --merge` to route the
+  same confirmation directly through the native shortcut. A native command
+  callback supplies arguments, not necessarily verified human origin.
+  The accepted confirmation supplies consent; generated flags, messages and
+  saved references do not. An unavailable or rejected confirmation leaves
+  the run unstarted. Keep the owning extension loaded for a confirmed run:
+  if the live confirmation is lost on reload, the runner holds rather than
+  replaying it. Same-item continuations preserve the endpoint, owner, original
+  request, branch, checkout, and repair budget.
 - The runner pins supported regular root policy files and verified absences
   from the exact base tree. It evaluates supported sidecars with the bundled
   evaluator and enforces the supported Workloom Markdown policy by blob

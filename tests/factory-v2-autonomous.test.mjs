@@ -8,7 +8,8 @@ import test from 'node:test';
 
 import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
-import { guardV2Delivery, handleV2Action, observeV2Request, v2IssueKey } from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
+import { createV2RequestAuthority, factoryCommandName, guardV2Delivery, handleV2Action, observeV2Request, v2IssueKey }
+  from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
 import { issueAcceptance } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { createFeedbackLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/feedback.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
@@ -74,6 +75,93 @@ test('#201 unrelated status questions do not revoke verified merge consent', asy
   assert.deepEqual(await observeV2Request({ ...options, original }), original);
   events.push({ type: 'user.message', data: { content: 'Do not merge' } });
   await assert.rejects(observeV2Request({ ...options, original }), /stopped, replaced/);
+});
+
+function consentFixture({ includeSkill = true, full = false, response, elicitation = true } = {}) {
+  const invocationText = 'octo/demo#42 --runner --v2 --merge';
+  const scope = makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' });
+  const journal = memoryJournal();
+  const events = [
+    { id: 'history-anchor', type: 'session.start' },
+    ...(includeSkill ? [{
+      id: 'original-skill', type: 'skill.invoked', data: { name: 'factory', pluginName: 'workloom', trigger: 'user-invoked',
+        ...(full && { arguments: invocationText }) },
+    }, { id: 'exact-command', type: 'user.message', timestamp: '2026-12-12T10:15:00Z',
+      data: { content: `/workloom:factory ${invocationText}` } }] : []),
+  ];
+  const forms = [], sent = [];
+  let launches = 0;
+  const session = {
+    sessionId: 'session-233', getEvents: async () => events,
+    rpc: { mode: { get: async () => 'interactive' } },
+    capabilities: { ui: { elicitation } },
+    ui: { async elicitation(form) {
+      forms.push(form);
+      return response ? response(events) : { action: 'accept', content: { decision: 'merge' } };
+    } },
+    async send(prompt) { sent.push(prompt); return 'native-message'; },
+    workflow: { async start() { launches++; return { runId: 'run-233', status: 'running' }; } },
+  };
+  const owner = { sessionId: session.sessionId };
+  const create = () => createV2RequestAuthority(journal, { now: () => Date.parse('2026-12-12T10:15:01Z') });
+  const authority = create();
+  const args = { scope, action: 'start', engine: 'v2' };
+  const start = (overrides = {}) => handleV2Action({ session, journal, args, invocation: owner,
+    observeRequest: authority.observe, verifyActor: async () => ({ id: 17, login: scope.actor }), ...overrides });
+  const command = () => authority.command(session, { command: `/${factoryCommandName} ${invocationText}`,
+    commandName: factoryCommandName, sessionId: session.sessionId, args: invocationText });
+  return { authority, create, args, journal, events, forms, invocationText, owner, sent, session,
+    scope, start, command, get launches() { return launches; } };
+}
+
+test('#233 exact full events remain prompt-free; argument-less skill and native command require one scoped confirmation', async (t) => {
+  for (const route of ['full', 'skill', 'command']) await t.test(route, async () => {
+    const fixture = consentFixture({ full: route === 'full', includeSkill: route !== 'command' });
+    if (route === 'command') {
+      await fixture.command();
+      assert.equal(fixture.sent[0].source, 'system');
+      assert.equal(fixture.launches, 0, 'a command callback alone is not consent');
+    }
+    const run = await fixture.start();
+    assert.equal(run.runId, 'run-233');
+    assert.equal(fixture.launches, 1);
+    assert.equal(fixture.forms.length, route === 'full' ? 0 : 1);
+    if (route === 'full') return;
+    assert.match(fixture.forms[0].message, /https:\/\/github\.com\/octo\/demo\/issues\/42 as alice/);
+    const { admission: { request } } = fixture.journal.read(`${v2IssueKey(fixture.scope)}:attempt-1:native`);
+    const verify = { session: fixture.session, scope: fixture.scope, action: 'start', original: request };
+    fixture.events.push({ type: 'user.message', data: { content: 'What is the current phase?' } });
+    assert.deepEqual(await fixture.authority.observe(verify), request);
+    await assert.rejects(fixture.authority.observe({ ...verify, scope: { ...fixture.scope, branch: 'other' } }), /no longer available/);
+    await assert.rejects(fixture.create().observe(verify), /no longer available/);
+    fixture.events.push({ type: 'user.message', data: { content: 'Do not merge' } });
+    await assert.rejects(fixture.authority.observe(verify), /stopped, replaced/);
+  });
+});
+
+test('#233 refuses conflicting or unbound input and never re-asks a consumed confirmation', async (t) => {
+  for (const mode of ['unbound', 'agent-skill', 'different endpoint', 'foreign tool call', 'native form unavailable',
+    'declined', 'superseded during dialog']) await t.test(mode, async () => {
+    const fixture = consentFixture({
+      elicitation: mode !== 'native form unavailable',
+      response: mode === 'declined' ? () => ({ action: 'cancel' })
+        : mode === 'superseded during dialog' ? (events) => {
+          events.push({ type: 'user.message', data: { content: 'Stop this run' } });
+          return { action: 'accept', content: { decision: 'merge' } };
+        } : undefined,
+    });
+    if (mode === 'unbound') fixture.events.splice(1, 1);
+    if (mode === 'agent-skill') fixture.events[1].data.trigger = 'agent-invoked';
+    if (mode === 'different endpoint') fixture.events[1].data.arguments = 'octo/demo#42 --runner --v2 --ready';
+    await assert.rejects(fixture.start(mode === 'foreign tool call' ? { invocation: { sessionId: 'other' } } : {}));
+    assert.equal(fixture.launches, 0);
+    assert.ok(!fixture.journal.read(`${v2IssueKey(fixture.scope)}:attempt-1:reserve`));
+    assert.equal(fixture.forms.length, ['declined', 'superseded during dialog'].includes(mode) ? 1 : 0);
+    if (mode === 'declined') {
+      await assert.rejects(fixture.start(), /already used its confirmation/);
+      assert.equal(fixture.forms.length, 1);
+    }
+  });
 });
 
 function makeScope(overrides = {}) {

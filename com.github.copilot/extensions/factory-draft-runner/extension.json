@@ -1,6 +1,12 @@
 {
   "schemaVersion": 1,
   "initialization": "module",
+  "commands": [
+    {
+      "name": "workloom-factory",
+      "description": "Start native Factory v2 for one qualified issue in merge mode."
+    }
+  ],
   "tools": [
     {
       "name": "workloom_factory_runner",

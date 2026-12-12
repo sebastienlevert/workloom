@@ -110,7 +110,11 @@ thin, self-healing [autonomous runner v2](references/autonomous-runner-v2.md):
 deterministic Git/GitHub/validation/policy checks in controller code, private
 Planner/Critic loops, one independent reviewer covering the configured lenses
 per new review panel, automatic base-drift/test/review/CI self-healing, and
-immediate blocker settlement. Use `reviewTopology: "separate"` on a new v2
+immediate blocker settlement. For single-issue merge mode, the packaged
+`/workloom-factory owner/repo#123 --runner --v2 --merge` shortcut also routes
+here. Verify the same checkout and kickoff scope; the runner handles any
+native confirmation needed for the exact issue and endpoint. Do not create a
+second slash invocation. Use `reviewTopology: "separate"` on a new v2
 admission when required; existing items retain their admitted topology.
 To continue a verified draft from this same session, follow the
 [promotion contract](references/merge-runner.md#promote-a-verified-draft).
