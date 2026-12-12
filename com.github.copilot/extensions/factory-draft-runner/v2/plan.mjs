@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { capacityError, splitContext } from './paging.mjs';
 import { digest, journalRecordFits } from '../journal.mjs';
 import { consolidatedPlanReviewerSchema, planContextReviewerSchema, plannerPrompt, plannerSchema, planReviewPrompt, planReviewerSchema } from './prompts.mjs';
 import { exactLensCoverage, findingLensLabel, mergeLensLabels, reviewUnitLabel, reviewUnits, validContextPath, validFindingLenses } from './evidence.mjs';
@@ -284,22 +285,6 @@ const panelDispatch = (snapshot, review, lenses, open, versioned, dimensions) =>
 const widenedAssessment = (delta, full) => ({
   ...full, added: [...new Set([...delta.added, ...full.added])], broader: full.complete && full.broader,
 });
-
-const capacityError = (error) => ['context_length_exceeded', 'prompt_too_large', 'payload_too_large'].includes(error?.data?.code ?? error?.code) ||
-  /maximum context length|prompt (?:is )?too (?:large|long)|payload too large/i.test(error?.message ?? '');
-
-function splitContext(blocks) {
-  if (blocks.length > 1) {
-    const middle = Math.ceil(blocks.length / 2);
-    return [blocks.slice(0, middle), blocks.slice(middle)];
-  }
-  const [{ header, text, offset }] = blocks;
-  let middle = Math.floor(text.length / 2);
-  if (/[\uDC00-\uDFFF]/.test(text[middle] ?? '')) middle--;
-  if (!middle) return null;
-  const first = text.slice(0, middle);
-  return [[{ header, text: first, offset }], [{ header, text: text.slice(middle), offset: offset + Buffer.byteLength(first) }]];
-}
 
 export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, lenses, maximum, planner, reviewer, reporter,
   readAgent, readContext, readPlanContext, promptCapacity, reviewTopology, reviewerRole, contextProtocol }) {
