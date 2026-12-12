@@ -265,6 +265,109 @@ test('shared notes fail clearly on untrusted scope, stale or malformed records, 
   assert.equal(call({ action: 'noteList', scope: sessionNotes }).status, 'unavailable');
 });
 
+const boardRole = { kind: 'role', id: 'reviewer' };
+const boardTask = { kind: 'task', id: 'follow-up' };
+const openingPost = { action: 'boardOpen', threadId: 'handoff', recipient: boardRole, scope: issueNotes,
+  producer: 'First caller', text: 'Please review these findings later.' };
+const firstReply = { action: 'boardReply', threadId: 'handoff', replyId: 'received',
+  producer: 'Next caller', text: 'I found the thread after you exited.' };
+
+test('threaded board routes and persists local posts without dispatch and retains reply parents', (t) => {
+  const { configure, call, a, b, root } = fixture(t);
+  configure();
+  assert.deepEqual(call({ action: 'boardList', recipient: boardRole }), { status: 'ok', items: [], complete: true, incomplete: [] });
+  assert(!existsSync(join(root, 'Workloom')));
+  assert.equal(call({ ...openingPost, dispatch: true }).error, 'invalid-request');
+  const post = call(openingPost, a);
+  assert.equal(post.path, 'Workloom/board/threads/handoff/post.md');
+  assert.equal(post.parentId, null);
+  assert.deepEqual(post.producer, { name: 'First caller', provenance: 'caller-reported' });
+  assert.deepEqual(readdirSync(join(root, 'Workloom')), ['board']);
+  assert.deepEqual(readdirSync(join(root, 'Workloom', 'board', 'threads', 'handoff')), ['post.md']);
+  assert.equal(call({ ...openingPost, threadId: 'other-scope', scope: boardTask }).status, 'ok');
+  const agent = { kind: 'agent', id: 'reviewer' };
+  assert.equal(call({ ...openingPost, threadId: 'agent-thread', recipient: agent }).status, 'ok');
+  assert.equal(call({ ...openingPost, threadId: 'task-thread', recipient: boardTask, scope: boardTask }).status, 'ok');
+  assert.deepEqual(call({ action: 'boardList', recipient: boardRole, scope: issueNotes }, b).items.map(({ threadId }) => threadId), ['handoff']);
+  assert.deepEqual(call({ action: 'boardList', recipient: agent }, b).items.map(({ threadId }) => threadId), ['agent-thread']);
+  assert.deepEqual(new Set(call({ action: 'boardList', scope: boardTask }, b).items.map(({ threadId }) => threadId)),
+    new Set(['other-scope', 'task-thread']));
+  assert.equal(call({ action: 'boardList', recipient: boardTask }, b).items[0].threadId, 'task-thread');
+  const reply = call(firstReply, b);
+  assert.equal(reply.status, 'ok');
+  assert.equal(reply.path, 'Workloom/board/threads/handoff/replies/received.md');
+  assert.equal(reply.parentId, null);
+  const nested = call({ ...firstReply, replyId: 'details', parentId: reply.replyId, text: 'Here is a detail.' }, b);
+  assert.equal(nested.parentId, reply.replyId);
+  const recovered = call({ action: 'boardRead', threadId: 'handoff' }, a);
+  assert.equal(recovered.post.text, openingPost.text);
+  assert(recovered.complete);
+  assert.deepEqual(new Map(recovered.replies.map(({ replyId, parentId, text }) => [replyId, { parentId, text }])), new Map([
+    ['received', { parentId: null, text: firstReply.text }],
+    ['details', { parentId: 'received', text: 'Here is a detail.' }],
+  ]));
+  assert.equal(call({ ...firstReply, replyId: 'missing', parentId: 'unknown' }).error, 'not-found');
+  assert.equal(call({ ...firstReply, replyId: 'self', parentId: 'self' }).error, 'invalid-request');
+});
+
+test('threaded board preserves competing replies and never lists an interrupted stage as posted', async (t) => {
+  const { configure, call, submit, root } = fixture(t);
+  configure();
+  const post = call(openingPost);
+  assert.equal(post.status, 'ok');
+  assert.deepEqual(call(openingPost), { ...post, unchanged: true });
+  assert.equal(call({ ...openingPost, producer: 'Someone else' }).error, 'conflict');
+  const requests = [firstReply, { ...firstReply, replyId: 'parallel', producer: 'Another caller' }];
+  const attempts = await Promise.all(requests.map(submit));
+  assert(attempts.some(({ status }) => status === 'ok'));
+  for (const [index, outcome] of attempts.entries()) {
+    if (outcome.status !== 'ok') assert.equal(outcome.error, 'busy');
+    const retry = call(requests[index]);
+    assert.equal(retry.status, 'ok');
+    const saved = outcome.status === 'ok' ? outcome : retry;
+    assert.deepEqual(call(requests[index]), { ...saved, unchanged: true });
+  }
+  assert.equal(call({ ...firstReply, text: 'Competing content' }).error, 'conflict');
+  const workloom = join(root, 'Workloom'), threads = join(workloom, 'board', 'threads');
+  const interrupted = join(threads, 'interrupted');
+  mkdirSync(interrupted);
+  writeFileSync(join(interrupted, '.workloom-stage-post.tmp'), readFileSync(join(root, post.path)));
+  writeFileSync(join(threads, 'handoff', 'replies', '.workloom-stage-reply.tmp'), 'Unpublished reply');
+  writeFileSync(join(workloom, '.workloom-write.lock'), '');
+  assert.equal(call({ ...openingPost, threadId: 'interrupted' }).error, 'busy');
+  assert.equal(call({ action: 'boardRead', threadId: 'interrupted' }).error, 'not-found');
+  const inbox = call({ action: 'boardList', recipient: boardRole });
+  assert(inbox.complete);
+  assert.deepEqual(inbox.items.map(({ threadId }) => threadId), ['handoff']);
+  const listing = call({ action: 'boardRead', threadId: 'handoff' });
+  assert(listing.complete);
+  assert.deepEqual(new Set(listing.replies.map(({ replyId }) => replyId)), new Set(['received', 'parallel']));
+  const bounded = call({ action: 'boardRead', threadId: 'handoff', limit: 1 });
+  assert.equal(bounded.replies.length, 1);
+  assert.deepEqual(bounded.incomplete, ['result-limit']);
+  assert.equal(bounded.complete, false);
+});
+
+test('threaded board rejects unsafe addresses and distinguishes invalid records and unavailable stores', (t) => {
+  const { configure, call, root, workspace } = fixture(t);
+  configure();
+  assert.equal(call({ action: 'boardList' }).error, 'invalid-request');
+  assert.equal(call({ ...openingPost, threadId: '../escape' }).error, 'invalid-request');
+  assert.equal(call({ ...openingPost, recipient: { kind: 'agent', id: 'reviewer', verified: true } }).error, 'invalid-request');
+  const post = call(openingPost);
+  assert.equal(post.status, 'ok');
+  const copied = join(root, 'Workloom', 'board', 'threads', 'copied');
+  mkdirSync(copied);
+  writeFileSync(join(copied, 'post.md'), readFileSync(join(root, post.path)));
+  assert.equal(call({ action: 'boardRead', threadId: 'copied' }).error, 'invalid-board-record');
+  const observed = call({ action: 'boardList', scope: issueNotes });
+  assert.equal(observed.complete, false);
+  assert.deepEqual(observed.incomplete, ['invalid-board-record']);
+  assert.deepEqual(observed.items.map(({ threadId }) => threadId), ['handoff']);
+  renameSync(root, join(workspace, 'moved'));
+  assert.equal(call({ action: 'boardList', recipient: boardRole }).status, 'unavailable');
+});
+
 test('second brain rejects invalid configuration and never substitutes another root', (t) => {
   const { configure, call, workspace, root } = fixture(t);
   for (const config of ['{', { version: 2 }, { version: 1, secondBrain: null },

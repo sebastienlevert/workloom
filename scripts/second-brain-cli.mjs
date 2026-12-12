@@ -12,6 +12,10 @@ const requests = {
   noteCreate: ['scope', 'id', 'type', 'producer', 'text', 'handoff', 'links'],
   noteList: ['scope', 'currentScope', 'limit', 'maxEntries'],
   noteRead: ['ref', 'expectedRevision'],
+  boardOpen: ['threadId', 'recipient', 'scope', 'producer', 'text'],
+  boardReply: ['threadId', 'replyId', 'parentId', 'producer', 'text'],
+  boardRead: ['threadId', 'limit', 'maxEntries'],
+  boardList: ['recipient', 'scope', 'limit', 'maxEntries'],
 };
 
 async function stdinRequest() {
