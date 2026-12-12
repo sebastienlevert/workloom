@@ -30,8 +30,16 @@ and optional `guidance`):
    plan. Plan is private by default. `publishPlan: true` can publish the accepted
    current plan on the original issue; drafts, diffs, and findings stay private.
 3. **Review:** Independently reviews plans (`planReviewLenses`, defaulting to
-   `reviewLenses`) and authored candidates (`reviewLenses`). Plan and candidate
-   holds are reported separately and never consume each other's budgets.
+   `reviewLenses`) and authored candidates (`reviewLenses`). New items pin
+   `reviewTopology: "consolidated"` by default: one independent reviewer per
+   panel covers the assigned perspectives (Architecture, Engineering, Security
+   by default), distinct from the planner or source author. The reviewer returns
+   one verdict, explicit coverage, and distinct findings labeled with their
+   relevant lenses. Use `reviewTopology: "separate"` at admission when the
+   repository requires separate reviewers. Unpinned legacy items retain
+   separate review; same-item follow-ups cannot change topology. Review is not a
+   GitHub approval. Plan and candidate holds remain separate and do not consume
+   each other's budgets.
 4. **Build:** Initial greenfield implementation of the accepted plan in the
    isolated task worktree.
 5. **Test:** Deterministic local validation (`git diff --check`, `npm run validate`,
@@ -54,23 +62,24 @@ and optional `guidance`):
   draft prerequisite.
 - **Private Plan revisions:** The first panel reviews the full draft. Later
   panels receive a controller-verified delta, affected requirements and source
-  dependencies, plus open findings and proposed responses. Lenses can request the
-  complete current draft and pinned source ranges. Every lens sees the entire
-  dependency map and must independently verify the impact boundary before its
-  prior coverage carries forward. A delta with broader impact or an unverified
+  dependencies, plus open findings and proposed responses. Reviewers can request
+  the complete current draft and pinned source ranges. They see the entire
+  dependency map and must independently verify the impact boundary across all
+  assigned lenses before prior coverage carries forward. A delta with broader impact or an unverified
   boundary widens to a full panel. Changed scope, approach, base, or input
   binding also requires full review. Missing or inconsistent receipts hold.
   Broader impact alone does not make a full panel incomplete; reviewers report
   blockers as concrete findings. Broader impact from a complete full panel
   also prevents the next panel from using a delta. New dispatches bind the
   receipt semantics; unversioned receipts retain their original rules on recovery.
-  Independent lens receipts are bound to immutable private snapshots. Every lens
-  must be accounted for and the originating lens must explicitly verify closure of
-  each P0/P1 blocker. Partial panels retain blockers but cannot close them.
+  Independent review receipts are bound to immutable private snapshots. Every
+  assigned lens must be accounted for and the responsible reviewer must
+  explicitly verify closure of each P0/P1 blocker. Partial panels retain
+  blockers but cannot close them.
   Decisions go to Clarify with both sourced constraints; external holds identify
   the owner and missing prerequisite. A settled same-item continuation can
   spend a remaining round to check a substantive correction or newly observed
-  evidence, even when the base and policy have not changed. The originating lens
+  evidence, even when the base and policy have not changed. The responsible reviewer
   verifies external evidence independently; unchanged work does not trigger a
   repeat panel. Advice and retries do not extend the admitted allowance.
   Status shows the review mode and new, open, and closed IDs without exposing
@@ -84,11 +93,11 @@ and optional `guidance`):
   before choosing the next task and on recovery. A recovered authored candidate
   uses the exact private, independently accepted revision bound to its source
   claim, even if recovery occurs before the first Test. Missing evidence holds.
-- **Severity-gated convergence:** Reviewers separate concrete P0/P1
-  `blockingFindings` from non-blocking P2 `advisoryNotes`. Only `blockingFindings`
-  trigger another `Address` iteration. When reviewers see a private Plan, the
-  PR `COMMENT` review publishes only controller-owned facts (verdicts, finding
-  IDs, and disposition status). Reviewer prose stays in private evidence for
+- **Severity-gated convergence:** Only concrete P0/P1 findings can trigger
+  another `Address` iteration; P2 `advisoryNotes` never block. When reviewers
+  see a private Plan, the PR `COMMENT` review publishes only controller-owned
+  facts (verdicts, assigned lenses, finding IDs, and disposition status).
+  Reviewer prose stays in private evidence for
   Address; opt-in Plan publication remains a separate exact-plan operation.
 - **Cross-round review memory & oscillation detection:** Prior round verdicts and
   fixes are passed to subsequent `Review` and `Address` turns. Explicit
@@ -98,9 +107,11 @@ and optional `guidance`):
   patch and original issue acceptance. A verified successor of a complete panel
   can use the exact repair delta, checking fixes, affected callers and
   invariants, and new regressions. Findings remain open until the responsible
-  independent lens verifies their resolution in a complete panel with current
+  independent reviewer verifies their resolution in a complete panel with current
   inputs. Incomplete or stale panels retain reported blockers for reassessment,
   but their verdicts and dispositions cannot authorize delivery.
+  Malformed finding entries do not discard sound blockers from the same
+  revision-bound reply; they invalidate its coverage and dispositions.
   Blocked or conflicted panels are reassessed on follow-up, even on the same
   head. Changed base/review inputs, broader contracts, missing evidence, or
   unverifiable ancestry or delta widen review; an incomplete full patch holds
@@ -112,12 +123,12 @@ and optional `guidance`):
 - **Sectioned candidate review:** Patches through 48,000 bytes for a delta or
   160,000 bytes for a full review stay inline. Above those thresholds, the
   controller measures and hashes the raw Git patch to successful EOF, then
-  verifies that contiguous UTF-8 byte ranges reconstruct it exactly. Each lens
-  receives the complete file inventory, every section's actual text, and a
-  final synthesis pass. A lens can request related sections and exact-revision
+  verifies that contiguous UTF-8 byte ranges reconstruct it exactly. Each
+  reviewer receives the complete file inventory, every section's actual text,
+  and a final synthesis pass. The reviewer can request related sections and exact-revision
   caller/callee line ranges together when isolated evidence is insufficient.
   The controller retains compact dispatch receipts and open findings, not patch
-  bodies. It verifies all lens/section pairs, every final verdict, and current
+  bodies. It verifies each reviewer's coverage for every section and its final verdict, and current
   patch and review inputs before dispositions can take effect.
   Sectioning does not widen a delta, consume a repair, or change delivery gates.
   The bounded path allows 384,000 patch bytes, up to 20 sections of at most
@@ -126,6 +137,16 @@ and optional `guidance`):
   from/head/base, measured patch bytes, the limit and missing coverage.
   Split the change or arrange complete independent review within the limits;
   neither a truncated diff nor a sample can satisfy the gate.
+- **Reviewer continuation:** Plan context and candidate follow-ups use the same
+  workflow-scoped reviewer role when exposed by the host. Consolidated inline
+  reviews can request exact source ranges under the same read bounds as
+  sectioned reviews. Only the final response can record coverage or settle
+  findings. Its receipt binds the pinned blob and range hashes, not source text.
+  A role is
+  not a persistent conversation handle: each follow-up gets bounded,
+  controller-retained evidence and exact requested context. Without named-role
+  support the controller still uses one independent route, not a per-lens
+  fallback. An unavailable configured reviewer or incomplete coverage holds.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`
   limit (or the explicit `maxIterations` override). Each dispatched corrective
   source batch, including conflicts or failed attempts, consumes one repair.
