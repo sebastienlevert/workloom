@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { constants as bufferLimits } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { lstat, open, readlink } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { lstat, open, readFile, readlink } from 'node:fs/promises';
 import { dirname, join, win32 } from 'node:path';
 import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
@@ -705,33 +705,115 @@ export function createReality({
     return items;
   }
 
-  function detectValidationCommands(worktree, baseSha, explicitCommands) {
-    if (Array.isArray(explicitCommands) && explicitCommands.length) {
-      return explicitCommands;
-    }
-    const commands = [{ label: 'git diff --check', file: 'git', args: ['--no-pager', 'diff', '--check', baseSha] }];
-    const pkgPath = join(worktree, 'package.json');
-    if (existsSync(pkgPath)) {
-      try {
-        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
-        const npmCmd = (npmArgs) => process.platform === 'win32'
-          ? { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'npm', ...npmArgs] }
-          : { file: 'npm', args: npmArgs };
-        if (pkg.scripts?.validate) commands.push({ label: 'npm run validate', ...npmCmd(['run', 'validate']) });
-        if (pkg.scripts?.test) commands.push({ label: 'npm test', ...npmCmd(['test']) });
-      } catch { /* Fall back to whitespace check if package.json cannot be parsed. */ }
-    }
-    return commands;
+  async function readValidationInput({ worktree, revision, path, signal }) {
+    assert(isSha(revision), 'Validation inputs require exact Git revisions.');
+    const { stdout: text } = await exec('git', ['--no-pager', 'ls-tree', '--full-tree', '-z', revision, '--', path],
+      { cwd: worktree, signal });
+    if (!text) return null;
+    const entry = /^(100644|100755) blob ([a-f0-9]{40})\t([^\0]+)\0$/.exec(text);
+    assert(entry?.[3] === path, `${path} must be a regular file at ${revision}.`);
+    const limit = reviewLimits.blobBytes;
+    const blob = await exec('git', ['--no-pager', 'cat-file', 'blob', entry[2]],
+      { cwd: worktree, signal, measureStdout: limit });
+    assertMeasurement(blob, limit);
+    assert(blob.buffer, `${path} exceeds the validation input limit.`);
+    return exactUtf8(blob.buffer);
   }
 
-  async function runValidation({ worktree, baseSha, commands: explicit, signal }) {
-    const commands = detectValidationCommands(worktree, baseSha, explicit);
+  async function resolveValidation({ worktree, headSha, baseSha, commands: explicit, signal }) {
+    const whitespace = { label: 'git diff --check', file: 'git', args: ['--no-pager', 'diff', '--check', baseSha] };
+    const npmCommand = (script, run = script !== 'test') => {
+      const args = run ? ['run', script] : ['test'];
+      return { label: ['npm', ...args].join(' '), ...(process.platform === 'win32'
+        ? { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'npm', ...args] }
+        : { file: 'npm', args }) };
+    };
+    const incomplete = (failedCommand, source, action) => ({
+      ok: false, incomplete: true, failedCommand, passed: [],
+      outputTail: `Required check ${failedCommand} (${source}) cannot be established. ${action}`,
+    });
+    const pinned = (revision, path) => readValidationInput({ worktree, revision, path, signal });
+    const policy = await pinned(baseSha, 'APPROVALS.md');
+    const required = [];
+    for (const match of (policy ?? '').matchAll(/All required local checks must pass:\s*([^\n]*(?:\r?\n[ \t]+[^\n]+)*)/gi)) {
+      const source = `APPROVALS.md:${policy.slice(0, match.index).split('\n').length} at ${baseSha}`;
+      const labels = [...match[1].matchAll(/`([^`\r\n]+)`/g)].map(([, label]) => label);
+      if (!labels.length || match[1].replace(/`[^`\r\n]+`|[.,\s]|\band\b/g, '')) {
+        return incomplete('local validation', source, 'Specify the exact required commands in the trusted base policy.');
+      }
+      for (const label of labels) {
+        const script = label === 'npm test' ? 'test' : /^npm run ([\w-]+)$/.exec(label)?.[1];
+        const command = label === whitespace.label ? whitespace : script && npmCommand(script, label !== 'npm test');
+        if (!command) return incomplete(label, source, 'Configure a supported exact command for this trusted base requirement.');
+        required.push({ command, source, ...(script && { script }) });
+      }
+    }
+
+    const hasOverride = explicit !== undefined && (!Array.isArray(explicit) || explicit.length > 0);
+    const defaultNpmChecks = ['validate', 'test'].map((name) => [name, npmCommand(name)]);
+    const manifest = !hasOverride || required.some(({ script }) => script) ||
+      Array.isArray(explicit) && explicit.some((entry) => defaultNpmChecks.some(([, cmd]) =>
+        entry?.label === cmd.label))
+      ? await pinned(headSha, 'package.json') : null;
+    let pkg;
+    if (manifest !== null) {
+      try { pkg = JSON.parse(manifest); }
+      catch { /* An unparseable candidate manifest cannot satisfy a required npm check. */ }
+    }
+    const scriptDefinition = (name) => Object.hasOwn(pkg?.scripts ?? {}, name) &&
+      typeof pkg.scripts[name] === 'string' && pkg.scripts[name].trim() ? pkg.scripts[name] : null;
+    const commands = hasOverride ? explicit : [whitespace, ...defaultNpmChecks
+      .filter(([name]) => scriptDefinition(name)).map(([, command]) => command)];
+    if (!Array.isArray(commands) || commands.length > 32 || commands.some((cmd) =>
+      typeof cmd?.label !== 'string' || !cmd.label.trim() || typeof cmd.file !== 'string' || !cmd.file.trim() ||
+      !Array.isArray(cmd.args) || cmd.args.some((arg) => typeof arg !== 'string'))) {
+      return incomplete('validation command specification', 'admitted Test configuration', 'Supply bounded executable, argument and label entries.');
+    }
+    const effective = commands.map(({ label, file, args }) => ({ label, file, args: [...args] }));
+    if (!hasOverride) {
+      for (const { command } of required) {
+        if (!effective.some(({ label }) => label === command.label)) effective.push(command);
+      }
+    }
+    if (effective.length > 32 || Buffer.byteLength(JSON.stringify({ effective, required })) > 8_000) {
+      return incomplete('validation command specification', 'admitted Test configuration and trusted base', 'Supply a smaller ordered suite.');
+    }
+    for (const { command, source, script } of required) {
+      if (script && !scriptDefinition(script)) {
+        return incomplete(command.label, source, `Restore a valid tracked package.json with a nonempty "${script}" script on the candidate.`);
+      }
+      const named = effective.filter(({ label }) => label === command.label);
+      if (named.length !== 1 || digest(named[0]) !== digest(command)) {
+        return incomplete(command.label, source, 'Run the exact required executable and arguments; remove any omitted, substituted or duplicate override.');
+      }
+    }
+    const npmChecks = [...new Map([
+      ...required.filter(({ script }) => script).map(({ command, source, script }) => [script, { label: command.label, source }]),
+      ...defaultNpmChecks.filter(([name, npm]) => !required.some(({ script }) => script === name) &&
+        effective.some((command) => digest(command) === digest(npm)))
+        .map(([name, { label }]) => [name, { label, source: 'resolved Test suite' }]),
+    ]).entries()];
+    if (npmChecks.length) {
+      const [[, { label, source }]] = npmChecks;
+      const pkgPath = join(worktree, 'package.json');
+      const info = await lstat(pkgPath).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+      const local = info?.isFile() && info.size <= reviewLimits.blobBytes ? await readFile(pkgPath, 'utf8') : null;
+      if (manifest === null || local?.replace(/\r\n/g, '\n') !== manifest.replace(/\r\n/g, '\n')) {
+        return incomplete(label, source, 'Restore the owned checkout of the tracked candidate package.json before running npm.');
+      }
+    }
+    return { ok: true, commands: effective, requirements: required,
+      scripts: npmChecks.map(([name]) => [name, ...['pre', '', 'post'].map((prefix) => scriptDefinition(`${prefix}${name}`))]) };
+  }
+
+  async function runValidation({ worktree, suite, signal }) {
     const passed = [];
-    for (const cmd of commands) {
+    for (const cmd of suite.commands) {
       try {
         await exec(cmd.file, cmd.args, { cwd: worktree, timeout: 600_000, signal });
         passed.push(cmd.label);
       } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') throw error;
         const combined = [error.stdout, error.stderr, error.message].filter(Boolean).join('\n');
         return {
           ok: false,
@@ -796,6 +878,16 @@ export function createReality({
       throw new Error('Proof publication could not be verified.');
     }
     return { id: posted.id, url: posted.html_url, reused: false };
+  }
+
+  async function findPublishedProof({ number, marker, bodyHash, signal }) {
+    const comments = await ghApi(`${repoRoot}/issues/${number}/comments?per_page=100`, { paginate: true, signal });
+    const matching = comments.filter((entry) => entry.body?.startsWith(`${marker}\n`) &&
+      digest(entry.body) === bodyHash && matchesPublication(entry, entry.body) &&
+      entry.issue_url?.endsWith(`/${repoRoot}/issues/${number}`));
+    if (matching.length !== 1) return null;
+    const { id, html_url: url, body } = matching[0];
+    return { id, url, hash: digest(body) };
   }
 
   async function findPublishedReview({ pr, headSha, marker, bodyHash, signal }) {
@@ -1216,10 +1308,12 @@ export function createReality({
     readReviewPolicy,
     readChangedFiles,
     readPrFeedback,
+    resolveValidation,
     runValidation,
     pushBranch,
     ensureDraftPr,
     postCommentIdempotent,
+    findPublishedProof,
     postReviewIdempotent,
     findPublishedReview,
     verifyPublication,

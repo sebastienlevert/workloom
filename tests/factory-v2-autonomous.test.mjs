@@ -105,7 +105,11 @@ function makeFakeReality(overrides = {}) {
     comments: [],
     reviews: [],
     syncCalls: 0,
+    discoveryCalls: 0,
     validateCalls: 0,
+    pushCalls: 0,
+    commentCalls: 0,
+    proofReads: 0,
     ciCalls: 0,
     readyCalls: 0,
     mergeCalls: 0,
@@ -148,6 +152,7 @@ function makeFakeReality(overrides = {}) {
     },
     async readDiff(params) { return overrides.readDiff ? overrides.readDiff(state, params) : state.diff; },
     async discoverPlanInputs(params) {
+      state.discoveryCalls++;
       return overrides.discoverPlanInputs ? overrides.discoverPlanInputs(state, params) : {
         revision: params.revision, endpoint: params.endpoint, tree: params.revision, complete: true, scope: 'repository tree',
         inventoryHash: byteHash(Buffer.from('fixture inventory')), blobs: [],
@@ -165,12 +170,18 @@ function makeFakeReality(overrides = {}) {
       if (overrides.readPrFeedback) return overrides.readPrFeedback(state);
       return state.prFeedback;
     },
-    async runValidation() {
+    async resolveValidation(params) {
+      if (overrides.resolveValidation) return overrides.resolveValidation(state, params);
+      return { ok: true, commands: params.commands ?? [{ label: 'git diff --check', file: 'git', args: ['diff', '--check', params.baseSha] },
+        { label: 'npm test', file: 'npm', args: ['test'] }], requirements: [] };
+    },
+    async runValidation(params) {
       state.validateCalls++;
-      if (overrides.runValidation) return overrides.runValidation(state);
-      return { ok: true, passed: ['git diff --check', 'npm test'] };
+      if (overrides.runValidation) return overrides.runValidation(state, params);
+      return { ok: true, passed: params.suite.commands.map(({ label }) => label) };
     },
     async pushBranch() {
+      state.pushCalls++;
       if (state.pr) state.pr = { ...state.pr, headSha: state.headSha };
       return state.headSha;
     },
@@ -193,8 +204,10 @@ function makeFakeReality(overrides = {}) {
       return state.pr;
     },
     async postCommentIdempotent({ number, marker, body, beforeWrite }) {
+      state.commentCalls++;
       const existing = state.comments.find((c) => c.number === number && c.marker === marker);
       if (existing) return { ...existing, reused: true };
+      await overrides.beforeComment?.(state, { number, marker, body });
       if (beforeWrite) {
         await overrides.beforePlanPublication?.(state);
         await beforeWrite();
@@ -208,7 +221,15 @@ function makeFakeReality(overrides = {}) {
         reused: false,
       };
       state.comments.push(comment);
+      await overrides.afterComment?.(state, comment);
       return comment;
+    },
+    async findPublishedProof({ number, marker, bodyHash }) {
+      const matches = state.comments.filter((row) => row.number === number && row.marker === marker &&
+        digest(`${row.marker}\n${row.body}`) === bodyHash);
+      if (matches.length !== 1) return null;
+      const { id, url } = matches[0];
+      return { id, url, hash: bodyHash };
     },
     async postReviewIdempotent({ pr, headSha, marker, body, reconcileOnly }) {
       const existing = state.reviews.find((r) => r.pr === pr && r.marker === marker);
@@ -235,6 +256,8 @@ function makeFakeReality(overrides = {}) {
       return { id, url, hash: digest(`${marker}\n${body}`) };
     },
     async verifyPublication({ kind, number, headSha, ref }) {
+      if (kind === 'proof') state.proofReads++;
+      await overrides.beforePublicationRead?.(state, kind);
       const rows = kind === 'review' ? state.reviews : state.comments;
       return rows.some((row) => row.id === ref.id && row.url === ref.url &&
         digest(`${row.marker}\n${row.body}`) === ref.hash &&
@@ -1391,7 +1414,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     const start = (options = {}) => action({ action: 'start', scope, maxIterations: maximum, reviewTopology: 'separate', ...options });
     const run = async (admission, handler, { pause, planHandler, afterContext, ...args } = {}) => {
       const native = runs.get(admission.runId);
-      const { ctx } = makeFakeContext({ ...native.args, ...args }, async (prompt, opts) => {
+      const { ctx, phases, logs } = makeFakeContext({ ...native.args, ...args }, async (prompt, opts) => {
         if (planHandler && (opts.label.startsWith('v2:plan:') || opts.label.startsWith('v2:plan-review:'))) return planHandler(prompt, opts);
         if (opts.label.startsWith('v2:plan:')) return { plan: 'Implement the original acceptance.', blocked: false, reason: '' };
         if (opts.label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
@@ -1399,6 +1422,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       });
       afterContext?.(ctx);
       Object.assign(ctx, { runId: native.runId, session, pause });
+      Object.assign(native, { phases, logs });
       const result = await workflow.run(ctx);
       native.status = 'completed';
       native.result = result;
@@ -3827,6 +3851,277 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     });
     assert.equal(reused.status, 'verified-ready', reused.blocker);
     assert.deepEqual(reused.repairs, { maximum: 1, consumed: 1, remaining: 0 });
+  });
+
+  const handoffReady = () => makeScope({ issue: 212, endpoint: 'ready' });
+  const pendingCi = () => ({ status: 'pending', checks: [], failedChecks: [] });
+  const passedCi = () => ({ status: 'passed', checks: [], failedChecks: [] });
+  const handoffTestKeys = (fx, admission) =>
+    fx.journal.keysWithPrefix(`${fx.runs.get(admission.runId).args.repairItem.key}:test:v1:`);
+
+  test('#212 unchanged handoffs reuse the current Test, Review and Prove on a settled continuation', async () => {
+    let ciReady = false;
+    const fx = beginRepairScenario({ scope: handoffReady(), inspectCi: () => ciReady ? passedCi() : pendingCi() });
+    const first = await fx.start();
+    const pending = await fx.run(first, (_prompt, { label }) => label.startsWith('v2:build:') ? buildHead(fx.state) : cleanReview(),
+      { ciMaxPolls: 1 });
+    assert.equal(pending.status, 'pending-ci');
+    assert.deepEqual(fx.runs.get(first.runId).phases.map(({ name }) => name),
+      ['Discover', 'Plan', 'Review', 'Build', 'Test', 'Review', 'Prove', 'Deliver']);
+    assert.equal(fx.state.discoveryCalls, 1);
+    const [testKey] = handoffTestKeys(fx, first);
+    const receipt = fx.journal.read(testKey);
+    assert.equal(receipt.runId, first.runId);
+    assert.equal(receipt.binding.headSha, HEAD_SHA_1);
+    assert.equal(receipt.binding.baseSha, BASE_SHA);
+    assert.deepEqual(receipt.passed, ['git diff --check', 'npm test']);
+    const { ciCalls, proofReads } = fx.state;
+    ciReady = true;
+    const next = await fx.start();
+    const noAgent = (_prompt, { label }) => assert.fail(`Unexpected repeat owner work: ${label}`);
+    const ready = await fx.run(next, noAgent, { planHandler: noAgent });
+    assert.equal(ready.status, 'verified-ready', ready.blocker);
+    assert.equal(ready.proofUrl, pending.proofUrl);
+    assert.equal(ready.reviewScope.reused, true);
+    assert.deepEqual(fx.runs.get(next.runId).phases.map(({ name }) => name), ['Discover', 'Deliver']);
+    assert.deepEqual(handoffTestKeys(fx, next), [testKey]);
+    assert.ok(fx.state.ciCalls > ciCalls && fx.state.proofReads > proofReads);
+    assert.deepEqual([fx.state.validateCalls, fx.state.pushCalls, fx.state.reviews.length,
+      fx.state.commentCalls, fx.state.readyCalls, fx.state.mergeCalls], [1, 1, 1, 1, 1, 0]);
+
+    const other = beginRepairScenario({ fixtureJournal: fx.journal, scope: makeScope({ issue: 213 }) });
+    const newItem = await other.start();
+    const result = await other.run(newItem,
+      (_prompt, { label }) => label.startsWith('v2:build:') ? buildHead(other.state) : cleanReview());
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(other.state.validateCalls, 1);
+    const [otherKey] = handoffTestKeys(other, newItem);
+    assert.notEqual(otherKey, testKey);
+    assert.notEqual(other.journal.read(otherKey).binding.item, receipt.binding.item);
+  });
+
+  test('#212 Plan handoff treats an unrelated executor proposal as advice, not a prerequisite', async (t) => {
+    for (const kind of ['advice', 'defect', 'required']) await t.test(kind, async () => {
+      const fx = beginRepairScenario({ scope: handoffReady() });
+      const start = await fx.start({ maxPlanRounds: 1 });
+      const finding = kind === 'required' ? planFinding({ kind: 'external', section: '*', owner: 'Platform owner',
+        source: 'Trusted build policy §2', requirement: 'Verify the required validation command',
+        impact: 'No verified result for a required check.', action: 'Restore access to the existing check.' })
+        : planFinding({ section: '*', source: 'Policy loader at path-policy.mjs:42', requirement: 'Load the required policy',
+          impact: 'The proposed filename causes missing required policy.', action: 'Correct the filename lookup and test both paths.' });
+      const result = await fx.run(start, (prompt, { label }) => {
+        assert.doesNotMatch(label, /^v2:address:/);
+        if (!label.startsWith('v2:build:')) return cleanReview();
+        assert.match(prompt, /optional new executor is not a prerequisite/);
+        return buildHead(fx.state);
+      }, { planHandler(prompt, { label }) {
+        if (label.startsWith('v2:plan:')) {
+          assert.match(prompt, /unrelated improvements are advisory/);
+          return { plan: 'Correct the approval-template filename lookup.', blocked: false };
+        }
+        assert.match(prompt, /cite the specific applicable existing requirement/);
+        if (!label.includes(':architecture:')) return { verdict: 'clean' };
+        return kind === 'advice' ? { verdict: 'clean', advisoryNotes: 'A separate executor could improve unrelated runs.' }
+          : { verdict: kind === 'required' ? 'blocked' : 'changes_requested', findings: [finding] };
+      } });
+      if (kind === 'advice') {
+        assert.equal(result.status, 'verified-ready', result.blocker);
+        assert.deepEqual([fx.state.validateCalls, fx.state.pushCalls], [1, 1]);
+      } else {
+        assert.equal(result.status, 'blocked');
+        assert.match(result.blocker, kind === 'required' ? /named external prerequisite/ : /Reconcile the open IDs/);
+        assert.deepEqual([fx.state.validateCalls, fx.state.pushCalls, fx.state.comments.length], [0, 0, 0]);
+        const key = fx.runs.get(start.runId).args.repairItem.key;
+        const [retained] = fx.journal.read(`${key}:plan-v3:assessment:1`).outstanding;
+        assert.equal(result.planHold.finding, retained.id);
+        for (const field of ['source', 'impact', 'action']) assert.equal(retained[field], finding[field]);
+        assert.doesNotMatch(result.report, /PRIVATE_FINDING_PROSE/);
+      }
+    });
+  });
+
+  test('#212 Test resolves exact trusted obligations before executing or reusing a suite', async (t) => {
+    const policy = readFileSync(new URL('../APPROVALS.md', import.meta.url), 'utf8');
+    const manifest = (names) => `${JSON.stringify({ scripts: Object.fromEntries(names.map((name) => [name, 'node --version'])) })}\n`;
+    for (const kind of ['deleted manifest', 'malformed manifest', 'missing test', 'missing validate', 'override', 'no npm policy']) {
+      await t.test(kind, async (t) => {
+        const required = kind !== 'no npm policy';
+        const repo = await planGitFixture(t, { sources: required
+          ? { 'APPROVALS.md': policy, 'package.json': manifest(['test', 'validate']) } : {} });
+        const executions = [];
+        const reality = createReality({ host: 'github.com', repository: 'octo/demo', actor: 'alice',
+          async exec(file, args, options) {
+            if (options.timeout === 600_000) executions.push({ file, args });
+            assert.ok(file === 'git' || options.timeout === 600_000, 'No hosting tools in Test.');
+            return defaultExec(file, args, options);
+          },
+        });
+        const fx = beginRepairScenario({
+          scope: { ...repo.scope, endpoint: 'ready' },
+          fixtureJournal: repo.journal,
+          initial: { baseSha: repo.baseSha, headSha: repo.baseSha },
+          inspectCi: pendingCi,
+          resolveValidation: (_state, params) => reality.resolveValidation(params),
+          runValidation: (_state, params) => reality.runValidation(params),
+        });
+        const repairPrompts = [];
+        const worker = (prompt, { label }) => {
+          if (label.startsWith('v2:address:')) { repairPrompts.push(prompt); return doneWriting; }
+          if (!label.startsWith('v2:build:')) return cleanReview();
+          const path = join(repo.worktree, 'package.json');
+          if (kind === 'deleted manifest') rmSync(path);
+          if (kind === 'malformed manifest') writeFileSync(path, '{ invalid }\n');
+          if (kind === 'missing test') writeFileSync(path, manifest(['validate']));
+          if (kind === 'missing validate') writeFileSync(path, manifest(['test']));
+          writeFileSync(join(repo.worktree, 'src', 'index.mjs'), 'export const candidate = true;\n');
+          repo.git(repo.worktree, 'add', '-A');
+          repo.git(repo.worktree, 'commit', '--quiet', '-m', 'Authored candidate');
+          return buildHead(fx.state, repo.git(repo.worktree, 'rev-parse', 'HEAD'));
+        };
+        const first = await fx.start();
+        const initial = await fx.run(first, worker, { ciMaxPolls: 1 });
+        if (kind === 'override') {
+          assert.equal(initial.status, 'pending-ci', initial.blocker);
+          assert.equal(executions.length, 3);
+          const pass = handoffTestKeys(fx, first);
+          assert.equal(pass.length, 1);
+          const settled = await fx.start();
+          const reused = await fx.run(settled, (_prompt, { label }) => assert.fail(`Unexpected repeat work: ${label}`),
+            { ciMaxPolls: 1 });
+          assert.equal(reused.status, 'pending-ci', reused.blocker);
+          assert.equal(reused.proofUrl, initial.proofUrl);
+          assert.equal(executions.length, 3);
+          const diff = { file: 'git', args: ['--no-pager', 'diff', '--check', repo.baseSha] };
+          const next = await fx.start();
+          const failure = await fx.run(next, worker, { validationCommands: [
+            { label: 'git diff --check', ...diff }, { label: 'npm test', ...diff },
+          ] });
+          assert.equal(failure.status, 'blocked');
+          assert.match(failure.blocker, /npm test.*APPROVALS\.md:\d+.*exact required executable/);
+          assert.deepEqual(handoffTestKeys(fx, next), pass);
+          assert.deepEqual([executions.length, fx.state.pushCalls, fx.state.comments.length, fx.state.readyCalls], [3, 1, 1, 0]);
+        } else if (required) {
+          const check = kind === 'missing validate' ? 'npm run validate' : 'npm test';
+          assert.equal(initial.status, 'blocked');
+          assert.match(initial.blocker, new RegExp(`${check}.*APPROVALS\\.md:\\d+.*Restore a valid tracked package\\.json`));
+          assert.match(repairPrompts[0], /APPROVALS\.md.*Restore a valid tracked package\.json/);
+          assert.deepEqual(handoffTestKeys(fx, first), []);
+          assert.deepEqual([executions.length, fx.state.pushCalls, fx.state.comments.length], [0, 0, 0]);
+        } else {
+          assert.equal(initial.status, 'pending-ci', initial.blocker);
+          assert.equal(executions.length, 1);
+          assert.match(fx.state.comments[0].body, /Validation passed:\*\* `git diff --check`$/m);
+        }
+      });
+    }
+  });
+
+  test('#212 superseded evidence returns to its owner; missing or uncertain proof cannot be replayed', async (t) => {
+    for (const kind of ['suite', 'review inputs', 'uncertain review readback', 'deleted proof', 'edited proof',
+      'unknown before write', 'lost acknowledgement', 'native gate']) {
+      await t.test(kind, async () => {
+        let ciReady = false;
+        let commentFailure = true;
+        const scope = kind === 'native gate' ? { ...handoffReady(), endpoint: 'merge', mergeConsent: '--runner --merge' } : handoffReady();
+        const fx = beginRepairScenario({
+          scope, inspectCi: () => ciReady ? passedCi() : pendingCi(),
+          evaluateMergeGate: () => ({ eligible: false, reason: 'Current-head packaging check could not be verified from the required workflow.' }),
+          beforePublicationRead(_state, publication) {
+            if (kind === 'uncertain review readback' && publication === 'review' && ciReady) throw new Error('Readback unavailable');
+          },
+          beforeComment() {
+            if (kind === 'unknown before write' && commentFailure) throw new Error('Lost transport');
+          },
+          afterComment() {
+            if (kind === 'lost acknowledgement' && commentFailure) throw new Error('Lost acknowledgement');
+          },
+        });
+        const validationCommands = [{ label: 'repository check', file: 'node', args: ['check-a.mjs'] }];
+        const first = await fx.start();
+        const prior = await fx.run(first,
+          (_prompt, { label }) => label.startsWith('v2:build:') ? buildHead(fx.state) : cleanReview(),
+          { validationCommands, ciMaxPolls: 1 });
+        assert.equal(prior.status, ['unknown before write', 'lost acknowledgement'].includes(kind) ? 'blocked' : 'pending-ci', prior.blocker);
+        commentFailure = false;
+        ciReady = true;
+        if (kind === 'suite') validationCommands[0].args = ['check-b.mjs'];
+        if (kind === 'review inputs') fx.state.policy = 'changed verified native policy';
+        if (kind === 'deleted proof') fx.state.comments.length = 0;
+        if (kind === 'edited proof') fx.state.comments[0].body += '\nEdited';
+        const next = await fx.start();
+        const result = await fx.run(next, (_prompt, { label }) => {
+          assert.equal(kind, 'review inputs', `Unexpected ${label}`);
+          assert.match(label, /^v2:review:/);
+          return cleanReview();
+        }, { validationCommands });
+        const blocked = ['deleted proof', 'edited proof', 'uncertain review readback', 'unknown before write', 'native gate'].includes(kind);
+        assert.equal(result.status, blocked ? 'blocked' : 'verified-ready', result.blocker);
+        assert.deepEqual([fx.state.validateCalls, fx.state.reviews.length, fx.state.commentCalls,
+          fx.state.pushCalls, fx.state.readyCalls, fx.state.mergeCalls],
+        [kind === 'suite' ? 2 : 1, kind === 'review inputs' ? 2 : 1,
+          ['suite', 'review inputs'].includes(kind) ? 2 : 1, 1, blocked ? 0 : 1, 0]);
+        if (['edited proof', 'deleted proof'].includes(kind)) assert.match(result.blocker, /Retained proof publication no longer matches/);
+        if (kind === 'uncertain review readback') assert.match(result.blocker, /reconcile it before another review write/);
+        if (kind === 'unknown before write') assert.match(result.blocker, /No proof was replayed/);
+        if (kind === 'native gate') assert.match(result.blocker, /packaging check.*required workflow/);
+        if (kind === 'suite') assert.equal(handoffTestKeys(fx, next).length, 2);
+      });
+    }
+  });
+
+  test('#212 pre-push sync requires a new complete Test on the moved base and candidate', async (t) => {
+    for (const fail of [false, true]) await t.test(fail ? 'post-sync failure' : 'post-sync pass', async () => {
+      const tested = [];
+      const phases = [];
+      const fx = beginRepairScenario({
+        syncBase(state) {
+          if (state.syncCalls === 3) {
+            state.headSha = HEAD_SHA_2;
+            state.baseSha = BASE_SHA_2;
+            return { status: 'merged', baseSha: BASE_SHA_2, headSha: HEAD_SHA_2, conflictFiles: [] };
+          }
+          return { status: 'up-to-date', baseSha: state.baseSha, headSha: state.headSha, conflictFiles: [] };
+        },
+        runValidation(_state, { headSha, baseSha, suite }) {
+          tested.push([headSha, baseSha]);
+          return fail && headSha === HEAD_SHA_2
+            ? { ok: false, failedCommand: 'npm test', outputTail: 'The moved candidate failed the check.' }
+            : { ok: true, passed: suite.commands.map(({ label }) => label) };
+        },
+      });
+      const admission = await fx.start();
+      const result = await fx.run(admission, (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.startsWith('v2:address:')) return { blocked: true, done: false, reason: 'Repair the failing check.' };
+        return cleanReview();
+      }, { afterContext(ctx) { ctx.phase = (name) => phases.push(name); } });
+      assert.deepEqual(tested, [[HEAD_SHA_1, BASE_SHA], [HEAD_SHA_2, BASE_SHA_2]]);
+      assert.equal(phases.filter((name) => name === 'Test').length, 2);
+      assert.equal(handoffTestKeys(fx, admission).length, fail ? 1 : 2);
+      assert.equal(result.status, fail ? 'blocked' : 'verified-draft', result.blocker);
+      assert.deepEqual([fx.state.pushCalls, fx.state.reviews.length, fx.state.comments.length], fail ? [0, 0, 0] : [1, 1, 1]);
+      if (fail) assert.ok(fx.runs.get(admission.runId).logs.some((line) => line.includes('Post-sync validation failed (npm test)')));
+      else assert.match(fx.state.comments[0].body, new RegExp(`${HEAD_SHA_2}.*${BASE_SHA_2}`));
+    });
+  });
+
+  test('#212 a complete Test does not substitute for a missing independent review', async () => {
+    const fx = beginRepairScenario({ scope: handoffReady() });
+    const first = await fx.start();
+    const held = await fx.run(first, (_prompt, { label }) =>
+      label.startsWith('v2:build:') ? buildHead(fx.state) : label.includes(':security:') ? null : cleanReview());
+    assert.equal(held.status, 'blocked');
+    assert.match(held.blocker, /Independent reviewer \(security\).*usable verdict/);
+    assert.equal(handoffTestKeys(fx, first).length, 1);
+    assert.deepEqual([fx.state.pushCalls, fx.state.reviews.length, fx.state.comments.length, fx.state.readyCalls], [1, 0, 0, 0]);
+    const next = await fx.start();
+    const ready = await fx.run(next, (_prompt, { label }) => {
+      assert.match(label, /^v2:review:/);
+      return cleanReview();
+    });
+    assert.equal(ready.status, 'verified-ready', ready.blocker);
+    assert.deepEqual(fx.runs.get(next.runId).phases.map(({ name }) => name), ['Discover', 'Review', 'Prove', 'Deliver']);
+    assert.deepEqual([fx.state.validateCalls, fx.state.reviews.length, fx.state.comments.length, fx.state.readyCalls], [1, 1, 1, 1]);
   });
 
   test('#183 review patch reads use exact revisions, and marker-only publications are not reused', async () => {
