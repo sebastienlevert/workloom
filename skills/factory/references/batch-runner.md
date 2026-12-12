@@ -1,5 +1,8 @@
 # Ordered and parallel draft batches
 
+This is the v1 draft-only runner. For explicit, dependency-ordered delivery
+through guarded merge, use [native Factory v2 merge batches](autonomous-runner-v2.md#sequential-merge-batches).
+
 Use one explicit ordered list of two to sixteen canonical open issues in the
 same repository:
 

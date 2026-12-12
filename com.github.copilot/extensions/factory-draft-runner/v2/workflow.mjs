@@ -508,6 +508,7 @@ export function defineAutonomousWorkflow({
       const scope = args.scope ?? {};
       const endpoint = scope.endpoint ?? 'draft';
       const item = args.repairItem;
+      const batchMember = Boolean(args.admission?.request.batchId);
       const candidateVersion = legacyCandidateProtocol ? undefined : candidateEvidenceVersion;
       const candidateItemKey = item?.key ?? ctx.runId;
       const memoryCandidate = new Map();
@@ -1019,6 +1020,13 @@ export function defineAutonomousWorkflow({
         return current;
       };
       const existingPr = await reality.findPrByBranch(scope.branch, ctx.signal);
+      if (batchMember) {
+        const owned = candidateRead('batch-published-pr');
+        if (existingPr ? !owned || owned.pr !== existingPr.number || owned.nodeId !== existingPr.nodeId :
+          owned || candidateRead('batch-publication-intent')) {
+          throw new CandidateHold('The reserved batch PR or its first publication is unknown; reconcile without replay.');
+        }
+      }
       const legacyWrites = !item && candidateKeys('write:').map((key) => candidateRead(key.slice(sourceKey.length + 1)))
         .sort((a, b) => a.ordinal - b.ordinal);
       if (legacyWrites) legacyWrite = legacyWrites.at(-1);
@@ -1259,8 +1267,18 @@ export function defineAutonomousWorkflow({
         });
         const effect = async (operation, decision, fn) => {
           let conclude;
+          let attributedMerge;
           const value = await observed('Native delivery held', () => fn({
             ...decision.candidate, method: decision.method,
+            ...(operation === 'merge' && args.admission?.request.batchId && {
+              recordMergeResponse(mergeCommitSha) {
+                if (!conclude || attributedMerge || !/^[0-9a-f]{40}$/.test(mergeCommitSha)) {
+                  throw new CandidateHold('Native merge response does not match a reserved delivery intent.');
+                }
+                conclude({ status: 'merged', mergeCommitSha });
+                attributedMerge = mergeCommitSha;
+              },
+            }),
             beforeDispatch: async (actual) => {
               assert(actual === operation, 'Delivery dispatch operation does not match the verified gate.');
               const refreshed = await gate(operation === 'ready' ? 'ready' : 'merge', decision.policyPin);
@@ -1282,7 +1300,9 @@ export function defineAutonomousWorkflow({
             },
           }));
           if (!conclude) throw new CandidateHold('Native delivery did not use the controller-owned boundary.');
-          conclude(operation === 'ready' ? { status: 'ready' } :
+          if (attributedMerge) {
+            if (attributedMerge !== value.mergeCommitSha) throw new CandidateHold('Native merge readback differs from its response.');
+          } else conclude(operation === 'ready' ? { status: 'ready' } :
             operation === 'enqueue' ? { status: 'queued', entry: value } : { status: 'merged', mergeCommitSha: value.mergeCommitSha });
           return value;
         };
@@ -1404,16 +1424,26 @@ export function defineAutonomousWorkflow({
       if (item && existingPr) await observed('Could not verify admitted actor and review policy', readInputs);
 
       if (existingPr?.state === 'open') await readFreshFeedback(existingPr);
-      if (itemEvidence?.writes.length || priorDecision) {
+      if (batchMember) {
+        await observed('Factory batch execution authority could not be verified', () => authorize('execute'));
+      }
+      if (itemEvidence?.writes.length || priorDecision || batchMember && candidateRead('batch-created-checkout')) {
         await reality.verifyWorktree(checkout);
       } else {
-        await reality.ensureWorktree({ ...checkout, base: scope.base });
+        const created = await reality.ensureWorktree({ ...checkout, base: scope.base, createOnly: batchMember });
+        if (batchMember) {
+          if (created.worktree !== scope.worktree || created.reused) throw new CandidateHold('Batch checkout creation is not attributable.');
+          candidateClaim('batch-created-checkout', { worktree: scope.worktree, branch: scope.branch });
+        }
       }
       const policyKey = item && args.admission && endpoint !== 'draft' &&
         item.key + ':delivery-policy:' + args.admission.request.id;
       if (policyKey && !journal.read(policyKey)) {
         const authorized = await reality.readPolicyPins({ worktree: scope.worktree, baseSha: scope.baseSha,
           files: [], signal: ctx.signal });
+        if (batchMember && authorized.fingerprint !== args.batchPolicyPin) {
+          throw new CandidateHold('Trusted policy differs from the original batch admission.');
+        }
         journal.claim(policyKey, { fingerprint: authorized.fingerprint });
         if (journal.read(policyKey)?.fingerprint !== authorized.fingerprint) {
           throw new CandidateHold('Original trusted policy pin is ambiguous.');
@@ -2432,6 +2462,16 @@ export function defineAutonomousWorkflow({
           }
           releaseDecisionBoundary();
         }
+        const firstBatchPublication = batchMember && !candidateRead('batch-published-pr');
+        if (batchMember) {
+          await observed('Factory batch publication authority could not be verified', () => authorize('execute'));
+          if (firstBatchPublication) {
+            if (await reality.findPrByBranch(scope.branch, ctx.signal) || await reality.readPublishedBranch(checkout)) {
+              throw new CandidateHold('The original batch PR or branch destination is no longer empty.');
+            }
+            candidateClaim('batch-publication-intent', { headSha, baseSha });
+          }
+        }
         const pushedHead = publishedCandidate?.headSha ?? await reality.pushBranch({ ...checkout, expectedHead: headSha });
         if (pushedHead !== headSha) candidateHold('Pushed head differs from the locally validated revision.');
         const prTitle = conventionalTitle(issue);
@@ -2447,6 +2487,9 @@ export function defineAutonomousWorkflow({
           '',
           ...validation.passed.map((cmd) => `- \`${cmd}\` passed on \`${headSha.slice(0, 12)}\``),
         ].join('\n');
+        if (batchMember && !publishedCandidate) {
+          await observed('Factory batch PR authority could not be verified', () => authorize('execute'));
+        }
         pr = publishedCandidate ?? await reality.ensureDraftPr({
           branch: scope.branch,
           base: scope.base,
@@ -2456,6 +2499,14 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         const livePr = publishedCandidate ?? await reality.readPr(pr.number, ctx.signal);
+        if (firstBatchPublication) {
+          if (pr.created !== true || !ownsCandidatePr(livePr) || livePr?.state !== 'open' || livePr.isDraft !== true ||
+              livePr.nodeId !== pr.nodeId || livePr.headSha !== headSha || livePr.baseSha !== baseSha ||
+              await reality.readPublishedBranch(checkout) !== headSha) {
+            throw new CandidateHold('The batch PR creation response and exact branch have not been verified; do not replay.');
+          }
+          candidateClaim('batch-published-pr', { pr: livePr.number, nodeId: livePr.nodeId });
+        }
         if (publicationKey) {
           if (livePr?.headSha !== headSha || livePr.baseSha !== baseSha || livePr.state !== 'open' ||
               !ownsCandidatePr(livePr) || await reality.readPublishedBranch(checkout) !== headSha) {
@@ -2851,6 +2902,9 @@ export function defineAutonomousWorkflow({
           if (versioned && rereadCoverage() !== panel.coverage) {
             candidateHold('The retained candidate acknowledgement chain changed before review publication.');
           }
+          if (batchMember && !reconcileOnly) {
+            await observed('Factory batch review publication authority could not be verified', () => authorize('execute'));
+          }
           const postedReview = await observed('Independent review publication could not be verified', () => reality.postReviewIdempotent({
             pr: pr.number, headSha, marker, body, verify: true, reconcileOnly, signal: ctx.signal,
           }));
@@ -2985,6 +3039,9 @@ export function defineAutonomousWorkflow({
             continue;
           }
           if (candidateRead(proofKey)) candidateHold('An earlier Prove publication is unverified; no proof was replayed.');
+          if (batchMember) {
+            await observed('Factory batch proof publication authority could not be verified', () => authorize('execute'));
+          }
           candidateClaim(proofKey, { marker: proofMarker, hash: proofHash });
           const postedProof = await observed('Delivery proof publication could not be verified', () => reality.postCommentIdempotent({
             number: pr.number, marker: proofMarker, body: proofBody, verify: true, signal: ctx.signal,

@@ -4,19 +4,21 @@
   "commands": [
     {
       "name": "workloom-factory",
-      "description": "Start native Factory v2 for one qualified issue in merge mode."
+      "description": "Start native Factory v2 for one qualified issue or one explicit sequential merge batch."
     }
   ],
   "tools": [
     {
       "name": "workloom_factory_runner",
-      "description": "List active Workloom workflows, start, inspect or resume an exact run, retry an eligible settled hold, export/adopt a proof checkpoint, reopen a Factory v2 developer decision, or promote a verified single-issue draft under fresh explicit merge authority.",
+      "description": "List active Workloom workflows; start, inspect or resume an exact run or Factory v2 merge batch; retry an eligible settled hold; export/adopt a proof checkpoint; reopen a Factory v2 developer decision; or promote a verified single-issue draft under fresh explicit merge authority.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
         "required": ["action"],
         "properties": {
           "action": { "type": "string", "enum": ["overview", "start", "status", "resume", "retry", "checkpoint", "continue", "promote"] },
+          "batch": { "const": true, "description": "Only with action start and engine v2. Verify the original explicit sequential merge selection from the host; supply no other scope or options." },
+          "batchId": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Exact original Factory v2 merge batch for status or resume only." },
           "checkpoint": { "type": "object" },
           "requestId": {
             "type": "string",

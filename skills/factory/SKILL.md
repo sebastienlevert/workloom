@@ -5,7 +5,8 @@ description: >
   (default at most five admissions). Run sequentially unless explicit --parallel
   --max-agents N is selected. Use Flight Deck coordinator sessions when selected
   or verified in use, otherwise use subagents. Select --runner for native
-  single-issue delivery or a compatible explicit draft-only batch. Manual mode
+  single-issue delivery, an explicit v1 draft batch, or an explicit sequential
+  v2 dependency batch with `--v2 --merge`. Manual mode
   defaults to one issue and a draft PR. Select --mode draft or --mode ready for
   non-merging delivery. --ship delegates the remaining lifecycle to Ship and
   defaults to gated merge unless a non-merging endpoint is selected. Use --merge
@@ -46,6 +47,7 @@ the [executor contract](references/executor-contract.md), not another batch.
 /factory owner/repo#123 --runner --promote --merge
 /factory owner/repo#123 --runner --v2
 /factory owner/repo#123 --runner --v2 --merge
+/factory 227 228-231 --runner --v2 --merge
 /factory owner/repo#123 --ship
 /factory owner/repo#123 --merge
 /factory owner/repo#123 owner/repo#124 owner/repo#125 --ship
@@ -116,6 +118,16 @@ here. Verify the same checkout and kickoff scope; the runner handles any
 native confirmation needed for the exact issue and endpoint. Do not create a
 second slash invocation. Use `reviewTopology: "separate"` on a new v2
 admission when required; existing items retain their admitted topology.
+For multiple explicit selectors (including a range) with `--runner --v2 --merge`,
+route directly to the [native v2 batch contract](references/autonomous-runner-v2.md#sequential-merge-batches).
+Call `workloom_factory_runner` once with only
+`{ "action": "start", "engine": "v2", "batch": true }`. The runner verifies
+the original root invocation against the current checkout, reads dependencies,
+and admits one item at a time. Do not create worktrees, synthesize individual
+commands, provide `scopes` or generated options, or use another backend.
+For `status <batch-id>` or `resume <batch-id>` on that route, pass the action,
+`engine: "v2"` and `batchId`. An exact member with `--runner --v2 --status` or
+`--resume` also locates the batch from its original session.
 To continue a verified draft from this same session, follow the
 [promotion contract](references/merge-runner.md#promote-a-verified-draft).
 Use `--mode draft` or `--mode ready` for an explicit non-merge endpoint.

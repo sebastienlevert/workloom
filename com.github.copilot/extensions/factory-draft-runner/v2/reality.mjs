@@ -197,11 +197,15 @@ export function createReality({
     return response.data;
   }
 
-  async function readIssue(issueNumber, signal) {
+  async function readIssue(issueNumber, signal, strict = false) {
     const data = await ghApi(`${repoRoot}/issues/${issueNumber}`, { signal });
     if (data.number !== issueNumber || data.pull_request || typeof data.title !== 'string' ||
         !('body' in data) || (data.body !== null && typeof data.body !== 'string')) {
       throw new Error('Could not read original issue acceptance.');
+    }
+    if (strict && (data.html_url?.toLowerCase() !== `${githubRoot({ host, repository })}/issues/${issueNumber}` ||
+        typeof data.node_id !== 'string' || !data.node_id || !['open', 'closed'].includes(data.state))) {
+      throw new Error('Canonical issue identity and state could not be verified.');
     }
     return {
       number: data.number,
@@ -211,6 +215,82 @@ export function createReality({
       url: data.html_url ?? `${githubRoot({ host, repository })}/issues/${issueNumber}`,
       updatedAt: data.updated_at ?? null,
     };
+  }
+
+  async function readBatchRepository(signal, { writable = false } = {}) {
+    const data = await ghApi(repoRoot, { signal });
+    if (data.full_name?.toLowerCase() !== repository.toLowerCase() ||
+        data.html_url?.toLowerCase() !== githubRoot({ host, repository }).toLowerCase() ||
+        (writable && (data.archived !== false || data.disabled !== false)) ||
+        typeof data.default_branch !== 'string' || !data.default_branch) {
+      throw new Error('Canonical GitHub repository and target could not be verified.');
+    }
+    return data.default_branch;
+  }
+
+  async function readBatchPrerequisites(issue, signal) {
+    const pages = await ghApi(`${repoRoot}/issues/${issue}/dependencies/blocked_by?per_page=100`,
+      { paginate: true, rawPages: true, signal });
+    if (pages.some((page) => !Array.isArray(page) || pages.length > 1 && !page.length)) {
+      throw new Error('Incomplete paginated GitHub blocked-by relationships.');
+    }
+    const seen = new Set();
+    return pages.flat().map((item) => {
+      const match = typeof item?.html_url === 'string' &&
+        /^https:\/\/([^/]+)\/([^/]+\/[^/]+)\/issues\/([1-9]\d*)$/i.exec(item.html_url);
+      const target = match && parseGitHubRemote(`https://${match[1]}/${match[2]}`);
+      if (!target || target.host !== host || item.pull_request || !Number.isSafeInteger(item.number) ||
+          item.number !== Number(match[3]) || item.repository_url?.toLowerCase() !==
+            `${host === 'github.com' ? 'https://api.github.com' : `https://${host}/api/v3`}/repos/${target.repository}` ||
+          seen.has(item.html_url.toLowerCase())) {
+        throw new Error('Inconsistent canonical GitHub blocked-by relationship.');
+      }
+      seen.add(item.html_url.toLowerCase());
+      return { ...target, issue: item.number };
+    });
+  }
+
+  async function readHistoricalBatchDelivery({ issue, base, exact, signal }) {
+    base ??= await readBatchRepository(signal);
+    const closing = 'number id headRefOid baseRefName merged mergeCommit{oid} repository{nameWithOwner} ' +
+      'closingIssuesReferences(first:100){totalCount pageInfo{hasNextPage} nodes{number repository{nameWithOwner}}}';
+    const data = await ghGraphql('query($owner:String!,$repo:String!,$issue:Int!){repository(owner:$owner,name:$repo){' +
+      'nameWithOwner issue(number:$issue){number state timelineItems(last:1,itemTypes:[CLOSED_EVENT,REOPENED_EVENT]){' +
+      'nodes{__typename ... on ClosedEvent{closer{__typename ... on PullRequest{' + closing + '} ' +
+      '... on Commit{oid associatedPullRequests(first:100){totalCount pageInfo{hasNextPage} nodes{' + closing + '}}}}}}}}}}',
+    { owner, repo: repository.split('/')[1], issue }, signal);
+    const node = data.repository?.issue;
+    if (data.repository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase() || node?.number !== issue ||
+        !['OPEN', 'CLOSED'].includes(node.state)) throw new Error('Issue closure identity is unavailable.');
+    if (node.state !== 'CLOSED') return null;
+    const event = node.timelineItems?.nodes;
+    if (!Array.isArray(event) || event.length !== 1 || event[0]?.__typename !== 'ClosedEvent') return null;
+    const closer = event[0].closer;
+    const complete = (connection) => connection?.pageInfo?.hasNextPage === false && Array.isArray(connection.nodes) &&
+      connection.totalCount === connection.nodes.length;
+    if (closer?.__typename === 'Commit' && !complete(closer.associatedPullRequests)) {
+      throw new Error('Could not verify all PRs associated with the issue closing commit.');
+    }
+    const candidates = closer?.__typename === 'PullRequest' ? [closer] : closer?.__typename === 'Commit'
+      ? closer.associatedPullRequests.nodes.filter((pr) => pr?.mergeCommit?.oid === closer.oid) : [];
+    const linked = candidates.filter((pr) => {
+      if (pr?.merged !== true || !Number.isSafeInteger(pr.number) || !pr.id || !isSha(pr.headRefOid) || !isSha(pr.mergeCommit?.oid) ||
+          pr.baseRefName !== base || pr.repository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase()) return false;
+      if (exact && (pr.number !== exact.pr || pr.id !== exact.nodeId || pr.headRefOid !== exact.headSha ||
+          pr.mergeCommit.oid !== exact.mergeCommitSha)) return false;
+      if (!complete(pr.closingIssuesReferences)) throw new Error('Closing issue references are not verifiably complete.');
+      return pr.closingIssuesReferences.nodes.some((ref) => ref?.number === issue &&
+        ref.repository?.nameWithOwner?.toLowerCase() === repository.toLowerCase());
+    });
+    if (linked.length !== 1) return null;
+    const pr = linked[0];
+    const tip = await readRemoteRef(base, signal);
+    const commit = pr.mergeCommit.oid;
+    if (tip !== commit) {
+      const compare = await ghApi(`${repoRoot}/compare/${commit}...${tip}?per_page=1`, { signal });
+      if (!['ahead', 'identical'].includes(compare.status) || compare.merge_base_commit?.sha !== commit) return null;
+    }
+    return { pr: pr.number, nodeId: pr.id, headSha: pr.headRefOid, mergeCommitSha: commit, base };
   }
 
   async function readRemoteRef(branch, signal) {
@@ -307,6 +387,26 @@ export function createReality({
     }
   }
 
+  async function verifyBatchDestination({ branch, worktree, base }, signal) {
+    if (await readBatchRepository(signal, { writable: true }) !== base) throw new Error('Original Factory batch target branch changed.');
+    await verifyOrigin(repoDir, signal);
+    if (branch === base || await lstat(worktree).then(() => true, (error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return false;
+    })) throw new Error('Reserved batch worktree is already occupied.');
+    if (await git(repoDir, ['for-each-ref', '--format=%(refname)', '--', `refs/heads/${branch}`], { signal }) ||
+        await git(repoDir, ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], { signal }) ||
+        await findPrByBranch(branch, signal)) throw new Error('Reserved batch branch or PR is already occupied.');
+  }
+
+  async function readBatchPolicy({ base, baseSha }, signal) {
+    await verifyOrigin(repoDir, signal);
+    await git(repoDir, ['fetch', '--no-tags', '--no-write-fetch-head', 'origin', '--', `refs/heads/${base}`], { signal });
+    const pins = await readPolicyPins({ worktree: repoDir, baseSha, files: [], signal });
+    if (await readRemoteRef(base, signal) !== baseSha) throw new Error('Target moved during batch admission.');
+    return pins.fingerprint;
+  }
+
   async function verifyWorktree({ worktree, branch, signal }) {
     if (await git(worktree, ['rev-parse', '--show-prefix'], { signal }) !== '' ||
         await git(worktree, ['branch', '--show-current'], { signal }) !== branch) {
@@ -315,8 +415,9 @@ export function createReality({
     await verifyOrigin(worktree, signal);
   }
 
-  async function ensureWorktree({ worktree, branch, base, signal }) {
+  async function ensureWorktree({ worktree, branch, base, signal, createOnly = false }) {
     if (existsSync(join(worktree, '.git'))) {
+      if (createOnly) throw new Error('The batch destination is already occupied; no owned creation was recorded.');
       await verifyWorktree({ worktree, branch, signal });
       return { worktree, reused: true };
     }
@@ -328,7 +429,7 @@ export function createReality({
       const ref = await git(baseRepo, ['for-each-ref', '--format=%(refname)', '--', `refs/heads/${branch}`], { signal });
       branchExists = ref.trim() === `refs/heads/${branch}`;
     } catch { /* Treat missing ref as new branch. */ }
-    if (branchExists) {
+    if (branchExists && !createOnly) {
       await git(baseRepo, ['worktree', 'add', '--', worktree, branch], { signal });
     } else {
       await git(baseRepo, ['worktree', 'add', '-b', branch, '--', worktree, `refs/remotes/origin/${base}`], { signal });
@@ -1211,14 +1312,23 @@ export function createReality({
     return { role: data.role_name, writeAccess: ['write', 'maintain', 'admin'].includes(data.role_name) };
   }
 
-  async function readDeliveryActor({ signal } = {}) {
+  async function readBatchActor({ signal } = {}) {
     const data = await ghApi('user', { signal });
-    if (data.login?.toLowerCase() !== actor.toLowerCase() || data.type !== 'User' || !Number.isSafeInteger(data.id)) {
-      throw new Error('Authenticated GitHub actor does not match the admitted human account.');
+    if (typeof data.login !== 'string' || !/^[a-z\d_-]{1,64}$/i.test(data.login) ||
+        data.type !== 'User' || !Number.isSafeInteger(data.id)) {
+      throw new Error('Authenticated GitHub actor is not a verified human account.');
     }
     const access = await collaborator(data.login, signal);
     if (!access.writeAccess) throw new Error('Admitted GitHub actor does not have verified repository write access.');
     return { login: data.login, id: data.id, ...access };
+  }
+
+  async function readDeliveryActor({ signal } = {}) {
+    const current = await readBatchActor({ signal });
+    if (current.login.toLowerCase() !== actor.toLowerCase()) {
+      throw new Error('Authenticated GitHub actor does not match the admitted human account.');
+    }
+    return current;
   }
 
   const queueFields = 'id headCommit{oid} baseCommit{oid} enqueuer{login} pullRequest{id} state';
@@ -1807,6 +1917,7 @@ export function createReality({
         commit_message: 'Closes #' + issue + '\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>' },
       signal,
     });
+    if (response.merged === true && isSha(response.sha)) candidate.recordMergeResponse?.(response.sha);
     const verifiedPr = await readPr(pr, signal);
     const verifiedIssue = await readIssue(issue, signal);
     if (response.merged !== true || !isSha(response.sha) || verifiedPr.nodeId !== nodeId ||
@@ -1864,6 +1975,14 @@ export function createReality({
     repository,
     actor,
     readIssue,
+    readBatchIssue: (issue, signal) => readIssue(issue, signal, true),
+    readBatchActor,
+    readBatchRepository,
+    readBatchPrerequisites,
+    readHistoricalBatchDelivery,
+    readBatchPolicy,
+    verifyBatchDestination,
+    verifyOrigin,
     readRemoteRef,
     readPublishedBranch,
     findPrByBranch,
