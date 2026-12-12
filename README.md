@@ -191,6 +191,11 @@ or use the [trusted-base default](skills/factory/references/ready-runner.md).
 Without a declaration, it stops at a verified draft.
 Use [an ordered draft batch](skills/factory/references/batch-runner.md) for multiple
 issues, sequential by default or with an explicit `--parallel --max-agents N`.
+Use `/factory 227 228-231 --runner --v2 --merge` for an
+[explicit native merge batch](skills/factory/references/autonomous-runner-v2.md#sequential-merge-batches).
+Factory checks prerequisites, runs one issue at a time, and waits for verified
+merge and issue closure before advancing. Use `status <batch-id>` or
+`resume <batch-id>` from the original session rather than entering the list again.
 Explicit [`--runner --merge`](skills/factory/references/merge-runner.md) adds
 an independent readiness check, existing guarded Ship gates, and final merge
 verification. It works in Autopilot without turning that mode into merge consent.

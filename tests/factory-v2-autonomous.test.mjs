@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 
 import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
@@ -2019,6 +2020,331 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
   };
   return { invoke, start, run, scope, state, entries, runs, events, hostRequest, session };
 }
+
+function dependencyBatchFixture(t, selection, options = {}) {
+  const workspace = join(process.cwd(), `.factory-batch-fixture-${randomUUID()}`);
+  mkdirSync(workspace);
+  let journal = openJournal(workspace);
+  let controller, observation, tip = BASE_SHA;
+  const runs = new Map(), byIssue = new Map(), issues = options.issues ?? [227, 228, 229, 230, 231];
+  const actor = { login: 'alice', id: 17, role: 'maintain', writeAccess: true };
+  const pin = digest('trusted batch policy');
+  const launches = [], worktrees = [], effects = [], resumes = [], forms = [];
+  const events = [{ type: 'skill.invoked', id: 'original-batch', data: {
+    name: 'factory', pluginName: 'workloom', trigger: 'user-invoked',
+    arguments: `${selection} --runner --v2 --merge`,
+  } }];
+  if (options.argumentless) {
+    const text = events[0].data.arguments;
+    delete events[0].data.arguments;
+    events.push({ type: 'user.message', id: 'exact-batch', timestamp: '2026-12-12T10:15:00Z',
+      data: { content: `/workloom:factory ${text}` } });
+  }
+  for (const issue of [...issues, 999]) {
+    const issueValue = { number: issue, url: `${PUBLIC_ROOT}/issues/${issue}`, state: 'open', title: `Issue ${issue}`,
+      body: options.bodies?.[issue] ?? (issue > 227 && issue < 232 ? 'Depends on #227' : '') };
+    const { state, realityFactory } = makeFakeReality({ initial: { issue: issueValue, pins: pin } });
+    const io = realityFactory();
+    byIssue.set(issue, { issue: issueValue, state, io: {
+      ...io,
+      async readRemoteRef() { return tip; },
+      async ensureWorktree({ worktree, branch }) { worktrees.push(issue); return { worktree, branch }; },
+      async ensureDraftPr(args) {
+        const pr = await io.ensureDraftPr(args);
+        pr.number = issue + 1000;
+        pr.nodeId = `PR_${pr.number}`;
+        pr.url = `${PUBLIC_ROOT}/pull/${pr.number}`;
+        return { ...pr, created: true };
+      },
+      async squashMerge({ beforeDispatch, recordMergeResponse, headSha, baseSha }) {
+        await beforeDispatch('merge');
+        assert.equal(baseSha, tip);
+        assert.equal(headSha, state.pr.headSha);
+        const mergeCommitSha = digest(['merge', issue]).slice(0, 40);
+        effects.push(issue);
+        Object.assign(state.pr, { state: 'merged', isDraft: false, mergeCommitSha });
+        tip = mergeCommitSha;
+        const interruption = options.interrupt?.[issue];
+        if (interruption !== 'lost-response') recordMergeResponse(mergeCommitSha);
+        if (interruption) throw new Error('Interrupted before verifying the write result');
+        issueValue.state = 'closed';
+        return { merged: true, mergeCommitSha, baseRepoFullName: 'octo/demo', issueClosed: true };
+      },
+    } });
+  }
+  const realityFactory = (scope) => ({
+    ...byIssue.get(scope.issue)?.io,
+    async readIssue(issue) { return { ...byIssue.get(issue)?.issue }; },
+    async readBatchIssue(issue) { return { ...byIssue.get(issue)?.issue }; },
+    async readBatchPrerequisites(issue) {
+      if (options.unknown === issue) throw new Error('Blocked-by API unavailable');
+      return options.dependencies?.[issue] ?? [];
+    },
+    async readRemoteRef() { return tip; },
+    async verifyBatchDestination({ issue }) {
+      assert.ok(!worktrees.includes(issue));
+    },
+    async readBatchActor() { return { ...actor }; },
+    async readDeliveryActor() { return { ...actor }; },
+    async readBatchPolicy() { return pin; },
+    async readHistoricalBatchDelivery({ issue, exact, base }) {
+      const item = byIssue.get(issue), pr = item?.state.pr;
+      if (item?.issue.state !== 'closed' || pr?.state !== 'merged' || pr.baseRef !== base) return null;
+      const delivery = { pr: pr.number, nodeId: pr.nodeId, headSha: pr.headSha, mergeCommitSha: pr.mergeCommitSha, base };
+      if (exact && ['pr', 'nodeId', 'headSha', 'mergeCommitSha'].some((key) => delivery[key] !== exact[key])) return null;
+      return delivery;
+    },
+    async readPr(number) {
+      const item = [...byIssue.values()].find(({ state }) => state.pr?.number === number);
+      return item?.io.readPr(number);
+    },
+    async readDeliveryIntent({ pr }) {
+      const item = [...byIssue.values()].find(({ state }) => state.pr?.number === pr);
+      return item?.io.readDeliveryIntent();
+    },
+  });
+  const session = {
+    sessionId: 'batch-owner', getEvents: async () => events,
+    rpc: { mode: { get: async () => 'autopilot' } },
+    capabilities: { ui: { elicitation: true } }, ui: { async elicitation() {} },
+    workflow: {
+      async start(_workflow, { args }) {
+        assert.equal([...runs.values()].filter(({ status }) => status === 'running').length, 0, 'overlapping native runs');
+        const issue = args.scope.issue, state = byIssue.get(issue).state;
+        state.headSha = state.baseSha = args.scope.baseSha;
+        state.branch = args.scope.branch;
+        launches.push([issue, args.scope.baseSha]);
+        const runId = `batch-run-${launches.length}`;
+        const row = { runId, args, attempt: 1, revision: 1, status: 'running', liveAgentCount: 0, workflowName: workflowV2Name };
+        runs.set(runId, row);
+        return row;
+      },
+      async getRun(id) { return runs.get(id); },
+      async getRunDetail(id) { return options.foreignDetail ? { ...runs.get(id), runId: 'foreign' } : runs.get(id); },
+      async resume(id) {
+        resumes.push(id);
+        const current = runs.get(id);
+        assert.equal(current.status, 'paused');
+        Object.assign(current, { status: 'running', attempt: current.attempt + 1, revision: current.revision + 1 });
+        return current;
+      },
+    },
+  };
+  function reopen() {
+    observation?.abort();
+    observation = new AbortController();
+    journal = openJournal(workspace);
+    const authority = createV2RequestAuthority(journal, { now: () => Date.parse('2026-12-12T10:15:05Z'),
+      async confirm(_session, prompt) { forms.push(prompt); return { state: 'answered', selection: 'merge' }; } });
+    controller = createController({ journal, session, workflowV2: { name: workflowV2Name },
+      ...(options.argumentless && { v2BatchObserver: authority.observeBatch, v2ConfirmBatch: authority.confirmBatch }),
+      v2RealityFactory: realityFactory, v2BatchSleep: (_ms, signal) => delay(5, undefined, { signal }),
+      v2PrepareBatch: async () => ({ host: 'github.com', repository: 'octo/demo', actor: { ...actor }, base: 'main',
+        repoDir: 'E:\\octo\\demo', destination: (_, issue) => ({
+          issue, base: 'main', branch: `feat/batch-${issue}`, worktree: `E:\\octo\\batch-${issue}`,
+        }) }),
+    });
+  }
+  reopen();
+  t.after(() => { observation.abort(); rmSync(workspace, { recursive: true, force: true }); });
+  const invoke = (args) => controller({ engine: 'v2', ...args }, { sessionId: session.sessionId, signal: observation.signal });
+  async function finish(runId) {
+    const native = runs.get(runId), state = byIssue.get(native.args.scope.issue).state;
+    const { ctx } = makeFakeContext({ ...native.args, fixtureDelivery: true }, async (prompt, { label }) => {
+      if (label.startsWith('v2:plan:')) return { plan: 'Implement the original acceptance.', blocked: false };
+      if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
+      if (label.startsWith('v2:build:')) { buildHead(state); return doneWriting; }
+      if (label.startsWith('v2:review:')) return cleanReview({
+        lensCoverage: native.args.reviewLenses, contextRanges: [], relatedSections: [], contextPage: pageId(prompt),
+        risk: { value: 'moderate', recovery: 'Revert the candidate commit.' },
+      });
+      assert.fail(`Unexpected worker ${label}`);
+    });
+    Object.assign(ctx, { session, runId, signal: observation.signal });
+    const result = await currentWorkflow({ journal, legacyCandidateProtocol: true,
+      realityFactory: (scope) => realityFactory({ ...scope, issue: native.args.scope.issue }),
+      authorizeDelivery: (input) => guardV2Delivery({ ...input, journal, realityFactory }),
+    }).run(ctx);
+    native.status = 'completed';
+    native.revision++;
+    native.result = result;
+    return result;
+  }
+  async function waitFor(check) {
+    for (let tries = 0; tries < 1000; tries++) {
+      const result = await check();
+      if (result) return result;
+      await delay(10);
+    }
+    assert.fail('Timed out waiting for the native batch transition');
+  }
+  return { invoke, reopen, finish, waitFor, launches, worktrees, effects, byIssue, events, actor, runs, resumes, forms,
+    start: () => invoke({ action: 'start', batch: true }) };
+}
+
+test('#232 native dependency batch hands off sequentially without another user invocation', async (t) => {
+  for (const selection of ['227 228-231', '228-231 227']) await t.test(selection, async (t) => {
+    const h = dependencyBatchFixture(t, selection);
+    const first = await h.start();
+    assert.deepEqual(first.originalOrder, [227, 228, 229, 230, 231]);
+    assert.equal(first.activeIssue, 227, first.reason);
+    let base = BASE_SHA;
+    for (const [index, issue] of first.originalOrder.entries()) {
+      await h.waitFor(() => h.launches[index]);
+      assert.deepEqual(h.launches[index], [issue, base]);
+      const result = await h.finish(`batch-run-${index + 1}`);
+      assert.equal(result.status, 'merged', result.blocker);
+      base = result.mergeCommit;
+    }
+    await h.waitFor(async () => (await h.invoke({ action: 'status', batchId: first.batchId })).status === 'merged');
+    assert.deepEqual(h.worktrees, first.originalOrder);
+    assert.deepEqual(h.effects, first.originalOrder);
+    assert.equal(h.events.length, 1);
+  });
+});
+
+test('#232 batch preflight prevents invalid, cyclic, unavailable and externally held admissions', async (t) => {
+  for (const [selection, options, reason] of [
+    ['227-247', {}, /range/],
+    ['227 228', { bodies: { 227: 'Depends on #228' } }, /cycle.*#227, #228/],
+    ['227 228', { unknown: 228 }, /unavailable for #228/],
+    ['227 228', { bodies: { 227: 'Depends on #999' } }, /\/issues\/999/],
+  ]) await t.test(String(reason), async (t) => {
+    const h = dependencyBatchFixture(t, selection, options);
+    if (options.bodies?.[227]?.endsWith('#999')) {
+      assert.match((await h.start()).reason, reason);
+    } else await assert.rejects(h.start(), reason);
+    assert.deepEqual(h.launches, []);
+    assert.deepEqual(h.effects, []);
+    assert.deepEqual(h.worktrees, []);
+  });
+});
+
+test('#232 restart recovers an attributable merge but never replays an unknown write', async (t) => {
+  for (const interruption of ['lost-response', 'received-response']) await t.test(interruption, async (t) => {
+    const h = dependencyBatchFixture(t, '228 227', { interrupt: { 227: interruption } });
+    const start = await h.start();
+    const native = await h.finish(start.runId);
+    assert.equal(native.status, 'blocked', native.blocker);
+    h.reopen();
+    const inspect = await h.invoke({ action: 'status', batchId: start.batchId });
+    assert.equal(inspect.pr, 1227);
+    assert.deepEqual(inspect.pending, [228]);
+    const held = await h.invoke({ action: 'resume', batchId: start.batchId });
+    assert.match(held.reason, interruption === 'lost-response' ? /without verified attribution/ : /closure are not both verified/);
+    h.byIssue.get(227).issue.state = 'closed';
+    const resume = () => h.invoke({ action: 'resume', repository: 'octo/demo', issue: 228 });
+    const [after] = await Promise.all([resume(), resume()]);
+    if (interruption === 'lost-response') {
+      assert.match(after.reason, /do not replay/);
+      assert.deepEqual(h.launches.map(([issue]) => issue), [227]);
+    } else {
+      assert.deepEqual(after.completed, [227]);
+      assert.deepEqual(h.launches.map(([issue]) => issue), [227, 228]);
+    }
+    assert.deepEqual(h.effects, [227]);
+    assert.deepEqual(h.worktrees, [227]);
+  });
+});
+
+test('#232 rejects generated scope and keeps changed original authority away from writes', async (t) => {
+  const h = dependencyBatchFixture(t, '227 228');
+  await assert.rejects(h.invoke({ action: 'start', batch: true, maxIterations: 3 }), /generated/);
+  const start = await h.start();
+  await assert.rejects(h.invoke({ action: 'start', scope: makeScope({ issue: 228, endpoint: 'merge', mergeConsent: '--runner --merge' }) }),
+    /belongs to a Factory v2 batch/);
+  await assert.rejects(h.invoke({ action: 'resume', batchId: start.batchId, repository: 'octo/demo', issue: 999 }), /exact original member/);
+  h.events.push({ type: 'user.message', data: { content: 'Do not merge' } });
+  const result = await h.finish(start.runId);
+  assert.equal(result.status, 'blocked', result.blocker);
+  assert.match(result.blocker, /stopped, replaced/);
+  assert.deepEqual(h.worktrees, []);
+  assert.deepEqual(h.effects, []);
+});
+
+test('#232 native batches hold the same item on dependency, actor, policy, or run drift', async (t) => {
+  for (const [name, change, reason] of [
+    ['dependency', (h) => { h.byIssue.get(227).issue.body = 'Depends on #999'; }, /requires.*\/issues\/999/],
+    ['actor', (h) => { h.actor.id = 71; }, /account changed/],
+    ['policy', (h) => { h.byIssue.get(227).state.pins = digest('different'); }, /policy differs/],
+  ]) await t.test(name, async (t) => {
+    const h = dependencyBatchFixture(t, '227 228');
+    const start = await h.start();
+    change(h);
+    const result = await h.finish(start.runId);
+    assert.equal(result.status, 'blocked', result.blocker);
+    assert.match(result.blocker, reason);
+    assert.deepEqual(h.launches.map(([issue]) => issue), [227]);
+    assert.deepEqual(h.effects, []);
+  });
+  const h = dependencyBatchFixture(t, '227 228', { foreignDetail: true });
+  const start = await h.start();
+  const result = await h.invoke({ action: 'resume', batchId: start.batchId });
+  assert.match(result.reason, /Exact native run detail/);
+  assert.deepEqual(h.launches.map(([issue]) => issue), [227]);
+});
+
+test('#232 draft, CI, native queue entry and denied delivery do not release the batch slot', async (t) => {
+  for (const status of ['verified-draft', 'verified-ready', 'pending-ci', 'queued', 'blocked']) await t.test(status, async (t) => {
+    const h = dependencyBatchFixture(t, '227 228');
+    const start = await h.start();
+    if (status === 'queued') {
+      h.byIssue.get(227).state.mergeGate.queue = true;
+      const result = await h.finish(start.runId);
+      assert.equal(result.status, 'queued', result.blocker);
+    } else {
+      const run = h.runs.get(start.runId);
+      Object.assign(run, { status: 'completed', result: { status, ...(status === 'blocked' && { blocker: 'Write permission declined' }) } });
+    }
+    const held = await h.invoke({ action: 'resume', batchId: start.batchId });
+    assert.equal(held.activeIssue, 227);
+    assert.equal(held.resultStatus, status);
+    assert.deepEqual(held.pending, [228]);
+    assert.deepEqual(held.completed, []);
+    assert.equal(h.launches.length, 1);
+    assert.deepEqual(h.effects, []);
+  });
+});
+
+test('#232 argument-less invocation confirms the entire batch only once', async (t) => {
+  const h = dependencyBatchFixture(t, '228 227', { argumentless: true });
+  const start = await h.start();
+  assert.equal(start.activeIssue, 227, start.reason);
+  assert.match(h.forms[0], /merge mode as alice.*#227, #228/);
+  const same = await h.start();
+  assert.equal(same.batchId, start.batchId);
+  assert.deepEqual(h.launches.map(([issue]) => issue), [227]);
+  assert.equal(h.forms.length, 1);
+});
+
+test('#232 concurrent resume reuses the exact paused attempt and its budget', async (t) => {
+  const h = dependencyBatchFixture(t, '227 228');
+  const start = await h.start();
+  const run = h.runs.get(start.runId), original = structuredClone(run.args);
+  Object.assign(run, { status: 'paused', canResume: true });
+  h.reopen();
+  h.events.push({ type: 'skill.invoked', id: 'resume-batch', data: { ...h.events[0].data,
+    arguments: `resume ${start.batchId}` } });
+  const resume = () => h.invoke({ action: 'resume', batchId: start.batchId });
+  await Promise.all([resume(), resume()]);
+  assert.deepEqual(h.resumes, [start.runId]);
+  assert.equal(run.attempt, 2);
+  assert.deepEqual(run.args, original);
+  assert.deepEqual(h.launches.map(([issue]) => issue), [227]);
+});
+
+test('#232 verified historical delivery does not create a new native run or checkout', async (t) => {
+  const h = dependencyBatchFixture(t, '227 228');
+  const foundation = h.byIssue.get(227);
+  foundation.issue.state = 'closed';
+  foundation.state.pr = { number: 650, nodeId: 'historical-pr', state: 'merged', baseRef: 'main',
+    headSha: HEAD_SHA_1, mergeCommitSha: MERGE_SHA };
+  const started = await h.start();
+  assert.deepEqual(started.completed, [227]);
+  assert.equal(started.activeIssue, 228, started.reason);
+  assert.deepEqual(h.launches.map(([issue]) => issue), [228]);
+  assert.deepEqual(h.worktrees, []);
+});
 
 test('#201 paged exact candidate review binds delivery risk to the complete patch', async (t) => {
   for (const downgrade of [false, true]) await t.test(downgrade ? 'reject risk downgrade' : 'verify large candidate', async (t) => {
