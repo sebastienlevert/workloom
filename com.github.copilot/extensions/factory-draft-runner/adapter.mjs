@@ -29,7 +29,7 @@ import { boundedReportRead } from './reporting-budget.mjs';
 import { currentBlockerInstructions, currentBlockerSchema } from './reported-hold.mjs';
 import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema } from './capability-holds.mjs';
 import { bindV2Scope, FactoryAuthorityHold, findV2Record, handleV2Action, hasV2Admission, observeV2BatchRequest, readV2BatchAdmission } from './v2/controller.mjs';
-import { BatchHold, batchForMember, createBatchController } from './v2/batch.mjs';
+import { BatchHold, batchForMember, createBatchController, issueSelector } from './v2/batch.mjs';
 import { createReality, defaultExec } from './v2/reality.mjs';
 import { workflowV2Name } from './v2/workflow.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
@@ -2282,14 +2282,8 @@ async function bindImplementRetry(session, native, kickoff, journal, scope, evid
     planAttemptId: prior.plan.attempt.attemptId, plan, issueBodySha256, issueCreatedAt, issueLastEditedAt };
 }
 
-export async function prepareV2Batch(realityFactory, signal, cwd) {
-  const verify = async (reason, read) => {
-    try { return await read(); } catch {
-      signal?.throwIfAborted();
-      throw new BatchHold(reason);
-    }
-  };
-  const { repoDir, worktreesDir, target, io } = await verify('The active checkout must have one matching GitHub fetch and push origin.', async () => {
+async function resolveFactoryCheckout(realityFactory, signal, cwd) {
+  try {
     const { stdout } = await defaultExec('git', ['rev-parse', '--is-bare-repository'], { cwd, signal });
     const bare = stdout.trim() === 'true';
     const rootFlag = bare ? '--absolute-git-dir' : '--show-toplevel';
@@ -2299,10 +2293,24 @@ export async function prepareV2Batch(realityFactory, signal, cwd) {
     const repoDir = bare ? resolve(cwd) : gitRoot;
     const fetch = await defaultExec('git', ['remote', 'get-url', '--all', 'origin'], { cwd: repoDir, signal });
     const target = parseGitHubRemote(fetch.stdout.replace(/\r?\n$/, ''));
+    if (!target) throw new Error('Git did not report a single GitHub origin.');
     const io = realityFactory({ ...target, repoDir });
     await io.verifyOrigin(repoDir, signal);
     return { repoDir, worktreesDir: dirname(gitRoot), target, io };
-  });
+  } catch {
+    signal?.throwIfAborted();
+    throw new BatchHold('The active checkout must have one matching GitHub fetch and push origin. Use a qualified issue reference if the checkout is ambiguous.');
+  }
+}
+
+export async function prepareV2Batch(realityFactory, signal, cwd) {
+  const verify = async (reason, read) => {
+    try { return await read(); } catch {
+      signal?.throwIfAborted();
+      throw new BatchHold(reason);
+    }
+  };
+  const { repoDir, worktreesDir, target, io } = await resolveFactoryCheckout(realityFactory, signal, cwd);
   const base = await verify('Could not verify the canonical repository and its writable default target branch.',
     () => io.readBatchRepository(signal, { writable: true }));
   const actor = await verify('The authenticated GitHub account must be a verified human with repository write access.',
@@ -2319,19 +2327,22 @@ export function createController({ session, journal, workflow, workflowV2,
   baseMovement = baseMovementVersion, workerRecoveryProtocol = workerRecoveryVersion, capabilityProtocol = capabilityVersion,
   schedulePanels = true, coordinationEnabled = true, nativeAssessmentSupport, v2RequestObserver, v2VerifyActor,
   v2RealityFactory = createReality, v2PrepareBatch = prepareV2Batch, v2BatchObserver = observeV2BatchRequest,
+  resolveCheckout = resolveFactoryCheckout,
   v2ConfirmBatch = async () => {}, v2RecoverBatch, v2BoundedPlan, v2BatchSleep, v2BatchSignal, now = Date.now }) {
   assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
   assert([0, 1, privateCritiqueVersion, critiqueRoundsVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
   assert(workerRecoveryProtocol === 0 || workerRecoveryProtocol === workerRecoveryVersion, 'Unknown worker recovery protocol');
   assert(capabilityProtocol === 0 || capabilityProtocol === capabilityVersion, 'Unknown capability diagnostics protocol');
+  const checkoutDirectory = async () => {
+    const events = await session.getEvents();
+    const context = events.findLast((event) => !event.agentId && !event.checkpoint &&
+      ['session.start', 'session.resume', 'session.context_changed'].includes(event.type) && event.data?.context?.cwd);
+    return context?.data.context.cwd ?? process.cwd();
+  };
   const v2Batch = createBatchController({
     session, journal, realityFactory: v2RealityFactory, bindScope: bindV2Scope, workflowName: workflowV2Name,
-    sleep: v2BatchSleep, observationSignal: v2BatchSignal, prepare: async (signal) => {
-      const events = await session.getEvents();
-      const context = events.findLast((event) => !event.agentId && !event.checkpoint &&
-        ['session.start', 'session.resume', 'session.context_changed'].includes(event.type) && event.data?.context?.cwd);
-      return v2PrepareBatch(v2RealityFactory, signal, context?.data.context.cwd ?? process.cwd());
-    },
+    sleep: v2BatchSleep, observationSignal: v2BatchSignal,
+    prepare: async (signal) => v2PrepareBatch(v2RealityFactory, signal, await checkoutDirectory()),
     observe: async (input) => {
       try { return await v2BatchObserver({ session, ...input }); }
       catch (error) {
@@ -2354,6 +2365,24 @@ export function createController({ session, journal, workflow, workflowV2,
   });
   return async function handle(args, invocation) {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
+    const resumeAlias = args?.continuationTarget !== undefined;
+    if (resumeAlias) {
+      assert(args.action === 'resume' && Object.keys(args).length === 2 &&
+        typeof args.continuationTarget === 'string' && args.continuationTarget.length <= 4096,
+      'Use --continue with only one existing issue reference or batch ID.');
+      const selector = args.continuationTarget;
+      if (/^[a-f0-9]{64}$/.test(selector)) return v2Batch({ action: 'resume', engine: 'v2', batchId: selector }, invocation);
+      const local = /^#?[1-9]\d*$/.test(selector);
+      const target = issueSelector(selector, local
+        ? (await resolveCheckout(v2RealityFactory, invocation.signal, await checkoutDirectory())).target
+        : undefined);
+      if (!target) throw new BatchHold('Use one existing issue number, qualified issue reference, issue URL, or exact batch ID with --continue.');
+      const v1 = journal.read(issueKey(target)) || journal.read(promotionKey(target));
+      const member = batchForMember(journal, target);
+      const v2 = member || hasV2Admission(journal, target);
+      if (v1 && v2) throw new BatchHold('Both v1 and v2 own records for this issue. Use the exact existing runner or batch to resume.');
+      args = { action: 'resume', ...target, ...(v2 && { engine: 'v2' }) };
+    }
     if (args?.action === 'overview') {
       assert(Object.keys(args).length === 1, 'Factory overview accepts no target or execution options');
       return overview(session.workflow, journal, invocation.signal, now);
@@ -2369,7 +2398,7 @@ export function createController({ session, journal, workflow, workflowV2,
       return { status: 'blocked', reason: 'This issue already belongs to a Factory v2 batch; use its status or resume.' };
     }
     const v2Options = { session, journal, workflowV2, args, invocation,
-      observeRequest: v2RequestObserver, verifyActor: v2VerifyActor, realityFactory: v2RealityFactory };
+      observeRequest: v2RequestObserver, verifyActor: v2VerifyActor, realityFactory: v2RealityFactory, resumeAlias };
     if (args?.engine === 'v2' || args?.engine === undefined && args?.action === 'promote' &&
         findV2Record(journal, v2Target) && !journal.read(issueKey(v2Target))) {
       const handled = await handleV2Action(v2Options);
@@ -2429,7 +2458,7 @@ export function createController({ session, journal, workflow, workflowV2,
       }
       const native = await session.workflow.getRun(run.runId);
       assert(native.runId === run.runId, 'Native promotion identity differs');
-      if (args.action === 'resume') {
+      if (args.action === 'resume' && !(resumeAlias && !['paused', 'halted', 'error'].includes(native.status))) {
         assert(['paused', 'halted', 'error'].includes(native.status), 'Promotion is not settled and resumable');
         const hold = await executionModeHold(session);
         if (hold) return hold;
@@ -2734,13 +2763,13 @@ export function createController({ session, journal, workflow, workflowV2,
         if (retry && digest(existing.binding.scope) !== digest(scope)) {
           return { status: 'blocked', reason: 'The one replacement for this issue is already reserved.', runId: native.runId };
         }
-        if (args.action !== 'resume') {
+        if (args.action !== 'resume' || resumeAlias && !['paused', 'halted', 'error'].includes(native.status)) {
           const status = await statusView(native, existing, journal, session.workflow, undefined, session, args.critiquePage);
           if (args.critiquePage) {
             const item = status.items?.find(({ issue }) => issue === `${githubRoot(target)}/issues/${target.issue}`) ?? status;
             return formatCritiquePage({ ...item, runId: status.runId }, args.critiquePage);
           }
-          return args.action === 'status' ? { ...status, report: formatStatus(status, existing.binding.profile?.modelNames) } : status;
+          return args.action === 'status' || resumeAlias ? { ...status, report: formatStatus(status, existing.binding.profile?.modelNames) } : status;
         }
         assert(!legacyAdoption || ownerAdoption, 'Legacy claim-based continuation cannot resume');
         assert(['paused', 'halted', 'error'].includes(native.status), 'Run is not settled and resumable');

@@ -59,6 +59,8 @@ the [executor contract](references/executor-contract.md), not another batch.
 /factory owner/repo --auto --limit 3 --project <project-or-view-url>
 /factory owner/repo --auto --parallel --max-agents 3 --limit 5
 /factory resume <batch-id>
+/workloom:factory #227 --continue
+/workloom:factory <batch-id> --continue
 /factory status <batch-id>
 /factory release <batch-id> #<issue>
 /factory resume-member <batch-id> #<issue>
@@ -76,6 +78,16 @@ Report incomplete or unavailable coverage as such; do not start, resume or
 watch work. Do not add an issue or batch ID. Targeted status forms are unchanged.
 For other requests, resolve the exact repository, ordered issue references,
 selected endpoint and explicit finite limits.
+
+For exactly one issue reference or batch ID followed by `--continue`, call
+`workloom_factory_runner` with only `{ "action": "resume", "continuationTarget": "<target>" }`.
+Pass the target as written; do not ask for an opaque batch ID when the user gives
+any original member issue. An issue already delivered, pending, active, or still
+linked after release selects the existing batch at its **current** position.
+Do not generate runner flags, an endpoint, or a new start. Report a missing
+or ambiguous target without launching work. Explicit checkpoint adoption
+(`--runner --continue [--merge]`) and v2 decision requests with a request ID keep
+their existing routes.
 
 The opt-in `--runner` route uses the [trusted-base delivery default](references/ready-runner.md)
 for new starts, falling back to draft when no default is declared. Discover the

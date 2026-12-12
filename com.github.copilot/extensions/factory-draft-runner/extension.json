@@ -19,6 +19,7 @@
           "action": { "type": "string", "enum": ["overview", "start", "status", "resume", "release", "resume-member", "retry", "checkpoint", "continue", "promote"] },
           "batch": { "const": true, "description": "Only with action start and engine v2. Verify the original explicit sequential merge selection from the host; supply no other scope or options." },
           "batchId": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Exact original Factory v2 merge batch. For release or resume-member, include only engine v2, this ID, and the exact member issue number." },
+          "continuationTarget": { "type": "string", "maxLength": 4096, "description": "Only with action resume and no other fields. For <target> --continue, pass the single original issue reference (any batch member is valid) or exact batch ID as written." },
           "checkpoint": { "type": "object" },
           "requestId": {
             "type": "string",

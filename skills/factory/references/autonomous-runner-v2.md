@@ -38,6 +38,12 @@ CI wait, or queue entry is not a completed item.
 Use `/workloom:factory status <batch-id>` for the original and current orders,
 active issue/run/PR, and pending work. Use `/workloom:factory resume <batch-id>`
 in the original session to recheck a held item or recover after interruption.
+To continue without looking up a batch ID, use `/workloom:factory #227 --continue`
+from a checkout with an unambiguous GitHub origin. Any original member selects
+the same batch, even if the member was already delivered, is pending, or is
+still linked after release. For a standalone issue it resumes that issue.
+Use `owner/repo#227` or an issue URL if the repository is not clear. An exact
+`/workloom:factory <batch-id> --continue` also works.
 If a reload lost the original native confirmation, the runner can ask once
 to continue the original repository, actor, issue set, and merge endpoint.
 It resumes an interrupted attempt when possible, otherwise admits one

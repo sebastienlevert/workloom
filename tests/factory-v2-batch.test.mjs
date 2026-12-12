@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { prepareV2Batch } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
+import { createController, prepareV2Batch } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { declaredPrerequisites, parseBatchInvocation, readBatchGraph, stableDependencyOrder }
   from '../com.github.copilot/extensions/factory-draft-runner/v2/batch.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
@@ -61,8 +61,15 @@ test('native batch uses the real bare container and places new worktrees beside 
   assert.equal(prepared.repoDir, cwd);
   assert.equal(prepared.repository, target.repository);
   assert.equal(dirname(prepared.destination('batch', 227).worktree), cwd);
+  const session = { sessionId: 'owner', getEvents: async () => [{ type: 'session.start', data: { context: { cwd } } }] };
+  const journal = { read: () => undefined, keysWithPrefix: () => [] };
+  const handle = createController({ session, journal, v2RealityFactory: reality });
+  const continueIssue = (continuationTarget) => handle({ action: 'resume', continuationTarget }, { sessionId: session.sessionId });
+  assert.equal((await continueIssue('#227')).status, 'not-found');
   await git('remote', 'set-url', '--push', 'origin', 'https://github.com/octo/other.git');
   await assert.rejects(prepareV2Batch(reality, undefined, cwd), /matching GitHub fetch and push origin/);
+  await assert.rejects(continueIssue('#227'), /Use a qualified issue reference/);
+  assert.equal((await continueIssue('octo/demo#227')).status, 'not-found');
 });
 
 test('stable ordering chooses the lowest eligible input ordinal and reports only actual cycle members', () => {
