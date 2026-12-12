@@ -3388,7 +3388,7 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
       const { journal } = localJournal(t);
       const fx = beginRepairScenario({ fixtureJournal: journal, boundedPlan: true });
       const result = await fx.run(await fx.start(), () => assert.fail('Build cannot run'), { planHandler(_prompt, { label }) {
-        if (label.startsWith('v2:plan:')) return mode === 'external' ? planDraft() : planDraft(undefined, { paths: [] });
+        if (label.startsWith('v2:plan:')) return mode === 'external' ? planDraft() : planDraft(undefined, { plan: ' ' });
         assert.equal(mode, 'external');
         return label.includes(':architecture:') ? { verdict: 'blocked', findings: [planFinding({
           kind: 'external', owner: 'Dependency maintainer', requirement: 'Verify the required dependency is available',
@@ -3399,6 +3399,49 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
       assert.equal(result.planHold.kind, mode === 'external' ? 'external' : 'invalid');
       assert.equal(result.planHandoff, undefined);
       if (mode !== 'external') assert.match(result.blocker, /No usable Plan/);
+    });
+  });
+
+  test('#250 a usable draft reaches review on its first round without valid planner metadata', async (t) => {
+    const drafts = {
+      omitted: { paths: undefined, prerequisites: undefined, sections: undefined },
+      malformed: {
+        paths: ['src/index.mjs', '../outside.mjs'], sections: [null, false, 42, {}],
+        prerequisites: [null, { path: 'fabricated-prerequisite.md', disposition: 'required', evidence: 'not discovered' }],
+      },
+    };
+    for (const [mode, hints] of Object.entries(drafts)) await t.test(mode, async (t) => {
+      const { journal } = localJournal(t);
+      const fx = beginRepairScenario({ fixtureJournal: journal, boundedPlan: true,
+        discoverPlanInputs(_state, { revision, endpoint }) {
+          return { revision, endpoint, tree: revision, complete: true, scope: 'repository tree',
+            inventoryHash: digest('verified discovery'),
+            blobs: [{ path: 'AGENTS.md', kind: 'policy', oid: BASE_SHA, appliesToEndpoint: true }] };
+        },
+      });
+      let draftsSent = 0, reviews = 0;
+      const lenses = ['architecture', 'engineering', 'security'];
+      const start = await fx.start({ reviewTopology: 'consolidated' });
+      const result = await fx.run(start, (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        return cleanReview({ lensCoverage: lenses, contextRanges: [] });
+      }, { fixtureDelivery: true, planHandler(prompt, { label, schema }) {
+        if (label.startsWith('v2:plan:')) {
+          draftsSent++;
+          assert.deepEqual(schema.required, ['plan']);
+          return planDraft('A readable draft should reach review.', { blocked: undefined, ...hints });
+        }
+        reviews++;
+        assert.match(prompt, /Review mode: full/);
+        assert.match(prompt, /A readable draft should reach review/);
+        assert.match(prompt, /policy: "AGENTS\.md" @ [a-f0-9]{40}/);
+        assert.doesNotMatch(prompt, /fabricated-prerequisite\.md|\.\.\/outside\.mjs/);
+        return { verdict: 'clean' };
+      } });
+      assert.equal(result.status, 'verified-draft', result.blocker);
+      assert.equal(draftsSent, 1);
+      assert.equal(reviews, 1);
+      assert.equal(result.planProgress.round, 1);
     });
   });
 

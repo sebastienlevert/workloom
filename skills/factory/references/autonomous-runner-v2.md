@@ -187,9 +187,12 @@ checkout and repository write preflights still apply where required.
 - **Independent Plan review:** Factory verifies a bounded, NUL-delimited
   exact-base Git inventory and reads discovered policy, template, validation, and
   delivery blobs. Only a complete successful read can establish absence within
-  that scope. The planner accounts for applicable inputs and separates issue
-  requirements, non-goals, hypotheses, and evidence. Merge-only sign-off is not a
-  draft prerequisite.
+  that scope. The reviewer receives that inventory directly. The planner
+  separates issue requirements, non-goals, hypotheses, and evidence. For
+  bounded Plan admissions, edit paths, prerequisite notes and section mappings
+  are optional review hints: a usable draft reaches review even if hints are
+  missing or malformed. Incomplete mappings use full review and cannot waive
+  policy. Merge-only sign-off is not a draft prerequisite.
 - **Private Plan revisions:** The first panel reviews the full draft. Later
   panels receive a controller-verified delta, affected requirements and source
   dependencies, plus open findings and proposed responses. Reviewers can request
