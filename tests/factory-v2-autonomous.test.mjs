@@ -154,6 +154,11 @@ function makeFakeReality(overrides = {}) {
       };
     },
     async readReviewContext(params) { return overrides.readReviewContext(state, params); },
+    async readPlanContext(params) {
+      if (overrides.readPlanContext) return overrides.readPlanContext(state, params);
+      const result = await overrides.readReviewContext(state, params);
+      return { ...result, totalLines: result.end };
+    },
     async isAncestor(params) { return overrides.isAncestor ? overrides.isAncestor(state, params) : true; },
     async readReviewPolicy() { return state.policy ?? 'verified-policy'; },
     async readPrFeedback() {
@@ -1998,7 +2003,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     });
   });
 
-  async function planGitFixture(t, { policies = false, fault } = {}) {
+  async function planGitFixture(t, { policies = false, fault, sources = {} } = {}) {
     const { root, journal } = localJournal(t);
     const origin = join(root, 'origin');
     const seed = join(root, 'seed');
@@ -2016,6 +2021,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     configure(seed);
     mkdirSync(join(seed, 'src'));
     writeFileSync(join(seed, 'src', 'index.mjs'), 'export const original = true;\n');
+    for (const [path, text] of Object.entries(sources)) writeFileSync(join(seed, path), text);
     if (policies) {
       writeFileSync(join(seed, 'AGENTS.md'), 'Verify the repository prerequisites.\n');
       writeFileSync(join(seed, 'src', 'AGENTS.md'), 'Cover both API and CLI consumers.\n');
@@ -2057,6 +2063,119 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     });
     return { journal, real, baseSha, moveBase, liveBase, worktree, git, scope: makeScope({ baseSha, worktree, branch, issue: 164 }) };
   }
+
+  test('#220 consolidated Plan reads broad exact-base context and iterates without another Plan round', async (t) => {
+    const text = Array.from({ length: 3800 }, (_, i) => `source-line-${i + 1}\n`).join('');
+    const sources = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`src/small-${i}.mjs`, `SOURCE_${i}\n`]));
+    const git = await planGitFixture(t, { sources: { ...sources, 'src/broad.mjs': text } });
+    const reads = [];
+    const fx = beginRepairScenario({ fixtureJournal: git.journal, scope: git.scope, initial: { baseSha: git.baseSha, headSha: git.baseSha },
+      async readPlanContext(_state, params) {
+        reads.push(params);
+        return git.real.readPlanContext(params);
+      },
+    });
+    const role = Object.freeze({});
+    const admission = await fx.start({ reviewTopology: 'consolidated', maxPlanRounds: 1 });
+    const { planReviewLenses: lenses, repairItem: { key } } = fx.runs.get(admission.runId).args;
+    let turns = 0, plans = 0;
+    const result = await fx.run(admission, (_prompt, { label }) => label.startsWith('v2:build:')
+      ? buildHead(fx.state) : cleanReview({ lensCoverage: lenses, contextRanges: [] }), {
+      afterContext(ctx) { ctx.agents = { [fx.reviewerName]: role }; },
+      planHandler(prompt, { label, agent }) {
+        if (label.startsWith('v2:plan:')) { plans++; return planDraft(); }
+        assert.equal(agent, role);
+        switch (turns++) {
+          case 0:
+            return { verdict: 'blocked', coverage: [], lensCoverage: [], contextRanges: [
+              ...Object.keys(sources).map((path) => ({ path })), { path: 'src/broad.mjs', start: 1, end: 4000 },
+            ] };
+          case 1:
+            assert.match(prompt, /"src\/broad.mjs":1-3800 \(file lines: 3800;/);
+            assert.ok(prompt.includes(text));
+            assert.ok(Object.values(sources).every((source) => prompt.includes(source)));
+            return { verdict: 'blocked', coverage: [], lensCoverage: [],
+              contextRanges: [{ path: 'src/index.mjs' }],
+              contextPage: /Context page: ([a-f0-9]{64})/.exec(prompt)[1],
+              contextNote: 'Compared all 21 requested files with the current Plan.' };
+          default:
+            assert.match(prompt, /Compared all 21 requested files/);
+            assert.match(prompt, /export const original = true/);
+            return { verdict: 'clean', lensCoverage: lenses, contextPage: /Context page: ([a-f0-9]{64})/.exec(prompt)[1] };
+        }
+      },
+    });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(plans, 1);
+    assert.equal(turns, 3);
+    assert.equal(reads.length, 22);
+    assert.ok(reads.every(({ revision }) => revision === git.baseSha));
+    const records = fx.journal.keysWithPrefix(`${key}:plan-v3:context-turn:`);
+    assert.equal(records.filter((record) => !record.includes(':piece:')).length, 3);
+    assert.equal(records.filter((record) => record.includes(':piece:')).length, 22);
+    assert.ok(records.every((record) => !JSON.stringify(fx.journal.read(record)).includes('source-line-3800')));
+  });
+
+  test('#220 Plan follows actual capacity and holds when context or final evidence cannot be verified', async (t) => {
+    for (const mode of ['capacity', 'wrong page', 'repeated request', 'unavailable', 'mismatched', 'incomplete final']) {
+      await t.test(mode, async () => {
+        const fx = beginRepairScenario({
+          readPlanContext(_state, { revision, path }) {
+            if (mode === 'unavailable') return createReality({ host: 'github.com', repository: 'octo/demo', actor: 'alice',
+              exec: async () => { throw new Error('PRIVATE_GIT_ERROR'); } }).readPlanContext({ revision, path });
+            const text = 'SOURCE_START ' + '🔍'.repeat(1800) + ' SOURCE_END';
+            return { revision: mode === 'mismatched' ? BASE_SHA_2 : revision, path, start: 1, end: 1,
+              totalLines: 1, blobHash: byteHash(Buffer.from(text)), text };
+          },
+        });
+        const admission = await fx.start({ reviewTopology: 'consolidated', maxPlanRounds: 1 });
+        const lenses = fx.runs.get(admission.runId).args.planReviewLenses;
+        const contextRanges = [{ path: 'src/index.mjs' }];
+        let rejected = 0, pages = 0, builds = 0, start = 0, end = 0;
+        const result = await fx.run(admission, (_prompt, { label }) => {
+          if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state); }
+          return cleanReview({ lensCoverage: lenses, contextRanges: [] });
+        }, {
+          planHandler(prompt, { label }) {
+            if (label.startsWith('v2:plan:')) return planDraft();
+            if (!label.includes(':context:')) return { verdict: 'blocked', coverage: [], lensCoverage: [], contextRanges };
+            if (mode === 'capacity' && Buffer.byteLength(prompt) > 6700) {
+              rejected++;
+              throw Object.assign(new Error('Synthetic transport ceiling'), { code: 'payload_too_large' });
+            }
+            pages++;
+            start += Number(prompt.includes('SOURCE_START'));
+            end += Number(prompt.includes('SOURCE_END'));
+            assert.doesNotMatch(prompt, /\uFFFD/);
+            const contextPage = /Context page: ([a-f0-9]{64})/.exec(prompt)[1];
+            if (/More requested evidence is pending/.test(prompt)) {
+              return { verdict: 'blocked', coverage: [], lensCoverage: [], contextPage, contextNote: 'Reviewed prior source fragment.' };
+            }
+            if (mode === 'wrong page' || mode === 'repeated request') return { verdict: 'blocked', coverage: [], lensCoverage: [],
+              contextPage: mode === 'wrong page' ? 'wrong' : contextPage, contextNote: 'Prior source verified.', contextRanges };
+            return { verdict: 'clean', lensCoverage: mode === 'incomplete final' ? [] : lenses, contextPage };
+          },
+        });
+        if (mode === 'capacity') {
+          assert.equal(result.status, 'verified-draft', result.blocker);
+          assert.ok(rejected && pages > 1);
+          assert.deepEqual([start, end, builds], [1, 1, 1]);
+        } else {
+          assert.equal(result.planHold?.kind, 'incomplete', result.blocker);
+          assert.match(result.blocker, {
+            'wrong page': /acknowledge the exact context page/,
+            'repeated request': /already received/,
+            unavailable: /unavailable at the exact Plan base/,
+            mismatched: /does not match its exact-base binding/,
+            'incomplete final': /final independent Plan response has invalid coverage/,
+          }[mode]);
+          assert.doesNotMatch(result.report, /PRIVATE_GIT_ERROR/);
+          assert.equal(builds, 0);
+          assert.equal(fx.state.pr, null);
+        }
+      });
+    }
+  });
 
   test('#204 exact Git inventory distinguishes scoped absence, omitted nested policy, and unknown reads', async (t) => {
     for (const mode of ['absent', 'omitted nested', 'corrected nested', 'failed listing', 'overflow', 'missing NUL', 'invalid UTF-8', 'unreadable blob']) {
