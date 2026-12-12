@@ -567,7 +567,6 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       try {
         if (contextProtocol) {
           const prefix = `context-turn:${round}:${stage}:${lens}`;
-          const seen = new Set();
           const findings = new Map();
           let index = 0, note = '';
           const recordTurn = (prompt, result, page) => {
@@ -603,12 +602,10 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
           let raw = await send(prompt, '', capacityError);
           let delivered;
           while (request(raw)) {
+            ctx.signal?.throwIfAborted();
             retain(raw, prompt, delivered);
-            const blocks = [];
-            if (raw.fullPlan && !seen.has('full-plan')) {
-              seen.add('full-plan');
-              blocks.push({ header: 'Full current plan', text: snapshot.plan, offset: 0 });
-            }
+            const blocks = new Map();
+            if (raw.fullPlan) blocks.set('full-plan', { header: 'Full current plan', text: snapshot.plan, offset: 0 });
             for (const range of raw.contextRanges) {
               const { path, start = 1, end } = range ?? {};
               if (!validContextPath(path) || !Number.isSafeInteger(start) || start < 1 ||
@@ -625,13 +622,10 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
                 throw new PlanSourceError('Requested source evidence does not match its exact-base binding or extent.');
               }
               const id = digest([path, got.blobHash, start, got.end]);
-              if (seen.has(id)) continue;
-              seen.add(id);
-              blocks.push({ header: `${JSON.stringify(path)}:${start}-${got.end} (file lines: ${got.totalLines}; blob ${got.blobHash})`,
+              blocks.set(id, { header: `${JSON.stringify(path)}:${start}-${got.end} (file lines: ${got.totalLines}; blob ${got.blobHash})`,
                 text: sanitizeText(got.text), offset: 0 });
             }
-            if (!blocks.length) throw new PlanSourceError('The Plan reviewer requested only context it already received. Request new evidence or finish the review.');
-            const pending = [blocks];
+            const pending = [[...blocks.values()]];
             let split = false;
             while (pending.length) {
               const current = pending.shift();

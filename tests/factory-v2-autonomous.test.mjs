@@ -4342,14 +4342,14 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     assert.ok(records.every((record) => !JSON.stringify(fx.journal.read(record)).includes('source-line-3800')));
   });
 
-  test('#220 Plan follows actual capacity and holds when context or final evidence cannot be verified', async (t) => {
+  test('#220/#237 Plan follows actual capacity and permits rereads without waiving evidence checks', async (t) => {
     for (const mode of ['capacity', 'wrong page', 'repeated request', 'unavailable', 'mismatched', 'incomplete final']) {
       await t.test(mode, async () => {
         const fx = beginRepairScenario({
           readPlanContext(_state, { revision, path }) {
             if (mode === 'unavailable') return createReality({ host: 'github.com', repository: 'octo/demo', actor: 'alice',
               exec: async () => { throw new Error('PRIVATE_GIT_ERROR'); } }).readPlanContext({ revision, path });
-            const text = 'SOURCE_START ' + '🔍'.repeat(1800) + ' SOURCE_END';
+            const text = path === 'src/other.mjs' ? 'NEW_PINNED_CONTEXT' : 'SOURCE_START ' + '🔍'.repeat(1800) + ' SOURCE_END';
             return { revision: mode === 'mismatched' ? BASE_SHA_2 : revision, path, start: 1, end: 1,
               totalLines: 1, blobHash: byteHash(Buffer.from(text)), text };
           },
@@ -4369,7 +4369,8 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
         }, {
           planHandler(prompt, { label }) {
             if (label.startsWith('v2:plan:')) return planDraft();
-            if (!label.includes(':context:')) return { verdict: 'blocked', coverage: [], lensCoverage: [], contextRanges };
+            if (!label.includes(':context:')) return { verdict: 'blocked', coverage: [], lensCoverage: [], contextRanges,
+              ...(mode === 'repeated request' && { fullPlan: true }) };
             if (mode === 'capacity' && Buffer.byteLength(prompt) > 6700) {
               rejected++;
               throw Object.assign(new Error('Synthetic transport ceiling'), { code: 'payload_too_large' });
@@ -4382,8 +4383,17 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
             if (/More requested evidence is pending/.test(prompt)) {
               return { verdict: 'blocked', coverage: [], lensCoverage: [], contextPage, contextNote: 'Reviewed prior source fragment.' };
             }
-            if (mode === 'wrong page' || mode === 'repeated request') return { verdict: 'blocked', coverage: [], lensCoverage: [],
-              contextPage: mode === 'wrong page' ? 'wrong' : contextPage, contextNote: 'Prior source verified.', contextRanges };
+            if (mode === 'wrong page') return { verdict: 'blocked', coverage: [], lensCoverage: [],
+              contextPage: 'wrong', contextNote: 'Prior source verified.', contextRanges };
+            if (mode === 'repeated request') {
+              assert.match(prompt, /Full current plan \(UTF-8 display offset 0\)/);
+              assert.match(prompt, /SOURCE_START.* SOURCE_END/);
+              if (pages > 1) assert.match(prompt, /Prior source verified/);
+              if (pages === 3) assert.match(prompt, /NEW_PINNED_CONTEXT/);
+              if (pages < 3) return { verdict: 'blocked', coverage: [], lensCoverage: [], fullPlan: true,
+                contextPage, contextNote: 'Prior source verified.',
+                contextRanges: pages === 1 ? contextRanges : [contextRanges[0], { path: 'src/other.mjs' }] };
+            }
             return { verdict: 'clean', lensCoverage: mode === 'incomplete final' ? [] : lenses, contextPage };
           },
         });
@@ -4396,11 +4406,15 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
           assert.ok(events.some((row) => row.join(' | ') === 'none | Review | Using fallback reviewer route | — | — | — | No model call |'));
           assert.ok(events.some((row) => row.slice(0, 5).join(' | ') === 'PR #101 | Review | Review passed | Catalog Reviewer | Low'));
           assert.equal(catalogReads, 1, 'Progress must not request a catalog for display');
+        } else if (mode === 'repeated request') {
+          assert.equal(result.status, 'verified-draft', result.blocker);
+          assert.equal(result.planProgress.round, 1);
+          assert.equal(result.repairs.consumed, 0);
+          assert.deepEqual([pages, start, end, builds], [3, 3, 3, 1]);
         } else {
           assert.equal(result.planHold?.kind, 'incomplete', result.blocker);
           assert.match(result.blocker, {
             'wrong page': /acknowledge the exact context page/,
-            'repeated request': /already received/,
             unavailable: /unavailable at the exact Plan base/,
             mismatched: /does not match its exact-base binding/,
             'incomplete final': /final independent Plan response has invalid coverage/,
@@ -4691,7 +4705,7 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     });
   });
 
-  test('#224 real Git context requests work in full and delta, inline, sectioned and synthesis', async (t) => {
+  test('#224/#237 real Git context and rereads work in inline and sectioned review', async (t) => {
     const repo = candidateGit224(t);
     for (const [mode, layout, topology] of [
       ['full', 'inline', 'consolidated'], ['delta', 'inline', 'consolidated'], ['delta', 'inline', 'separate'],
@@ -4726,6 +4740,8 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
         assert.match(prompt, new RegExp(`from ${mode === 'delta' ? repo.predecessor : repo.base}, head ${head}, base ${repo.base}`));
         const turn = turns.get(stage) ?? 0;
         turns.set(stage, turn + 1);
+        const reread = mode === 'full' && layout === 'sectioned' && stage === 'final';
+        const repeat = { relatedSections: [4], contextRanges: [{ ...candidateRequest224[0], start: 60, end: 90 }] };
         if (turn === 0) return reply({ lensCoverage: [], contextRanges: candidateRequest224,
           relatedSections: stage === '1' ? [2, 3, 4] : stage === 'final' ? [1, 2, 3, 4] : [],
           contextNote: 'Need to check all ten pinned caller paths together.' });
@@ -4735,18 +4751,29 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
             assert.ok(prompt.includes(`// file ${i} line ${i < 8 ? 351 : i === 8 ? 3600 : 401} 🌐`));
           }
           if (stage !== 'inline') assert.match(prompt, /Exact patch section 4/);
-          return reply({ contextRanges: contextFollowup224, contextNote: 'Ten source requests verified, need EOF and empty-file check.' });
+          return reply({ contextRanges: reread ? [...repeat.contextRanges, ...contextFollowup224] : contextFollowup224,
+            contextNote: 'Ten source requests verified, need EOF and empty-file check.' });
         }
-        assert.equal(turn, 2);
-        assert.match(prompt, /src\/empty\.mjs" lines 1–0; 0 file lines/);
-        assert.match(prompt, /requested end 600, shortened at EOF/);
-        assert.match(prompt, /Ten source requests verified/);
+        if (turn === 2) {
+          assert.match(prompt, /src\/empty\.mjs" lines 1–0; 0 file lines/);
+          assert.match(prompt, /requested end 600, shortened at EOF/);
+          assert.match(prompt, /Ten source requests verified/);
+          if (reread) {
+            assert.match(prompt, /"src\/source-0\.mjs" lines 60–90/);
+            return reply({ ...repeat, contextNote: 'Need to reread earlier pinned evidence together.' });
+          }
+        } else {
+          assert(reread && turn === 3);
+          assert.match(prompt, /Exact patch section 4:/);
+          assert.match(prompt, /"src\/source-0\.mjs" lines 60–90/);
+          assert.match(prompt, /Need to reread earlier pinned evidence together/);
+        }
         return reply({ ...(mode === 'delta' && stage !== '1' && { dispositions: [close] }) });
       }, { planHandler: candidatePlan224, ...(consolidated && { afterContext(ctx) { ctx.agents = { [fx.reviewerName]: role }; } }) });
       assert.equal(result.status, 'verified-draft', result.blocker);
       assert.equal(result.repairs.consumed, Number(mode === 'delta'));
       assert.equal(result.planProgress.round, 1);
-      assert.deepEqual([...turns], layout === 'inline' ? [['inline', 3]] : [['1', 3], ['final', 3]]);
+      assert.deepEqual([...turns], layout === 'inline' ? [['inline', 3]] : [['1', 3], ['final', mode === 'full' ? 4 : 3]]);
       const key = fx.runs.get(admission.runId).args.repairItem.key;
       const evidence = readItemEvidence(journal, key);
       assert.equal(evidence.panels.at(-1).layout, layout);
@@ -4758,7 +4785,7 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     });
   });
 
-  test('#239 evidence lookup misses continue the same candidate panel', async (t) => {
+  test('#239/#237 lookup misses and rereads retain the same panel and provisional findings', async (t) => {
     const repo = candidateGit224(t);
     for (const mode of ['inline', 'sectioned', 'invalid final']) await t.test(mode, async () => {
       const journal = openJournal(join(repo.root, `lookup-${mode}`));
@@ -4792,15 +4819,18 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
           return reply();
         }
         if (turn === 0) {
-          return ask({ evidence: [unknown], ...(mode === 'invalid final' && {
+          return ask({ evidence: mode === 'invalid final' ? [unknown, 'inventory'] : [unknown], ...(mode === 'invalid final' && {
             findings: [{ text: candidateFinding224, lenses: ['architecture'] }],
           }) });
         }
-        assert.match(prompt, /Evidence lookup status[\s\S]*notice is not candidate evidence/);
         if (mode === 'invalid final') {
           assert.match(prompt, /Keep the exact evidence already reviewed/);
+          assert.match(prompt, /Complete file inventory \(ordered JSON\)/);
+          if (turn === 1) return ask({ evidence: ['inventory', 'inventory'] });
+          assert.equal(turn, 2);
           return reply({ lensCoverage: ['architecture'] });
         }
+        assert.match(prompt, /Evidence lookup status[\s\S]*notice is not candidate evidence/);
         if (turn === 1) return ask({ evidence: [unknown, 'observations', 'inventory'], relatedSections: [1],
           contextRanges: [{ revision: 'head', path: 'src/source-0.mjs', start: 40, end: 42 }] });
         assert.equal(turn, 2);
@@ -4895,10 +4925,10 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
       assert.equal(repo.journal.read(`${key}:panel:1`).manifest, undefined);
     });
 
-  test('#224 invalid, denied, repeated and unfit evidence cannot decide or repair a candidate', async (t) => {
+  test('#224 invalid, denied and unfit evidence cannot decide or repair a candidate', async (t) => {
       const repo = candidateGit224(t);
       const cases = [
-        ['duplicate', /no progress/], ['unknown section', /not inventoried/], ['missing file', /unavailable/],
+        ['unknown section', /not inventoried/], ['missing file', /unavailable/],
         ['denied', /was denied/], ['wrong revision', /pinned revision/], ['wrong hash', /hash verification/],
         ['wrong extent', /pinned revision/], ['missing ack', /acknowledge the exact/], ['foreign ack', /acknowledge the exact/],
         ['incomplete coverage', /lacks valid coverage/], ['premature final', /carry forward observations/],
@@ -4944,8 +4974,7 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
             contextRanges: mode === 'unknown section' ? [] : ranges, relatedSections: mode === 'unknown section' ? [999] : [],
             contextNote: 'Need exact evidence before deciding.' });
           return sectionClean({ lensCoverage: dimensionsFor224,
-            ...(mode !== 'missing ack' && { contextPage: mode === 'foreign ack' ? 'a'.repeat(64) : id }),
-            ...(mode === 'duplicate' && { contextRanges: ranges, contextNote: 'Same request again.' }) });
+            ...(mode !== 'missing ack' && { contextPage: mode === 'foreign ack' ? 'a'.repeat(64) : id }) });
         };
         const work = fx.run(admission, decide, { planHandler: candidatePlan224, afterContext(ctx) { ctx.signal = abort.signal; } });
         if (mode === 'cancelled' || mode === 'budget') await assert.rejects(work, expected);

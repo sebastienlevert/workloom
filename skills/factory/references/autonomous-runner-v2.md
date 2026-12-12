@@ -289,10 +289,11 @@ checkout and repository write preflights still apply where required.
   mutable checkout. If a range reaches past EOF, the returned extent says so.
   The controller pages initial evidence and follow-up context when the host
   advertises a byte capacity or rejects a prompt for capacity. There are no
-  fixed panel call, path, patch, section or comparison ceilings. A repeated
-  request without progress, stale or unavailable evidence, a missing page
-  acknowledgement or a host that cannot fit the smallest admissible page
-  holds review. Cancellation and native resource budgets still apply.
+  fixed panel call, path, patch, section or comparison ceilings. The same
+  pinned evidence can be requested again, alone or with new evidence.
+  Stale or unavailable evidence, a missing page acknowledgement, or a host
+  that cannot fit the smallest admissible page holds review. Cancellation
+  and native resource budgets still apply.
 - **Candidate receipts and continuation:** Each new panel has a versioned
   dispatch tied to the exact revisions, review assignment and inputs.
   Acknowledgements advance the ordered evidence chain, not the verdict.
@@ -306,7 +307,7 @@ checkout and repository write preflights still apply where required.
   Plan rounds or repairs. A context request does not widen a delta or consume
   a Plan round or repair.
 - **Plan context:** New items pin a read-only context protocol. The reviewer may
-  ask for whole files or inclusive exact-base ranges, and ask again without
+  ask for the full Plan, whole files or inclusive exact-base ranges, and reread without
   spending a Plan round. A range extending beyond EOF returns its actual
   extent; a missing or mismatched source holds with a bounded diagnosis.
   Advertised model capacity and explicit capacity rejections can split context
