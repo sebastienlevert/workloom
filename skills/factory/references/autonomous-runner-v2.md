@@ -120,23 +120,35 @@ and optional `guidance`):
   reported separately. Review and proof are bound to live acceptance, the
   candidate, review policy and verified publication.
   All endpoints hold when branch protection or effective rules cannot be verified.
-- **Sectioned candidate review:** Patches through 48,000 bytes for a delta or
-  160,000 bytes for a full review stay inline. Above those thresholds, the
-  controller measures and hashes the raw Git patch to successful EOF, then
-  verifies that contiguous UTF-8 byte ranges reconstruct it exactly. Each
-  reviewer receives the complete file inventory, every section's actual text,
-  and a final synthesis pass. The reviewer can request related sections and exact-revision
-  caller/callee line ranges together when isolated evidence is insufficient.
-  The controller retains compact dispatch receipts and open findings, not patch
-  bodies. It verifies each reviewer's coverage for every section and its final verdict, and current
-  patch and review inputs before dispositions can take effect.
-  Sectioning does not widen a delta, consume a repair, or change delivery gates.
-  The bounded path allows 384,000 patch bytes, up to 20 sections of at most
-  32,000 bytes each, 128,000 bytes per prompt, and 144 panel calls including
-  retries. If evidence cannot fit or be verified, the hold reports scope,
-  from/head/base, measured patch bytes, the limit and missing coverage.
-  Split the change or arrange complete independent review within the limits;
-  neither a truncated diff nor a sample can satisfy the gate.
+- **Candidate evidence paging:** The 48,000-byte delta and 160,000-byte full
+  thresholds choose inline or sectioned presentation; they do not limit the
+  evidence. The controller reads the exact Git patch and NUL-delimited path
+  inventory through successful EOF. Contiguous UTF-8 byte ranges must
+  reconstruct the patch and preserve binary patch text and mode changes.
+  Each reviewer receives the complete inventory and every required patch
+  byte. Sectioned review also requires final synthesis. In every layout, the
+  reviewer can ask for related sections, whole files or inclusive source
+  ranges from the comparison start, candidate head or target base, including
+  in follow-up requests. Source comes from pinned Git blobs, never the
+  mutable checkout. If a range reaches past EOF, the returned extent says so.
+  The controller pages initial evidence and follow-up context when the host
+  advertises a byte capacity or rejects a prompt for capacity. There are no
+  fixed panel call, path, patch, section or comparison ceilings. A repeated
+  request without progress, stale or unavailable evidence, a missing page
+  acknowledgement or a host that cannot fit the smallest admissible page
+  holds review. Cancellation and native resource budgets still apply.
+- **Candidate receipts and continuation:** Each new panel has a versioned
+  dispatch tied to the exact revisions, review assignment and inputs.
+  Acknowledgements advance the ordered evidence chain, not the verdict.
+  Findings observed before a final reply remain open; only complete
+  independent coverage and final dispositions can authorize proof or delivery.
+  The session keeps hashes, evidence references and sanitized findings in a
+  dedicated store, not source, patch bodies or transcripts in the run journal.
+  Historical receipts verify under their original format. An authorized
+  same-item continuation can dispatch a new panel on a settled held candidate
+  without rewriting receipts, replacing its PR or worktree, or refunding
+  Plan rounds or repairs. A context request does not widen a delta or consume
+  a Plan round or repair.
 - **Plan context:** New items pin a read-only context protocol. The reviewer may
   ask for whole files or inclusive exact-base ranges, and ask again without
   spending a Plan round. A range extending beyond EOF returns its actual
@@ -147,15 +159,12 @@ and optional `guidance`):
   The controller binds the dispatched pages and retains findings without
   storing source text in the receipt. Older items retain their admitted protocol.
 - **Reviewer continuation:** Plan context and candidate follow-ups use the same
-  workflow-scoped reviewer role when exposed by the host. Consolidated inline
-  reviews can request exact source ranges under the same read bounds as
-  sectioned reviews. Only the final response can record coverage or settle
-  findings. Its receipt binds the pinned blob and range hashes, not source text.
-  A role is
-  not a persistent conversation handle: each follow-up gets bounded,
-  controller-retained evidence and exact requested context. Without named-role
-  support the controller still uses one independent route, not a per-lens
-  fallback. An unavailable configured reviewer or incomplete coverage holds.
+  workflow-scoped reviewer role when exposed by the host. A role is not a
+  persistent conversation handle: the reviewer returns cumulative observations
+  with its acknowledgement so the next turn can compare evidence without
+  relying on model memory. Without named-role support the controller still
+  uses one independent route for a consolidated panel, not a per-lens fallback.
+  An unavailable configured reviewer or incomplete coverage holds.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`
   limit (or the explicit `maxIterations` override). Each dispatched corrective
   source batch, including conflicts or failed attempts, consumes one repair.
