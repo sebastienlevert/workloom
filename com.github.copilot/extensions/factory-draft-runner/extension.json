@@ -97,7 +97,7 @@
             "minItems": 1,
             "maxItems": 6,
             "items": { "type": "string" },
-            "description": "Factory v2 only: independent parallel review lenses reused across Plan and Build/Address reviews (default architecture, engineering, security)."
+            "description": "Factory v2 only: candidate review lenses (default architecture, engineering, security); shared with Plan unless overridden. They are dimensions for one reviewer in consolidated topology."
           },
           "planReviewLenses": {
             "type": "array",
@@ -105,6 +105,11 @@
             "maxItems": 6,
             "items": { "type": "string" },
             "description": "Factory v2 only: optional subset/override of reviewLenses for Plan review (defaults to reviewLenses)."
+          },
+          "reviewTopology": {
+            "type": "string",
+            "enum": ["consolidated", "separate"],
+            "description": "Factory v2 only: new items default to one independent reviewer covering all assigned lenses in each Plan or candidate panel. Select separate if repository requirements call for independent per-lens agents. A continuation cannot change its admitted topology."
           },
           "phases": {
             "type": "object",

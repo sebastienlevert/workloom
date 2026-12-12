@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync,
+  readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const limit = 64 * 1024;
+const encodedRecord = (key, value) => JSON.stringify({ version: 1, key, hash: digest(value), value });
+export const journalRecordFits = (key, value) => Buffer.byteLength(encodedRecord(key, value)) <= limit;
 
 export function openJournal(workspacePath) {
+  const { claim, read, checkpoint, pathFor } = openRecords(workspacePath, 'workloom-candidate-evidence-v1');
   return { ...openRecords(workspacePath, 'workloom-draft-runner-v1'),
-    holdReports: openRecords(workspacePath, 'workloom-draft-runner-reports-v1') };
+    holdReports: openRecords(workspacePath, 'workloom-draft-runner-reports-v1'),
+    candidateEvidence: { claim, read, checkpoint, pathFor } };
 }
 
 function openRecords(workspacePath, name) {
@@ -31,7 +36,21 @@ function openRecords(workspacePath, name) {
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) return undefined;
     assert(stat.isFile() && stat.size <= limit, 'Journal entry is not a bounded regular file');
-    return JSON.parse(readFileSync(path, 'utf8'));
+    const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const opened = fstatSync(fd);
+      assert(opened.isFile() && opened.size <= limit && opened.ino === stat.ino && opened.dev === stat.dev,
+        'Journal entry changed before opening');
+      const data = Buffer.allocUnsafe(opened.size + 1);
+      let used = 0;
+      while (used < data.length) {
+        const read = readSync(fd, data, used, data.length - used, null);
+        if (!read) break;
+        used += read;
+      }
+      assert(used === opened.size, 'Journal entry changed while reading');
+      return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(0, used)));
+    } finally { closeSync(fd); }
   }
   function readEntry(key) {
     if (!checkDirectory()) return;
@@ -83,7 +102,7 @@ function openRecords(workspacePath, name) {
       return { entries, incomplete };
     },
     claim(key, value) {
-      const bytes = JSON.stringify({ version: 1, key, hash: digest(value), value });
+      const bytes = encodedRecord(key, value);
       assert(Buffer.byteLength(bytes) <= limit, 'Journal entry exceeds its bound');
       checkDirectory(true);
       let fd;
@@ -92,6 +111,22 @@ function openRecords(workspacePath, name) {
       // A partially written entry is a hold, not an absent intent that can be replayed.
       try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
       return true;
+    },
+    checkpoint(key, value) {
+      const bytes = encodedRecord(key, value);
+      assert(Buffer.byteLength(bytes) <= limit, 'Journal entry exceeds its bound');
+      checkDirectory(true);
+      // A single admitted worker owns each cursor. A failed replacement leaves its old checkpoint intact.
+      readEntry(key);
+      const pending = join(directory, `${randomUUID()}.pending`);
+      const fd = openSync(pending, 'wx', 0o600);
+      try {
+        try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
+        renameSync(pending, file(key));
+      } catch (error) {
+        try { unlinkSync(pending); } catch { /* Never treat an incomplete checkpoint as committed. */ }
+        throw error;
+      }
     },
   };
 }

@@ -6,11 +6,12 @@ import { digest } from '../journal.mjs';
 import { executionModeHold } from '../human-input.mjs';
 import { workflowV2Name } from './workflow.mjs';
 import { sanitizeText } from './sanitize.mjs';
-import { itemProgress, readItemEvidence } from './evidence.mjs';
+import { defaultReviewLenses, deliveryLedger, itemProgress, outstandingDelivery, readItemEvidence } from './evidence.mjs';
 import { askDecision, decisionStatus, readDecision, readDecisionAnswer, uncertainDecisionPublication,
   verifyDecisionCandidate, v2IssueKey } from './decision.mjs';
 import { formatDecisionStatus } from './progress.mjs';
 import { createReality } from './reality.mjs';
+import { canContinuePlanHold, planProgressText } from './plan.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
 // Strict Git ref check (leading alphanumeric, no control chars, no option-like leading '-', no '..' or '.lock').
@@ -82,6 +83,109 @@ function latestV2Attempt(attempts) {
   return attempts.at(-1) ?? { attempt: 0, reservation: null, record: null };
 }
 
+const endpointOf = (scope) => scope.endpoint ?? 'draft';
+const isPausedQueue = (scope, journal) => {
+  const rows = deliveryLedger(journal, scope).read();
+  return rows.some(({ intent, outcome, settlement }) => intent.operation === 'enqueue' && outcome?.status === 'queued' &&
+    !settlement && !rows.some((row) => row.intent.operation === 'withdraw' && row.intent.entryId === outcome.entry.id &&
+      row.outcome?.status === 'withdrawn'));
+};
+
+function requestSelection(raw, scope) {
+  if (typeof raw !== 'string' || /[\r\n]/.test(raw)) return;
+  const [target, ...tokens] = raw.trim().split(/\s+/);
+  const flags = [];
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (token === '--mode') {
+      const mode = tokens[++index];
+      if (!['draft', 'ready', 'merge'].includes(mode)) return;
+      flags.push('--' + mode);
+    } else flags.push(token);
+  }
+  const qualified = githubHost(scope.host) === 'github.com' ? `${scope.repository}#${scope.issue}` : null;
+  const url = `${githubRoot(scope)}/issues/${scope.issue}`;
+  if (![qualified, url].some((value) => value?.toLowerCase() === target.toLowerCase())) return;
+  if (!flags.includes('--runner') || !flags.includes('--v2') ||
+      flags.some((flag) => !['--runner', '--v2', '--draft', '--ready', '--merge', '--promote', '--resume', '--status'].includes(flag)) ||
+      new Set(flags).size !== flags.length) return;
+  const endpoints = flags.filter((flag) => ['--draft', '--ready', '--merge'].includes(flag));
+  const actions = flags.filter((flag) => ['--promote', '--resume', '--status'].includes(flag));
+  if (endpoints.length > 1 || actions.length > 1) return;
+  const action = actions[0]?.slice(2) ?? 'start';
+  return { endpoint: endpoints[0]?.slice(2) ?? 'draft', action };
+}
+
+// The SDK distinguishes user-invoked skills from agent loads. A user.message
+// alone (including its caller-supplied source) is not positive authority.
+export async function observeV2Request({ session, scope, action, original }) {
+  if (typeof session?.getEvents !== 'function') throw new Error('Host cannot observe current scoped Factory authority.');
+  const events = await session.getEvents();
+  if (!Array.isArray(events)) throw new Error('Host did not return verifiable Factory request history.');
+  const root = (event) => !event.agentId && !event.checkpoint && !event.occurredAt;
+  const factory = (event) => root(event) && event.type === 'skill.invoked' &&
+    event.data?.trigger === 'user-invoked' && event.data?.name === 'factory' && event.data?.pluginName === 'workloom';
+  const index = events.findLastIndex((event) => factory(event) && (original ? event.id === original.id :
+    requestSelection(event.data.arguments, scope)?.action === action));
+  const event = events[index];
+  const request = event && { id: event.id, invocation: event.data.arguments, sessionId: session.sessionId, action };
+  const selection = requestSelection(request?.invocation, scope);
+  if (!request?.id || selection?.endpoint !== scope.endpoint || selection.action !== action ||
+      original && digest(request) !== digest(original)) {
+    throw new Error('No matching host-verified original Factory request for this endpoint and item.');
+  }
+  const superseded = events.slice(index + 1).some((row) => {
+    if (!root(row)) return false;
+    if (['session.shutdown', 'session.snapshot_rewind', 'abort'].includes(row.type)) return true;
+    if (factory(row)) return !['resume', 'status'].includes(requestSelection(row.data.arguments, scope)?.action);
+    if (row.type !== 'user.message' || row.data?.isAutopilotContinuation) return false;
+    const message = typeof row.data?.content === 'string' &&
+      /^\/(?:workloom:)?factory\s+([^\r\n]+)$/.exec(row.data.content.trim());
+    if (message) return message[1] !== request.invocation &&
+      !['resume', 'status'].includes(requestSelection(message[1], scope)?.action);
+    if (typeof row.data?.content !== 'string') return false;
+    const text = row.data.content.trim();
+    return /^(?:please\s+)?(?:do not|don['\u2019]t|never)\s+(?:ready|merge|ship)\b/i.test(text) ||
+      /^(?:please\s+)?(?:stop|cancel|abort|pause|hold)(?:\s+(?:(?:this|the|current)\s+)?(?:factory|run|delivery|merge|ship|here)\b|\s*[.!]?$)/i.test(text);
+  });
+  if (superseded) throw new Error('Original Factory request was stopped, replaced, or is no longer verifiably current.');
+  return request;
+}
+
+export async function guardV2Delivery({ ctx, journal, observeRequest = observeV2Request, reality, operation, cleanup = false }) {
+  const { admission, scope } = ctx.args;
+  const { session } = ctx;
+  assert(admission?.request && session?.sessionId === admission.request.sessionId,
+    'No verified owning session and original authority for this delivery.');
+  const key = v2IssueKey(scope);
+  const verifyReservation = () => {
+    const latest = latestV2Attempt(readV2Attempts(journal, key));
+    assert(latest.attempt === admission.attempt && latest.record?.runId === ctx.runId &&
+      latest.reservation && [latest.reservation, latest.record].every((row) =>
+        digest(row.scope) === digest(scope) && digest(row.admission) === digest(admission) &&
+        digest(row.repairItem ?? null) === digest(ctx.args.repairItem ?? null)),
+    'Delivery reservation or native receipt is missing, superseded or mismatched.');
+  };
+  assert(scope.endpoint === 'merge' || scope.endpoint === 'ready' && operation === 'ready',
+    'Original Factory endpoint does not authorize this effect.');
+  verifyReservation();
+  const readNative = () => session.workflow.getRun(ctx.runId);
+  const before = await readNative();
+  assert(before?.runId === ctx.runId && before.status === 'running' && Number.isSafeInteger(before.attempt),
+    'The exact native Factory execution attempt is not running.');
+  const nativeAttempt = before.attempt;
+  const actor = await reality.readDeliveryActor({ signal: ctx.signal });
+  assert(actor.id === admission.actor.id && actor.login.toLowerCase() === scope.actor.toLowerCase(),
+    'GitHub account changed from the admitted owner.');
+  if (!cleanup) await observeRequest({ session, scope, action: admission.request.action, original: admission.request });
+  const after = await readNative();
+  assert(after?.runId === ctx.runId && after.attempt === nativeAttempt && after.status === 'running',
+    'Native Factory execution changed or stopped before delivery.');
+  verifyReservation();
+  ctx.signal?.throwIfAborted();
+  return { ...actor, nativeAttempt: after.attempt };
+}
+
 function defaultModels() {
   try {
     const config = readFactoryConfig();
@@ -132,13 +236,12 @@ export function formatV2Status(native, record, journal) {
   const prCell = res.prUrl
     ? `[PR #${res.pr}](${res.prUrl})${res.headSha ? ` (\`${res.headSha.slice(0, 7)}\`)` : ''}`
     : '—';
-  const currentPhase = native.currentPhase?.title ??
+  const currentPhase = res.planHold ? 'Plan' : native.currentPhase?.title ??
     native.phases?.findLast?.((p) => p.status === 'active' || p.status === 'running' || p.status === 'completed')?.title ??
     (native.status === 'completed' ? 'Settled' : 'Running');
   const statusLabel = native.status === 'completed' ? (res.status ?? 'completed') : native.status;
-  const progress = record.repairItem && journal
-    ? itemProgress(readItemEvidence(journal, record.repairItem.key), record.repairItem.maximum)
-    : res;
+  const evidence = record.repairItem && journal ? readItemEvidence(journal, record.repairItem.key) : null;
+  const progress = evidence ? itemProgress(evidence, record.repairItem.maximum) : res;
   const repairs = progress.repairs;
   const panels = progress.reviewPanels;
   const accounting = repairs ? [
@@ -147,7 +250,8 @@ export function formatV2Status(native, record, journal) {
     ...(res.reviewScope?.reason && res.reviewScope.reason !== panels.reason ? [`Review scope: ${res.reviewScope.mode} — ${res.reviewScope.reason}.`] : []),
   ] : [];
   const iterInfo = !repairs && Number.isSafeInteger(res.iterations) && res.iterations > 0 ? ` (${res.iterations} iter)` : '';
-  const detail = res.blocker
+  const outstanding = journal && outstandingDelivery(deliveryLedger(journal, scope).read());
+  const detail = outstanding ? `Outstanding native ${outstanding.intent.operation} intent; do not replay.` : res.blocker
     ? sanitizeText(res.blocker).replace(/\r?\n/g, ' ').slice(0, 300)
     : res.mergeCommit
       ? `Merged as ${res.mergeCommit.slice(0, 12)}`
@@ -155,6 +259,22 @@ export function formatV2Status(native, record, journal) {
         ? `Active phase: ${currentPhase}.`
         : `Status: ${statusLabel}${iterInfo}`;
   const decision = decisionStatus(journal, readDecision(journal, record.runId));
+  let ownerAction;
+  if (res.planHold && journal && Number.isSafeInteger(res.planHold.round)) {
+    const key = `${record.repairItem?.key ?? record.predecessorRunIds?.[0] ?? record.runId}:plan-v3`;
+    try {
+      const hold = journal.read(`${key}:hold:${res.planHold.round}`);
+      const finding = hold?.kind === res.planHold.kind && hold.finding;
+      if (finding && finding.id === res.planHold.finding) {
+        ownerAction = finding.kind === 'decision'
+          ? `${finding.action} Constraint from ${finding.source}: ${finding.requirement}. ` +
+            `Conflicting constraint from ${finding.opposingSource}: ${finding.opposingRequirement}.`
+          : `${finding.action}${finding.owner ? ` (owner: ${finding.owner})` : ''}`;
+      } else if (res.planHold.kind === 'planner' && hold?.kind === 'planner') {
+        ownerAction = journal.read(`${key}:planner-impediment:${res.planHold.round}`)?.reason;
+      }
+    } catch { /* The public summary never substitutes for the private receipt. */ }
+  }
 
   return [
     `Factory v2 status: ${statusLabel}`,
@@ -163,6 +283,16 @@ export function formatV2Status(native, record, journal) {
     '| --- | --- | --- | --- | --- | --- |',
     `| [Issue #${scope.issue}](${issueUrl}) | ${prCell} | ${scope.endpoint} | ${currentPhase} | ${statusLabel} | ${detail.replace(/\|/g, '&#124;')} |`,
     ...accounting,
+    ...(evidence?.panels.at(-1)?.evidenceVersion !== undefined ? [
+      `Recorded candidate findings still open: ${evidence.assessments.at(-1)?.outstanding?.length ?? 0}.`,
+      ...(evidence.assessments.at(-1)?.blocker ? ['Retained candidate evidence is incomplete or unverifiable; it cannot authorize delivery.'] : []),
+    ] : []),
+    ...(res.planProgress ? [planProgressText(res.planProgress)] : []),
+    ...(res.planHold ? [`Plan hold: ${res.planHold.kind}${res.planHold.finding ? ` (${res.planHold.lens}: ${res.planHold.finding})` : ''}.`] : []),
+    ...(ownerAction ? [`Private next action: ${sanitizeText(ownerAction).replace(/\s+/g, ' ')}`] : []),
+    ...(res.planHold && canContinuePlanHold(res.planHold.kind, res.planHold.round, record.planSettings?.maximum)
+      ? ['After supplying the missing evidence or correction, start a same-item continuation to use the remaining Plan rounds.']
+      : []),
     ...(record.decisionSuccessor ? [`Continued from developer request ${record.decisionSuccessor.requestId}; finite allowance added: ${record.decisionSuccessor.increment}.`] : []),
     ...(decision ? ['', formatDecisionStatus(decision)] : []),
   ].join('\n');
@@ -190,13 +320,20 @@ function reportRun(native, record, journal) {
   };
 }
 
-export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality }) {
+export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality,
+  observeRequest = observeV2Request,
+  verifyActor = (scope, signal) => createReality(scope).readDeliveryActor({ signal }),
+}) {
   const action = args.action;
-  assert(['start', 'status', 'resume', 'continue'].includes(action), `Unsupported Factory v2 action "${action}"`);
+  assert(['start', 'status', 'resume', 'promote', 'continue'].includes(action), `Unsupported Factory v2 action "${action}"`);
   if (action !== 'continue') assert(args.requestId === undefined, 'Decision request IDs require explicit continuation');
 
-  if (action === 'start') {
+  if (action === 'start' || action === 'promote') {
     const scope = bindV2Scope(args.scope);
+    const promoting = action === 'promote';
+    assert(!promoting || scope.endpoint === 'merge' &&
+      [args.phases, args.reviewLenses, args.planReviewLenses, args.maxIterations, args.checkpoint, args.scopes]
+        .every((value) => value === undefined), 'Promotion requires only fresh merge authority for the original draft.');
     assert(args.maxIterations === undefined || Number.isSafeInteger(args.maxIterations) &&
       args.maxIterations > 0 && args.maxIterations <= 10, 'Factory v2 maxIterations must be between 1 and 10');
     const normalizedPhases = normalizePhaseOverrides(args.phases);
@@ -218,6 +355,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       }
       const native = previousNative = await session.workflow.getRun(latest.record.runId);
       assert(native?.runId === latest.record.runId, 'Native run identity differs from the admission receipt');
+      assert(!native.workflowName || native.workflowName === workflowV2Name, 'Native run is not the bound Factory v2 workflow.');
       if (readDecision(journal, native.runId)) return reportRun(native, latest.record, journal);
       const attemptKey = `${baseKey}:attempt-${latest.attempt}`;
       if (latest.record.decisionSuccessor && (!journal.read(`${attemptKey}:decision-boundary-passed`) ||
@@ -231,6 +369,12 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       const isTerminal = ['completed', 'cancelled'].includes(native.status);
       const alreadyMerged = native.status === 'completed' && native.result?.status === 'merged';
       if (!isTerminal || alreadyMerged) {
+        assert(!promoting, 'Promotion requires a settled exact verified draft without an active successor.');
+        assert(endpointOf(latest.record.scope) === scope.endpoint &&
+          ['authorityRef', 'actor', 'base', 'branch', 'worktree', 'backend', 'mergeConsent'].every((field) =>
+            latest.record.scope[field] === scope[field]) &&
+          (!latest.record.admission || latest.record.admission.request.sessionId === session.sessionId),
+          'Same-item continuation must preserve the original endpoint and authority.');
         return {
           engine: 'v2',
           runId: latest.record.runId,
@@ -254,7 +398,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     };
     const sameDestination = (prior) => prior && prior.base === scope.base &&
       prior.branch === scope.branch && pathKey(prior.worktree) === pathKey(scope.worktree);
-    const matching = attempts.filter(({ record }) => sameDestination(record.scope));
+    const matching = attempts.filter(({ record }) => record && sameDestination(record.scope));
     const predecessor = matching.at(-1)?.record;
     const previousItem = predecessor?.repairItem ? predecessor : null;
     const legacy = predecessor && !previousItem;
@@ -262,9 +406,16 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     let predecessorRunIds;
     let prior;
     if (predecessor) {
-      assert(matching.every(({ record }) => ['actor', 'authorityRef', 'backend', 'worktree']
-        .every((key) => record.scope[key] === scope[key])),
-        'Same-item continuation must preserve the original actor, authority and execution owner.');
+      assert(matching.every(({ record, reservation }) => ['actor', 'backend', 'worktree']
+        .every((key) => record.scope[key] === scope[key]) &&
+        reservation && digest(reservation.scope) === digest(record.scope) &&
+        digest(reservation.admission ?? null) === digest(record.admission ?? null) &&
+        (!record.admission || record.admission.request.sessionId === session.sessionId)),
+        'Same-item continuation must preserve the original actor and execution owner.');
+      assert(promoting || endpointOf(predecessor.scope) === scope.endpoint &&
+        predecessor.scope.authorityRef === scope.authorityRef &&
+        (predecessor.scope.mergeConsent ?? null) === (scope.mergeConsent ?? null),
+        'Same-item continuation must preserve the original endpoint and authority.');
       const readSettled = async (record) => {
         const native = record.runId === previousNative?.runId ? previousNative : await session.workflow.getRun(record.runId);
         assert(native?.runId === record.runId && ['completed', 'cancelled'].includes(native.status),
@@ -272,6 +423,14 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         return native;
       };
       prior = await readSettled(predecessor);
+      if (promoting) {
+        assert(previousItem && predecessor === latest.record && scope.baseSha === predecessor.scope.baseSha && endpointOf(predecessor.scope) === 'draft' &&
+          prior.status === 'completed' && prior.result?.status === 'verified-draft' &&
+          prior.result.endpoint === 'draft' &&
+          journal.read(`${previousItem.repairItem.key}:draft:${previousItem.runId}`) &&
+          !attempts.some(({ record }) => record.scope.authorityRef === scope.authorityRef),
+          'Promotion requires the exact settled verified-draft item, retained proof and fresh authority.');
+      }
       if (prior.result?.status === 'merged') return {
         engine: 'v2', runId: prior.runId, nativeStatus: prior.status, result: prior.result,
         report: formatV2Status(prior, predecessor, journal),
@@ -309,6 +468,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         predecessorRunIds = [...runIds];
       }
     } else {
+      assert(!promoting, 'Promotion requires the original verified draft checkout, actor and branch.');
       assert(attempts.every(({ record: { scope: prior } }) => prior.authorityRef !== scope.authorityRef &&
         prior.branch !== scope.branch && pathKey(prior.worktree) !== pathKey(scope.worktree)),
       'Separate admission requires distinct authority, branch and worktree.');
@@ -318,20 +478,86 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       : legacy ? undefined : { key: `${baseKey}:item-${nextAttempt}`, maximum: resolveCorrectionBudget(readFactoryConfig(),
         args.maxIterations === undefined ? {} : { maximum: args.maxIterations, consumed: 0 }).maximum,
         admission: nextAttempt, attempt: nextAttempt };
+    let request = promoting ? undefined : predecessor?.admission?.request;
+    let actor;
+    let reconcileOnly = false;
+    if (!request && predecessor && !promoting && scope.endpoint !== 'draft') {
+      return { engine: 'v2', status: 'blocked', report: 'Legacy delivery continuation has no verified original request.' };
+    }
+    if (!predecessor || promoting || request) {
+      let observed;
+      try {
+        observed = await observeRequest({ session, scope, action: request?.action ?? action, original: request });
+      } catch (error) {
+        if (promoting || !predecessor?.admission || !isPausedQueue(scope, journal)) throw error;
+        // A stopped queue still needs read-only reconciliation and its narrow cleanup path.
+        observed = request;
+        reconcileOnly = true;
+      }
+      assert(observed?.id && observed.sessionId === session.sessionId &&
+        (!request || digest(observed) === digest(request)), 'Factory request does not match the owning session.');
+      if (!request) assert(!attempts.some(({ record }) => record.admission?.request?.id === observed.id),
+        'A distinct admission requires a new host-verified request.');
+      request = observed;
+      actor = await verifyActor(scope, invocation?.signal);
+      assert(actor?.login?.toLowerCase() === scope.actor.toLowerCase() && Number.isSafeInteger(actor.id) &&
+        (!predecessor?.admission?.actor || actor.id === predecessor.admission.actor.id),
+      'GitHub actor does not match the admitted owner.');
+    }
+    invocation?.signal?.throwIfAborted();
+    const admission = request ? { attempt: nextAttempt, request, actor } : undefined;
+    const promotion = promoting ? { runId: predecessor.runId, result: prior.result } : predecessor?.promotion;
+    const binding = {
+      scope,
+      ...(admission ? { admission } : {}),
+      ...(promotion ? { promotion } : {}),
+      ...(reconcileOnly ? { reconcileOnly } : {}),
+      ...(repairItem ? { repairItem } : { legacyMaximum, legacyAllowance: predecessor?.legacyAllowance ?? 0, predecessorRunIds }),
+    };
+    assert(args.reviewTopology === undefined || ['consolidated', 'separate'].includes(args.reviewTopology),
+      'Review topology must be consolidated or separate.');
+    const reviewTopology = predecessor ? predecessor.reviewTopology : args.reviewTopology ?? 'consolidated';
+    assert(!predecessor || matching.every(({ reservation, record }) =>
+      reservation?.reviewTopology === reviewTopology && record.reviewTopology === reviewTopology &&
+      (!reviewTopology || Array.isArray(predecessor.reviewLenses) && Array.isArray(reservation.reviewLenses) &&
+        Array.isArray(record.reviewLenses) && digest(reservation.reviewLenses) === digest(predecessor.reviewLenses) &&
+        digest(record.reviewLenses) === digest(predecessor.reviewLenses))),
+    'Retained review topology or candidate lenses disagree with the original admission.');
+    assert(!predecessor || args.reviewTopology === undefined || args.reviewTopology === (reviewTopology ?? 'separate'),
+      'Same-item continuation must preserve the admitted review topology.');
     const inheritedLenses = previousItem?.reviewLenses ?? (legacy ? prior.args?.reviewLenses : undefined);
-    const reviewLenses = args.reviewLenses ?? inheritedLenses;
+    const reviewLenses = args.reviewLenses ?? inheritedLenses ?? (reviewTopology ? defaultReviewLenses : undefined);
+    assert(!predecessor || !reviewTopology || digest(reviewLenses) === digest(inheritedLenses),
+      'Same-item continuation must preserve the admitted candidate lenses.');
     if (reviewLenses !== undefined) {
       assert(Array.isArray(reviewLenses) && reviewLenses.length > 0 && reviewLenses.length <= 8 &&
         reviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
         new Set(reviewLenses).size === reviewLenses.length, 'Review lenses must be distinct nonempty identifiers.');
     }
+    const inheritedPlan = predecessor?.planSettings ?? (predecessor ? {
+        maximum: prior.args?.maxPlanRounds ?? 3,
+        lenses: prior.args?.planReviewLenses ?? prior.args?.reviewLenses ?? defaultReviewLenses,
+    } : undefined);
+    const planSettings = {
+        maximum: args.maxPlanRounds ?? inheritedPlan?.maximum ?? 3,
+        lenses: args.planReviewLenses ?? inheritedPlan?.lenses ?? reviewLenses ?? defaultReviewLenses,
+        ...(!predecessor || inheritedPlan?.contextProtocol === 1 ? { contextProtocol: 1 } : {}),
+    };
+    assert(Number.isSafeInteger(planSettings.maximum) && planSettings.maximum >= 1 && planSettings.maximum <= 5,
+        'Plan rounds must be between 1 and 5.');
+    assert(Array.isArray(planSettings.lenses) && planSettings.lenses.length > 0 && planSettings.lenses.length <= 8 &&
+        planSettings.lenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
+        new Set(planSettings.lenses).size === planSettings.lenses.length, 'Plan lenses must be distinct nonempty identifiers.');
+    assert(!inheritedPlan || digest(inheritedPlan) === digest(planSettings),
+        'Same-item continuation must preserve the admitted Plan round allowance and lenses.');
     const reserveKey = attemptReservationKey(baseKey, nextAttempt);
     const reserved = journal.claim(reserveKey, {
       version: 2,
       engine: 'v2',
       attempt: nextAttempt,
-      scope,
-      ...(repairItem ? { repairItem } : { legacyMaximum, legacyAllowance: predecessor?.legacyAllowance ?? 0, predecessorRunIds }),
+      ...binding,
+      planSettings,
+      ...(reviewTopology && { reviewTopology, reviewLenses }),
       reservedAt: Date.now(),
     });
     if (!reserved) {
@@ -344,24 +570,27 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       };
     }
 
+    const phaseSettings = normalizedPhases ?? previousItem?.phaseSettings;
     const workflowArgs = {
-      scope,
+      ...binding,
       ...(args.repoDir ? { repoDir: args.repoDir } : {}),
       publishPlan: args.publishPlan === true,
       ...(repairItem ? { repairItem } : {
         maxIterations: legacyMaximum + (predecessor?.legacyAllowance ?? 0),
         predecessorRunIds,
       }),
-      ...(args.maxPlanRounds !== undefined ? { maxPlanRounds: args.maxPlanRounds } : {}),
+      maxPlanRounds: planSettings.maximum,
+      ...(planSettings.contextProtocol && { planContextProtocol: planSettings.contextProtocol }),
+      ...(reviewTopology && { reviewTopology }),
       ...(reviewLenses !== undefined ? { reviewLenses } : {}),
-      ...(args.planReviewLenses !== undefined ? { planReviewLenses: args.planReviewLenses } : {}),
-      ...(normalizedPhases ? { phases: normalizedPhases } : {}),
+      planReviewLenses: planSettings.lenses,
+      ...(phaseSettings ? { phases: phaseSettings } : {}),
       models: models ?? defaultModels(),
       ...(predecessor?.workflowArgs?.productDecisionRunId && { productDecisionRunId: predecessor.workflowArgs.productDecisionRunId }),
     };
     return admit({ session, journal, workflowV2, baseKey, attempt: nextAttempt, workflowArgs, record: {
-      scope, ...(repairItem ? { repairItem, ...(reviewLenses ? { reviewLenses } : {}) }
-        : { legacyMaximum, legacyAllowance: predecessor?.legacyAllowance ?? 0, predecessorRunIds }),
+      ...binding, planSettings, ...(reviewTopology && { reviewTopology }),
+      ...(repairItem && { ...(reviewLenses && { reviewLenses }), ...(phaseSettings && { phaseSettings }) }),
     } });
   }
 
@@ -387,6 +616,25 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       request.sessionId && request.sessionId === session.sessionId &&
       invocation?.sessionId === session.sessionId && !invocation.agentId,
     'Decision is stale, mismatched, already continued or not owned by this root session.');
+    const originalAdmission = latest.record.admission;
+    const verifyOriginalAuthority = async () => {
+      assert(latest.reservation && digest(latest.reservation.scope) === digest(request.scope) &&
+        digest(latest.reservation.admission ?? null) === digest(originalAdmission ?? null) &&
+        !latest.record.reconcileOnly && !latest.record.promotion,
+      'The decision predecessor does not have a valid original reservation.');
+      if (!originalAdmission) {
+        assert(request.scope.endpoint === 'draft', 'Legacy continuation cannot grant ready or merge authority.');
+        return;
+      }
+      const original = originalAdmission.request;
+      assert(original.sessionId === session.sessionId, 'Decision predecessor belongs to another owning session.');
+      const observed = await observeRequest({ session, scope: request.scope, action: original.action, original });
+      const actor = await verifyActor(request.scope, invocation.signal);
+      assert(digest(observed) === digest(original) && actor?.id === originalAdmission.actor.id &&
+        actor.login.toLowerCase() === request.scope.actor.toLowerCase(),
+      'Original request or executing actor changed before decision continuation.');
+    };
+    await verifyOriginalAuthority();
     const hold = await executionModeHold(session);
     if (hold) return hold;
     const detail = await session.workflow.getRunDetail(native.runId);
@@ -405,7 +653,10 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const previousArgs = latest.record.workflowArgs ?? native.args;
     assert(previousArgs && digest(previousArgs.scope) === digest(request.scope), 'Predecessor execution settings are missing or changed.');
     const reality = realityFactory({ ...request.scope, repoDir: previousArgs.repoDir });
-    const verify = () => verifyDecisionCandidate(request, { reality, scope: request.scope, signal: invocation.signal });
+    const verify = async () => {
+      await verifyOriginalAuthority();
+      return verifyDecisionCandidate(request, { reality, scope: request.scope, signal: invocation.signal });
+    };
     await askDecision({ session, journal, request, signal: invocation.signal, verify });
     const answer = readDecisionAnswer(journal, request);
     if (!answer || answer.selection === 'hold') return reportRun(native, latest.record, journal);
@@ -417,20 +668,23 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const attempt = latest.attempt + 1;
     const increment = answer.selection === 'grant-one' && request.kind === 'exhaustion' ? 1 : 0;
     const decisionSuccessor = { fromRunId: native.runId, requestId: request.id, increment, attempt };
-    const { scope, repairItem: priorItem, reviewLenses } = latest.record;
+    const { scope, repairItem: priorItem, reviewLenses, planSettings, reviewTopology, phaseSettings } = latest.record;
     const repairItem = priorItem && { ...priorItem, predecessor: native.runId, attempt, maximum: priorItem.maximum + increment };
     const legacyMaximum = repairItem ? undefined : latest.record.legacyMaximum ?? request.budget.maximum;
     const legacyAllowance = repairItem ? undefined : (latest.record.legacyAllowance ?? 0) + increment;
     const predecessorRunIds = repairItem ? undefined : [...new Set([...(previousArgs.predecessorRunIds ?? []), native.runId])];
     assert(request.budget.maximum === (priorItem?.maximum ?? legacyMaximum + legacyAllowance - increment),
       'Decision budget differs from its predecessor admission.');
-    const record = { scope, decisionSuccessor, ...(repairItem ? { repairItem, reviewLenses }
+    const admission = originalAdmission && { ...originalAdmission, attempt };
+    const record = { scope, decisionSuccessor, ...(admission && { admission }), planSettings,
+      ...(reviewTopology && { reviewTopology }), ...(phaseSettings && { phaseSettings }),
+      ...(repairItem ? { repairItem, reviewLenses }
       : { legacyMaximum, legacyAllowance, predecessorRunIds }) };
     if (!journal.claim(attemptReservationKey(baseKey, attempt), { version: 2, engine: 'v2', attempt,
       ...record, reservedAt: Date.now() })) {
       return { engine: 'v2', status: 'admission-conflict', report: 'This decision already reserved a successor. Inspect exact issue status.' };
     }
-    const workflowArgs = { ...previousArgs, scope, decisionSuccessor,
+    const workflowArgs = { ...previousArgs, scope, decisionSuccessor, ...(admission && { admission }),
       ...(request.kind === 'tradeoff' && { productDecisionRunId: request.runId }),
       ...(repairItem ? { repairItem } : { maxIterations: legacyMaximum + legacyAllowance, predecessorRunIds }) };
     return admit({ session, journal, workflowV2, baseKey, attempt, workflowArgs, record });
@@ -438,6 +692,11 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   if (action === 'resume') {
     if (readDecision(journal, native.runId)) return reportRun(native, latest.record, journal);
     assert(['paused', 'halted', 'error'].includes(native.status), `Factory v2 run ${latest.record.runId} is ${native.status}, not resumable`);
+    const { scope, admission } = latest.record;
+    assert(latest.reservation && digest(latest.reservation.scope) === digest(scope) &&
+      digest(latest.reservation.admission ?? null) === digest(admission ?? null) &&
+      (!admission || admission.request.sessionId === session.sessionId),
+      'Original Factory reservation or owner could not be verified.');
     const hold = await executionModeHold(session);
     if (hold) return hold;
     invocation?.signal?.throwIfAborted();
