@@ -14,6 +14,7 @@ import { byteHash, readItemEvidence, reviewLimits } from '../com.github.copilot/
 import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageWriter, writeCandidateIndex, writeCandidateOutcome }
   from '../com.github.copilot/extensions/factory-draft-runner/v2/candidate-store.mjs';
 import { defineAutonomousWorkflow as currentWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
+import { createV2Reporter } from '../com.github.copilot/extensions/factory-draft-runner/v2/progress.mjs';
 import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
 import manifest from '../com.github.copilot/extensions/factory-draft-runner/extension.json' with { type: 'json' };
 
@@ -130,7 +131,9 @@ function makeFakeReality(overrides = {}) {
     actor: 'alice',
     async readIssue() { return state.issue; },
     async readRemoteRef() { return state.baseSha; },
-    async findPrByBranch() { return state.pr; },
+    async findPrByBranch(branch) {
+      return state.pr && { baseRef: 'main', headRef: branch, baseRepoFullName: 'octo/demo', ...state.pr };
+    },
     async readPr() {
       return state.pr && { baseRef: state.pr.baseRef ?? 'main', headRef: 'feat/42-autonomous', headRepoFullName: 'octo/demo',
         baseRepoFullName: 'octo/demo', ...state.pr, baseSha: state.baseSha };
@@ -320,23 +323,129 @@ test('sanitize redacts recognizable secrets without mangling prose', () => {
   assert.equal(clipTail('abcdef', 3), '...[truncated]\ndef');
 });
 
-test('v2 happy path: draft mode keeps plan private by default and settles verified-draft', async () => {
-  const { state, realityFactory } = makeFakeReality();
-  const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
-  const { ctx, getInputCalls, phases, logs } = makeFakeContext({ scope: makeScope({ endpoint: 'draft', baseSha: INPUT_SHA }) }, async (_prompt, { label }) => {
-    if (label.startsWith('v2:plan:')) return { plan: '## Plan\nEdit `src/index.mjs` and add tests.', blocked: false, reason: '' };
-    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Clear, minimal, and complete.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
-    if (label.startsWith('v2:build:')) {
-      state.headSha = HEAD_SHA_1;
-      state.commitsAhead = 1;
-      return { done: true, summary: `Implemented change and committed. Local scratch hash: ${INPUT_SHA}.`, blocked: false, reason: '' };
-    }
-    if (label.startsWith('v2:review:')) return { verdict: 'clean', summary: 'Looks solid.', blockingFindings: '', advisoryNotes: '', conflictDetail: '' };
-    throw new Error(`Unexpected label: ${label}`);
+const progressTime = Date.parse('2026-12-12T04:06:25.987Z');
+function liveEvents(logs, report, issue = 42) {
+  assert.equal(logs.at(-1), report);
+  return logs.slice(0, -1).map((line) => {
+    const fields = line.split(' | ');
+    assert.equal(fields.length, 8, line);
+    assert.match(fields[0], new RegExp(`^\\[\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ\\] Issue #${issue}$`));
+    assert.match(fields[1], /^(none|PR #[1-9]\d*)$/);
+    assert.ok(fields.slice(2, 6).every(Boolean));
+    assert.ok([...fields[3]].length <= 48, line);
+    assert.match(fields[6], /^(—|(?:\d+:)?\d+:\d\d)$/);
+    assert.match(fields[7], /^(Pending AIC|Unavailable AIC|No model call|\d+(?:\.\d+)?(?:e[+-]\d+)? AIC) \|$/);
+    assert.doesNotMatch(line, /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+    return fields.slice(1);
   });
+}
 
-  const out = await wf.run(ctx);
-  assert.equal(out.status, 'verified-draft');
+test('v2 reporter emits exact fixed fields, item-local verified PR and event timing/usage', () => {
+  const logs = [];
+  function reporter(issue) {
+    return createV2Reporter({ ctx: { log: (line) => logs.push(line) }, scope: makeScope({ issue }), now: () => progressTime,
+      modelName: (id) => id === 'catalog-review-id' ? 'Catalog Review Model' : undefined });
+  }
+  const first = reporter(212);
+  const second = reporter(213);
+  first.logPhase('Plan', 'started', 'Private plan summary, not a live field.', {
+    statusLabel: 'Drafting plan', model: 'gpt-6.2-sol', reasoningEffort: 'high', elapsedMs: 163_999, usage: 'pending', pr: 999,
+  });
+  first.observeVerifiedPr('999');
+  first.logPhase('Plan', 'blocked', '', { usage: 'complete', elapsedMs: -1, aiCredits: -1 });
+  first.observeVerifiedPr(123);
+  first.logPhase('Review', 'passed', '', {
+    statusLabel: 'Review passed', model: 'catalog-review-id', reasoningEffort: 'medium', elapsedMs: 6_323_000, aiCredits: 42.5,
+  });
+  first.observeVerifiedPr(456);
+  first.logDiagnostic('Build', 'Candidate published', { elapsedMs: 0 });
+  second.logEntry('Started');
+  first.logPhase('Review', 'passed', '', { model: 'claude-opus-4.6', reasoningEffort: 'xhigh', elapsedMs: 3_600_000, aiCredits: 0 });
+  first.logPhase('Review', 'passed', '', { reasoningEffort: 'none', elapsedMs: 3_599_999, aiCredits: 0.00001 });
+  first.logDiagnostic('Test', 'Passed', { elapsedMs: NaN });
+  assert.deepEqual(logs, [
+    '[2026-12-12T04:06:25Z] Issue #212 | none | Plan | Drafting plan | GPT 6.2 Sol | High | 2:43 | Pending AIC |',
+    '[2026-12-12T04:06:25Z] Issue #212 | none | Plan | Blocked | Unknown | Unknown | — | Unavailable AIC |',
+    '[2026-12-12T04:06:25Z] Issue #212 | PR #123 | Review | Review passed | Catalog Review Model | Medium | 1:45:23 | 42.5 AIC |',
+    '[2026-12-12T04:06:25Z] Issue #212 | PR #123 | Build | Candidate published | — | — | 0:00 | No model call |',
+    '[2026-12-12T04:06:25Z] Issue #213 | none | Factory | Started | — | — | — | No model call |',
+    '[2026-12-12T04:06:25Z] Issue #212 | PR #123 | Review | Passed | Claude Opus 4.6 | Extra high | 1:00:00 | 0 AIC |',
+    '[2026-12-12T04:06:25Z] Issue #212 | PR #123 | Review | Passed | Unknown | None | 59:59 | 0.00001 AIC |',
+    '[2026-12-12T04:06:25Z] Issue #212 | PR #123 | Test | Passed | — | — | — | No model call |',
+  ]);
+});
+
+test('v2 reporter redacts and bounds malformed live fields independently of summary recording', () => {
+  const logs = [];
+  const ctx = { log: (line) => logs.push(line) };
+  const reporter = createV2Reporter({ ctx, scope: makeScope(), now: () => progressTime,
+    modelName: () => '\x1b[31mModel\x1b[0m|\u2028 token=ghp_1234567890abcdefghijklmnopqrstuvwx' });
+  reporter.logPhase('Plan|\r\n\u2029\0next', 'observed', 'Detailed but redacted evidence.', {
+    statusLabel: `ghp_1234567890abcdefgh\x1b[4mijklmnopqrstuvwx | ${'🔍'.repeat(70)}`,
+    usage: 'complete', reasoningEffort: 'High\r\n|',
+  });
+  const [line] = logs;
+  const fields = line.split(' | ');
+  assert.equal(fields.length, 8);
+  assert.equal(fields[2], 'Plan¦ next');
+  assert.match(fields[3], /^\[REDACTED: token\] ¦ 🔍/u);
+  assert.equal([...fields[3]].length, 48);
+  assert.match(fields[4], /^Model¦ token=\[REDACTED/u);
+  assert.equal(fields[5], 'Unknown');
+  assert.doesNotMatch(line, /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|ghp_123456|ijklmnopqrstuvwx/u);
+
+  ctx.log = () => { throw new Error('Disconnected log sink'); };
+  reporter.logPhase('Test', 'passed', 'Keep passing check details in the summary.');
+  assert.match(reporter.formatFinishTable({ status: 'verified-draft', endpoint: 'draft' }), /Keep passing check details/);
+});
+
+test('v2 happy path: private Plan, compact logs through a retry, and verified draft despite a throwing sink', async () => {
+  async function run({ throwing = false, mismatch = false } = {}) {
+    const { state, realityFactory } = makeFakeReality();
+    let clock = progressTime;
+    let reads = 0;
+    const wf = defineAutonomousWorkflow({ now: () => clock, realityFactory: () => {
+      const reality = realityFactory();
+      return { ...reality, async readPr(...args) {
+        const live = await reality.readPr(...args);
+        return mismatch && ++reads === 1 ? { ...live, number: 999, headSha: HEAD_SHA_2 } : live;
+      } };
+    }, sleep: async () => {} });
+    const calls = [];
+    const { ctx, getInputCalls, phases, logs } = makeFakeContext({
+      scope: makeScope({ endpoint: 'draft', baseSha: INPUT_SHA }),
+      reviewLenses: ['architecture'],
+      phases: { plan: { model: 'gpt-6.2-sol', reasoningEffort: 'high' },
+        review: { model: 'claude-opus-4.6', reasoningEffort: 'max' } },
+    }, async (_prompt, { label }) => {
+      calls.push(label);
+      if (label.startsWith('v2:plan:')) {
+        if (label.endsWith('try-1')) {
+          clock += 163_950;
+          throw new Error('PRIVATE_RETRY_ERROR |\r\n\u2028 ghp_1234567890abcdefghijklmnopqrstuvwx');
+        }
+        return { plan: '## Plan\nEdit `src/index.mjs` and add tests.', blocked: false, reason: '' };
+      }
+      if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Clear, minimal, and complete.' };
+      if (label.startsWith('v2:build:')) {
+        state.headSha = HEAD_SHA_1;
+        state.commitsAhead = 1;
+        return { done: true, summary: `Implemented change and committed. Local scratch hash: ${INPUT_SHA}.`, blocked: false, reason: '' };
+      }
+      if (label.startsWith('v2:review:')) {
+        clock += 6_323_000;
+        return { verdict: 'clean', summary: 'Looks solid.', aiCredits: 42.5 };
+      }
+      throw new Error(`Unexpected label: ${label}`);
+    });
+    if (throwing) ctx.log = (line) => { logs.push(line); throw new Error('Host log channel disconnected'); };
+    const out = await wf.run(ctx);
+    return { out, state, calls, logs, phases, inputCalls: getInputCalls() };
+  }
+
+  const baseline = await run();
+  const { out, state, calls, logs, phases, inputCalls } = baseline;
+  assert.equal(out.status, 'verified-draft', out.blocker);
   assert.equal(out.endpoint, 'draft');
   assert.equal(out.pr, 101);
   assert.equal(out.headSha, HEAD_SHA_1);
@@ -345,24 +454,38 @@ test('v2 happy path: draft mode keeps plan private by default and settles verifi
   assert.equal(state.reviews.length, 1);
   assert.equal(state.readyCalls, 0);
   assert.equal(state.mergeCalls, 0);
-  assert.equal(getInputCalls(), 0);
-  // Verify granular phase sequence & rich host-session logging (#173 + #174)
+  assert.equal(inputCalls, 0);
+  assert.deepEqual(calls.filter((label) => label.startsWith('v2:plan:')), ['v2:plan:r1:try-1', 'v2:plan:r1:try-2']);
   assert.deepEqual(
     phases.map((p) => p.name),
     ['Discover', 'Plan', 'Review', 'Build', 'Test', 'Review', 'Prove'],
   );
-  const start = logs.find((line) => line.includes('Factory v2: Started.'));
-  assert.ok(start.includes(`Base main (${INPUT_SHA.slice(0, 7)}).`));
-  assert.ok(!start.includes('/commit/'));
-  const workerLog = logs.find((line) => line.includes('Completed implement (1 commit(s) ahead).'));
-  assert.ok(workerLog && !workerLog.includes('/commit/'));
-  assert.ok(logs.every((line) => !line.includes(`Local scratch hash: ${INPUT_SHA}`)));
-  assert.ok(logs.some((line) => line.includes(`Pushed ${commitLink(PUBLIC_ROOT, HEAD_SHA_1)}`)));
-  assert.ok(logs.includes(out.report));
+  const events = liveEvents(logs, out.report);
+  assert.deepEqual(events[0], ['none', 'Factory', 'Started', '—', '—', '—', 'No model call |']);
+  assert.ok(events.some((row) => row.join(' | ') === 'none | Plan | Drafting plan (1/3) | GPT 6.2 Sol | High | — | Pending AIC |'));
+  assert.ok(events.some((row) => row.join(' | ') === 'none | Plan | Attempt failed (1/3); retrying | GPT 6.2 Sol | High | 2:43 | Unavailable AIC |'));
+  assert.ok(events.some((row) => row.join(' | ') === 'PR #101 | Review | Review passed | Claude Opus 4.6 | Maximum | 1:45:23 | Unavailable AIC |'));
+  const published = events.findIndex(([, phase, status]) => phase === 'Build' && status === 'Published candidate');
+  assert.ok(published > 0);
+  assert.ok(events.slice(0, published).every(([pr]) => pr === 'none'));
+  assert.ok(events.slice(published).every(([pr]) => pr === 'PR #101'));
+  assert.ok(events.some(([, phase, status]) => phase === 'Prove' && status === 'Proof published'));
+  assert.doesNotMatch(logs.join('\n'), /PRIVATE_RETRY_ERROR|ghp_123456|Local scratch hash|42\.5 AIC/);
+  assert.match(out.report, /Completed implement \(1 commit\(s\) ahead\)/);
   assert.ok(out.report.includes(`[PR #101](${PUBLIC_ROOT}/pull/101) (${commitLink(PUBLIC_ROOT, HEAD_SHA_1)})`));
   assert.ok(out.report.includes(`main @ ${commitLink(PUBLIC_ROOT, BASE_SHA)}`));
+  assert.ok(out.report.includes(`[Review](${out.reviewUrl})`));
+  assert.ok(out.report.includes(`[Proof](${out.proofUrl})`));
   assert.match(out.report, /\| Phase \| Status \| Summary \| Elapsed \| AIC \| Model \| Thinking \|/);
   assert.match(out.report, /\| \*\*Total\*\* \|/);
+  assert.deepEqual(await run({ throwing: true }), baseline);
+
+  const mismatched = await run({ mismatch: true });
+  assert.equal(mismatched.out.status, 'verified-draft', mismatched.out.blocker);
+  const mismatchEvents = liveEvents(mismatched.logs, mismatched.out.report);
+  assert.ok(mismatchEvents.some(([pr, , status]) => pr === 'none' && status === 'Publication not verified'));
+  assert.ok(mismatchEvents.some(([pr, , status]) => pr === 'PR #101' && status === 'Review passed'));
+  assert.ok(mismatchEvents.every(([pr]) => pr !== 'PR #999'));
 });
 
 test('v2 happy path: publishPlan=true publishes plan comment and merge mode merges exact HEAD', async () => {
@@ -387,8 +510,9 @@ test('v2 happy path: publishPlan=true publishes plan comment and merge mode merg
   assert.equal(out.status, 'merged');
   assert.equal(out.endpoint, 'merge');
   assert.equal(out.mergeCommit, MERGE_SHA);
-  assert.ok(logs.some((line) => line.includes(`Merged PR #101 as ${commitLink(PUBLIC_ROOT, MERGE_SHA)}.`)));
+  assert.ok(liveEvents(logs, out.report).some(([pr, phase, status]) => pr === 'PR #101' && phase === 'Deliver' && status === 'PR merged'));
   assert.ok(out.report.includes(`Merge commit: ${commitLink(PUBLIC_ROOT, MERGE_SHA)}`));
+  assert.ok(out.report.includes(`[Plan](${out.planUrl})`));
   assert.equal(out.issueClosed, true);
   assert.ok(out.planUrl);
   assert.equal(state.comments.length, 2); // plan comment + proof comment
@@ -564,7 +688,7 @@ test('v2 reality-first resume: already-merged Enterprise PR links the fork head 
   assert.equal(out.status, 'merged');
   assert.equal(out.mergeCommit, MERGE_SHA);
   assert.equal(agentCalls, 0);
-  assert.ok(logs.some((line) => line.includes(`is already merged as ${commitLink(ENTERPRISE_ROOT, MERGE_SHA)}.`)));
+  assert.ok(liveEvents(logs, out.report).some(([pr, phase, status]) => pr === 'PR #101' && phase === 'Discover' && status === 'PR already merged'));
   assert.ok(out.report.includes(`[PR #101](${ENTERPRISE_ROOT}/pull/101) (${commitLink(FORK_ROOT, HEAD_SHA_1)})`));
   assert.ok(out.report.includes(`Merge commit: ${commitLink(ENTERPRISE_ROOT, MERGE_SHA)}`));
   assert.ok(out.report.includes(`| Discover | Passed | PR #101 is already merged as ${commitLink(ENTERPRISE_ROOT, MERGE_SHA)}. |`));
@@ -609,9 +733,8 @@ test('v2 never links an unpublished successor or an ambiguous PR revision', asyn
     });
     const out = await defineAutonomousWorkflow({ realityFactory }).run(ctx);
     assert.equal(out.status, 'blocked');
-    const testLog = logs.find((line) => line.includes('Test: Failed.'));
-    assert.ok(testLog.includes(`(\`${headSha.slice(0, 7)}\`)`));
-    assert.ok(!testLog.includes('/commit/'));
+    assert.ok(liveEvents(logs, out.report).some(([, phase, status]) => phase === 'Test' && status === 'Failed'));
+    assert.ok(out.report.includes(`(\`${headSha.slice(0, 7)}\`)`));
     assert.ok(!out.report.includes(`/commit/${headSha}`));
     assert.ok(out.report.includes(`Unverified hash: ${INPUT_SHA}`));
     assert.ok(!out.report.includes(`/commit/${INPUT_SHA}`));
@@ -720,9 +843,9 @@ test('v2 detects base movement right before merge and syncs/re-verifies before m
   assert.equal(out.headSha, HEAD_SHA_2);
   assert.equal(out.baseSha, BASE_SHA_2);
   const integrated = `Merged latest ${base} (${commitLink(ENTERPRISE_ROOT, BASE_SHA_2)}) cleanly`;
-  assert.ok(logs.some((line) => line.includes(integrated)));
+  assert.ok(liveEvents(logs, out.report).some(([, phase, status]) => phase === 'Address (sync)' && status === 'Base synced'));
   assert.ok(out.report.includes(integrated));
-  assert.ok(logs.some((line) => line.includes(`Pushed ${commitLink(ENTERPRISE_ROOT, HEAD_SHA_2)}`)));
+  assert.ok(out.report.includes(commitLink(ENTERPRISE_ROOT, HEAD_SHA_2)));
   assert.ok(out.report.includes(`Merge commit: ${commitLink(ENTERPRISE_ROOT, MERGE_SHA)}`));
   assert.equal(state.mergeCalls, 2);
   // Proof posted for HEAD_SHA_1, then again for HEAD_SHA_2 after base sync
@@ -1539,8 +1662,8 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.equal(result.planHold, undefined, 'Candidate-review hold must not be reported as a Plan failure');
     assert.equal(result.planProgress.closed.length, 2);
     assert.deepEqual(result.planProgress.open, []);
-    assert.match(logs.join('\n'), /round 1 \(full\): new [a-f0-9]+, [a-f0-9]+; open/);
-    assert.match(logs.join('\n'), /round 2 \(delta\): new [a-f0-9]+; open [a-f0-9]+, [a-f0-9]+; closed [a-f0-9]+/);
+    assert.match(result.report, /round 1 \(full\): new [a-f0-9]+, [a-f0-9]+; open/);
+    assert.match(result.report, /round 2 \(delta\): new [a-f0-9]+; open [a-f0-9]+, [a-f0-9]+; closed [a-f0-9]+/);
     assert.doesNotMatch(JSON.stringify({ result, logs, comments: fx.state.comments, reviews: fx.state.reviews }), /PRIVATE_(PLAN_TEXT|FINDING_PROSE)|UNRELATED_PRIVATE/);
   });
 
@@ -2163,10 +2286,15 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
               totalLines: 1, blobHash: byteHash(Buffer.from(text)), text };
           },
         });
-        const admission = await fx.start({ reviewTopology: 'consolidated', maxPlanRounds: 1 });
+        const admission = await fx.start({ reviewTopology: 'consolidated', maxPlanRounds: 1,
+          phases: { review: { model: 'catalog-review-id', reasoningEffort: 'low' } } });
         const lenses = fx.runs.get(admission.runId).args.planReviewLenses;
         const contextRanges = [{ path: 'src/index.mjs' }];
-        let rejected = 0, pages = 0, builds = 0, start = 0, end = 0;
+        let rejected = 0, pages = 0, builds = 0, start = 0, end = 0, catalogReads = 0;
+        fx.session.rpc.model = { list: async () => {
+          catalogReads++;
+          return { list: [{ id: 'catalog-review-id', displayName: 'Catalog Reviewer' }] };
+        } };
         const result = await fx.run(admission, (_prompt, { label }) => {
           if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state); }
           return cleanReview({ lensCoverage: lenses, contextRanges: [] });
@@ -2195,6 +2323,11 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
           assert.equal(result.status, 'verified-draft', result.blocker);
           assert.ok(rejected && pages > 1);
           assert.deepEqual([start, end, builds], [1, 1, 1]);
+          const logs = fx.runs.get(admission.runId).logs;
+          const events = liveEvents(logs, result.report, result.issue);
+          assert.ok(events.some((row) => row.join(' | ') === 'none | Review | Using fallback reviewer route | — | — | — | No model call |'));
+          assert.ok(events.some((row) => row.slice(0, 5).join(' | ') === 'PR #101 | Review | Review passed | Catalog Reviewer | Low'));
+          assert.equal(catalogReads, 1, 'Progress must not request a catalog for display');
         } else {
           assert.equal(result.planHold?.kind, 'incomplete', result.blocker);
           assert.match(result.blocker, {
@@ -4164,7 +4297,8 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
             const native = fx.runs.get('candidate-1');
             const settledAt = Date.now();
             native.agents.push({ runId: native.runId, label, status: 'completed', agentId: 'a1', toolCallId: 't1',
-              startedAt: settledAt, completedAt: settledAt });
+              startedAt: settledAt, completedAt: settledAt, consumedNanoAiu: 42_500_000_000,
+              model: { resolved: 'gpt-6.2-astra' }, reasoningEffort: { resolved: 'high' } });
           }
           if (behavior === 'failed without changes') throw new Error('Settled worker failed without changes');
           throw Object.assign(new Error('Worker disconnected after dispatch'), { name: 'AbortError' });
@@ -4177,6 +4311,10 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         const result = await fx.run(first, work);
         assert.equal(result.repairs.consumed, 1);
         assert.equal(fx.state.pr, null);
+        if (behavior === 'failed without changes') {
+          assert.ok(liveEvents(fx.runs.get(first.runId).logs, result.report, result.issue)
+            .some((row) => row.join(' | ') === 'none | Address | No usable worker result | GPT 6.2 Astra | High | 0:00 | 42.5 AIC |'));
+        }
       } else {
         await assert.rejects(fx.run(first, work), { name: 'AbortError' });
         fx.runs.get(first.runId).status = 'cancelled';
@@ -4493,7 +4631,11 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       assert.equal(handoffTestKeys(fx, admission).length, fail ? 1 : 2);
       assert.equal(result.status, fail ? 'blocked' : 'verified-draft', result.blocker);
       assert.deepEqual([fx.state.pushCalls, fx.state.reviews.length, fx.state.comments.length], fail ? [0, 0, 0] : [1, 1, 1]);
-      if (fail) assert.ok(fx.runs.get(admission.runId).logs.some((line) => line.includes('Post-sync validation failed (npm test)')));
+      if (fail) {
+        assert.ok(liveEvents(fx.runs.get(admission.runId).logs, result.report, result.issue)
+          .some(([, phase, status]) => phase === 'Test' && status === 'Post-sync Test failed'));
+        assert.match(result.report, /Post-sync validation failed \(npm test\)/);
+      }
       else assert.match(fx.state.comments[0].body, new RegExp(`${HEAD_SHA_2}.*${BASE_SHA_2}`));
     });
   });
