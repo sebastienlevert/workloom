@@ -9,7 +9,7 @@ import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/se
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
-import { byteHash, exactUtf8, reviewLimits, sectionPatch, validContextPath } from './evidence.mjs';
+import { byteHash, exactUtf8, reviewLimits, sectionPatch, validContextPath, validSourceSelector } from './evidence.mjs';
 
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
@@ -124,6 +124,17 @@ function parseJson(raw, label) {
 
 function isSha(value) {
   return typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+}
+
+function exactInventory(buffer) {
+  const files = [];
+  for (let offset = 0; offset < buffer.length;) {
+    const next = buffer.indexOf(0, offset);
+    assert(next > offset, 'Expected nonempty NUL-terminated Git paths.');
+    files.push(exactUtf8(buffer.subarray(offset, next)));
+    offset = next + 1;
+  }
+  return files;
 }
 
 function assertMeasurement({ bytes, hash, buffer }, limit) {
@@ -431,39 +442,54 @@ export function createReality({
     });
   }
 
-  async function readDiff({ worktree, baseSha, headSha, maxBytes = reviewLimits.deltaInline, signal }) {
+  async function readDiff({ worktree, baseSha, headSha, maxBytes = reviewLimits.deltaInline, signal, evidenceVersion }) {
     if (!isSha(baseSha) || !isSha(headSha)) throw new Error('Review diff requires exact revisions.');
-    const gitDiff = (flags, measureStdout) => exec('git', ['--no-pager', 'diff', '--no-ext-diff', '--no-textconv',
+    const legacy = evidenceVersion === undefined;
+    assert(legacy || evidenceVersion === 1, 'Unsupported candidate evidence version.');
+    const patchCapacity = legacy ? reviewLimits.patchBytes : bufferLimits.MAX_LENGTH;
+    const inventoryCapacity = legacy ? reviewLimits.inventoryBytes : bufferLimits.MAX_LENGTH;
+    const gitDiff = (flags, measureStdout) => exec('git', ['--no-pager', ...(!legacy ? ['--no-replace-objects'] : []),
+      'diff', '--no-ext-diff', '--no-textconv',
       '--no-color', '--no-renames', '--ignore-submodules=none', '--submodule=short', ...flags, baseSha, headSha, '--'],
-    { cwd: worktree, signal, measureStdout });
-    const measured = await gitDiff(['--binary', '--full-index'], reviewLimits.patchBytes);
+    { cwd: worktree, signal, measureStdout, ...(!legacy && measureStdout !== undefined && { timeout: 0 }) });
+    const measured = await gitDiff(['--binary', '--full-index'], patchCapacity);
     const { bytes, hash, buffer } = measured;
-    assertMeasurement(measured, reviewLimits.patchBytes);
+    assertMeasurement(measured, patchCapacity);
     const evidence = { bytes, hash, fromSha: baseSha, headSha };
-    if (!buffer) return { ...evidence, problem: { missing: 'entire patch', limit: `${reviewLimits.patchBytes} patch bytes` } };
+    if (!buffer) return { ...evidence, problem: { missing: 'entire patch', limit: legacy ? `${patchCapacity} patch bytes` : 'native Git byte buffer capacity' } };
     let patch;
+    let sections;
     let files;
-    try { patch = exactUtf8(buffer); }
+    try {
+      if (bytes <= maxBytes || legacy) patch = exactUtf8(buffer);
+      if (bytes > maxBytes) sections = sectionPatch(buffer, hash, { legacy });
+    }
     catch { return { ...evidence, problem: { missing: 'exact patch text', limit: 'strict UTF-8 round-trip' } }; }
     let inventory;
     try {
-      inventory = await gitDiff(['--name-only', '-z'], reviewLimits.inventoryBytes);
-      assertMeasurement(inventory, reviewLimits.inventoryBytes);
+      inventory = await gitDiff(['--name-only', '-z'], inventoryCapacity);
+      assertMeasurement(inventory, inventoryCapacity);
     } catch (error) {
       if (signal?.aborted) throw error;
       return { ...evidence, problem: { missing: 'complete file inventory', limit: 'successful Git inventory read' } };
     }
     if (!inventory.buffer) return { ...evidence, problem: {
-      missing: `file inventory (${inventory.bytes} bytes)`, limit: `${reviewLimits.inventoryBytes} inventory bytes`,
+      missing: `file inventory (${inventory.bytes} bytes)`, limit: legacy ? `${inventoryCapacity} inventory bytes` : 'native Git byte buffer capacity',
     } };
     try {
-      const raw = exactUtf8(inventory.buffer);
-      if (raw && !raw.endsWith('\0')) throw new Error('Expected NUL-terminated paths.');
-      files = raw ? raw.slice(0, -1).split('\0') : [];
-      if (files.some((file) => !file)) throw new Error('Empty path in Git inventory.');
+      files = exactInventory(inventory.buffer);
     } catch { return { ...evidence, problem: { missing: 'exact NUL-delimited file inventory', limit: 'strict UTF-8 round-trip' } }; }
-    const broadImpact = /^(?:GIT binary patch|(?:(?:new|deleted) file |old |new )mode (?:120000|160000)|index .* (?:120000|160000)\r?$|Submodule )/m.test(patch);
-    const common = { ...evidence, files, broadImpact };
+    const broadPattern = /^(?:GIT binary patch|(?:(?:new|deleted) file |old |new )mode (?:120000|160000)|index .* (?:120000|160000)\r?$|Submodule )/m;
+    // Mode/index records are whole short lines; the overlap also catches headers split across long-line sections.
+    const broadImpact = patch !== undefined ? broadPattern.test(patch)
+      : sections?.some(({ text, start, end }, i) => {
+        const previous = sections[i - 1];
+        const begin = previous?.start ?? start;
+        const left = begin && buffer[begin - 1] !== 10 ? '\0' : '';
+        const right = end < bytes.length && buffer[end] !== 10 ? '\0' : '';
+        return broadPattern.test(`${left}${previous?.text ?? ''}${text}${right}`);
+      });
+    const common = { ...evidence, files, broadImpact, ...(!legacy && { evidenceVersion, inventoryBytes: inventory.bytes, inventoryHash: inventory.hash }) };
     if (bytes <= maxBytes) {
       let stat;
       try { ({ stdout: stat } = await gitDiff(['--stat'])); }
@@ -474,13 +500,56 @@ export function createReality({
       }
       return { ...common, stat, patch, truncated: false };
     }
-    const sections = sectionPatch(buffer, hash);
     return sections ? { ...common, sections, truncated: false } : { ...evidence, problem: {
       missing: 'complete section inventory', limit: `${reviewLimits.sections} review sections`,
     } };
   }
 
-  async function readReviewContext({ worktree, revision, path, start, end, signal }) {
+  async function readReviewContext({ worktree, revision, path, start, end, signal, evidenceVersion }) {
+    if (evidenceVersion === 1) {
+      if (!isSha(revision) || !validSourceSelector({ path, start, end })) throw new Error('Invalid pinned source selector.');
+      const get = (args, measureStdout) => exec('git', ['--no-pager', '--no-replace-objects', ...args],
+        { cwd: worktree, signal, measureStdout, timeout: 0 });
+      const tree = await get(['ls-tree', '-z', '--full-tree', revision, '--', `:(literal)${path}`], bufferLimits.MAX_LENGTH);
+      assertMeasurement(tree, bufferLimits.MAX_LENGTH);
+      const entry = tree.buffer && /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t([^\0]+)\0$/u.exec(exactUtf8(tree.buffer));
+      if (!entry || entry[3] !== path) throw new Error('Pinned regular source blob unavailable.');
+      const object = entry[2];
+      const blob = await get(['cat-file', 'blob', object], bufferLimits.MAX_LENGTH);
+      assertMeasurement(blob, bufferLimits.MAX_LENGTH);
+      const capacity = () => Object.assign(new Error('Pinned source exceeds native Node.js capacity.'), { code: 'candidate_source_capacity' });
+      if (!blob.buffer) throw capacity();
+      const oid = createHash(object.length === 40 ? 'sha1' : 'sha256').update(`blob ${blob.bytes}\0`).update(blob.buffer).digest('hex');
+      if (oid !== object) throw new Error('Pinned Git blob identity mismatch.');
+      if (blob.buffer.includes(0)) throw new Error('Pinned source is not text.');
+      const first = start ?? 1;
+      let totalLines = 0, from = 0, to = blob.bytes;
+      for (let offset = 0; offset < blob.bytes;) {
+        if (++totalLines === first) from = offset;
+        const newline = blob.buffer.indexOf(10, offset);
+        offset = newline < 0 ? blob.bytes : newline + 1;
+        if (totalLines === end) to = offset;
+      }
+      if (first > totalLines && (totalLines || start !== undefined || end !== undefined)) {
+        throw new Error('Pinned range starts after end of file.');
+      }
+      if (from || to < blob.bytes) {
+        const decoder = new TextDecoder('utf-8', { fatal: true });
+        const chunkBytes = 64 * 1024;
+        for (let offset = 0; offset < blob.bytes; offset += chunkBytes) {
+          signal?.throwIfAborted();
+          decoder.decode(blob.buffer.subarray(offset, offset + chunkBytes), { stream: true });
+        }
+        decoder.decode();
+      }
+      const range = blob.buffer.subarray(from, to);
+      let text;
+      try { text = exactUtf8(range); }
+      catch (error) { if (error?.code === 'ERR_STRING_TOO_LONG' || error instanceof RangeError) throw capacity(); throw error; }
+      return { revision, path, start: first, end: Math.min(end ?? totalLines, totalLines), totalLines, object,
+        blobHash: blob.hash, blobBytes: blob.bytes, offset: from, rangeHash: byteHash(range), text };
+    }
+    assert(evidenceVersion === undefined, 'Unsupported candidate evidence version.');
     if (!isSha(revision) || typeof path !== 'string' || Buffer.byteLength(path) > 1024 ||
         /[\0\\]/.test(path) || path.split('/').some((part) => !part || part === '.' || part === '..') ||
         !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 ||
@@ -616,9 +685,17 @@ export function createReality({
     return digest(native.reads);
   }
 
-  async function readChangedFiles({ worktree, fromSha, toSha, signal }) {
+  async function readChangedFiles({ worktree, fromSha, toSha, signal, evidenceVersion }) {
     if (!fromSha || !toSha || fromSha === toSha) return [];
     if (!isSha(fromSha) || !isSha(toSha)) throw new Error('Changed files require exact revisions.');
+    if (evidenceVersion === 1) {
+      const measured = await exec('git', ['--no-pager', '--no-replace-objects', 'diff', '--name-only', '--no-renames',
+        '--ignore-submodules=none', '-z', fromSha, toSha, '--'],
+      { cwd: worktree, signal, measureStdout: bufferLimits.MAX_LENGTH, timeout: 0 });
+      assertMeasurement(measured, bufferLimits.MAX_LENGTH);
+      if (!measured.buffer) throw new Error('Exact changed-file inventory exceeds native Git byte buffer capacity.');
+      return exactInventory(measured.buffer);
+    }
     const raw = await git(worktree, ['diff', '--name-only', '--no-renames', '-z', fromSha, toSha, '--'], { signal });
     return raw.split('\0').filter(Boolean);
   }
@@ -707,16 +784,18 @@ export function createReality({
 
   async function readValidationInput({ worktree, revision, path, signal }) {
     assert(isSha(revision), 'Validation inputs require exact Git revisions.');
-    const { stdout: text } = await exec('git', ['--no-pager', 'ls-tree', '--full-tree', '-z', revision, '--', path],
+    const { stdout: text } = await exec('git', ['--no-pager', '--no-replace-objects', 'ls-tree', '--full-tree', '-z', revision, '--', `:(literal)${path}`],
       { cwd: worktree, signal });
     if (!text) return null;
     const entry = /^(100644|100755) blob ([a-f0-9]{40})\t([^\0]+)\0$/.exec(text);
     assert(entry?.[3] === path, `${path} must be a regular file at ${revision}.`);
     const limit = reviewLimits.blobBytes;
-    const blob = await exec('git', ['--no-pager', 'cat-file', 'blob', entry[2]],
+    const blob = await exec('git', ['--no-pager', '--no-replace-objects', 'cat-file', 'blob', entry[2]],
       { cwd: worktree, signal, measureStdout: limit });
     assertMeasurement(blob, limit);
     assert(blob.buffer, `${path} exceeds the validation input limit.`);
+    assert(createHash('sha1').update(`blob ${blob.bytes}\0`).update(blob.buffer).digest('hex') === entry[2],
+      `${path} does not match its pinned Git blob.`);
     return exactUtf8(blob.buffer);
   }
 

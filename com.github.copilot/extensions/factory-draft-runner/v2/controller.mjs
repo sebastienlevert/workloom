@@ -136,9 +136,8 @@ export function formatV2Status(native, record, journal) {
     native.phases?.findLast?.((p) => p.status === 'active' || p.status === 'running' || p.status === 'completed')?.title ??
     (native.status === 'completed' ? 'Settled' : 'Running');
   const statusLabel = native.status === 'completed' ? (res.status ?? 'completed') : native.status;
-  const progress = record.repairItem && journal
-    ? itemProgress(readItemEvidence(journal, record.repairItem.key), record.repairItem.maximum)
-    : res;
+  const evidence = record.repairItem && journal ? readItemEvidence(journal, record.repairItem.key) : null;
+  const progress = evidence ? itemProgress(evidence, record.repairItem.maximum) : res;
   const repairs = progress.repairs;
   const panels = progress.reviewPanels;
   const accounting = repairs ? [
@@ -178,6 +177,10 @@ export function formatV2Status(native, record, journal) {
     '| --- | --- | --- | --- | --- | --- |',
     `| [Issue #${scope.issue}](${issueUrl}) | ${prCell} | ${scope.endpoint} | ${currentPhase} | ${statusLabel} | ${detail.replace(/\|/g, '&#124;')} |`,
     ...accounting,
+    ...(evidence?.panels.at(-1)?.evidenceVersion !== undefined ? [
+      `Recorded candidate findings still open: ${evidence.assessments.at(-1)?.outstanding?.length ?? 0}.`,
+      ...(evidence.assessments.at(-1)?.blocker ? ['Retained candidate evidence is incomplete or unverifiable; it cannot authorize delivery.'] : []),
+    ] : []),
     ...(res.planProgress ? [planProgressText(res.planProgress)] : []),
     ...(res.planHold ? [`Plan hold: ${res.planHold.kind}${res.planHold.finding ? ` (${res.planHold.lens}: ${res.planHold.finding})` : ''}.`] : []),
     ...(ownerAction ? [`Private next action: ${sanitizeText(ownerAction).replace(/\s+/g, ' ')}`] : []),

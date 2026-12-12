@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,8 +10,10 @@ import { createController, defineDraftWorkflow } from '../com.github.copilot/ext
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { handleV2Action, v2IssueKey } from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
-import { byteHash, reviewLimits } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
-import { defineAutonomousWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
+import { byteHash, readItemEvidence, reviewLimits } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
+import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageWriter, writeCandidateIndex, writeCandidateOutcome }
+  from '../com.github.copilot/extensions/factory-draft-runner/v2/candidate-store.mjs';
+import { defineAutonomousWorkflow as currentWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
 import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
 import manifest from '../com.github.copilot/extensions/factory-draft-runner/extension.json' with { type: 'json' };
 
@@ -24,6 +27,8 @@ const PUBLIC_ROOT = 'https://github.com/octo/demo';
 const ENTERPRISE_ROOT = 'https://git.example.test/octo/demo';
 const FORK_ROOT = 'https://git.example.test/Outside/demo-fork';
 const commitLink = (root, sha) => `[\`${sha.slice(0, 7)}\`](${root}/commit/${sha})`;
+// Retain the pre-upgrade fixture producer so historical receipts are tested under their original format.
+const defineAutonomousWorkflow = (options) => currentWorkflow({ legacyCandidateProtocol: true, ...options });
 
 function makeScope(overrides = {}) {
   return {
@@ -1378,7 +1383,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.match(feedback[0].body, /Guard against empty input/);
   });
 
-  function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), fixtureJournal, ...realityOverrides } = {}) {
+  function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), fixtureJournal, modern = false, ...realityOverrides } = {}) {
     const receipts = new Map();
     const journal = fixtureJournal ?? {
       read: (key) => receipts.get(key),
@@ -1395,24 +1400,28 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
         body: 'Original acceptance: keep dispatch and coverage guards and observe bounded cadence.', state: 'open',
         url: `https://github.com/octo/demo/issues/${scope.issue}` } },
     });
-    const workflow = defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {} });
+    const workflow = defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {}, legacyCandidateProtocol: !modern });
+    const nextWorkflow = currentWorkflow({ journal, realityFactory, sleep: async () => {} });
     const runs = new Map();
     const session = {
+      sessionId: 'session-224',
       rpc: { mode: { async get() { return 'autopilot'; } } },
       workflow: {
         async start(_wf, { args }) {
-          const run = { runId: `candidate-${runs.size + 1}`, status: 'running', liveAgentCount: 0, agents: [], args };
+          const run = { runId: `candidate-${runs.size + 1}`, status: 'running', liveAgentCount: 0, agents: [], args,
+            workflowName: workflowV2Name, revision: 1, currentPhase: { title: 'Review' } };
           runs.set(run.runId, run);
           return run;
         },
         async getRun(runId) { return runs.get(runId); },
         async getRunDetail(runId) { return runs.get(runId); },
+        async listRuns() { return { runs: [...runs.values()], omittedOlder: 0 }; },
         async resume(runId) { const run = runs.get(runId); run.status = 'running'; return run; },
       },
     };
     const action = (args) => handleV2Action({ session, journal, args });
     const start = (options = {}) => action({ action: 'start', scope, maxIterations: maximum, reviewTopology: 'separate', ...options });
-    const run = async (admission, handler, { pause, planHandler, afterContext, ...args } = {}) => {
+    const run = async (admission, handler, { pause, planHandler, afterContext, useCurrent, ...args } = {}) => {
       const native = runs.get(admission.runId);
       const { ctx, phases, logs } = makeFakeContext({ ...native.args, ...args }, async (prompt, opts) => {
         if (planHandler && (opts.label.startsWith('v2:plan:') || opts.label.startsWith('v2:plan-review:'))) return planHandler(prompt, opts);
@@ -1423,12 +1432,14 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       afterContext?.(ctx);
       Object.assign(ctx, { runId: native.runId, session, pause });
       Object.assign(native, { phases, logs });
-      const result = await workflow.run(ctx);
+      const result = await (useCurrent ? nextWorkflow : workflow).run(ctx);
       native.status = 'completed';
+      native.canResume = false;
+      native.revision++;
       native.result = result;
       return result;
     };
-    return { state, runs, journal, start, run, action, workflow, reviewerName: Object.keys(workflow.agents)[0] };
+    return { state, runs, journal, start, run, action, workflow, session, reviewerName: Object.keys(workflow.agents)[0] };
   }
 
   const cleanReview = (extra = {}) => ({
@@ -2338,6 +2349,385 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     largeFile('cursor.mjs', `NEW_CURSOR_CONTRACT(${'x'.repeat(28_750)})`);
   const largeFull = largeFile('runtime.mjs', `PINNED_RUNTIME(${'🧭'.repeat(54_000)})`);
   const sectionClean = (extra = {}) => cleanReview({ relatedSections: [], contextRanges: [], ...extra });
+  const pageId = (prompt) => /^Candidate evidence page: ([a-f0-9]{64})\./m.exec(prompt)?.[1];
+  const dimensionsFor224 = ['architecture', 'engineering', 'security'];
+  const candidateFinding224 = 'Skipping a mandatory dispatch loses the accepted completion signal.';
+  const candidatePlan224 = (_prompt, { label }) => label.startsWith('v2:plan:')
+    ? { plan: '## [scope] Scope\nPRIVATE_224_PLAN: implement the original acceptance.', blocked: false }
+    : { verdict: 'clean', lensCoverage: dimensionsFor224 };
+
+  function candidateGit224(t, { inventory = false } = {}) {
+    const root = join(process.cwd(), `.factory-224-${randomUUID()}`);
+    const worktree = join(root, 'repo');
+    mkdirSync(worktree, { recursive: true });
+    t.after(() => rmSync(root, { force: true, recursive: true }));
+    const git = (...args) => execFileSync('git', ['-C', worktree, ...args], { maxBuffer: 64 * 1024 * 1024 });
+    git('init', '--quiet', '--initial-branch=main');
+    git('config', 'user.name', 'Fixture');
+    git('config', 'user.email', 'fixture@example.test');
+    git('config', 'core.autocrlf', 'false');
+    const put = (path, text) => writeFileSync(join(worktree, path), text);
+    const commit = (message) => {
+      git('add', '--all');
+      git('commit', '--quiet', '-m', message);
+      return git('rev-parse', 'HEAD').toString().trim();
+    };
+    mkdirSync(join(worktree, 'src'));
+    put('src/index.mjs', 'export const revision = "base";\n');
+    for (let file = 0; file < 10; file++) {
+      put(`src/source-${file}.mjs`, Array.from({ length: file === 8 ? 3600 : 401 }, (_, index) =>
+        `// file ${file} line ${index + 1} 🌐 ${'🧪'.repeat(file === 8 ? 38 : 1)}\n`).join(''));
+    }
+    put('src/empty.mjs', '');
+    const base = commit('base');
+    put('src/index.mjs', 'export const revision = "predecessor";\n');
+    const predecessor = commit('predecessor');
+    put('src/index.mjs', 'export const revision = "inline-successor";\n');
+    const inline = commit('inline successor');
+    git('switch', '--quiet', '-c', 'fixture-sectioned', predecessor);
+    put('src/index.mjs', `// LONG_START ${'🧪'.repeat(inventory ? 117_000 : 43_000)} CANDIDATE_LATE_SENTINEL\n`);
+    if (inventory) {
+      put('src/zz-binary.dat', Buffer.from([0, 1, 2, 255]));
+      for (let i = 0; i < 520; i++) put(`src/p${String(i).padStart(4, '0')}-${'q'.repeat(131)}.mjs`, `// item ${i}\n`);
+    }
+    const sectioned = commit('sectioned successor');
+    const real = createReality({ host: 'github.com', repository: 'octo/demo', actor: 'alice' });
+    return { root, worktree, git, base, predecessor, inline, sectioned, real, journal: openJournal(join(root, 'session')) };
+  }
+
+  function candidateScenario224(repo, options = {}) {
+    return beginRepairScenario({ modern: true, fixtureJournal: repo.journal,
+      scope: makeScope({ issue: 224, baseSha: repo.base, worktree: repo.worktree }),
+      initial: { baseSha: repo.base, headSha: repo.base },
+      readDiff: (_state, params) => repo.real.readDiff(params),
+      readReviewContext: (_state, params) => repo.real.readReviewContext(params),
+      isAncestor: (_state, params) => repo.real.isAncestor(params),
+      ...options,
+    });
+  }
+
+  const candidateRequest224 = Array.from({ length: 10 }, (_, i) => ({
+    revision: ['from', 'base', 'head'][i % 3], path: `src/source-${i}.mjs`,
+    ...(i < 8 ? { start: 40, end: 351 } : {}),
+  }));
+  const contextFollowup224 = [{ revision: 'head', path: 'src/empty.mjs' },
+    { revision: 'head', path: 'src/source-0.mjs', start: 390, end: 600 }];
+
+  test('#224 real Git context requests work in full and delta, inline, sectioned and synthesis', async (t) => {
+    const repo = candidateGit224(t);
+    for (const [mode, layout, topology] of [
+      ['full', 'inline', 'consolidated'], ['delta', 'inline', 'consolidated'], ['delta', 'inline', 'separate'],
+      ['full', 'sectioned', 'consolidated'], ['delta', 'sectioned', 'consolidated'],
+    ]) await t.test(`${mode} ${layout} ${topology}`, async () => {
+      const journal = openJournal(join(repo.root, `${mode}-${layout}-${topology}`));
+      const fx = candidateScenario224(repo, { fixtureJournal: journal });
+      const admission = await fx.start({ reviewTopology: topology, reviewLenses: dimensionsFor224 });
+      const role = { name: fx.reviewerName };
+      const consolidated = topology === 'consolidated';
+      const unit = consolidated ? '@consolidated' : 'architecture';
+      const head = repo[layout];
+      const sequence = mode === 'delta' ? 2 : 1;
+      const turns = new Map();
+      const id = digest([unit, candidateFinding224]).slice(0, 16);
+      const close = { id, status: 'verified-resolved', evidence: 'Traced the exact caller through the pinned comparison.' };
+      const result = await fx.run(admission, async (prompt, opts) => {
+        const { label } = opts;
+        if (label.startsWith('v2:build:')) return buildHead(fx.state, mode === 'delta' ? repo.predecessor : head);
+        if (label.startsWith('v2:address:')) return buildHead(fx.state, head);
+        assert.equal(opts.agent, consolidated ? role : undefined);
+        const reply = (extra = {}) => sectionClean({ ...(consolidated && { lensCoverage: dimensionsFor224 }),
+          ...(pageId(prompt) && { contextPage: pageId(prompt) }), ...extra });
+        const responsible = label.includes(`:${unit}:`);
+        if (!label.includes(`:panel-${sequence}:`)) {
+          return responsible ? reply({ verdict: 'changes_requested',
+            findings: [consolidated ? { text: candidateFinding224, lenses: ['architecture'] } : candidateFinding224] }) : reply();
+        }
+        if (!responsible) return reply();
+        const stage = /:section-(\w+)/.exec(label)?.[1] ?? 'inline';
+        if (!['inline', '1', 'final'].includes(stage)) return reply();
+        assert.match(prompt, new RegExp(`from ${mode === 'delta' ? repo.predecessor : repo.base}, head ${head}, base ${repo.base}`));
+        const turn = turns.get(stage) ?? 0;
+        turns.set(stage, turn + 1);
+        if (turn === 0) return reply({ lensCoverage: [], contextRanges: candidateRequest224,
+          relatedSections: stage === '1' ? [2, 3, 4] : stage === 'final' ? [1, 2, 3, 4] : [],
+          contextNote: 'Need to check all ten pinned caller paths together.' });
+        if (turn === 1) {
+          for (let i = 0; i < 10; i++) {
+            assert.match(prompt, new RegExp(`src/source-${i}\\.mjs`));
+            assert.ok(prompt.includes(`// file ${i} line ${i < 8 ? 351 : i === 8 ? 3600 : 401} 🌐`));
+          }
+          if (stage !== 'inline') assert.match(prompt, /Exact patch section 4/);
+          return reply({ contextRanges: contextFollowup224, contextNote: 'Ten source requests verified, need EOF and empty-file check.' });
+        }
+        assert.equal(turn, 2);
+        assert.match(prompt, /src\/empty\.mjs" lines 1–0; 0 file lines/);
+        assert.match(prompt, /requested end 600, shortened at EOF/);
+        assert.match(prompt, /Ten source requests verified/);
+        return reply({ ...(mode === 'delta' && stage !== '1' && { dispositions: [close] }) });
+      }, { planHandler: candidatePlan224, ...(consolidated && { afterContext(ctx) { ctx.agents = { [fx.reviewerName]: role }; } }) });
+      assert.equal(result.status, 'verified-draft', result.blocker);
+      assert.equal(result.repairs.consumed, Number(mode === 'delta'));
+      assert.equal(result.planProgress.round, 1);
+      assert.deepEqual([...turns], layout === 'inline' ? [['inline', 3]] : [['1', 3], ['final', 3]]);
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      assert.equal(evidence.panels.at(-1).layout, layout);
+      assert.equal(evidence.panels.at(-1).mode, mode);
+      assert.equal(evidence.panels.at(-1).evidenceVersion, 1);
+      assert.equal(evidence.reviews.at(-1).resolved.length, Number(mode === 'delta'));
+      assert.equal(journal.keysWithPrefix(`${key}:section-review:`).length, 0);
+      assert.doesNotMatch(JSON.stringify(result), /PRIVATE_224_PLAN|CANDIDATE_LATE_SENTINEL|file 8 line/);
+    });
+  });
+
+  test('#224 native capacity pages initial inventory, patch and requested source to exact Git EOF', async (t) => {
+      const repo = candidateGit224(t, { inventory: true });
+      const fx = candidateScenario224(repo);
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      const pages = new Set();
+      const attempts = new Set();
+      const blocks = new Map();
+      let rejections = 0;
+      let requested = false;
+      const result = await fx.run(admission, async (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state, repo.sectioned);
+        assert.equal(attempts.has(label), false, 'Capacity fallback never reuses a native label for different evidence');
+        attempts.add(label);
+        const input = Buffer.from(prompt);
+        if (input.length > 5_000) {
+          rejections++;
+          throw Object.assign(new Error('Native capacity diagnostic'), { code: 'payload_too_large' });
+        }
+        const id = pageId(prompt);
+        if (id) {
+          assert.equal(pages.has(id), false, 'Each acknowledged page is bound to its ordered evidence');
+          pages.add(id);
+        }
+        for (const match of prompt.matchAll(/^## (Exact patch section \d+: .*?|Complete file inventory \(ordered JSON\)|Pinned source [^\n]+) \(byte offset (\d+), (\d+) bytes\)\n/gm)) {
+          const [, title, rawOffset, length] = match;
+          const offset = Buffer.byteLength(prompt.slice(0, match.index + match[0].length));
+          const previous = blocks.get(title) ?? { offset: 0, parts: [] };
+          assert.equal(Number(rawOffset), previous.offset);
+          const part = input.subarray(offset, offset + Number(length));
+          assert.equal(Buffer.from(part.toString()).equals(part), true, 'Split on UTF-8 boundaries');
+          previous.offset += part.length;
+          previous.parts.push(part);
+          blocks.set(title, previous);
+        }
+        const ask = label.includes(':section-final:') && !requested && !prompt.includes('More evidence is pending.');
+        requested ||= ask;
+        return sectionClean({ lensCoverage: dimensionsFor224,
+          ...(id || ask ? { contextPage: id, contextNote: 'Previous evidence inspected.' } : {}),
+          ...(ask && { contextRanges: [{ revision: 'head', path: 'src/source-8.mjs' }] }) });
+      }, { planHandler: candidatePlan224 });
+      assert.equal(result.status, 'verified-draft', result.blocker);
+      assert.ok(rejections > 0);
+      assert.ok(pages.size > reviewLimits.calls, `${pages.size} acknowledged pages`);
+      const patch = Buffer.concat([...blocks].filter(([title]) => title.startsWith('Exact patch')).flatMap(([, { parts }]) => parts));
+      const actual = repo.git('diff', '--binary', '--full-index', '--no-renames', repo.base, repo.sectioned, '--');
+      assert.ok(actual.length > reviewLimits.patchBytes);
+      assert.deepEqual(patch, actual);
+      assert.match(patch.toString(), /CANDIDATE_LATE_SENTINEL[\s\S]*GIT binary patch/);
+      const inventory = JSON.parse(Buffer.concat(blocks.get('Complete file inventory (ordered JSON)').parts).toString());
+      const actualInventory = repo.git('diff', '--name-only', '--no-renames', '-z', repo.base, repo.sectioned, '--');
+      assert.ok(actualInventory.length > reviewLimits.inventoryBytes);
+      assert.deepEqual(Buffer.from(`${inventory.join('\0')}\0`), actualInventory);
+      assert.ok(requested);
+      const source = Buffer.concat([...blocks].find(([title]) => title.startsWith('Pinned source '))[1].parts);
+      assert.ok(source.length > reviewLimits.blobBytes);
+      assert.deepEqual(source, repo.git('show', `${repo.sectioned}:src/source-8.mjs`));
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(repo.journal, key);
+      assert.ok(evidence.panels[0].sections.count > reviewLimits.sections);
+      assert.deepEqual(evidence.reviews[0].round.files, inventory);
+      assert.equal(repo.journal.read(`${key}:review:1`).round, undefined);
+      assert.equal(repo.journal.read(`${key}:panel:1`).manifest, undefined);
+    });
+
+  test('#224 invalid, denied, repeated and unfit evidence cannot decide or repair a candidate', async (t) => {
+      const repo = candidateGit224(t);
+      const cases = [
+        ['duplicate', /no progress/], ['unknown section', /not inventoried/], ['missing file', /unavailable/],
+        ['denied', /was denied/], ['wrong revision', /pinned revision/], ['wrong hash', /hash verification/],
+        ['wrong extent', /pinned revision/], ['missing ack', /acknowledge the exact/], ['foreign ack', /acknowledge the exact/],
+        ['incomplete coverage', /lacks valid coverage/], ['premature final', /carry forward observations/],
+        ['changed acceptance', /acceptance changed/i], ['changed policy', /policy changed/],
+        ['no capacity', /smallest admissible/], ['budget', /test host budget/], ['cancelled', /test cancelled/],
+      ];
+      for (const [mode, expected] of cases) await t.test(mode, async () => {
+        const journal = openJournal(join(repo.root, mode));
+        const abort = new AbortController();
+        const fx = candidateScenario224(repo, { fixtureJournal: journal,
+          async readReviewContext(_state, params) {
+            if (mode === 'denied') throw Object.assign(new Error('PRIVATE_224_PLAN'), { code: 'EACCES' });
+            const result = await repo.real.readReviewContext(params);
+            if (mode === 'wrong revision') result.revision = repo.sectioned;
+            if (mode === 'wrong hash') result.rangeHash = '0'.repeat(64);
+            if (mode === 'wrong extent') result.end += 1;
+            return result;
+          },
+        });
+        const admission = await fx.start({ reviewTopology: 'consolidated' });
+        const ranges = [{ revision: 'head', path: mode === 'missing file' ? 'PRIVATE_224_PLAN.mjs' : 'src/source-0.mjs', start: 3, end: 90 }];
+        const decide = async (prompt, { label }) => {
+          if (label.startsWith('v2:build:')) return buildHead(fx.state, repo.inline);
+          assert.match(label, /^v2:review:/, 'Evidence requests never allow a corrective source dispatch');
+          if (mode === 'no capacity' || mode === 'premature final' && Buffer.byteLength(prompt) > 1_700) {
+            throw Object.assign(new Error('Native capacity diagnostic'), { code: 'context_length_exceeded' });
+          }
+          if (mode === 'budget') throw Object.assign(new Error('test host budget'), { data: { code: 'workflow_limit_reached' } });
+          if (mode === 'cancelled') {
+            abort.abort(Object.assign(new Error('test cancelled'), { name: 'AbortError' }));
+            abort.signal.throwIfAborted();
+          }
+          if (mode === 'changed acceptance' || mode === 'changed policy') {
+            if (mode === 'changed acceptance') fx.state.issue.body = 'Different acceptance outside the admitted scope.';
+            else fx.state.policy = 'different-policy';
+            return sectionClean({ lensCoverage: dimensionsFor224, contextPage: pageId(prompt) });
+          }
+          const id = pageId(prompt);
+          if (mode === 'premature final' || mode === 'incomplete coverage') {
+            return sectionClean({ lensCoverage: mode === 'incomplete coverage' ? ['architecture'] : dimensionsFor224, ...(id && { contextPage: id }) });
+          }
+          if (!label.includes(':page-')) return sectionClean({ contextPage: id, findings: [{ text: candidateFinding224, lenses: ['architecture'] }],
+            contextRanges: mode === 'unknown section' ? [] : ranges, relatedSections: mode === 'unknown section' ? [999] : [],
+            contextNote: 'Need exact evidence before deciding.' });
+          return sectionClean({ lensCoverage: dimensionsFor224,
+            ...(mode !== 'missing ack' && { contextPage: mode === 'foreign ack' ? 'a'.repeat(64) : id }),
+            ...(mode === 'duplicate' && { contextRanges: ranges, contextNote: 'Same request again.' }) });
+        };
+        const work = fx.run(admission, decide, { planHandler: candidatePlan224, afterContext(ctx) { ctx.signal = abort.signal; } });
+        if (mode === 'cancelled' || mode === 'budget') await assert.rejects(work, expected);
+        else {
+          const result = await work;
+          assert.equal(result.status, 'blocked');
+          assert.match(result.blocker, expected);
+          assert.equal(result.repairs.consumed, 0);
+          assert.doesNotMatch(JSON.stringify(result), /PRIVATE_224_PLAN|file 0 line/);
+        }
+        assert.equal(fx.state.reviews.length, 0);
+        assert.equal(fx.state.comments.length, 0);
+        if (!['cancelled', 'budget', 'premature final', 'no capacity', 'incomplete coverage', 'changed acceptance', 'changed policy'].includes(mode)) {
+          const key = fx.runs.get(admission.runId).args.repairItem.key;
+          const evidence = readItemEvidence(journal, key);
+          assert.equal(evidence.assessments[0].outstanding[0].text, candidateFinding224);
+          assert.equal(evidence.candidatePanels.get(1).coverage, null);
+        }
+      });
+  });
+  test('#224 a settled held legacy candidate gets a fresh panel without refunding repairs or closing findings', async (t) => {
+    const repo = candidateGit224(t);
+    const fx = candidateScenario224(repo, { modern: false });
+    const previous = await fx.start({ reviewTopology: 'consolidated' });
+    const oldFinding = 'The deferred callback skips a mandatory action.';
+    const { repairItem: { key }, scope } = fx.runs.get(previous.runId).args;
+    const held = await fx.run(previous, async (_prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state, repo.predecessor);
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, repo.inline);
+      return cleanReview({ lensCoverage: dimensionsFor224, contextRanges: label.includes(':panel-1:') ? [] : candidateRequest224,
+        verdict: 'changes_requested', findings: [{ text: label.includes(':panel-1:') ? oldFinding : candidateFinding224, lenses: ['architecture'] }] });
+    }, { planHandler: candidatePlan224 });
+    assert.equal(held.status, 'blocked');
+    assert.match(held.blocker, /2 pinned ranges/);
+    assert.equal(held.repairs.remaining, 0);
+    assert.equal(readItemEvidence(repo.journal, key).assessments.at(-1).outstanding.length, 2);
+    const legacy = repo.journal.keysWithPrefix(`${key}:`).map((entry) => [entry, readFileSync(repo.journal.pathFor(entry))]);
+
+    const continued = await fx.start({ reviewTopology: 'consolidated' });
+    const resumedArgs = fx.runs.get(continued.runId).args;
+    assert.equal(resumedArgs.repairItem.key, key);
+    assert.deepEqual(resumedArgs.scope, scope);
+    const review = await fx.run(continued, async (prompt, { label }) => {
+      assert.match(label, /v2:review:panel-3:/);
+      const ids = [...prompt.matchAll(/^- \[([a-f0-9]{16})\] \[architecture\]/gm)].map(([, id]) => id);
+      assert.equal(ids.length, 2);
+      return sectionClean({ lensCoverage: dimensionsFor224, contextPage: pageId(prompt),
+        dispositions: ids.map((id) => ({ id, status: 'open', evidence: 'Still present on the owned candidate.' })) });
+    }, { useCurrent: true, planHandler: () => assert.fail('Continuation must not spend another Plan round.') });
+    assert.equal(review.status, 'blocked');
+    assert.equal(review.pr, held.pr);
+    assert.equal(review.headSha, repo.inline);
+    assert.equal(review.baseSha, repo.base);
+    assert.deepEqual(review.repairs, held.repairs);
+    assert.equal(fx.state.comments.length, 0);
+    const recovered = readItemEvidence(openJournal(join(repo.root, 'session')), key);
+    assert.equal(recovered.panels[2].evidenceVersion, 1);
+    assert.equal(recovered.reviews.at(-1).sequence, 3);
+    assert.equal(recovered.assessments.at(-1).outstanding.length, 2);
+    for (const [entry, bytes] of legacy) assert.deepEqual(readFileSync(repo.journal.pathFor(entry)), bytes);
+  });
+
+  test('#224 a reopened real journal isolates over 10,000 indexed records from admission and status scans', async (t) => {
+    const repo = candidateGit224(t);
+    const fx = candidateScenario224(repo);
+    const admission = await fx.start({ reviewLenses: ['architecture'] });
+    const native = fx.runs.get(admission.runId);
+    const { scope, repairItem: { key } } = native.args;
+    const outcome = { status: 'blocked', headSha: repo.inline, pr: 101 };
+    Object.assign(native, { status: 'completed', canResume: false, result: outcome });
+    const diff = await repo.real.readDiff({ worktree: repo.worktree, baseSha: repo.base, headSha: repo.inline,
+      evidenceVersion: 1, maxBytes: 1 });
+    const sections = diff.sections;
+    const { fields, ranges } = candidateIndex({ diff: { ...diff, sections: undefined }, sections });
+    const panel = { sequence: 1, pr: 101, mode: 'full', fromSha: repo.base, baseSha: repo.base, headSha: repo.inline,
+      inputs: digest('inputs'), patchHash: diff.hash, lenses: ['architecture'], ...fields };
+    const store = repo.journal.candidateEvidence;
+    writeCandidateIndex(store, key, panel, diff.files, ranges);
+    repo.journal.claim(`${key}:panel:1`, panel);
+    const before = repo.journal.keysWithPrefix('').length;
+    const writer = candidateStageWriter(store, key, panel, 'architecture', 'inline');
+    const text = 'a'.repeat(10_010);
+    const parts = [{ text, ref: { kind: 'requirements' } },
+      { text: JSON.stringify(diff.files), ref: { kind: 'inventory', ...panel.inventory } },
+      { text: JSON.stringify(ranges), ref: { kind: 'manifest', ...panel.sections } },
+      ...sections.map(({ id, start, end, hash, text }) => ({ text, ref: { kind: 'patch', id, start, end, hash } })),
+    ];
+    const metadata = parts.map(({ text, ref }) => ({ bytes: Buffer.byteLength(text), hash: byteHash(Buffer.from(text)), ref }));
+    const batchRef = writer.beginBatch(0, metadata);
+    const pieces = [...Array.from({ length: text.length }, (_, offset) =>
+      ({ index: 0, offset, bytes: 1, hash: byteHash(Buffer.from('a')) })),
+    ...metadata.slice(1).map(({ bytes, hash }, index) => ({ index: index + 1, offset: 0, bytes, hash }))];
+    const binding = candidateStageBinding(key, panel, 'architecture', 'inline');
+    const remaining = { bytes: 0, blocks: 0 };
+    const id = candidatePageId({ binding, previous: null, batch: 0, batchRef, remaining, pieces });
+    const finding = { id: architectureFindingId(candidateFinding224), lens: 'architecture', text: candidateFinding224 };
+    writer.record({ promptHash: digest('private prompt'), findings: [finding], pieces,
+      page: { id, ack: id, batch: 0, root: batchRef, remaining },
+      final: { resultHash: digest('controlled final'), coverage: ['architecture'] } });
+    assert.equal(repo.journal.keysWithPrefix('').length, before, 'Turn and page records do not add shared-directory entries');
+    const prefix = `candidate:${digest([key, panel])}:unit:architecture:inline`;
+    const committedPiece = store.pathFor(`${prefix}:turn:0:piece:5000`);
+    assert.ok(readdirSync(join(committedPiece, '..')).length > 10_000);
+    const indexed = readItemEvidence(repo.journal, key);
+    const coverage = indexed.candidatePanels.get(1).coverage;
+    assert.ok(coverage);
+    const round = { lenses: [{ lens: 'architecture', verdict: 'changes_requested' }], files: diff.files, headSha: repo.inline, iter: 1 };
+    const receipt = writeCandidateOutcome(store, key, panel, { round, outstanding: [finding], resolved: [] });
+    repo.journal.claim(`${key}:review:1`, { sequence: 1, pr: 101, mode: 'full', baseSha: repo.base, headSha: repo.inline,
+      inputs: panel.inputs, evidenceVersion: 1, outcome: receipt, coverage });
+
+    const reopened = openJournal(join(repo.root, 'session'));
+    assert.equal(reopened.keysWithPrefix('').length, before + 1);
+    assert.deepEqual(readItemEvidence(reopened, key).reviews[0].outstanding, [finding]);
+    const invoke = createController({ session: fx.session, journal: reopened, workflowV2: fx.workflow });
+    const handle = (args) => invoke(args, { sessionId: 'session-224' });
+    const status = () => handle({ action: 'status', repository: scope.repository, issue: scope.issue });
+    assert.match((await status()).report, /Recorded candidate findings still open: 1/);
+    const other = { ...scope, issue: 225, authorityRef: 'turn:other', branch: 'feat/225', worktree: join(repo.root, 'other') };
+    const started = await handle({ action: 'start', engine: 'v2', scope: other });
+    assert.equal(started.nativeStatus, 'running');
+    assert.equal((await handle({ action: 'status', repository: other.repository, issue: other.issue })).runId, started.runId);
+    const overview = () => handle({ action: 'overview' });
+    assert.equal((await overview()).status, 'complete');
+    assert.match((await overview()).report, /#225/);
+
+    rmSync(committedPiece);
+    assert.match((await status()).report, /incomplete or unverifiable/);
+    assert.equal(readItemEvidence(reopened, key).candidatePanels.get(1).coverage, null);
+    assert.equal((await overview()).status, 'complete');
+    assert.equal((await handle({ action: 'status', repository: other.repository, issue: other.issue })).runId, started.runId);
+  });
+
   const measuredReality = (patchFor, { files = ['runtime.mjs'], execPatch } = {}) => createReality({
     host: 'github.com', repository: 'octo/demo', actor: 'alice',
     exec: async (file, args, options) => {
@@ -2950,7 +3340,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.equal(d.bytes, Buffer.byteLength(patch));
   });
 
-  test('#195 a large inline inventory cannot publish an oversized journal receipt', async () => {
+  test('#195 historical inline panels reject an oversized legacy journal receipt', async () => {
     const files = Array.from({ length: 400 }, (_, i) => `src/${'x'.repeat(170)}-${i}.mjs`);
     const fx = beginRepairScenario({ readDiff: () => ({ files, patch: fullPatch, truncated: false }) });
     const result = await fx.run(await fx.start(), async (_prompt, { label }) =>
@@ -2961,7 +3351,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.equal(fx.state.comments.length, 0);
   });
 
-  test('#195 over-budget streamed repair holds at exact EOF size without stat or full fallback', async () => {
+  test('#195 historical over-budget repairs hold at exact EOF without stat or full fallback', async () => {
     const total = 17 * 1024 * 1024 + 19;
     const script = `const b = Buffer.alloc(65536, 120); for (let n = ${total}; n > 0; n -= b.length) process.stdout.write(b.subarray(0, n));`;
     const large = measuredReality(null, { execPatch: (options) => defaultExec(process.execPath, ['-e', script], options) });
@@ -3953,6 +4343,9 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
           async exec(file, args, options) {
             if (options.timeout === 600_000) executions.push({ file, args });
             assert.ok(file === 'git' || options.timeout === 600_000, 'No hosting tools in Test.');
+            if (file === 'git' && (args.includes('ls-tree') || args.includes('cat-file'))) {
+              assert.ok(args.includes('--no-replace-objects'), 'Test input reads must use the exact Git objects.');
+            }
             return defaultExec(file, args, options);
           },
         });

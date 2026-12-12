@@ -13,6 +13,11 @@ const journalAccess = {
   claim: (...args) => journal.claim(...args),
   pathFor: (...args) => journal.pathFor(...args),
   scanEntries: (...args) => journal.scanEntries(...args),
+  candidateEvidence: {
+    read: (...args) => journal.candidateEvidence.read(...args),
+    claim: (...args) => journal.candidateEvidence.claim(...args),
+    checkpoint: (...args) => journal.candidateEvidence.checkpoint(...args),
+  },
 };
 const nativeAssessmentSupport = nativeAssessmentVersion;
 const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model, { nativeAssessmentSupport }));
