@@ -74,8 +74,50 @@ test('#201 unrelated status questions do not revoke verified merge consent', asy
     ...events[0].data, arguments: 'octo/demo#42 --runner --v2 --status',
   } });
   assert.deepEqual(await observeV2Request({ ...options, original }), original);
+  events.push({ type: 'skill.invoked', id: 'continue', data: {
+    ...events[0].data, arguments: '#42 --continue',
+  } });
+  const { arguments: _omitted, ...argumentless } = events[0].data;
+  events.push({ type: 'skill.invoked', id: 'argumentless-continue', data: argumentless },
+    { type: 'user.message', data: { content: '/workloom:factory octo/demo#42 --continue' } });
+  assert.deepEqual(await observeV2Request({ ...options, original }), original);
+  events.push({ type: 'skill.invoked', id: 'other-continue', data: { ...events[0].data, arguments: 'octo/other#42 --continue' } });
+  await assert.rejects(observeV2Request({ ...options, original }), /stopped, replaced/);
+  events.pop();
   events.push({ type: 'user.message', data: { content: 'Do not merge' } });
   await assert.rejects(observeV2Request({ ...options, original }), /stopped, replaced/);
+});
+
+test('#249 standalone --continue resumes an exact existing issue and reports active or completed runs', async () => {
+  const journal = memoryJournal();
+  const scope = makeScope({ endpoint: 'merge' });
+  const run = { runId: 'standalone', status: 'paused', attempt: 1 };
+  const sessionId = 'continue-owner';
+  const admission = { request: { sessionId, id: 'original' } };
+  const key = v2IssueKey(scope);
+  assert(journal.claim(`${key}:attempt-1:reserve`, { scope, admission }));
+  assert(journal.claim(`${key}:attempt-1:native`, { scope, admission, runId: run.runId }));
+  const resumes = [];
+  const session = { sessionId, getEvents: async () => [], rpc: { mode: { get: async () => 'interactive' } },
+    workflow: {
+      async getRun(id) { assert.equal(id, run.runId); return run; },
+      async resume(id) { resumes.push(id); run.status = 'running'; return run; },
+      async start() { assert.fail('The alias cannot start an issue'); },
+    } };
+  const controller = createController({ session, journal,
+    resolveCheckout: async () => ({ target: { repository: 'octo/demo', host: 'github.com' } }) });
+  const call = (continuationTarget, extra = {}) => controller({ action: 'resume', continuationTarget, ...extra }, { sessionId });
+  const first = await call('42');
+  assert.equal(first.nativeStatus, 'running');
+  assert.equal(first.endpoint, 'merge');
+  assert.equal((await call('octo/demo#42')).runId, run.runId);
+  run.status = 'completed';
+  assert.equal((await call(`${PUBLIC_ROOT}/issues/42`)).nativeStatus, 'completed');
+  assert.equal((await call('octo/demo#99')).status, 'not-found');
+  await assert.rejects(call('octo/demo#42', { requestId: 'a'.repeat(64) }), /only one existing issue/);
+  assert(journal.claim('kickoff:octo/demo#42', { binding: { scope } }));
+  await assert.rejects(call('#42'), /Both v1 and v2/);
+  assert.deepEqual(resumes, ['standalone']);
 });
 
 function consentFixture({ includeSkill = true, full = false, response, elicitation = true } = {}) {
@@ -2170,6 +2212,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
       v2BoundedPlan: !legacyPlanning,
       v2RealityFactory: realityFactory, v2BatchSleep: (_ms, signal) => delay(5, undefined, { signal }),
       v2BatchSignal: observation.signal,
+      resolveCheckout: async () => ({ target: { host: 'github.com', repository: 'octo/demo' } }),
       v2PrepareBatch: async () => ({ host: 'github.com', repository: 'octo/demo', actor: { ...actor }, base: 'main',
         repoDir: 'E:\\octo\\demo', destination: (_, issue) => ({
           issue, base: 'main', branch: `feat/batch-${issue}`, worktree: `E:\\octo\\batch-${issue}`,
@@ -2181,7 +2224,8 @@ function dependencyBatchFixture(t, selection, options = {}) {
   const invoke = async (args) => {
     const request = new AbortController();
     try {
-      return await controller({ engine: 'v2', ...args }, { sessionId: session.sessionId, signal: request.signal });
+      const input = args.continuationTarget === undefined ? { engine: 'v2', ...args } : args;
+      return await controller(input, { sessionId: session.sessionId, signal: request.signal });
     } finally {
       request.abort();
     }
@@ -2252,6 +2296,29 @@ test('#232 native dependency batch hands off sequentially without another user i
   });
 });
 
+test('#249 any member or the exact batch ID continues the batch at its current position', async (t) => {
+  const h = dependencyBatchFixture(t, '227-229', { issues: [227, 228, 229] });
+  h.externalMerge(227);
+  const start = await h.start();
+  assert.equal(start.activeIssue, 228, start.reason);
+  assert.deepEqual(start.completed, [227]);
+  const native = h.runs.get(start.runId);
+  Object.assign(native, { status: 'paused', canResume: true });
+  h.reopen();
+  h.events.push({ id: 'alias', type: 'skill.invoked', data: { ...h.events[0].data, arguments: '#227 --continue' } });
+  const call = (continuationTarget) => h.invoke({ action: 'resume', continuationTarget });
+  for (const selector of ['#227', 'octo/demo#229', `${PUBLIC_ROOT}/issues/228`, start.batchId]) {
+    const result = await call(selector);
+    assert.equal(result.batchId, start.batchId, result.reason);
+    assert.equal(result.activeIssue, 228, result.reason);
+    assert.equal(result.runId, start.runId);
+    assert.deepEqual(result.completed, [227]);
+    assert.deepEqual(result.pending, [229]);
+  }
+  assert.deepEqual(h.resumes, [start.runId]);
+  assert.equal(h.launches.length, 1);
+});
+
 test('#245 reload resumes the same blocked Plan and preserves its original allowance and sequence', async (t) => {
     const h = dependencyBatchFixture(t, '227-231', { recovery: true, argumentless: true, legacyPlanning: true });
     const first = await h.start();
@@ -2303,7 +2370,7 @@ test('#245 reload resumes the same blocked Plan and preserves its original allow
     assert.deepEqual(h.effects, h.worktrees);
   });
 
-test('#245 a released prerequisite stays pending while unrelated work advances and the exact member is recovered', async (t) => {
+test('#245/#249 a released prerequisite stays pending and can still select the batch', async (t) => {
     const h = dependencyBatchFixture(t, '227 228 231', { issues: [227, 228, 231], recovery: true, bodies: { 231: '' } });
     const first = await h.start();
     const batchId = first.batchId;
@@ -2319,6 +2386,9 @@ test('#245 a released prerequisite stays pending while unrelated work advances a
     assert.deepEqual(independent.removed, [227]);
     assert.deepEqual(independent.completed, []);
     assert.equal(h.forms.length, 1);
+    const alias = await h.invoke({ action: 'resume', continuationTarget: '#227' });
+    assert.equal(alias.runId, independent.runId, alias.reason);
+    assert.equal(alias.activeIssue, 231);
     assert.equal((await h.finish(independent.runId)).status, 'merged');
     const waiting = await h.waitFor(async () => {
       const state = await h.invoke({ action: 'status', batchId });

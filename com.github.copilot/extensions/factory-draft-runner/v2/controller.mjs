@@ -123,6 +123,14 @@ const userFactoryEvent = (event) => rootEvent(event) && event.type === 'skill.in
   event.data?.trigger === 'user-invoked' && event.data?.name === 'factory' && event.data?.pluginName === 'workloom';
 const factoryMessage = (row) => typeof row.data?.content === 'string'
   && /^\/(?:workloom:)?factory\s+([^\r\n]+)$/.exec(row.data.content.trim());
+const continuationSelector = (text) => typeof text === 'string' && !/[\r\n]/.test(text) &&
+  /^[ \t]*(\S+)[ \t]+--continue[ \t]*$/.exec(text)?.[1];
+function continuesIssue(text, scope) {
+  const selector = continuationSelector(text);
+  if (!selector || !scope) return false;
+  const target = issueSelector(selector, /^#?\d+$/.test(selector) ? scope : undefined);
+  return target?.host === githubHost(scope.host) && target.repository === scope.repository.toLowerCase() && target.issue === scope.issue;
+}
 const revokesRequest = (row) => rootEvent(row) && row.type === 'user.message' && !row.data?.isAutopilotContinuation &&
   typeof row.data?.content === 'string' &&
   /^(?:(?:please\s+)?(?:do not|don['\u2019]t|never)\s+(?:ready|merge|ship)\b|(?:please\s+)?(?:stop|cancel|abort|pause|hold)(?:\s+(?:(?:this|the|current)\s+)?(?:factory|run|delivery|merge|ship|here)\b|\s*[.!]?$)|\/(?:workloom:)?factory\s+stop\b)/i
@@ -136,16 +144,18 @@ async function requestEvents(session) {
 }
 
 function checkRequestCurrent(events, index, scope, request, readSelection) {
-  const isRead = readSelection ?? ((text) => ['resume', 'status'].includes(requestSelection(text, scope)?.action));
+  const isRead = readSelection ?? ((text) =>
+    continuesIssue(text, scope) || ['resume', 'status'].includes(requestSelection(text, scope)?.action));
   const subsequent = events.slice(index + 1);
   const superseded = subsequent.some((row, position) => {
     if (!rootEvent(row)) return false;
     if (['session.shutdown', 'session.snapshot_rewind', 'abort'].includes(row.type)) return true;
     if (userFactoryEvent(row)) {
-      if (row.data.arguments !== undefined || !readSelection) return !isRead(row.data.arguments);
+      if (row.data.arguments !== undefined) return !isRead(row.data.arguments);
       const next = subsequent.slice(position + 1).find((event) => rootEvent(event) &&
         (event.type === 'user.message' || userFactoryEvent(event)));
-      return !(next?.type === 'user.message' && !next.data?.isAutopilotContinuation && isRead(factoryMessage(next)?.[1]));
+      const text = next?.type === 'user.message' && !next.data?.isAutopilotContinuation && factoryMessage(next)?.[1];
+      return !(readSelection ? isRead(text) : continuesIssue(text, scope));
     }
     if (row.type !== 'user.message' || row.data?.isAutopilotContinuation) return false;
     const message = factoryMessage(row);
@@ -179,7 +189,8 @@ function batchRead(text, batch) {
   if (!batch || typeof text !== 'string' || /[\r\n]/.test(text)) return false;
   const tokens = text.trim().split(/\s+/);
   if (tokens.length === 1 && tokens[0] === '--status') return true;
-  let selector;
+  const alias = continuationSelector(text);
+  let selector = alias;
   if (tokens.length === 2 && ['status', 'resume'].includes(tokens[0])) selector = tokens[1];
   else if (tokens.length === 3 && ['release', 'resume-member'].includes(tokens[0])) {
     const member = issueSelector(tokens[2], batch);
@@ -189,7 +200,7 @@ function batchRead(text, batch) {
   else if (tokens.length === 4 && tokens.includes('--runner') && tokens.includes('--v2') &&
     tokens.filter((token) => ['--resume', '--status'].includes(token)).length === 1) [selector] = tokens;
   if (selector === batch.id) return true;
-  const ref = selector && issueSelector(selector, batch);
+  const ref = selector && issueSelector(selector, alias && !/^#?\d+$/.test(alias) ? undefined : batch);
   return ref && ref.host === batch.host && ref.repository === batch.repository &&
     batch.issues.some(({ issue }) => issue === ref.issue);
 }
@@ -631,7 +642,7 @@ function reportRun(native, record, journal) {
 export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality, boundedPlan = true,
   observeRequest = observeV2Request,
   verifyActor = (scope, signal) => createReality(scope).readDeliveryActor({ signal }),
-  batchAdmission, batchPolicyPin, batchRecovery,
+  batchAdmission, batchPolicyPin, batchRecovery, resumeAlias,
 }) {
   const action = args.action;
   assert(['start', 'status', 'resume', 'promote', 'continue'].includes(action), `Unsupported Factory v2 action "${action}"`);
@@ -1041,7 +1052,9 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   }
   if (action === 'resume') {
     if (readDecision(journal, native.runId)) return reportRun(native, latest.record, journal);
-    assert(['paused', 'halted', 'error'].includes(native.status), `Factory v2 run ${latest.record.runId} is ${native.status}, not resumable`);
+    const resumable = ['paused', 'halted', 'error'].includes(native.status);
+    if (resumeAlias && !resumable) return reportRun(native, latest.record, journal);
+    assert(resumable, `Factory v2 run ${latest.record.runId} is ${native.status}, not resumable`);
     const { scope, admission } = latest.record;
     assert(latest.reservation && digest(latest.reservation.scope) === digest(scope) &&
       digest(latest.reservation.admission ?? null) === digest(admission ?? null) &&
