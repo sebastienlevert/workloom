@@ -78,6 +78,7 @@ export async function reviewCandidateUnit({
   ctx, label, panel, itemKey, store, unit, dimensions, reviewerRole, diff, sections, ranges, requirements,
   outstanding, readContext, requestInventory, prUrl, send, finalVerdict, parseFindings, isHardAbort, getCapacity,
 }) {
+  const candidate = { headSha: panel.headSha, baseSha: panel.baseSha, inputs: panel.inputs, patchHash: panel.patchHash };
   const observations = [];
   const newFindings = new Map();
   const broader = new Set();
@@ -196,9 +197,10 @@ export async function reviewCandidateUnit({
           continue;
         }
         const parsed = parseFindings(raw);
-        const observed = assessFindings([{ lens: unit, verdict: 'changes_requested', findings: parsed.findings }]
-          .filter(({ findings }) => findings.length), [], { legacy: false }).outstanding;
-        const added = observed.filter((finding) => {
+        const observed = assessFindings([{ lens: unit, verdict: 'changes_requested', findings: parsed.findings, observations: raw?.observations }]
+          .filter(({ findings }) => findings.length), [], { legacy: false, candidate }).outstanding;
+        const added = observed.map((finding) => !finding.candidate && newFindings.get(finding.id)?.candidate
+          ? { ...finding, candidate } : finding).filter((finding) => {
           const prior = newFindings.get(finding.id);
           return !prior || digest(prior) !== digest(mergeCandidateFinding(newFindings, finding));
         });

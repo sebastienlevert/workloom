@@ -2321,6 +2321,37 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     assert.equal(fx.state.comments.length, 1);
   });
 
+  test('#182 paged provisional observations remain bound to the reviewed candidate', async (t) => {
+    const { journal } = localJournal(t);
+    const path = 'watch.mjs';
+    const real = measuredReality(() => largeFile(path, 'export const candidate = true;'), { files: [path] });
+    const fx = beginRepairScenario({ modern: true, fixtureJournal: journal,
+      readDiff: (_, params) => real.readDiff(params) });
+    const started = await fx.start();
+    let first = true;
+    const result = await fx.run(started, (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) return { blocked: true, reason: 'Repair is intentionally held in this scenario.' };
+      const page = { contextPage: pageId(prompt), contextRanges: [], relatedSections: [] };
+      if (!label.includes(':architecture:')) return cleanReview(page);
+      if (first) {
+        first = false;
+        return { ...reportFinding(checkpoint), ...page, evidence: ['inventory'],
+          contextNote: 'Check the path inventory before finalizing.' };
+      }
+      return cleanReview({ ...page, verdict: 'changes_requested', findings: [checkpoint.finding] });
+    });
+    assert.equal(result.status, 'blocked', result.blocker);
+    const key = fx.runs.get(started.runId).args.repairItem.key;
+    const evidence = readItemEvidence(journal, key);
+    const [review] = evidence.reviews;
+    const [finding] = review.outstanding;
+    assert.equal(finding.behavioral.invariant, checkpoint.invariant);
+    assert.equal(finding.behavioral.evidence, checkpoint.evidence);
+    assert.deepEqual(finding.candidate, review.round.candidate);
+    assert.equal(finding.candidate.headSha, HEAD_SHA_1);
+  });
+
       test('#182 an Address conflict report independently shown compatible uses the remaining repair without a question', async () => {
         const fx = beginRepairScenario({ maximum: 2 });
         const out = await fx.run(await fx.start(), async (prompt, { label }) => {

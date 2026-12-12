@@ -365,8 +365,10 @@ function addFindings(open, result, text, lenses, candidate) {
     row[key].length <= 400) && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(row.invariant) &&
     row.expected !== row.observed
     ? Object.fromEntries(fields.map((key) => [key, boundedText(row[key], 400).trim()])) : null;
+  const retained = open.get(id);
+  const bound = candidate && (behavioral || retained?.behavioral && digest(candidate) === digest(retained.candidate));
   mergeCandidateFinding(open, { id, lens, text: clean, ...(lenses && { identity, lenses: [...lenses].sort() }),
-    ...(candidate && { candidate }), ...(behavioral && { behavioral }) });
+    ...(bound && { candidate }), ...(behavioral && { behavioral }) });
 }
 
 export function mergeCandidateFinding(open, finding) {
@@ -374,6 +376,9 @@ export function mergeCandidateFinding(open, finding) {
   if (prior && (prior.lenses || finding.lenses)) {
     assert(prior.identity && prior.identity === finding.identity, 'Distinct candidate finding identities collided.');
     finding = { ...finding, lenses: mergeLensLabels(prior.lenses, finding.lenses) };
+  }
+  if (!finding.behavioral && prior?.behavioral && finding.candidate && digest(finding.candidate) === digest(prior.candidate)) {
+    finding = { ...finding, behavioral: prior.behavioral };
   }
   open.set(finding.id, finding);
   return finding;
