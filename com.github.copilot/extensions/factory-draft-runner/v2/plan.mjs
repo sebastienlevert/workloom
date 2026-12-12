@@ -35,17 +35,21 @@ const planText = (value, limit = 2_000) => {
   return sanitizeText(value).trim();
 };
 
-function sectionsOf(plan, manifest) {
-  assert(Array.isArray(manifest) && bytes(manifest) <= 16_000, 'Plan section mappings exceed the evidence bound.');
+function sectionsOf(plan, manifest, advisory) {
+  const fallback = [{ id: '*', text: plan, invariants: [], inputs: [] }];
+  if (!Array.isArray(manifest) || bytes(manifest) > 16_000) {
+    if (advisory) return fallback;
+    assert.fail('Plan section mappings exceed the evidence bound.');
+  }
   const headings = [...plan.matchAll(/^## \[([\w-]{1,60})\] [^\n]+$/gm)];
   const seen = new Set();
   if (!headings.length || [...plan.matchAll(/^##\s+\S/gm)].length !== headings.length ||
       headings.some(([, id]) => seen.has(id) || !seen.add(id)) ||
-      manifest.length !== headings.length || !manifest.every(({ id, invariants, inputs }, index) =>
-        id === headings[index][1] && Array.isArray(invariants) && invariants.length &&
-        invariants.every((entry) => typeof entry === 'string' && entry.trim()) &&
-        Array.isArray(inputs) && inputs.length && inputs.every((entry) => typeof entry === 'string' && entry.trim()))) {
-    return [{ id: '*', text: plan, invariants: [], inputs: [] }];
+      manifest.length !== headings.length || !manifest.every((entry, index) =>
+        entry?.id === headings[index][1] && Array.isArray(entry.invariants) && entry.invariants.length &&
+        entry.invariants.every((value) => typeof value === 'string' && value.trim()) &&
+        Array.isArray(entry.inputs) && entry.inputs.length && entry.inputs.every((value) => typeof value === 'string' && value.trim()))) {
+    return fallback;
   }
   return headings.map((heading, index) => {
     const { id, invariants, inputs } = manifest[index];
@@ -53,10 +57,28 @@ function sectionsOf(plan, manifest) {
   });
 }
 
+const planPath = (path) => typeof path === 'string' && !/[\0\\]/.test(path) &&
+  path.split('/').every((part) => part && part !== '.' && part !== '..');
+
+function plannerHints(draft, discovery) {
+  const inputPaths = Array.isArray(draft.paths) && bytes(draft.paths) <= 8_000 ? draft.paths : [];
+  const paths = [...new Set(inputPaths.filter(planPath))];
+  const discovered = new Set(discovery.blobs.filter(({ appliesToEndpoint }) => appliesToEndpoint).map(({ path }) => path));
+  const prerequisites = new Map();
+  if (Array.isArray(draft.prerequisites) && bytes(draft.prerequisites) <= 16_000) {
+    for (const entry of draft.prerequisites) {
+      if (!discovered.has(entry?.path) || !['required', 'not-applicable'].includes(entry.disposition) ||
+          typeof entry.evidence !== 'string' || !entry.evidence.trim() || bytes(entry.evidence) > 2_000) continue;
+      prerequisites.set(entry.path, { path: entry.path, disposition: entry.disposition, evidence: sanitizeText(entry.evidence).trim() });
+    }
+  }
+  return { paths, prerequisites: [...prerequisites.values()],
+    ...(!paths.length || inputPaths.some((path) => !planPath(path)) ? { unmappedPaths: true } : {}) };
+}
+
 function prerequisitesFor(draft, discovery, sections) {
   const { paths, prerequisites } = draft;
-  assert(Array.isArray(paths) && paths.length && bytes(paths) <= 8_000 && paths.every((path) => typeof path === 'string' &&
-    !/[\0\\]/.test(path) && path.split('/').every((part) => part && part !== '.' && part !== '..')) &&
+  assert(Array.isArray(paths) && paths.length && bytes(paths) <= 8_000 && paths.every(planPath) &&
     new Set(paths).size === paths.length, 'Proposed edit paths must be bounded and repository-relative.');
   assert(Array.isArray(prerequisites) && bytes(prerequisites) <= 16_000, 'Prerequisite evidence exceeds the bound.');
   const inputs = new Set([...paths, ...sections.flatMap((section) => section.inputs)]);
@@ -144,6 +166,7 @@ function reviewScope(current, prior, open, handoffProtocol, forced) {
   if (prior.snapshot.binding !== current.binding) return full('exact base or other bound review inputs changed');
   if (!prior.assessment.complete || prior.assessment.broader) return full('prior coverage is incomplete or unbounded');
   if (!prior.assessment.boundaryVerified) return full('prior lenses did not verify the complete dependency map');
+  if (current.unmappedPaths || prior.snapshot.unmappedPaths) return full('planner edit paths are unavailable or incomplete');
   const editPaths = (snapshot) => handoffProtocol ? [...snapshot.paths].sort() : snapshot.paths;
   const prerequisiteDecisions = (snapshot) => handoffProtocol
     ? snapshot.prerequisites.map(({ path, disposition }) => `${path}:${disposition}`).sort()
@@ -791,10 +814,10 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         }
         let value;
         try {
-          assert(draft.blocked === false);
+          assert(handoffProtocol || draft.blocked === false);
           const plan = planText(draft.plan, 32_000);
-          const sections = sectionsOf(plan, draft.sections);
-          const prerequisites = prerequisitesFor(draft, binding.discovery, sections);
+          const sections = sectionsOf(plan, draft.sections, handoffProtocol);
+          const prerequisites = handoffProtocol ? plannerHints(draft, binding.discovery) : prerequisitesFor(draft, binding.discovery, sections);
           const responseIssues = [];
           const responses = await responsesFor(draft.responses, open, prior?.snapshot, binding, sections, readContext,
             handoffProtocol ? (id, message, error) => {
@@ -806,7 +829,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         } catch (error) {
           if (planAbort(ctx, error)) throw error;
           if (handoffProtocol) {
-            retry(round, error instanceof PlanHold ? error.message : 'Return a usable plan with its edit paths and exact-base prerequisites.');
+            retry(round, error instanceof PlanHold ? error.message : 'Return usable Markdown plan text.');
             continue;
           }
           if (error instanceof PlanHold) {
@@ -830,6 +853,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         }
         if (prior?.snapshot.binding === bindingHash && prior.snapshot.plan === value.plan &&
             (!handoffProtocol || prior.assessment.complete && equal(prior.snapshot.paths, value.paths) &&
+              prior.snapshot.unmappedPaths === value.unmappedPaths &&
               equal(prior.snapshot.prerequisites, value.prerequisites) && equal(prior.snapshot.sections, value.sections)) &&
             !(recovery && stopped.kind === 'incomplete' && !prior.assessment.complete) && !value.responses.some(newEvidence)) {
           if (handoffProtocol) {

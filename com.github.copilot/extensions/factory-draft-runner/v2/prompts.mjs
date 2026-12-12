@@ -27,10 +27,16 @@ export const plannerSchema = {
 
 export const boundedPlannerSchema = {
   ...plannerSchema,
-  required: plannerSchema.required.filter((field) => field !== 'responses'),
-  properties: { ...plannerSchema.properties, responses: objectArray({
-    ...plannerSchema.properties.responses.items.properties, kind: string,
-  }, []) },
+  required: ['plan'],
+  properties: {
+    plan: string,
+    blocked: { type: 'boolean' },
+    reason: string,
+    paths: { description: 'Optional array of repository-relative edit paths.' },
+    prerequisites: { description: 'Optional array of records with path, disposition, and evidence.' },
+    sections: { description: 'Optional array of records with id, invariants, and inputs.' },
+    responses: { description: 'Optional array of proposed finding dispositions.' },
+  },
 };
 
 export const planReviewerSchema = {
@@ -231,8 +237,13 @@ export function plannerPrompt({ issue, repository, base, baseSha, worktree, endp
     `Read pinned source with git show ${baseSha}:<path> from ${worktree}; do not read mutable checkout content as evidence. Endpoint: ${endpoint}.`,
     'Write a concise Markdown plan. Separate exact issue requirements, non-goals, hypotheses, and verified facts; cite the pinned sources for applicable policies, validation, templates, delivery prerequisites, and existing behavior exposed by the change.',
     'Keep phase handoffs within the admitted scope: reuse current evidence. Do not propose an additional phase, executor or prerequisite unless the change introduces or exposes a consequential defect, or an existing applicable rule requires it. Identify the source, impact and next action; unrelated improvements are advisory.',
-    'List proposed edit paths in paths, and identify every applicable root/ancestor policy and account for discovered delivery, template, and validation inputs in prerequisites. Mark an input not-applicable only with a specific exact-base reason. Do not treat merge-only sign-off as a draft prerequisite.',
-    'Use stable headings "## [scope] Scope", "## [approach] Approach", and "## [id] Title" for independently reviewable sections. In sections, map each exact heading ID to stable requirement/invariant identifiers and all relevant exact-base source paths. An incomplete mapping forces full review.',
+    ...(handoffProtocol ? [
+      'The Plan text is the deliverable. Include proposed edit paths and relevant prerequisites in the prose when useful. Optional paths, prerequisites and sections are review hints; do not enumerate every discovered input again.',
+      'To help focus later review, use stable headings "## [scope] Scope", "## [approach] Approach", and "## [id] Title". Optional sections map those IDs to invariant identifiers and source paths.',
+    ] : [
+      'List proposed edit paths in paths, and identify every applicable root/ancestor policy and account for discovered delivery, template, and validation inputs in prerequisites. Mark an input not-applicable only with a specific exact-base reason. Do not treat merge-only sign-off as a draft prerequisite.',
+      'Use stable headings "## [scope] Scope", "## [approach] Approach", and "## [id] Title" for independently reviewable sections. In sections, map each exact heading ID to stable requirement/invariant identifiers and all relevant exact-base source paths. An incomplete mapping forces full review.',
+    ]),
     `Map ${handoffProtocol ? 'open' : 'every open'} ID${handoffProtocol ? 's' : ''} in responses: revision = exact changed passage and section; fact = exact verifying source excerpt with path and start/end lines; external = newly observed evidence for an external finding, with a precise source the originating lens can independently check read-only; impediment = specific decision or prerequisite still needed. Responses do not close findings.`,
     ...(handoffProtocol ? ['Make a focused revision. Where you disagree, record the concrete tradeoff in the plan without changing the original acceptance. Do not invent a disposition: missing or unverified responses leave findings open for the next iteration or Build.'] : []),
     'Set blocked=true only if no safe draft is possible; explain the specific decision or independently missing prerequisite in reason, without quoting private review prose.',
@@ -270,7 +281,9 @@ export function planReviewPrompt({ issue, repository, baseSha, endpoint, discove
       handoffProtocol
         ? 'Review the delta, open findings, and affected dependencies. Carry unaffected coverage forward; do not replay the full review. Use the full current plan and pinned source on demand. Set boundaryVerified=false only if you cannot bound the impact; describe the specific broader impact or missing dependency.'
         : 'Focus on the delta and its affected dependencies. Look for unmapped contracts with omitted sections, using the full current plan and pinned source on demand. Set boundaryVerified=true only if you independently verified that every omitted section is unaffected; otherwise set it false to require the full panel, and describe broaderImpact if known.',
-    ] : ['## Full proposed plan', snapshot.plan, '## Accounted prerequisite decisions', JSON.stringify(snapshot.prerequisites)]),
+    ] : ['## Full proposed plan', snapshot.plan,
+      handoffProtocol ? '## Optional planner prerequisite notes (not policy evidence)' : '## Accounted prerequisite decisions',
+      JSON.stringify(snapshot.prerequisites)]),
     ...(open.length ? ['## Open findings and planner responses', ...planFindings(open),
       JSON.stringify(snapshot.responses)] : []),
     'Return the exact plan revision. Only concrete P0/P1 findings can change the verdict: include severity, violated requirement and source, concrete impact, evidence, common cause, next action, and section ("*" only if unbounded). Put advice in advisoryNotes, including any P2.',
