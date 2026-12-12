@@ -25,6 +25,14 @@ export const plannerSchema = {
   },
 };
 
+export const boundedPlannerSchema = {
+  ...plannerSchema,
+  required: plannerSchema.required.filter((field) => field !== 'responses'),
+  properties: { ...plannerSchema.properties, responses: objectArray({
+    ...plannerSchema.properties.responses.items.properties, kind: string,
+  }, []) },
+};
+
 export const planReviewerSchema = {
   type: 'object',
   required: ['revision', 'verdict', 'coverage', 'findings', 'dispositions', 'advisoryNotes', 'broaderImpact', 'boundaryVerified', 'fullPlan', 'contextRanges'],
@@ -215,7 +223,8 @@ function prerequisiteBlock(discovery) {
   ];
 }
 
-export function plannerPrompt({ issue, repository, base, baseSha, worktree, endpoint, discovery, priorPlan, open, preflightCorrection, recovery, guidance }) {
+export function plannerPrompt({ issue, repository, base, baseSha, worktree, endpoint, discovery, priorPlan, open, preflightCorrection, recovery,
+  guidance, feedback, responseIssues, handoffProtocol }) {
   return [
     `You are the Planner for ${repository}#${issue.number} (base ${base} @ ${baseSha.slice(0, 12)}).`,
     'Inspect the repository read-only (do NOT edit files, commit, push, or post to GitHub).',
@@ -224,7 +233,8 @@ export function plannerPrompt({ issue, repository, base, baseSha, worktree, endp
     'Keep phase handoffs within the admitted scope: reuse current evidence. Do not propose an additional phase, executor or prerequisite unless the change introduces or exposes a consequential defect, or an existing applicable rule requires it. Identify the source, impact and next action; unrelated improvements are advisory.',
     'List proposed edit paths in paths, and identify every applicable root/ancestor policy and account for discovered delivery, template, and validation inputs in prerequisites. Mark an input not-applicable only with a specific exact-base reason. Do not treat merge-only sign-off as a draft prerequisite.',
     'Use stable headings "## [scope] Scope", "## [approach] Approach", and "## [id] Title" for independently reviewable sections. In sections, map each exact heading ID to stable requirement/invariant identifiers and all relevant exact-base source paths. An incomplete mapping forces full review.',
-    'Map every open ID in responses: revision = exact changed passage and section; fact = exact verifying source excerpt with path and start/end lines; external = newly observed evidence for an external finding, with a precise source the originating lens can independently check read-only; impediment = specific decision or prerequisite still needed. Responses do not close findings.',
+    `Map ${handoffProtocol ? 'open' : 'every open'} ID${handoffProtocol ? 's' : ''} in responses: revision = exact changed passage and section; fact = exact verifying source excerpt with path and start/end lines; external = newly observed evidence for an external finding, with a precise source the originating lens can independently check read-only; impediment = specific decision or prerequisite still needed. Responses do not close findings.`,
+    ...(handoffProtocol ? ['Make a focused revision. Where you disagree, record the concrete tradeoff in the plan without changing the original acceptance. Do not invent a disposition: missing or unverified responses leave findings open for the next iteration or Build.'] : []),
     'Set blocked=true only if no safe draft is possible; explain the specific decision or independently missing prerequisite in reason, without quoting private review prose.',
     ...guidanceBlock(guidance),
     '',
@@ -232,6 +242,8 @@ export function plannerPrompt({ issue, repository, base, baseSha, worktree, endp
     issue.body || '(no description)',
     ...prerequisiteBlock(discovery),
     ...(preflightCorrection ? ['', '## Prerequisite account to correct before critique', preflightCorrection] : []),
+    ...(feedback || responseIssues?.length ? ['', '## Feedback on the preceding iteration',
+      ...(feedback ? [feedback] : []), ...(responseIssues ?? []).map(({ id, message }) => `- ${id}: ${message}`)] : []),
     ...(recovery ? ['', '## Same-item recovery (no extra Plan rounds)', recovery.next,
       'Check whether the prerequisite or evidence has actually changed. Do not retry unchanged work or treat an owner assertion as independently verified.',
       ...(recovery.responses?.length ? ['Previous proposed responses:', JSON.stringify(recovery.responses)] : [])] : []),
@@ -241,7 +253,7 @@ export function plannerPrompt({ issue, repository, base, baseSha, worktree, endp
 }
 
 export function planReviewPrompt({ issue, repository, baseSha, endpoint, discovery, lens, dimensions, revision, review, snapshot,
-  open, guidance, context, contextProtocol }) {
+  open, guidance, context, contextProtocol, handoffProtocol }) {
   const delta = review.mode === 'delta';
   return [
     `You are the independent read-only ${dimensions ? 'consolidated' : lens} Plan reviewer for ${repository}#${issue.number}.`,
@@ -255,7 +267,9 @@ export function planReviewPrompt({ issue, repository, baseSha, endpoint, discove
       .map(({ id, inputs, invariants }) => ({ id, inputs, invariants })))}.`,
     ...(delta ? [`## Verified delta from ${review.previous}`, review.patch,
       `Affected requirements and invariants: ${JSON.stringify(review.invariants)}.`,
-      'Focus on the delta and its affected dependencies. Look for unmapped contracts with omitted sections, using the full current plan and pinned source on demand. Set boundaryVerified=true only if you independently verified that every omitted section is unaffected; otherwise set it false to require the full panel, and describe broaderImpact if known.',
+      handoffProtocol
+        ? 'Review the delta, open findings, and affected dependencies. Carry unaffected coverage forward; do not replay the full review. Use the full current plan and pinned source on demand. Set boundaryVerified=false only if you cannot bound the impact; describe the specific broader impact or missing dependency.'
+        : 'Focus on the delta and its affected dependencies. Look for unmapped contracts with omitted sections, using the full current plan and pinned source on demand. Set boundaryVerified=true only if you independently verified that every omitted section is unaffected; otherwise set it false to require the full panel, and describe broaderImpact if known.',
     ] : ['## Full proposed plan', snapshot.plan, '## Accounted prerequisite decisions', JSON.stringify(snapshot.prerequisites)]),
     ...(open.length ? ['## Open findings and planner responses', ...planFindings(open),
       JSON.stringify(snapshot.responses)] : []),
@@ -263,6 +277,7 @@ export function planReviewPrompt({ issue, repository, baseSha, endpoint, discove
     'For a new blocker, explain what this change introduces or exposes, or cite the specific applicable existing requirement. An unrelated inherited concern or optional new prerequisite belongs in advisoryNotes, even if it would improve another workflow.',
     'For the same open obligation, put updated evidence in its open disposition, not in findings. List each distinct new defect even if it shares a section, source, or requirement. Your verdict describes new findings only; clean with an open disposition still leaves that obligation open.',
     'Use kind=revision for an in-scope correction, fact for discoverable evidence, decision (conflict verdict) only for mutually exclusive requirements with both sourced constraints, or external (blocked verdict) with a named owner and evidence required.',
+    ...(handoffProtocol ? ['A disagreement over an implementation approach is not a decision or external prerequisite. Use either category only when the sourced condition genuinely prevents any in-scope Build.'] : []),
     ...(!delta ? [
       'On full review set boundaryVerified=true only if you independently checked that the section map captures the plan’s inter-section contracts, requirements and exact-base dependencies for future deltas. A full verdict does not require the map to be complete.',
       'On full review, broaderImpact informs future review scope; it does not request another panel for this revision. Report concrete P0/P1 blockers in findings or keep an existing finding open, not only in broaderImpact.',
@@ -296,10 +311,18 @@ export function criticPrompt({ issue, repository, base, baseSha, worktree, plan,
   });
 }
 
-export function builderPrompt({ issue, repository, plan, worktree, branch, base, details, guidance }) {
+function handoffBlock(handoff) {
+  if (!handoff) return [];
+  return ['', '## Unresolved Plan findings (private evidence)',
+    `The controller ended Plan after ${handoff.iterations} iterations without independent Plan approval. The original issue governs.`,
+    'Evaluate each concern on the implementation and cover relevant risks with focused tests. Do not treat the handoff as closure, approval, or authority to widen scope.',
+    ...planFindings(handoff.open)];
+}
+
+export function builderPrompt({ issue, repository, plan, worktree, branch, base, details, guidance, planHandoff }) {
   return [
     `You are the Builder (Build phase) for ${repository}#${issue.number} in worktree ${worktree} (branch ${branch}, base ${base}).`,
-    'Implement the accepted plan completely in the task worktree. Add focused tests, run targeted checks, and commit your changes with a Conventional Commit message (no push, no PR creation — the controller handles pushing and PRs).',
+    `Implement the ${planHandoff ? 'handed-off' : 'accepted'} plan completely in the task worktree. Add focused tests, run targeted checks, and commit your changes with a Conventional Commit message (no push, no PR creation — the controller handles pushing and PRs).`,
     'Work ONLY inside the assigned worktree. Never push directly to the base branch, never force-push, never merge the PR, and never weaken tests or gates to appear green.',
     'Preserve applicable existing checks. An unrelated improvement or optional new executor is not a prerequisite for Build. If an actual blocker applies, identify the source, impact and next action.',
     'Keep private plan text and review evidence out of committed files and worker summaries.',
@@ -308,7 +331,8 @@ export function builderPrompt({ issue, repository, plan, worktree, branch, base,
     '',
     `## Issue #${issue.number}: ${issue.title}`,
     issue.body || '(no description)',
-    ...(plan ? ['', '## Accepted plan', plan] : []),
+    ...(plan ? ['', planHandoff ? '## Plan handed to Build' : '## Accepted plan', plan] : []),
+    ...handoffBlock(planHandoff),
     ...(details ? ['', '## Build context', details] : []),
   ].join('\n');
 }
@@ -323,7 +347,7 @@ const addressInstructions = {
   'clean-dirty': 'Review, stage, and commit (or clean) the uncommitted working-tree changes so the worktree is clean before validation.',
 };
 
-export function addressPrompt({ issue, repository, plan, worktree, branch, base, taskKind, details, reviewHistory, guidance }) {
+export function addressPrompt({ issue, repository, plan, worktree, branch, base, taskKind, details, reviewHistory, guidance, planHandoff }) {
   const historyBlock = formatReviewHistory(reviewHistory);
   return [
     `You are the Address engineer (Address phase: ${taskKind}) for ${repository}#${issue.number} in worktree ${worktree} (branch ${branch}, base ${base}).`,
@@ -337,7 +361,8 @@ export function addressPrompt({ issue, repository, plan, worktree, branch, base,
     '',
     `## Issue #${issue.number}: ${issue.title}`,
     issue.body || '(no description)',
-    ...(plan ? ['', '## Accepted plan', plan] : []),
+    ...(plan ? ['', planHandoff ? '## Plan handed to Build' : '## Accepted plan', plan] : []),
+    ...handoffBlock(planHandoff),
     ...(details ? ['', `## Actionable items to address (${taskKind})`, details] : []),
     ...(historyBlock ? ['', historyBlock] : []),
   ].join('\n');
@@ -378,6 +403,7 @@ export function reviewPrompt({
   sectionReview,
   inlineContext = [],
   pagedEvidence = false,
+  planHandoff,
 }) {
   const isPlan = subject === 'plan';
   const historyBlock = formatReviewHistory(reviewHistory);
@@ -387,6 +413,7 @@ export function reviewPrompt({
 
   return [
     header,
+    ...handoffBlock(planHandoff),
     ...(dimensions ? dimensionInstructions(dimensions) : [lensScopes[lens] ?? 'Review thoroughly for consequential defects and regressions.']),
     'Do NOT edit files, run destructive commands, or post to GitHub.',
     'Severity rules:',

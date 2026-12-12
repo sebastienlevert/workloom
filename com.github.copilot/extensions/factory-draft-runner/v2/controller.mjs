@@ -551,6 +551,7 @@ export function formatV2Status(native, record, journal) {
       ...(evidence.assessments.at(-1)?.blocker ? ['Retained candidate evidence is incomplete or unverifiable; it cannot authorize delivery.'] : []),
     ] : []),
     ...(res.planProgress ? [planProgressText(res.planProgress)] : []),
+    ...(res.planHandoff ? [`Plan handed to Build at its iteration limit (${res.planHandoff.iterations}); not independently accepted. Open: ${res.planHandoff.open.join(', ') || 'none'}.`] : []),
     ...(res.planHold ? [`Plan hold: ${res.planHold.kind}${res.planHold.finding ? ` (${res.planHold.lens}: ${res.planHold.finding})` : ''}.`] : []),
     ...(ownerAction ? [`Private next action: ${sanitizeText(ownerAction).replace(/\s+/g, ' ')}`] : []),
     ...(res.planHold && canContinuePlanHold(res.planHold.kind, res.planHold.round, record.planSettings?.maximum)
@@ -583,7 +584,7 @@ function reportRun(native, record, journal) {
   };
 }
 
-export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality,
+export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality, boundedPlan = true,
   observeRequest = observeV2Request,
   verifyActor = (scope, signal) => createReality(scope).readDeliveryActor({ signal }),
   batchAdmission, batchPolicyPin,
@@ -817,9 +818,10 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         lenses: prior.args?.planReviewLenses ?? prior.args?.reviewLenses ?? defaultReviewLenses,
     } : undefined);
     const planSettings = {
-        maximum: args.maxPlanRounds ?? inheritedPlan?.maximum ?? 3,
+        maximum: args.maxPlanRounds ?? inheritedPlan?.maximum ?? (boundedPlan ? 5 : 3),
         lenses: args.planReviewLenses ?? inheritedPlan?.lenses ?? reviewLenses ?? defaultReviewLenses,
         ...(!predecessor || inheritedPlan?.contextProtocol === 1 ? { contextProtocol: 1 } : {}),
+        ...((predecessor ? inheritedPlan?.handoffProtocol === 1 : boundedPlan) && { handoffProtocol: 1 }),
     };
     assert(Number.isSafeInteger(planSettings.maximum) && planSettings.maximum >= 1 && planSettings.maximum <= 5,
         'Plan rounds must be between 1 and 5.');
@@ -861,6 +863,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       }),
       maxPlanRounds: planSettings.maximum,
       ...(planSettings.contextProtocol && { planContextProtocol: planSettings.contextProtocol }),
+      ...(planSettings.handoffProtocol && { planHandoffProtocol: planSettings.handoffProtocol }),
       ...(reviewTopology && { reviewTopology }),
       ...(reviewLenses !== undefined ? { reviewLenses } : {}),
       planReviewLenses: planSettings.lenses,

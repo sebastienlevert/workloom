@@ -179,34 +179,40 @@ checkout and repository write preflights still apply where required.
   dependencies, plus open findings and proposed responses. Reviewers can request
   the complete current draft and pinned source ranges. They see the entire
   dependency map and must independently verify the impact boundary across all
-  assigned lenses before prior coverage carries forward. A delta with broader impact or an unverified
-  boundary widens to a full panel. Changed scope, approach, base, or input
-  binding also requires full review. Missing or inconsistent receipts hold.
+  assigned lenses before prior coverage carries forward. Widen only for a
+  material change or impact that cannot be bounded; record the reason. A
+  repeated unchanged draft retains the previous evidence instead of running a
+  full panel again. Inconsistent journal receipts still hold.
   Broader impact alone does not make a full panel incomplete; reviewers report
   blockers as concrete findings. Broader impact from a complete full panel
   also prevents the next panel from using a delta. New dispatches bind the
   receipt semantics; unversioned receipts retain their original rules on recovery.
   Independent review receipts are bound to immutable private snapshots. Every
   assigned lens must be accounted for and the responsible reviewer must
-  explicitly verify closure of each P0/P1 blocker. Partial panels retain
-  blockers but cannot close them.
-  Decisions go to Clarify with both sourced constraints; external holds identify
-  the owner and missing prerequisite. A settled same-item continuation can
-  spend a remaining round to check a substantive correction or newly observed
-  evidence, even when the base and policy have not changed. The responsible reviewer
-  verifies external evidence independently; unchanged work does not trigger a
-  repeat panel. Advice and retries do not extend the admitted allowance.
+  explicitly   verify closure of each P0/P1 blocker. Partial panels retain findings but
+  cannot close them. Missing or unverifiable planner responses leave their
+  findings open; give the planner specific feedback without discarding the draft.
+  Stop only for a concrete barrier to Build, such as mutually exclusive sourced
+  requirements or an unavailable required dependency. Same-item recovery retains
+  the original iteration allowance and its evidence.
   Status shows the review mode and new, open, and closed IDs without exposing
   private evidence.
 - **Plan-to-Build handoff:** Before opt-in Plan publication and initial Build or
   `Address (implement)`, Factory rechecks live acceptance, exact base, policy
-  inputs, snapshot, and panel receipts. A clean `--no-ff` base sync can add commits
+  inputs, snapshot, and panel receipts. New v2 items default to five Plan
+  iterations, counting the first draft. Start Build on early independent
+  acceptance or at the limit with the latest usable plan on the exact current
+  inputs. The latter is recorded separately, is not Plan approval, and carries
+  open findings privately into Build, targeted tests, and candidate review.
+  It does not replace or waive any candidate or delivery gate. Existing items
+  retain their admitted planning rules. A clean `--no-ff` base sync can add commits
   without adding any authored source. Ahead count and a worker's `done` message
   alone never authorize testing or publishing an unpublished candidate. Factory
   checks exact Git tree identities and attributable source and sync receipts
   before choosing the next task and on recovery. A recovered authored candidate
-  uses the exact private, independently accepted revision bound to its source
-  claim, even if recovery occurs before the first Test. Missing evidence holds.
+  uses the exact private revision and its acceptance or bounded handoff bound
+  to the source claim, even if recovery occurs before the first Test. Missing
+  evidence holds.
 - **Severity-gated convergence:** Only concrete P0/P1 findings can trigger
   another `Address` iteration; P2 `advisoryNotes` never block. A new blocker
   identifies a consequential defect introduced or exposed by the change, or a

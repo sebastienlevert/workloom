@@ -523,6 +523,8 @@ export function defineAutonomousWorkflow({
       });
       const contextProtocol = args.planContextProtocol;
       assert(contextProtocol === undefined || contextProtocol === 1, 'Unsupported Plan context protocol.');
+      const handoffProtocol = args.planHandoffProtocol;
+      assert(handoffProtocol === undefined || handoffProtocol === 1, 'Unsupported Plan handoff protocol.');
       const ownsPr = (live) => live?.baseRef === scope.base && live.headRef === scope.branch &&
         live.headRepoFullName?.toLowerCase() === scope.repository.toLowerCase() &&
         live.baseRepoFullName?.toLowerCase() === scope.repository.toLowerCase();
@@ -629,6 +631,10 @@ export function defineAutonomousWorkflow({
                 ...(itemEvidence ? itemProgress(itemEvidence, item.maximum) : {}),
           ...(latestPanelScope ? { reviewScope: latestPanelScope } : {}),
           ...(planReview?.progress ? { planProgress: planReview.progress } : {}),
+          ...(planReview?.handoff && { planHandoff: {
+            reason: planReview.handoff.reason, iterations: planReview.handoff.iterations, round: planReview.handoff.round,
+            open: planReview.handoff.open.map(({ id }) => id),
+          } }),
           ...(fields.blocker ? { blocker: sanitizeText(fields.blocker) } : {}),
         };
         outcome.report = reporter.formatFinishTable(outcome, mergeRepository);
@@ -728,6 +734,8 @@ export function defineAutonomousWorkflow({
         }
         assert(admission.planSettings?.contextProtocol === contextProtocol && current.planSettings?.contextProtocol === contextProtocol &&
           (!native || native.planSettings?.contextProtocol === contextProtocol), 'Plan context protocol differs from its admission.');
+        assert(admission.planSettings?.handoffProtocol === handoffProtocol && current.planSettings?.handoffProtocol === handoffProtocol &&
+          (!native || native.planSettings?.handoffProtocol === handoffProtocol), 'Plan handoff protocol differs from its admission.');
         if (args.promotion) planScope = admission.scope;
         refreshEvidence();
         const [preceding] = item.predecessor ? priorNativeReceipts(item.predecessor) : [];
@@ -779,6 +787,7 @@ export function defineAutonomousWorkflow({
           ...(consolidated && { reviewTopology }),
           review: phaseCfg('review'),
           implementationPlan: item ? acceptedPlan : '',
+          ...(planReview?.handoff && { planHandoff: planReview.handoff.assessment }),
           policy,
           ...(productChoice && { productChoice, chosenTradeoff }),
         });
@@ -822,7 +831,8 @@ export function defineAutonomousWorkflow({
       assert(planReviewLenses.length <= 8 && planReviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
         new Set(planReviewLenses).size === planReviewLenses.length, 'Plan review requires distinct, bounded independent lenses.');
       planReview = createPlanReview({ ctx, scope: planScope, issue, acceptance, journal, key: planKey, lenses: planReviewLenses, maximum: maxPlanRounds,
-        planner: phaseCfg('plan'), reviewer: phaseCfg('review'), reporter, readAgent, now, reviewTopology, reviewerRole, contextProtocol,
+        planner: phaseCfg('plan'), reviewer: phaseCfg('review'), reporter, readAgent, now, reviewTopology, reviewerRole,
+        contextProtocol, handoffProtocol,
         readContext: (request) => reality.readReviewContext({ ...checkout, ...request }),
         readPlanContext: (request) => reality.readPlanContext({ ...checkout, ...request }),
         promptCapacity: (model) => advertisedCapacity(model, 'max_prompt_tokens') });
@@ -1549,6 +1559,7 @@ export function defineAutonomousWorkflow({
               issue,
               repository: scope.repository,
               plan,
+              planHandoff: planReview.handoff,
               pr: prObj?.number,
               headSha,
               base: scope.base,
@@ -2075,13 +2086,14 @@ export function defineAutonomousWorkflow({
             if (publishPlan && !planUrl) {
               const verifyPlan = async () => planReview.verify(await planInputs(baseSha));
               const plan = await verifyPlan();
+              const bounded = Boolean(planReview.handoff);
               const marker = `<!-- workloom:v2-plan:${scope.issue} -->`;
-              const body = `## Implementation plan\n\n${plan}`;
+              const body = `## Implementation plan\n\n${bounded ? 'Plan reached its iteration limit without independent acceptance.\n\n' : ''}${plan}`;
               const posted = await reality.postCommentIdempotent({
                 number: scope.issue, marker, body, signal: ctx.signal,
                 beforeWrite: async () => {
-                  if (await verifyPlan() !== plan) {
-                    throw new PlanHold('stale', 'The independently accepted Plan changed before optional publication. Reconcile before publishing.');
+                  if (await verifyPlan() !== plan || Boolean(planReview.handoff) !== bounded) {
+                    throw new PlanHold('stale', 'The verified Plan changed before optional publication. Reconcile before publishing.');
                   }
                 },
               });
@@ -2090,7 +2102,7 @@ export function defineAutonomousWorkflow({
               })) {
                 planUrl = posted.url;
                 planRef = { revision: planReview.verifiedRevision, publication: publicationRef(posted, marker, body) };
-                reporter.logPhase('Plan', 'passed', 'Published accepted implementation plan.', {
+                reporter.logPhase('Plan', bounded ? 'observed' : 'passed', 'Published the verified implementation plan.', {
                  statusLabel: 'Plan published',
                   links: [{ label: 'Plan comment', url: planUrl }],
                 });
@@ -2114,6 +2126,7 @@ export function defineAutonomousWorkflow({
                 issue,
                 repository: scope.repository,
                 plan: acceptedPlan,
+                planHandoff: planReview.handoff,
                 worktree: scope.worktree,
                 branch: scope.branch,
                 base: scope.base,
@@ -2127,6 +2140,7 @@ export function defineAutonomousWorkflow({
                 issue,
                 repository: scope.repository,
                 plan: acceptedPlan,
+                planHandoff: planReview.handoff,
                 worktree: scope.worktree,
                 branch: scope.branch,
                 base: scope.base,

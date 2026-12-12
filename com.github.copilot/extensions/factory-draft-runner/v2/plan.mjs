@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { capacityError, splitContext } from './paging.mjs';
 import { digest, journalRecordFits } from '../journal.mjs';
-import { consolidatedPlanReviewerSchema, planContextReviewerSchema, plannerPrompt, plannerSchema, planReviewPrompt, planReviewerSchema } from './prompts.mjs';
+import { boundedPlannerSchema, consolidatedPlanReviewerSchema, planContextReviewerSchema, plannerPrompt, plannerSchema,
+  planReviewPrompt, planReviewerSchema } from './prompts.mjs';
 import { exactLensCoverage, findingLensLabel, mergeLensLabels, reviewUnitLabel, reviewUnits, validContextPath, validFindingLenses } from './evidence.mjs';
 import { PlanSourceError } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value));
 const equal = (a, b) => digest(a) === digest(b);
+const planAbort = (ctx, error) => ctx.signal?.aborted || ['AbortError', 'WorkflowLimitError'].includes(error?.name) ||
+  ['workflow_limit_reached', 'workflow_cancelled'].includes(error?.data?.code);
 const exactHash = /^[a-f0-9]{64}$/;
 const exactTree = /^[a-f0-9]{40}$/;
 const contextLimit = 8;
@@ -79,48 +82,74 @@ function prerequisitesFor(draft, discovery, sections) {
   }) };
 }
 
-async function responsesFor(raw, open, previous, binding, sections, readContext) {
-  assert(Array.isArray(raw) && raw.length === open.length && bytes(raw) <= 20_000,
+async function responsesFor(raw, open, previous, binding, sections, readContext, report) {
+  const usable = Array.isArray(raw) && bytes(raw) <= 20_000;
+  assert(report || usable && raw.length === open.length,
     'Propose one bounded correction, verified fact, or impediment per open finding.');
-  const responses = new Map(raw.map((response) => [response.id, response]));
+  const responses = new Map();
+  for (const response of usable ? raw : []) {
+    if (response?.id) responses.set(response.id, responses.has(response.id) ? null : response);
+  }
   const result = [];
   for (const { id, section: priorSection, kind: findingKind } of open) {
     const response = responses.get(id);
-    const evidence = planText(response?.evidence);
-    const { kind, section, source } = response;
-    if (kind === 'revision') {
-      const current = sections.find((part) => part.id === section);
-      assert((priorSection === '*' || section === priorSection || !sections.some(({ id: key }) => key === priorSection)) &&
-        current?.text.includes(evidence) && !previous?.plan.includes(evidence),
-      'A proposed revision must cite an exact changed passage addressing the finding.');
-      result.push({ id, kind, section, evidence });
-    } else if (kind === 'fact') {
-      const { start, end } = response;
-      const { baseSha: revision } = binding;
-      const pinned = await readContext({ revision, path: source, start, end });
-      assert(pinned?.revision === revision && pinned.path === source && pinned.start === start && pinned.end === end &&
-        exactHash.test(pinned.blobHash) && typeof pinned.text === 'string' && sanitizeText(pinned.text).includes(evidence),
-      'A fact response needs a verifiable excerpt of the exact-base source.');
-      result.push({ id, kind, source, start, end, blobHash: pinned.blobHash, evidence });
-    } else if (kind === 'external') {
-      assert(findingKind === 'external', 'External evidence must address a named external prerequisite.');
-      result.push({ id, kind, source: planText(source), evidence });
-    } else {
-      assert(kind === 'impediment', 'Open Plan finding has no valid proposed disposition.');
-      result.push({ id, kind, evidence });
+    if (report && !response) {
+      report(id, 'Missing, malformed, or duplicate disposition.');
+      continue;
+    }
+    try {
+      result.push(await resolveResponse(response, { id, priorSection, findingKind, previous, binding, sections, readContext }));
+    } catch (error) {
+      if (!report) throw error;
+      report(id, 'Could not verify the disposition against this draft or exact-base evidence.', error);
     }
   }
   return result;
 }
 
-function reviewScope(current, prior, open, forced) {
+async function resolveResponse(response, { id, priorSection, findingKind, previous, binding, sections, readContext }) {
+  const evidence = planText(response?.evidence);
+  const { kind, section, source } = response;
+  if (kind === 'revision') {
+    const current = sections.find((part) => part.id === section);
+    assert((priorSection === '*' || section === priorSection || !sections.some(({ id: key }) => key === priorSection)) &&
+      current?.text.includes(evidence) && !previous?.plan.includes(evidence),
+    'A proposed revision must cite an exact changed passage addressing the finding.');
+    return { id, kind, section, evidence };
+  }
+  if (kind === 'fact') {
+    const { start, end } = response;
+    const { baseSha: revision } = binding;
+    const pinned = await readContext({ revision, path: source, start, end });
+    assert(pinned?.revision === revision && pinned.path === source && pinned.start === start && pinned.end === end &&
+      exactHash.test(pinned.blobHash) && typeof pinned.text === 'string' && sanitizeText(pinned.text).includes(evidence),
+    'A fact response needs a verifiable excerpt of the exact-base source.');
+    return { id, kind, source, start, end, blobHash: pinned.blobHash, evidence };
+  }
+  if (kind === 'external') {
+    assert(findingKind === 'external', 'External evidence must address a named external prerequisite.');
+    return { id, kind, source: planText(source), evidence };
+  }
+  assert(kind === 'impediment', 'Open Plan finding has no valid proposed disposition.');
+  return { id, kind, evidence };
+}
+
+const buildBarrier = (assessment) => assessment.outstanding.find(({ kind }) => kind === 'decision') ??
+  assessment.outstanding.find(({ kind }) => kind === 'external');
+
+function reviewScope(current, prior, open, handoffProtocol, forced) {
   const full = (reason) => ({ mode: 'full', reason, sections: current.sections.map(({ id }) => id) });
   if (forced) return full(forced);
   if (!prior) return full('first independent panel');
   if (prior.snapshot.binding !== current.binding) return full('exact base or other bound review inputs changed');
   if (!prior.assessment.complete || prior.assessment.broader) return full('prior coverage is incomplete or unbounded');
   if (!prior.assessment.boundaryVerified) return full('prior lenses did not verify the complete dependency map');
-  if (!equal(current.paths, prior.snapshot.paths) || !equal(current.prerequisites, prior.snapshot.prerequisites)) {
+  const editPaths = (snapshot) => handoffProtocol ? [...snapshot.paths].sort() : snapshot.paths;
+  const prerequisiteDecisions = (snapshot) => handoffProtocol
+    ? snapshot.prerequisites.map(({ path, disposition }) => `${path}:${disposition}`).sort()
+    : snapshot.prerequisites;
+  if (!equal(editPaths(current), editPaths(prior.snapshot)) ||
+      !equal(prerequisiteDecisions(current), prerequisiteDecisions(prior.snapshot))) {
     return full('proposed paths or prerequisite decisions changed');
   }
   const old = prior.snapshot.sections;
@@ -129,7 +158,7 @@ function reviewScope(current, prior, open, forced) {
     return full('section mapping is incomplete or scope structure changed');
   }
   const changed = next.filter((section, index) => !equal(section, old[index]));
-  if (changed.some(({ id }) => id === 'scope' || id === 'approach') ||
+  if (!handoffProtocol && changed.some(({ id }) => id === 'scope' || id === 'approach') ||
       !next.some(({ id }) => id === 'scope') || !next.some(({ id }) => id === 'approach')) {
     return full('scope or approach changed or cannot be bounded');
   }
@@ -155,7 +184,7 @@ function reviewScope(current, prior, open, forced) {
       if ([...invariants, ...inputs.map((input) => `source:${input}`)].some((value) => impacts.has(value))) affected.add(id);
     }
   }
-  if (!affected.size || affected.size === next.length) return full('no bounded, independently reviewable delta');
+  if (!affected.size || !handoffProtocol && affected.size === next.length) return full('no bounded, independently reviewable delta');
   const edits = new Map(next.flatMap(({ id, text }, index) => {
     const before = old[index].text;
     if (before === text) return [];
@@ -287,7 +316,7 @@ const widenedAssessment = (delta, full) => ({
 });
 
 export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, lenses, maximum, planner, reviewer, reporter,
-  readAgent, readContext, readPlanContext, promptCapacity, reviewTopology, reviewerRole, contextProtocol, now }) {
+  readAgent, readContext, readPlanContext, promptCapacity, reviewTopology, reviewerRole, contextProtocol, handoffProtocol, now }) {
   const dimensions = reviewTopology === 'consolidated' ? lenses : undefined;
   const units = reviewUnits(lenses, reviewTopology);
   const mem = new Map();
@@ -301,7 +330,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     }
   };
   const settings = { lenses, maximum, planner: digest(planner), reviewer: digest(reviewer),
-    ...(dimensions && { reviewTopology }), ...(contextProtocol && { contextProtocol }) };
+    ...(dimensions && { reviewTopology }), ...(contextProtocol && { contextProtocol }), ...(handoffProtocol && { handoffProtocol }) };
   const targetFor = (endpoint) => digest([scope.host, scope.repository, scope.issue, scope.base, endpoint, scope.actor, scope.authorityRef]);
   const bind = ({ baseSha, discovery, policy }) => {
     if (discovery?.complete !== true || discovery.revision !== baseSha || discovery.endpoint !== (scope.endpoint ?? 'draft') ||
@@ -313,6 +342,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
   };
   let progress;
   let verifiedRevision;
+  let handoff;
   const stop = (kind, next, finding, round) => {
     if (round) store(`hold:${round}`, { kind, next, ...(progress && { progress }), ...(finding && { finding }) });
     throw new PlanHold(kind, next, progress, finding, round);
@@ -386,6 +416,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     let open = [];
     let consumed = 0;
     let preflightCorrection;
+    let feedback;
     for (let round = 1; round <= maximum; round++) {
       const intent = read(`round:${round}`);
       if (!intent) {
@@ -400,11 +431,18 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       assert(binding && digest(binding) === intent.binding && binding.acceptance === acceptance &&
         binding.target === targetFor(binding.discovery?.endpoint) && binding.baseSha === binding.discovery?.revision &&
         equal(binding.settings.lenses, lenses) && binding.settings.maximum === maximum &&
-        binding.settings.reviewTopology === (dimensions && reviewTopology) && binding.settings.contextProtocol === contextProtocol,
+        binding.settings.reviewTopology === (dimensions && reviewTopology) && binding.settings.contextProtocol === contextProtocol &&
+        binding.settings.handoffProtocol === handoffProtocol,
       'Exact Plan input binding is missing or differs from the admission.');
       if (!snapshot) {
         assert(!read(`panel:${round}:initial`) && !read(`assessment:${round}`), 'Reviewed Plan snapshot is missing.');
         const hold = read(`hold:${round}`);
+        const retry = handoffProtocol && read(`retry:${round}`);
+        if (retry) {
+          assert(!hold && retry.binding === intent.binding && typeof retry.feedback === 'string', 'Invalid Plan iteration feedback.');
+          feedback = retry.feedback;
+          continue;
+        }
         const preflight = read(`preflight:${round}`);
         if (preflight && !hold) {
           preflightCorrection = preflight.correction;
@@ -421,11 +459,11 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       if (!read(`panel:${round}:initial`)) {
         return { prior, open, consumed, stopped: { kind: 'evidence' }, lastBinding: intent.binding };
       }
-      const review = reviewScope(snapshot, prior, open);
+      const review = reviewScope(snapshot, prior, open, handoffProtocol);
       const stage = readStage(round, 'initial', snapshot, review, open, binding);
       let assessment = stage.assessment;
       if (review.mode === 'delta' && assessment.complete && assessment.broader) {
-        const widened = reviewScope(snapshot, prior, assessment.outstanding, 'an independent lens could not bound the delta');
+        const widened = reviewScope(snapshot, prior, assessment.outstanding, handoffProtocol, 'an independent lens could not bound the delta');
         if (read(`panel:${round}:wide`)) {
           const full = readStage(round, 'wide', snapshot, widened, assessment.outstanding, binding).assessment;
           assessment = widenedAssessment(assessment, full);
@@ -437,15 +475,16 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       else store(`assessment:${round}`, assessment);
       prior = { snapshot, assessment };
       open = assessment.outstanding;
-      const hold = read(`hold:${round}`) ?? (!assessment.complete && {
+      const hold = read(`hold:${round}`) ?? (!handoffProtocol && !assessment.complete && {
         kind: 'incomplete', next: 'Restore the missing or invalid independent Plan receipts. Returned blockers remain open.',
       });
+      feedback = handoffProtocol && !assessment.complete ? stage.diagnostic ?? 'Return complete coverage and keep unresolved concerns visible.' : undefined;
       if (revision === wantedRevision) return { prior, stopped: hold, baseSha: binding.baseSha, baseTree: binding.discovery.tree };
       if (hold && (round === maximum || !read(`round:${round + 1}`))) {
         return { prior, open, consumed, stopped: hold, lastBinding: intent.binding, lastRunId: intent.runId };
       }
     }
-    return { prior, open, consumed, preflightCorrection, lastBinding: prior?.snapshot.binding };
+    return { prior, open, consumed, preflightCorrection, feedback, lastBinding: prior?.snapshot.binding };
   }
 
   const recoverVerified = (revision) => {
@@ -455,11 +494,24 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     }
   };
 
+  function boundedHandoff(binding, { prior, stopped, consumed }, create = false) {
+    if (!handoffProtocol || stopped || consumed !== maximum || !prior || prior.snapshot.binding !== binding ||
+        prior.assessment.accepted || buildBarrier(prior.assessment)) return;
+    const suffix = `handoff:${binding}`;
+    const receipt = { reason: 'iteration-limit', iterations: consumed, round: prior.snapshot.round,
+      revision: prior.snapshot.revision, assessment: digest(prior.assessment) };
+    const retained = read(suffix);
+    if (retained && !equal(retained, receipt)) stop('evidence', 'The bounded Plan handoff does not match its retained evidence.');
+    if (create && !retained) store(suffix, receipt);
+    if (retained || create) return { ...receipt, open: prior.assessment.outstanding };
+  }
+
   async function runStage({ round, stage, snapshot, review, open, binding }) {
     const dispatch = panelDispatch(snapshot, review, lenses, open, true, dimensions);
     const dispatchHash = digest(dispatch);
     const params = { issue, repository: scope.repository, endpoint: scope.endpoint ?? 'draft', baseSha: binding.baseSha,
-      discovery: binding.discovery, revision: snapshot.revision, review, snapshot, open, guidance: reviewer.guidance, dimensions, contextProtocol };
+      discovery: binding.discovery, revision: snapshot.revision, review, snapshot, open, guidance: reviewer.guidance, dimensions,
+      contextProtocol, handoffProtocol };
     if (!contextProtocol) for (const lens of units) checkPrompt(planReviewPrompt({ ...params, lens }));
     store(`panel:${round}:${stage}`, dispatch);
     ctx.phase('Review');
@@ -656,20 +708,26 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
   return {
     get progress() { return progress; },
     get verifiedRevision() { return verifiedRevision; },
+    get handoff() { return handoff; },
     restore(revision, baseSha, legacyBaseTree) {
       const { prior, stopped, baseSha: reviewedBase, baseTree: reviewedTree } = recoverVerified(revision);
       const matchesBase = baseSha !== undefined ? baseSha === reviewedBase
         : exactTree.test(legacyBaseTree ?? '') && legacyBaseTree === reviewedTree;
-      if (stopped || !prior?.assessment.accepted || prior.snapshot.revision !== revision || !matchesBase) {
-        stop('evidence', 'Restore the exact independently accepted Plan revision referenced by the source claim before candidate review.');
+      handoff = !stopped && prior && !prior.assessment.accepted ? boundedHandoff(prior.snapshot.binding, recoverVerified()) : undefined;
+      if (stopped || prior?.snapshot.revision !== revision || !matchesBase ||
+          !(prior.assessment.accepted || handoff?.revision === revision)) {
+        stop('evidence', 'Restore the exact Plan revision and verified acceptance or bounded handoff referenced by the source claim.');
       }
       return prior.snapshot.plan;
     },
     verify(inputs) {
       const binding = bind(inputs);
-      const { prior, stopped } = recoverVerified();
-      if (stopped || !prior?.assessment.accepted || prior.snapshot.binding !== digest(binding)) {
-        stop('stale', 'Obtain independent acceptance of the exact current plan, base, and prerequisite inputs before source dispatch.');
+      const recovered = recoverVerified();
+      const { prior, stopped } = recovered;
+      const bindingHash = digest(binding);
+      handoff = boundedHandoff(bindingHash, recovered);
+      if (stopped || prior?.snapshot.binding !== bindingHash || !(prior.assessment.accepted || handoff)) {
+        stop('stale', 'Verify the exact current Plan acceptance or bounded handoff, base, and prerequisite inputs before source dispatch.');
       }
       verifiedRevision = prior.snapshot.revision;
       return prior.snapshot.plan;
@@ -677,7 +735,10 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     async ensure(inputs) {
       const binding = bind(inputs);
       const bindingHash = digest(binding);
-      let { prior, open, consumed, stopped, lastBinding, lastRunId, preflightCorrection } = recoverVerified();
+      const recovered = recoverVerified();
+      let { prior, open, consumed, stopped, lastBinding, lastRunId, preflightCorrection, feedback } = recovered;
+      handoff = boundedHandoff(bindingHash, recovered);
+      if (handoff) return prior.snapshot.plan;
       if (!stopped && !preflightCorrection && prior?.assessment.accepted && prior.snapshot.binding === bindingHash) return prior.snapshot.plan;
       const recovery = stopped && lastRunId !== ctx.runId && canContinuePlanHold(stopped.kind, consumed, maximum);
       if (stopped && (stopped.kind === 'evidence' || lastBinding === bindingHash && !recovery)) {
@@ -688,6 +749,11 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         if (!recovery) throw new PlanHold('incomplete', 'Verify settlement before continuing the interrupted Plan reservation.');
         store(`hold:${consumed}`, { kind: 'incomplete', next: 'The previous run consumed this round before recording a Plan snapshot.' });
       }
+      const retry = (round, text) => {
+        feedback = text;
+        store(`retry:${round}`, { binding: bindingHash, feedback });
+        reporter.logPhase('Plan', 'pending', text, { statusLabel: 'Continuing Plan' });
+      };
       for (let round = consumed + 1; round <= maximum; round++) {
         store(`inputs:${bindingHash}`, binding);
         store(`round:${round}`, { binding: bindingHash, runId: ctx.runId });
@@ -698,14 +764,22 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         const prompt = checkPrompt(plannerPrompt({
           issue, repository: scope.repository, base: scope.base, baseSha: binding.baseSha, worktree: scope.worktree,
           endpoint: scope.endpoint ?? 'draft', discovery: binding.discovery, priorPlan: prior?.snapshot.plan,
-          open, preflightCorrection, guidance: planner.guidance,
+          open, preflightCorrection, guidance: planner.guidance, feedback, handoffProtocol,
+          responseIssues: prior?.snapshot.responseIssues,
           ...(recovery && round === consumed + 1 && { recovery: { next: stopped.next, responses: prior?.snapshot.responses } }),
         }));
         const started = now();
-        const draft = await readAgent('Plan', `v2:plan:r${round}`, prompt, { schema: plannerSchema, ...planner.modelOpts });
+        const draft = await readAgent('Plan', `v2:plan:r${round}`, prompt, {
+          schema: handoffProtocol ? boundedPlannerSchema : plannerSchema, ...planner.modelOpts,
+        });
         reporter.logDiagnostic('Plan', !draft || draft.__failed ? 'No usable plan' : draft.blocked ? 'Planner reported a blocker' : 'Plan drafted', {
           ...planner.modelOpts, usage: 'complete', elapsedMs: now() - started,
         });
+        if ((!draft || draft.__failed || draft.blocked) && handoffProtocol) {
+          retry(round, !draft || draft.__failed ? 'Return a usable Plan draft.' :
+            'Explain the concrete prerequisite that prevents a usable draft; resolve ordinary Plan disagreements in the plan.');
+          continue;
+        }
         if (!draft || draft.__failed) stop('incomplete', 'Restore the missing private planner response before continuing.', null, round);
         if (draft.blocked === true) {
           store(`planner-impediment:${round}`, { reason: typeof draft.reason === 'string' && bytes(draft.reason) <= 2_000
@@ -718,11 +792,20 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
           const plan = planText(draft.plan, 32_000);
           const sections = sectionsOf(plan, draft.sections);
           const prerequisites = prerequisitesFor(draft, binding.discovery, sections);
-          const responses = await responsesFor(draft.responses, open, prior?.snapshot, binding, sections, readContext);
-          value = { plan, sections, responses, ...prerequisites, binding: bindingHash, round, runId: ctx.runId };
+          const responseIssues = [];
+          const responses = await responsesFor(draft.responses, open, prior?.snapshot, binding, sections, readContext,
+            handoffProtocol ? (id, message, error) => {
+              if (planAbort(ctx, error)) throw error;
+              responseIssues.push({ id, message });
+            } : undefined);
+          value = { plan, sections, responses, ...(responseIssues.length && { responseIssues }),
+            ...prerequisites, binding: bindingHash, round, runId: ctx.runId };
         } catch (error) {
-          if (ctx.signal?.aborted || error?.name === 'AbortError' ||
-              ['workflow_limit_reached', 'workflow_cancelled'].includes(error?.data?.code)) throw error;
+          if (planAbort(ctx, error)) throw error;
+          if (handoffProtocol) {
+            retry(round, error instanceof PlanHold ? error.message : 'Return a usable plan with its edit paths and exact-base prerequisites.');
+            continue;
+          }
           if (error instanceof PlanHold) {
             if (error.details.kind === 'prerequisite' && round < maximum && preflightCorrection !== error.message) {
               preflightCorrection = error.message;
@@ -743,15 +826,21 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
           }
         }
         if (prior?.snapshot.binding === bindingHash && prior.snapshot.plan === value.plan &&
+            (!handoffProtocol || prior.assessment.complete && equal(prior.snapshot.paths, value.paths) &&
+              equal(prior.snapshot.prerequisites, value.prerequisites) && equal(prior.snapshot.sections, value.sections)) &&
             !(recovery && stopped.kind === 'incomplete' && !prior.assessment.complete) && !value.responses.some(newEvidence)) {
+          if (handoffProtocol) {
+            retry(round, 'The draft is unchanged. Revise an open concern or verify a new fact; the previous review is retained.');
+            continue;
+          }
           stop('unchanged', 'Identify a substantive plan correction or newly verified fact; unchanged work will not be reviewed again.', null, round);
         }
         const snapshot = { ...value, revision: digest(value) };
         store(`snapshot:${round}`, snapshot);
-        const review = reviewScope(snapshot, prior, open);
+        const review = reviewScope(snapshot, prior, open, handoffProtocol);
         let { assessment, diagnostic } = await runStage({ round, stage: 'initial', snapshot, review, open, binding });
         if (review.mode === 'delta' && assessment.complete && assessment.broader) {
-          const widened = reviewScope(snapshot, prior, assessment.outstanding, 'an independent lens could not bound the delta');
+          const widened = reviewScope(snapshot, prior, assessment.outstanding, handoffProtocol, 'an independent lens could not bound the delta');
           const full = await runStage({ round, stage: 'wide', snapshot, review: widened, open: assessment.outstanding, binding });
           assessment = widenedAssessment(assessment, full.assessment);
           diagnostic = full.diagnostic;
@@ -759,21 +848,30 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         store(`assessment:${round}`, assessment);
         progress = progressOf(round, assessment);
         reporter.logPhase('Plan', 'observed', planProgressText(progress), { statusLabel: `Round ${round} assessed` });
-        const terminal = assessment.outstanding.find(({ kind }) => kind === 'decision') ??
-          assessment.outstanding.find(({ kind }) => kind === 'external');
+        const terminal = buildBarrier(assessment);
         if (terminal) stop(terminal.kind, terminal.kind === 'decision'
           ? 'Use Clarify in the originating session to resolve the two sourced constraints before continuing.'
           : 'Supply the named external prerequisite through its owner before continuing.', terminal, round);
-        if (!assessment.complete) stop('incomplete', diagnostic ??
+        if (!handoffProtocol && !assessment.complete) stop('incomplete', diagnostic ??
           'Restore the missing or invalid independent Plan receipts. Returned blockers remain open.', null, round);
         if (assessment.accepted) {
           reporter.logPhase('Plan', 'passed', 'Every configured lens is accounted for on the exact accepted revision.', { statusLabel: 'Plan accepted' });
           return snapshot.plan;
         }
-        if (assessment.unchanged) stop('unchanged', 'The same blockers remain without a verified correction. Supply new evidence or a substantive correction.', assessment.outstanding[0], round);
+        if (!handoffProtocol && assessment.unchanged) stop('unchanged', 'The same blockers remain without a verified correction. Supply new evidence or a substantive correction.', assessment.outstanding[0], round);
         prior = { snapshot, assessment };
         open = assessment.outstanding;
+        feedback = !assessment.complete ? diagnostic ?? 'Return complete coverage and keep unresolved concerns visible.' : undefined;
         if (round < maximum) reporter.logPhase('Plan', 'pending', 'Revise the open findings or verify the missing facts.');
+      }
+      handoff = boundedHandoff(bindingHash, { prior, consumed: maximum }, true);
+      if (handoff) {
+        reporter.logPhase('Plan', 'observed', `Plan handed to Build after ${maximum} iterations without independent acceptance; unresolved findings: ${open.map(({ id }) => id).join(', ') || 'none'}.`,
+          { statusLabel: 'Plan iteration limit reached' });
+        return prior.snapshot.plan;
+      }
+      if (handoffProtocol && !prior) {
+        stop('invalid', `No usable Plan could be verified before Build. ${feedback ?? 'Verify the plan and current prerequisites.'}`);
       }
       if (prior?.assessment.accepted && prior.snapshot.binding !== bindingHash) {
         stop('exhausted', `Plan allowance was spent on older inputs. Independently accept a new plan for base ${binding.baseSha.slice(0, 12)} and its current prerequisites before Build or Address.`);
