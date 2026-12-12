@@ -742,6 +742,7 @@ export function defineAutonomousWorkflow({
       };
       const checkout = { worktree: scope.worktree, branch: scope.branch, signal: ctx.signal };
       const planKey = `${item?.key ?? args.predecessorRunIds?.[0] ?? ctx.runId}:plan-v3`;
+      const discoveries = new Map();
       assert(planReviewLenses.length <= 8 && planReviewLenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
         new Set(planReviewLenses).size === planReviewLenses.length, 'Plan review requires distinct, bounded independent lenses.');
       planReview = createPlanReview({ ctx, scope, issue, acceptance, journal, key: planKey, lenses: planReviewLenses, maximum: maxPlanRounds,
@@ -761,9 +762,13 @@ export function defineAutonomousWorkflow({
         };
         try {
           await checkAcceptance();
-          const discovery = await reality.discoverPlanInputs({ ...checkout, revision: baseSha, endpoint });
+          const discovery = discoveries.get(baseSha) ??
+            await reality.discoverPlanInputs({ ...checkout, revision: baseSha, endpoint });
           const policy = await reality.readReviewPolicy({ base: scope.base, endpoint });
           await checkAcceptance();
+          if (discovery.complete === true && discovery.revision === baseSha && discovery.endpoint === endpoint) {
+            discoveries.set(baseSha, discovery);
+          }
           return { baseSha, discovery, policy };
         } catch (error) {
           if (isHardAbort(error) || ctx.signal?.aborted || error instanceof PlanHold) throw error;
@@ -804,6 +809,59 @@ export function defineAutonomousWorkflow({
         else if (journal ? !journal.claim(`${sourceKey}:${key}`, value) : memReceipts.has(key)) {
           throw new CandidateHold('Unpublished source receipt already exists; reconcile checkout ownership before another write.');
         } else if (!journal) memReceipts.set(key, value);
+      };
+      const handoffIdentity = {
+        item: item?.key ?? ctx.runId, host: scope.host, repository: scope.repository, issue: scope.issue,
+        acceptance, actor: scope.actor, authority: scope.authorityRef, backend: scope.backend,
+        base: scope.base, branch: scope.branch, worktree: scope.worktree,
+      };
+      const testCandidate = async (wt, headSha, baseSha, pr) => {
+        const current = await requireUnchangedCheckout(wt, baseSha, 'Test');
+        if (!isCleanCheckout(current) || current.headSha !== headSha || !exactTree(current.headTree) || !exactTree(current.baseTree)) {
+          throw new CandidateHold('Test requires an owned clean checkout with exact candidate and base tree identities.');
+        }
+        const options = { ...checkout, headSha, baseSha, commands: args.validationCommands };
+        const suite = await observed('Could not resolve exact-base Test requirements or candidate inputs', () => reality.resolveValidation(options));
+        if (suite.ok !== true) {
+          ctx.phase('Test');
+          return suite;
+        }
+        const labels = suite.commands.map(({ label }) => label);
+        const binding = { ...handoffIdentity, headSha, baseSha, headTree: current.headTree, baseTree: current.baseTree,
+          suite: digest(suite) };
+        const key = `test:v1:${digest(binding)}`;
+        const retained = candidateRead(key);
+        if (retained) {
+          const previous = item && Number.isSafeInteger(retained.attempt) && retained.attempt >= item.admission &&
+            retained.attempt < item.attempt
+            ? journal.read(item.key.replace(/:item-\d+$/, `:attempt-${retained.attempt}:native`)) : null;
+          const ownsReceipt = retained.runId === ctx.runId && retained.attempt === item?.attempt ||
+            previous && previous.runId === retained.runId && previous.repairItem?.key === item?.key;
+          if (!ownsReceipt || retained.status !== 'passed' || !retained.binding || digest(retained.binding) !== digest(binding) ||
+              !Array.isArray(retained.passed) || !sameLenses(retained.passed, labels)) {
+            throw new CandidateHold('Retained Test receipt is incomplete or mismatched; reconcile it with the Test owner before publishing.');
+          }
+          reporter.logPhase('Test', 'passed', `Reused verified Test result: ${labels.join(', ')}.`, { pr, headSha });
+          return { ok: true, passed: retained.passed, receipt: digest(retained) };
+        }
+        ctx.phase('Test');
+        const started = now();
+        const result = await reality.runValidation({ ...options, suite });
+        const after = await requireUnchangedCheckout(current, baseSha, 'sync or repair after Test');
+        if (after.headTree !== current.headTree || after.baseTree !== current.baseTree) {
+          throw new CandidateHold('Checkout tree changed during Test; reconcile before another write.');
+        }
+        if (!result.ok) return result;
+        if (!Array.isArray(result.passed) || !sameLenses(result.passed, labels)) {
+          throw new CandidateHold('Test did not account for every resolved check; no positive validation receipt was recorded.');
+        }
+        const receipt = { status: 'passed', binding, runId: ctx.runId, ...(item && { attempt: item.attempt }), passed: labels };
+        if (!journalRecordFits(`${sourceKey}:${key}`, receipt)) {
+          throw new CandidateHold('Complete Test result exceeds the journal bound; no positive validation receipt was recorded.');
+        }
+        candidateClaim(key, receipt);
+        reporter.logPhase('Test', 'passed', `Passed: ${labels.join(', ')}.`, { pr, headSha, elapsedMs: now() - started });
+        return { ok: true, passed: labels, receipt: digest(receipt) };
       };
       let legacyWrite;
       let authored = false;
@@ -1229,6 +1287,26 @@ export function defineAutonomousWorkflow({
           kind, number: pr.number, headSha, ref, signal: ctx.signal,
         }))) candidateHold(`Retained ${kind} publication no longer matches its verified content.`);
       };
+      const proofPrefix = (pr) => `proof-intent:v1:${pr.number}:`;
+      const reconcileProofIntents = async (pr) => {
+        for (const storedKey of candidateKeys(proofPrefix(pr))) {
+          const key = storedKey.slice(sourceKey.length + 1);
+          if (key.endsWith(':published') || candidateRead(`${key}:published`)) continue;
+          const { marker, hash } = candidateRead(key) ?? {};
+          if (!/^<!-- workloom:v2-proof:[a-f0-9]{64} -->$/.test(marker ?? '') || !/^[a-f0-9]{64}$/.test(hash ?? '')) {
+            candidateHold('An earlier Prove publication intent is invalid; reconcile it before another write.');
+          }
+          const ref = await observed('Could not reconcile an earlier Prove publication', () => reality.findPublishedProof({
+            number: pr.number, marker, bodyHash: hash, signal: ctx.signal,
+          }));
+          if (!ref || ref.hash !== hash) {
+            candidateHold('An earlier Prove publication is unverified; reconcile the original comment before another write. No proof was replayed.');
+          }
+          await verifyPublication('proof', ref);
+          candidateClaim(`${key}:published`, ref);
+        }
+      };
+      if (pr) await reconcileProofIntents(pr);
       const liveInputs = async (expected, stage) => observed(stage, async () => {
         const inputs = await readInputs();
         const [live, target] = await Promise.all([
@@ -1246,7 +1324,7 @@ export function defineAutonomousWorkflow({
           candidateHold('Live target base revision could not be verified.');
         }
         if (target !== baseSha || live.baseSha !== baseSha) return { baseMoved: true };
-        if (expected && expected !== inputs) candidateHold('Applicable candidate review inputs or policy changed; prior evidence is historical.');
+        if (expected && expected !== inputs) candidateHold('Applicable candidate review inputs or policy changed; return to independent Review before renewing Prove or Deliver evidence.');
         return { inputs };
       });
       const verifiedInputs = async (expected, stage, { verifyProof } = {}) => {
@@ -1261,14 +1339,10 @@ export function defineAutonomousWorkflow({
       let verifyDurableCoverage;
       const validateRetainedReview = async (receipt) => {
         if (!receipt?.publication) return false;
-        try {
-          return await reality.verifyPublication({
+        return await observed('Could not verify retained review publication; reconcile it before another review write', () =>
+          reality.verifyPublication({
             kind: 'review', number: pr.number, headSha: receipt.headSha, ref: receipt.publication, signal: ctx.signal,
-          }) === true;
-        } catch (error) {
-          if (isHardAbort(error) || ctx.signal?.aborted) throw error;
-          return false;
-        }
+          })) === true;
       };
       const matchesIndexedPatch = async (dispatch) => {
         const measured = await reality.readDiff({
@@ -1622,32 +1696,16 @@ export function defineAutonomousWorkflow({
         if (!pr && !hasAuthoredCandidate(wt)) {
           throw new PlanHold('checkout', 'No attributable authored candidate exists to validate or publish.');
         }
-        ctx.phase('Test');
-        const testStart = now();
-        let validation = await reality.runValidation({
-          worktree: scope.worktree,
-          baseSha,
-          commands: args.validationCommands,
-          signal: ctx.signal,
-        });
+        let validation = await testCandidate(wt, headSha, baseSha, pr);
         if (!validation.ok) {
-          reporter.logPhase('Test', 'failed', `Failed command: ${validation.failedCommand}. Routing to Address.`, {
-            pr,
-            headSha,
-            elapsedMs: now() - testStart,
-          });
+          reporter.logPhase('Test', 'failed', `${validation.incomplete ? validation.outputTail :
+            `Failed command: ${validation.failedCommand}.`} Routing to Address.`, { pr, headSha });
           nextTask = 'fix-tests';
           taskDetails = `Failed validation command: ${validation.failedCommand}\n\n${validation.outputTail}`;
           lastBlocker = `Validation failed (${validation.failedCommand}): ${validation.outputTail.slice(0, 400)}`;
           consumeIteration('test-failed');
           continue;
         }
-        reporter.logPhase('Test', 'passed', `Passed: ${validation.passed.join(', ')}.`, {
-          pr,
-          headSha,
-          elapsedMs: now() - testStart,
-        });
-
         // 3d. Recheck target freshness right before pushing
         const validatedHead = headSha;
         const validatedBase = baseSha;
@@ -1672,18 +1730,12 @@ export function defineAutonomousWorkflow({
         }
         if (prePushSync.status === 'merged' || headSha !== validatedHead || baseSha !== validatedBase) {
           if (prePushSync.status === 'merged') logIntegratedBase();
-          ctx.phase('Test');
-          const postMergeVal = await reality.runValidation({
-            worktree: scope.worktree,
-            baseSha,
-            commands: args.validationCommands,
-            signal: ctx.signal,
-          });
+          const postMergeVal = await testCandidate(item || !existingPr ? observedCheckout : await readCheckout(baseSha), headSha, baseSha, pr);
           if (!postMergeVal.ok) {
             nextTask = 'fix-tests';
             taskDetails = `After merging latest ${scope.base} (${baseSha.slice(0, 12)}), failed command: ${postMergeVal.failedCommand}\n\n${postMergeVal.outputTail}`;
-            lastBlocker = `Post-sync validation failed (${postMergeVal.failedCommand}).`;
-            reporter.logPhase('Test', 'failed', `Post-sync validation failed (${postMergeVal.failedCommand}).`, { pr, headSha });
+            lastBlocker = `Post-sync validation failed (${postMergeVal.failedCommand}): ${postMergeVal.outputTail.slice(0, 400)}`;
+            reporter.logPhase('Test', 'failed', lastBlocker, { pr, headSha });
             consumeIteration('post-sync-test-failed');
             continue;
           }
@@ -1691,6 +1743,7 @@ export function defineAutonomousWorkflow({
         }
 
         // 3e. Push branch and ensure draft PR idempotently
+        let publishedCandidate;
         if (item) {
           await observed('Could not verify authorized inputs before publication', () => readInputs());
           const current = await reality.worktreeState({ worktree: scope.worktree, baseSha, signal: ctx.signal });
@@ -1702,9 +1755,10 @@ export function defineAutonomousWorkflow({
             if (!ownsPr(live) || live.state !== 'open' || live.headSha !== pr.headSha) {
               candidateHold('Published candidate changed before pushing the validated revision.');
             }
+            if (live.headSha === headSha) publishedCandidate = live;
           }
         }
-        const pushedHead = await reality.pushBranch({ ...checkout, expectedHead: item ? headSha : undefined });
+        const pushedHead = publishedCandidate?.headSha ?? await reality.pushBranch({ ...checkout, expectedHead: headSha });
         if (pushedHead !== headSha) candidateHold('Pushed head differs from the locally validated revision.');
         const prTitle = conventionalTitle(issue);
         const prBody = [
@@ -1719,7 +1773,7 @@ export function defineAutonomousWorkflow({
           '',
           ...validation.passed.map((cmd) => `- \`${cmd}\` passed on \`${headSha.slice(0, 12)}\``),
         ].join('\n');
-        pr = await reality.ensureDraftPr({
+        pr = publishedCandidate ?? await reality.ensureDraftPr({
           branch: scope.branch,
           base: scope.base,
           issue: issue.number,
@@ -1727,7 +1781,7 @@ export function defineAutonomousWorkflow({
           body: prBody,
           signal: ctx.signal,
         });
-        const livePr = await reality.readPr(pr.number, ctx.signal);
+        const livePr = publishedCandidate ?? await reality.readPr(pr.number, ctx.signal);
         observePrHead(livePr, pr.number);
         if (livePr?.headSha === headSha) pr = { ...pr, ...livePr };
         if (!item) pr = { ...pr, headSha };
@@ -1736,7 +1790,8 @@ export function defineAutonomousWorkflow({
         reporter.logPhase(
           'Build',
           'passed',
-          pr.created ? `Pushed ${pushedCommit} and opened draft PR #${pr.number}.` : `Pushed ${pushedCommit} to PR #${pr.number}.`,
+          publishedCandidate ? `Verified ${pushedCommit} is already published on PR #${pr.number}.` :
+            pr.created ? `Pushed ${pushedCommit} and opened draft PR #${pr.number}.` : `Pushed ${pushedCommit} to PR #${pr.number}.`,
           { pr, headSha, links: [{ label: `PR #${pr.number}`, url: pr.url }], record: false }
         );
 
@@ -1790,10 +1845,10 @@ export function defineAutonomousWorkflow({
         let verifiedBaseline = Boolean(chain) &&
           !chain.some(({ panel }) => itemEvidence.rejectedReviews.has(panel.sequence));
         for (const { panel: retainedPanel, review: retainedReview } of (verifiedBaseline ? chain : [])) {
-          if (retainedReview.pr === pr.number && !retainedReview.round.lenses.some(isReviewHold)) {
+          if (retainedReview.pr === pr.number && !retainedReview.round.lenses.some(isReviewHold) &&
+              await validateRetainedReview(retainedReview)) {
             try {
-              if (await validateRetainedReview(retainedReview) &&
-                  (!hasExactIndex(retainedPanel) || await matchesIndexedPatch(retainedPanel))) continue;
+              if (!hasExactIndex(retainedPanel) || await matchesIndexedPatch(retainedPanel)) continue;
             } catch (error) {
               if (isHardAbort(error) || ctx.signal?.aborted) throw error;
             }
@@ -2193,8 +2248,6 @@ export function defineAutonomousWorkflow({
         }
 
         // 3g. Dedicated Prove phase (idempotent delivery proof comment)
-        ctx.phase('Prove');
-        const proveStart = now();
         const proofBody = [
           `## Delivery proof (Factory v2)`,
           '',
@@ -2205,22 +2258,37 @@ export function defineAutonomousWorkflow({
           '',
           `Note: Automated checks ran in the isolated task worktree on the exact pushed commit.`,
         ].join('\n');
-        if ((await verifiedInputs(inputs, 'Could not verify live inputs before proof')).baseMoved) {
-          lastBlocker = 'Target base changed before proof.';
-          consumeIteration('base-moved-before-proof');
-          continue;
+        const proofBinding = digest([handoffIdentity, pr.number, headSha, baseSha, inputs, reviewRef, validation.receipt]);
+        const proofMarker = `<!-- workloom:v2-proof:${proofBinding} -->`;
+        const proofKey = `${proofPrefix(pr)}${proofBinding}`;
+        const proofHash = digest(`${proofMarker}\n${sanitizeText(proofBody)}`);
+        let proofRef = candidateRead(`${proofKey}:published`);
+        const reusedProof = Boolean(proofRef);
+        const proveStart = now();
+        if (proofRef) {
+          const intent = candidateRead(proofKey);
+          if (intent?.marker !== proofMarker || intent.hash !== proofHash || proofRef.hash !== proofHash) {
+            candidateHold('Retained Prove receipt no longer matches the bound Test and review result; reconcile before delivery.');
+          }
+          await verifyPublication('proof', proofRef);
+        } else {
+          ctx.phase('Prove');
+          if ((await verifiedInputs(inputs, 'Could not verify live inputs before proof')).baseMoved) {
+            lastBlocker = 'Target base changed before proof.';
+            consumeIteration('base-moved-before-proof');
+            continue;
+          }
+          if (candidateRead(proofKey)) candidateHold('An earlier Prove publication is unverified; no proof was replayed.');
+          candidateClaim(proofKey, { marker: proofMarker, hash: proofHash });
+          const postedProof = await observed('Delivery proof publication could not be verified', () => reality.postCommentIdempotent({
+            number: pr.number, marker: proofMarker, body: proofBody, verify: true, signal: ctx.signal,
+          }));
+          proofRef = publicationRef(postedProof, proofMarker, proofBody);
+          await verifyPublication('proof', proofRef);
+          candidateClaim(`${proofKey}:published`, proofRef);
         }
-        const proofMarker = `<!-- workloom:v2-proof:${digest([headSha, baseSha, inputs, reviewRef, proofBody])} -->`;
-        const postedProof = await observed('Delivery proof publication could not be verified', () => reality.postCommentIdempotent({
-          number: pr.number,
-          marker: proofMarker,
-          body: proofBody,
-          verify: true,
-          signal: ctx.signal,
-        }));
-        const proofRef = publicationRef(postedProof, proofMarker, proofBody);
-        proofUrl = postedProof.url;
-        reporter.logPhase('Prove', 'passed', 'Published revision-bound delivery proof.', {
+        proofUrl = proofRef.url;
+        reporter.logPhase('Prove', 'passed', `${reusedProof ? 'Reused verified' : 'Published'} revision-bound delivery proof.`, {
           pr,
           headSha,
           elapsedMs: now() - proveStart,
@@ -2228,7 +2296,7 @@ export function defineAutonomousWorkflow({
         });
 
         if (endpoint === 'draft') {
-          if ((await verifiedInputs(inputs, 'Could not verify live inputs before draft completion', { verifyProof: proofRef })).baseMoved) {
+          if ((await verifiedInputs(inputs, 'Could not verify live inputs before draft completion')).baseMoved) {
             lastBlocker = 'Target base changed before draft completion.';
             consumeIteration('base-moved-before-draft');
             continue;

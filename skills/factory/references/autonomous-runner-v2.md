@@ -52,6 +52,41 @@ and optional `guidance`):
    freshness, evaluates trusted `APPROVALS.yml` and native branch rules, marks
    ready, and submits exact-`HEAD` squash merge.
 
+## Evidence at phase handoffs
+
+A handoff verifies that the owning phase completed and that its result still
+matches the admitted item and relevant inputs. It does not repeat the owner's
+work or add a prerequisite. An eligible settled same-item continuation can
+reuse current receipts; a different item cannot borrow them. Live acceptance,
+checkout and repository write preflights still apply where required.
+
+- **Plan → Build:** Reuse the independently accepted snapshot and complete panel.
+  Cache only successful immutable prerequisite discovery within the run for the
+  same repository, exact base and endpoint. Live acceptance, base and policy
+  reads still apply before publication or a source dispatch. A changed binding
+  returns to Plan within its original allowance.
+- **Build/Address → Test → push:** The Test owner resolves one ordered suite
+  from the admitted command configuration and the trusted base. A root
+  `APPROVALS.md` clause `All required local checks must pass:` lists commands
+  such as `npm test`, `npm run validate` and `git diff --check` in backticks.
+  Overrides must run the exact required commands, not just use their labels.
+  Required npm checks need a valid tracked candidate `package.json` with the
+  named scripts. Missing or failed checks route to Test repair without a pass,
+  push or proof. Repositories without those requirements retain their
+  repository-specific or whitespace-only suite. A positive controller receipt
+  binds the run/item, destination, clean head/tree, base and resolved
+  requirements, full command specification and npm script definitions. A moved
+  head or base (including a pre-push sync) or a changed suite needs fresh Test.
+  Historical records without a positive Test receipt are not treated as passes.
+- **Review → Prove → Deliver:** Review-only input changes invalidate the panel and
+  dependent proof, not a matching Test result. Changed issue acceptance holds
+  for scope reconciliation. Prove binds the PR, head/base, acceptance, verified
+  review publication and complete Test receipt. Reuse the exact proof comment by
+  readback. A missing or edited retained comment holds; an uncertain write is
+  reconciled against its original intent instead of replayed. Fresh CI and
+  native policy checks remain Deliver's responsibility, including required live
+  preflights before ready or merge.
+
 ## Anti-oscillation & host-session visibility
 
 - **Independent Plan review:** Factory verifies a bounded, NUL-delimited
@@ -94,7 +129,11 @@ and optional `guidance`):
   uses the exact private, independently accepted revision bound to its source
   claim, even if recovery occurs before the first Test. Missing evidence holds.
 - **Severity-gated convergence:** Only concrete P0/P1 findings can trigger
-  another `Address` iteration; P2 `advisoryNotes` never block. When reviewers
+  another `Address` iteration; P2 `advisoryNotes` never block. A new blocker
+  identifies a consequential defect introduced or exposed by the change, or a
+  specific applicable existing requirement, with its source, impact and next
+  action. Unrelated inherited concerns and optional prerequisites are advisory.
+  When reviewers
   see a private Plan, the PR `COMMENT` review publishes only controller-owned
   facts (verdicts, assigned lenses, finding IDs, and disposition status).
   Reviewer prose stays in private evidence for
