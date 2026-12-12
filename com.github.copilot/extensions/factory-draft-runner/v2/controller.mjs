@@ -123,6 +123,10 @@ const userFactoryEvent = (event) => rootEvent(event) && event.type === 'skill.in
   event.data?.trigger === 'user-invoked' && event.data?.name === 'factory' && event.data?.pluginName === 'workloom';
 const factoryMessage = (row) => typeof row.data?.content === 'string'
   && /^\/(?:workloom:)?factory\s+([^\r\n]+)$/.exec(row.data.content.trim());
+const revokesRequest = (row) => rootEvent(row) && row.type === 'user.message' && !row.data?.isAutopilotContinuation &&
+  typeof row.data?.content === 'string' &&
+  /^(?:(?:please\s+)?(?:do not|don['\u2019]t|never)\s+(?:ready|merge|ship)\b|(?:please\s+)?(?:stop|cancel|abort|pause|hold)(?:\s+(?:(?:this|the|current)\s+)?(?:factory|run|delivery|merge|ship|here)\b|\s*[.!]?$)|\/(?:workloom:)?factory\s+stop\b)/i
+    .test(row.data.content.trim());
 
 async function requestEvents(session) {
   if (typeof session?.getEvents !== 'function') throw new FactoryAuthorityHold('Host cannot observe current scoped Factory authority.');
@@ -147,10 +151,7 @@ function checkRequestCurrent(events, index, scope, request, readSelection) {
     const message = factoryMessage(row);
     if (message) return message[1] !== request.invocation &&
       !isRead(message[1]);
-    if (typeof row.data?.content !== 'string') return false;
-    const text = row.data.content.trim();
-    return /^(?:please\s+)?(?:do not|don['\u2019]t|never)\s+(?:ready|merge|ship)\b/i.test(text) ||
-      /^(?:please\s+)?(?:stop|cancel|abort|pause|hold)(?:\s+(?:(?:this|the|current)\s+)?(?:factory|run|delivery|merge|ship|here)\b|\s*[.!]?$)/i.test(text);
+    return revokesRequest(row);
   });
   if (superseded) throw new FactoryAuthorityHold('Original Factory request was stopped, replaced, or is no longer verifiably current.');
 }
@@ -180,6 +181,11 @@ function batchRead(text, batch) {
   if (tokens.length === 1 && tokens[0] === '--status') return true;
   let selector;
   if (tokens.length === 2 && ['status', 'resume'].includes(tokens[0])) selector = tokens[1];
+  else if (tokens.length === 3 && ['release', 'resume-member'].includes(tokens[0])) {
+    const member = issueSelector(tokens[2], batch);
+    return tokens[1] === batch.id && member?.host === batch.host && member.repository === batch.repository &&
+      batch.issues.some(({ issue }) => issue === member.issue);
+  }
   else if (tokens.length === 4 && tokens.includes('--runner') && tokens.includes('--v2') &&
     tokens.filter((token) => ['--resume', '--status'].includes(token)).length === 1) [selector] = tokens;
   if (selector === batch.id) return true;
@@ -218,7 +224,8 @@ function commandTarget(input) {
 }
 
 export function createV2RequestAuthority(journal, { now = Date.now, confirm = elicitFactoryDecision } = {}) {
-  let nativeCommand, supplemental, batchConfirmation;
+  let nativeCommand, supplemental;
+  const batchConfirmations = new Map();
   const recent = (time) => Number.isFinite(time) && now() >= time && now() - time <= 300_000;
   const matches = (request, scope, action) => {
     const selection = requestSelection(request.invocation, scope);
@@ -270,6 +277,14 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       const events = await requestEvents(session);
       const explicitIndex = events.findLastIndex(userFactoryEvent);
       const nativeIndex = nativeCommand ? events.findIndex(({ id }) => id === nativeCommand.anchor) : -1;
+      const batchConfirmation = batchConfirmations.get(original?.batchId);
+      if (batchConfirmation?.renewed) {
+        if (digest(batchConfirmation.request) !== digest(original) || original.sessionId !== session.sessionId) {
+          throw new BatchHold('Renewed authority does not match the original batch.');
+        }
+        checkRequestCurrent(events, anchorIndex(events, batchConfirmation.anchor), batch, original, (text) => batchRead(text, batch));
+        return original;
+      }
       if (original?.source) {
         if (!batchConfirmation || digest(batchConfirmation.request) !== digest(original) ||
             original.sessionId !== session.sessionId ||
@@ -321,7 +336,36 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
         throw new BatchHold('Factory batch merge was not confirmed. No native run was started.');
       }
       invocation.signal?.throwIfAborted();
-      batchConfirmation = { request: batch.request, anchor: original.anchor, nativeCommandId };
+      batchConfirmations.set(batch.id, { request: batch.request, anchor: original.anchor, nativeCommandId });
+    },
+    async recoverBatch({ session, batch, action, issue, signal }) {
+      if (batch.request.sessionId !== session.sessionId || session.capabilities?.ui?.elicitation !== true ||
+          typeof session.ui?.elicitation !== 'function') throw new BatchHold('Native confirmation is unavailable for this exact batch recovery.');
+      const events = await requestEvents(session);
+      const anchor = events.findLast((event) => rootEvent(event) && typeof event.id === 'string')?.id;
+      if (!anchor) throw new BatchHold('Cannot bind recovery to current owning session history.');
+      const release = action === 'release';
+      if (!release) {
+        const original = anchorIndex(events, batch.request.anchor ?? batch.request.id);
+        if (events.slice(original + 1).some((row) => revokesRequest(row) ||
+            rootEvent(row) && row.type === 'session.snapshot_rewind')) {
+          throw new BatchHold('The original batch authority was revoked or rewound; no merge recovery was started.');
+        }
+      }
+      const target = `${githubRoot(batch)} as ${batch.actor.login} (batch ${batch.id})`;
+      const message = release
+        ? `Remove only the settled #${issue} from the sequence for ${target}? This does not mark it merged or approve any merge.`
+        : `Continue ${action === 'resume-member' ? `only released #${issue} under` : ''} the original Factory v2 merge admission for ${target}? ` +
+          `Original order: ${batch.order.map((number) => `#${number}`).join(', ')}. Existing scope, checks and budgets are unchanged.`;
+      const answer = await confirm(session, message, [
+        { id: 'confirm', title: release ? 'Remove this settled member' : 'Continue the original merge admission' },
+        { id: 'hold', title: 'Do not continue' },
+      ]);
+      if (answer.state !== 'answered' || answer.selection !== 'confirm') throw new BatchHold('Factory batch recovery was not confirmed.');
+      signal?.throwIfAborted();
+      const current = await requestEvents(session);
+      checkRequestCurrent(current, anchorIndex(current, anchor), batch, batch.request, (text) => batchRead(text, batch));
+      if (!release) batchConfirmations.set(batch.id, { request: batch.request, anchor, renewed: true });
     },
     async observe(input) {
       const { session, scope, action, original, invocation } = input;
@@ -414,7 +458,7 @@ export async function guardV2Delivery({ ctx, journal, observeRequest = observeV2
     assert(latest.attempt === admission.attempt && latest.record?.runId === ctx.runId &&
       latest.reservation && [latest.reservation, latest.record].every((row) =>
         digest(row.scope) === digest(scope) && digest(row.admission) === digest(admission) &&
-        row.batchPolicyPin === ctx.args.batchPolicyPin &&
+        row.batchPolicyPin === ctx.args.batchPolicyPin && row.releasedBatchMember === ctx.args.releasedBatchMember &&
         digest(row.repairItem ?? null) === digest(ctx.args.repairItem ?? null)),
     'Delivery reservation or native receipt is missing, superseded or mismatched.');
   };
@@ -427,16 +471,15 @@ export async function guardV2Delivery({ ctx, journal, observeRequest = observeV2
     'The exact native Factory execution attempt is not running.');
   const nativeAttempt = before.attempt;
   if (admission.request.batchId && !cleanup) {
-    const batch = verifyBatchMember(journal, scope, admission.request);
-    assert(readBatchPosition(journal, batch).active.policyPin === ctx.args.batchPolicyPin,
-      'The originally admitted target policy pin does not match the batch reservation.');
-    await checkBatchPrerequisites(batch, scope, readBatchPosition(journal, batch).completed, realityFactory, ctx.signal);
+    const batch = verifyBatchMember(journal, scope, admission.request, ctx.args.releasedBatchMember, ctx.args.batchPolicyPin);
+    const position = readBatchPosition(journal, batch);
+    await checkBatchPrerequisites(batch, scope, position.completed, realityFactory, ctx.signal);
   }
   const actor = await reality.readDeliveryActor({ signal: ctx.signal });
   assert(actor.id === admission.actor.id && actor.login.toLowerCase() === scope.actor.toLowerCase(),
     'GitHub account changed from the admitted owner.');
   if (admission.request.batchId) {
-    const batch = verifyBatchMember(journal, scope, admission.request);
+    const batch = verifyBatchMember(journal, scope, admission.request, ctx.args.releasedBatchMember);
     assert(actor.writeAccess === true && actor.role === batch.actor.role, 'Batch actor access changed at the delivery boundary.');
     if (!cleanup) await observeBatch({ batch, original: admission.request });
   } else if (!cleanup) await observeRequest({ session, scope, action: admission.request.action, original: admission.request });
@@ -444,7 +487,7 @@ export async function guardV2Delivery({ ctx, journal, observeRequest = observeV2
   assert(after?.runId === ctx.runId && after.attempt === nativeAttempt && after.status === 'running',
     'Native Factory execution changed or stopped before delivery.');
   verifyReservation();
-  if (admission.request.batchId) verifyBatchMember(journal, scope, admission.request);
+  if (admission.request.batchId) verifyBatchMember(journal, scope, admission.request, ctx.args.releasedBatchMember);
   ctx.signal?.throwIfAborted();
   return { ...actor, nativeAttempt: after.attempt };
 }
@@ -524,9 +567,10 @@ export function formatV2Status(native, record, journal) {
   const decision = decisionStatus(journal, readDecision(journal, record.runId));
   let ownerAction;
   if (res.planHold && journal && Number.isSafeInteger(res.planHold.round)) {
-    const key = `${record.repairItem?.key ?? record.predecessorRunIds?.[0] ?? record.runId}:plan-v3`;
+    const key = `${record.repairItem?.key ?? record.predecessorRunIds?.[0] ?? record.runId}:plan-v3${record.batchPlanRecovery ? ':batch-recovery' : ''}`;
+    const round = res.planHold.round - (record.batchPlanRecovery?.rounds ?? 0);
     try {
-      const hold = journal.read(`${key}:hold:${res.planHold.round}`);
+      const hold = journal.read(`${key}:hold:${round}`);
       const finding = hold?.kind === res.planHold.kind && hold.finding;
       if (finding && finding.id === res.planHold.finding) {
         ownerAction = finding.kind === 'decision'
@@ -534,7 +578,7 @@ export function formatV2Status(native, record, journal) {
             `Conflicting constraint from ${finding.opposingSource}: ${finding.opposingRequirement}.`
           : `${finding.action}${finding.owner ? ` (owner: ${finding.owner})` : ''}`;
       } else if (res.planHold.kind === 'planner' && hold?.kind === 'planner') {
-        ownerAction = journal.read(`${key}:planner-impediment:${res.planHold.round}`)?.reason;
+        ownerAction = journal.read(`${key}:planner-impediment:${round}`)?.reason;
       }
     } catch { /* The public summary never substitutes for the private receipt. */ }
   }
@@ -587,7 +631,7 @@ function reportRun(native, record, journal) {
 export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality, boundedPlan = true,
   observeRequest = observeV2Request,
   verifyActor = (scope, signal) => createReality(scope).readDeliveryActor({ signal }),
-  batchAdmission, batchPolicyPin,
+  batchAdmission, batchPolicyPin, batchRecovery,
 }) {
   const action = args.action;
   assert(['start', 'status', 'resume', 'promote', 'continue'].includes(action), `Unsupported Factory v2 action "${action}"`);
@@ -607,7 +651,10 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const baseKey = v2IssueKey(scope);
     const attempts = readV2Attempts(journal, baseKey);
     const latest = latestV2Attempt(attempts);
-    assert(!batchAdmission || !latest.attempt, 'Batch admission cannot replace a native issue owner.');
+    assert(!batchAdmission || !latest.attempt || batchRecovery?.runId === latest.record?.runId &&
+      latest.record?.batchPolicyPin === batchPolicyPin &&
+      digest(latest.record.admission?.request) === digest(batchAdmission.request),
+    'Batch recovery must preserve its exact previous owner and trusted policy.');
     let previousNative;
 
     if (latest.attempt > 0) {
@@ -785,10 +832,28 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     invocation?.signal?.throwIfAborted();
     const admission = request ? { attempt: nextAttempt, request, actor } : undefined;
     const promotion = promoting ? { runId: predecessor.runId, result: prior.result } : predecessor?.promotion;
+    let batchPlanRecovery = predecessor?.batchPlanRecovery;
+    if (batchRecovery && !batchPlanRecovery && !predecessor.planSettings?.handoffProtocol &&
+        prior?.result?.planHold?.kind === 'invalid' && previousItem) {
+      const rounds = prior.result.planHold.round;
+      const key = `${previousItem.repairItem.key}:plan-v3`;
+      const hold = journal.read(`${key}:hold:${rounds}`);
+      const reserved = journal.keysWithPrefix(`${key}:round:`);
+      if (Number.isSafeInteger(rounds) && rounds > 0 && rounds < predecessor.planSettings.maximum &&
+          reserved.length === rounds && hold?.kind === 'invalid' &&
+          Array.from({ length: rounds }, (_, i) => journal.read(`${key}:round:${i + 1}`)).every(Boolean) &&
+          journal.read(`${key}:round:${rounds}`)?.runId === prior.runId &&
+          !journal.keysWithPrefix(`${previousItem.repairItem.key}:write:`).length) {
+        const outstanding = journal.read(`${key}:assessment:${hold.progress?.round}`)?.outstanding ?? [];
+        batchPlanRecovery = { runId: prior.runId, rounds, outstanding };
+      }
+    }
     const binding = {
       scope,
       ...(admission ? { admission } : {}),
       ...(batchAdmission && { batchPolicyPin }),
+      ...(batchRecovery?.released && { releasedBatchMember: batchRecovery.released }),
+      ...(batchPlanRecovery && { batchPlanRecovery }),
       ...(promotion ? { promotion } : {}),
       ...(reconcileOnly ? { reconcileOnly } : {}),
       ...(repairItem ? { repairItem } : { legacyMaximum, legacyAllowance: predecessor?.legacyAllowance ?? 0, predecessorRunIds }),
@@ -831,7 +896,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     assert(!inheritedPlan || digest(inheritedPlan) === digest(planSettings),
         'Same-item continuation must preserve the admitted Plan round allowance and lenses.');
     const reserveKey = attemptReservationKey(baseKey, nextAttempt);
-    assert(batchAdmission ? verifyBatchMember(journal, scope, request) : !batchForMember(journal, scope),
+    assert(batchAdmission ? verifyBatchMember(journal, scope, request, batchRecovery?.released) : !batchForMember(journal, scope),
       'Native issue ownership changed before admission.');
     const reserved = journal.claim(reserveKey, {
       version: 2,
@@ -871,7 +936,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       models: models ?? defaultModels(),
       ...(predecessor?.workflowArgs?.productDecisionRunId && { productDecisionRunId: predecessor.workflowArgs.productDecisionRunId }),
     };
-    assert(batchAdmission ? verifyBatchMember(journal, scope, request) : !batchForMember(journal, scope),
+    assert(batchAdmission ? verifyBatchMember(journal, scope, request, batchRecovery?.released) : !batchForMember(journal, scope),
       'Concurrent batch ownership changed after issue reservation; no native run was started.');
     return admit({ session, journal, workflowV2, baseKey, attempt: nextAttempt, workflowArgs, record: {
       ...binding, planSettings, ...(reviewTopology && { reviewTopology }),
@@ -1016,11 +1081,14 @@ export function hasV2Admission(journal, target) {
 }
 
 export function readV2BatchAdmission(journal, scope, request) {
-  const { attempt, record, reservation } = latestV2Attempt(readV2Attempts(journal, v2IssueKey(scope)));
+  const attempts = readV2Attempts(journal, v2IssueKey(scope));
+  const { attempt, record, reservation } = latestV2Attempt(attempts);
   if (!record || !reservation) return;
   assert(record.attempt === attempt && reservation.attempt === attempt &&
     [record, reservation].every((row) => digest(row.scope) === digest(scope) &&
       digest(row.admission.request) === digest(request)) && digest(record.admission) === digest(reservation.admission),
   'Native admission receipt does not belong to this batch slot.');
-  return record;
+  return { ...record, attempts: attempts.filter(({ record: prior, reservation: pin }) => prior && pin &&
+    [prior, pin].every((row) => digest(row.scope) === digest(scope) && digest(row.admission?.request) === digest(request)) &&
+    digest(prior.admission) === digest(pin.admission)).map(({ record: prior }) => ({ runId: prior.runId, attempt: prior.attempt })) };
 }

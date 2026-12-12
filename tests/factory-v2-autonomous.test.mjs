@@ -2026,7 +2026,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
   const workspace = join(process.cwd(), `.factory-batch-fixture-${randomUUID()}`);
   mkdirSync(workspace);
   let journal = openJournal(workspace);
-  let controller, observation, tip = BASE_SHA;
+  let controller, observation, authority, tip = BASE_SHA;
   const runs = new Map(), byIssue = new Map(), issues = options.issues ?? [227, 228, 229, 230, 231];
   const actor = { login: 'alice', id: 17, role: 'maintain', writeAccess: true };
   const pin = digest('trusted batch policy');
@@ -2056,7 +2056,16 @@ function dependencyBatchFixture(t, selection, options = {}) {
     byIssue.set(issue, { issue: issueValue, state, io: {
       ...io,
       async readRemoteRef() { return tip; },
-      async ensureWorktree({ worktree, branch }) { worktrees.push(issue); return { worktree, branch }; },
+      async findPrByBranch(branch) {
+        if (state.pr?.headRef && state.pr.headRef !== branch) return null;
+        const pr = await io.findPrByBranch(branch);
+        return pr && { headRepoFullName: 'octo/demo', ...pr };
+      },
+      async ensureWorktree({ worktree, branch }) {
+        state.headSha = state.baseSha = tip;
+        worktrees.push(issue);
+        return { worktree, branch };
+      },
       async ensureDraftPr(args) {
         const pr = await io.ensureDraftPr(args);
         pr.number = issue + 1000;
@@ -2119,7 +2128,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
       async start(_workflow, { args }) {
         assert.equal([...runs.values()].filter(({ status }) => status === 'running').length, 0, 'overlapping native runs');
         const issue = args.scope.issue, state = byIssue.get(issue).state;
-        state.headSha = state.baseSha = args.scope.baseSha;
+        if (!launches.some(([number]) => number === issue)) state.headSha = state.baseSha = args.scope.baseSha;
         state.branch = args.scope.branch;
         launches.push([issue, args.scope.baseSha]);
         const runId = `batch-run-${launches.length}`;
@@ -2138,7 +2147,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
       },
     },
   };
-  function reopen() {
+  function reopen(legacyPlanning = false) {
     observation?.abort();
     observation = new AbortController();
     journal = openJournal(workspace);
@@ -2150,10 +2159,15 @@ function dependencyBatchFixture(t, selection, options = {}) {
       }
       return claim(key, value);
     };
-    const authority = createV2RequestAuthority(journal, { now: () => Date.parse('2026-12-12T10:15:05Z'),
-      async confirm(_session, prompt) { forms.push(prompt); return { state: 'answered', selection: 'merge' }; } });
+    authority = createV2RequestAuthority(journal, { now: () => Date.parse('2026-12-12T10:15:05Z'),
+      async confirm(_session, prompt, choices) {
+        forms.push(prompt);
+        return { state: 'answered', selection: options.declineRecovery && choices[0].id === 'confirm' ? 'hold' : choices[0].id };
+      } });
     controller = createController({ journal, session, workflowV2: { name: workflowV2Name },
       ...(options.argumentless && { v2BatchObserver: authority.observeBatch, v2ConfirmBatch: authority.confirmBatch }),
+      ...(options.recovery && { v2RecoverBatch: authority.recoverBatch }),
+      v2BoundedPlan: !legacyPlanning,
       v2RealityFactory: realityFactory, v2BatchSleep: (_ms, signal) => delay(5, undefined, { signal }),
       v2BatchSignal: observation.signal,
       v2PrepareBatch: async () => ({ host: 'github.com', repository: 'octo/demo', actor: { ...actor }, base: 'main',
@@ -2162,7 +2176,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
         }) }),
     });
   }
-  reopen();
+  reopen(options.legacyPlanning);
   t.after(() => { observation.abort(); rmSync(workspace, { recursive: true, force: true }); });
   const invoke = async (args) => {
     const request = new AbortController();
@@ -2172,9 +2186,10 @@ function dependencyBatchFixture(t, selection, options = {}) {
       request.abort();
     }
   };
-  async function finish(runId) {
+  async function finish(runId, planHandler) {
     const native = runs.get(runId), state = byIssue.get(native.args.scope.issue).state;
     const { ctx } = makeFakeContext({ ...native.args, fixtureDelivery: true }, async (prompt, { label }) => {
+      if (planHandler && (label.startsWith('v2:plan:') || label.startsWith('v2:plan-review:'))) return planHandler(prompt, label);
       if (label.startsWith('v2:plan:')) return { plan: 'Implement the original acceptance.', blocked: false };
       if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
       if (label.startsWith('v2:build:')) { buildHead(state); return doneWriting; }
@@ -2187,7 +2202,8 @@ function dependencyBatchFixture(t, selection, options = {}) {
     Object.assign(ctx, { session, runId, signal: observation.signal });
     const result = await currentWorkflow({ journal, legacyCandidateProtocol: true,
       realityFactory: (scope) => realityFactory({ ...scope, issue: native.args.scope.issue }),
-      authorizeDelivery: (input) => guardV2Delivery({ ...input, journal, realityFactory }),
+      authorizeDelivery: (input) => guardV2Delivery({ ...input, journal, realityFactory,
+        ...(options.argumentless && { observeBatch: (batchInput) => authority.observeBatch({ ...batchInput, session }) }) }),
     }).run(ctx);
     native.status = 'completed';
     native.revision++;
@@ -2202,7 +2218,16 @@ function dependencyBatchFixture(t, selection, options = {}) {
     }
     assert.fail('Timed out waiting for the native batch transition');
   }
-  return { invoke, reopen, finish, waitFor, launches, worktrees, effects, byIssue, events, actor, runs, resumes, forms,
+  function externalMerge(issue) {
+    const member = byIssue.get(issue);
+    tip = digest(['historical', issue]).slice(0, 40);
+    member.issue.state = 'closed';
+    member.state.pr = { number: issue + 2000, nodeId: `external-${issue}`, headSha: HEAD_SHA_1, baseRef: 'main',
+      state: 'merged', isDraft: false, mergeCommitSha: tip, headRef: 'external-delivery' };
+    return tip;
+  }
+  return { invoke, reopen, finish, waitFor, launches, worktrees, effects, byIssue, events, actor, runs, resumes, forms, externalMerge,
+    get journal() { return journal; },
     start: () => invoke({ action: 'start', batch: true }) };
 }
 
@@ -2225,6 +2250,138 @@ test('#232 native dependency batch hands off sequentially without another user i
     assert.deepEqual(h.effects, first.originalOrder);
     assert.equal(h.events.length, 1);
   });
+});
+
+test('#245 reload resumes the same blocked Plan and preserves its original allowance and sequence', async (t) => {
+    const h = dependencyBatchFixture(t, '227-231', { recovery: true, argumentless: true, legacyPlanning: true });
+    const first = await h.start();
+    const id = first.batchId;
+    const original = h.runs.get(first.runId);
+    const failure = await h.finish(first.runId, (_prompt, label) => {
+      if (label.startsWith('v2:plan:')) return { blocked: false, plan: 'Implement the original acceptance.' };
+      return { verdict: 'changes_requested', findings: [{
+        kind: 'revision', severity: 'P1', section: '*', lenses: ['engineering'],
+        requirement: 'Verify stale revision handling', source: 'Issue acceptance', impact: 'A stale write can overwrite an edit.',
+        evidence: 'The draft lacks a stale revision test.', cause: 'Coverage gap', action: 'Test stale updates.',
+      }] };
+    });
+    assert.equal(failure.planHold.kind, 'invalid', failure.blocker);
+    assert.equal(failure.planHold.round, 2);
+    h.reopen();
+    const resume = () => h.invoke({ action: 'resume', batchId: id });
+    const [recovered, duplicate] = await Promise.all([resume(), resume()]);
+    assert.equal(recovered.runId, duplicate.runId);
+    assert.notEqual(recovered.runId, first.runId, recovered.reason);
+    assert.equal(recovered.recoveredFrom, first.runId);
+    assert.equal(h.forms.length, 2);
+    const successor = h.runs.get(recovered.runId);
+    assert.equal(successor.args.repairItem.key, original.args.repairItem.key);
+    assert.equal(successor.args.repairItem.maximum, original.args.repairItem.maximum);
+    assert.equal(successor.args.maxPlanRounds, 3);
+    assert.equal(successor.args.batchPlanRecovery.rounds, 2);
+    assert.deepEqual(successor.args.scope, original.args.scope);
+    let replans = 0;
+    const result = await h.finish(recovered.runId, (prompt, label) => {
+      if (label.startsWith('v2:plan:')) {
+        replans++;
+        assert.match(prompt, /Test stale updates/);
+        return { blocked: false, plan: 'Implement the original acceptance and test stale updates.' };
+      }
+      return { verdict: 'clean' };
+    });
+    assert.equal(result.status, 'merged', result.blocker);
+    assert.equal(replans, 1);
+    assert.equal(result.planHandoff.reason, 'iteration-limit');
+    assert.equal(result.planHandoff.iterations, 3);
+    for (let index = 0; index < 4; index++) {
+      await h.waitFor(() => h.launches[index + 2]);
+      const next = await h.finish(`batch-run-${index + 3}`);
+      assert.equal(next.status, 'merged', next.blocker);
+    }
+    await h.waitFor(async () => (await h.invoke({ action: 'status', batchId: id })).status === 'merged');
+    assert.deepEqual(h.worktrees, [227, 228, 229, 230, 231]);
+    assert.deepEqual(h.effects, h.worktrees);
+  });
+
+test('#245 a released prerequisite stays pending while unrelated work advances and the exact member is recovered', async (t) => {
+    const h = dependencyBatchFixture(t, '227 228 231', { issues: [227, 228, 231], recovery: true, bodies: { 231: '' } });
+    const first = await h.start();
+    const batchId = first.batchId;
+    const native = h.runs.get(first.runId);
+    Object.assign(native, { status: 'completed', revision: 2,
+      result: { status: 'blocked', issue: 227, runId: native.runId, endpoint: 'merge' } });
+    const release = { action: 'release', batchId, issue: 227 };
+    await Promise.all([h.invoke(release), h.invoke(release)]);
+    const independent = await h.waitFor(async () => {
+      const state = await h.invoke({ action: 'status', batchId });
+      return state.activeIssue === 231 && state;
+    });
+    assert.deepEqual(independent.removed, [227]);
+    assert.deepEqual(independent.completed, []);
+    assert.equal(h.forms.length, 1);
+    assert.equal((await h.finish(independent.runId)).status, 'merged');
+    const waiting = await h.waitFor(async () => {
+      const state = await h.invoke({ action: 'status', batchId });
+      return state.status === 'waiting' && state;
+    });
+    assert.deepEqual(waiting.pending, [228]);
+    assert.deepEqual(waiting.completed, [231]);
+    assert.match(waiting.reason, /#228 requires .*issues\/227/);
+    const recovery = await h.invoke({ action: 'resume-member', batchId, issue: 227 });
+    assert.equal(recovery.releasedMember.nativeStatus, 'running', recovery.reason);
+    assert.deepEqual(h.runs.get(recovery.releasedMember.runId).args.scope, native.args.scope);
+    const recovered = await h.finish(recovery.releasedMember.runId);
+    assert.equal(recovered.status, 'merged', recovered.blocker);
+    const resumed = await h.invoke({ action: 'resume', batchId });
+    assert.equal(resumed.activeIssue, 228, resumed.reason);
+    assert.equal((await h.finish(resumed.runId)).status, 'merged');
+    const final = await h.waitFor(async () => {
+      const state = await h.invoke({ action: 'status', batchId });
+      return state.status === 'completed-with-removals' && state;
+    });
+    assert.deepEqual(final.completed, [231, 228]);
+    assert.deepEqual(final.removed, [227]);
+  });
+
+test('#245 safe recovery adopts a separate historical merge and refuses live or uncertain effects', async (t) => {
+    for (const mode of ['historical', 'live', 'uncertain write', 'declined', 'revoked']) await t.test(mode, async (t) => {
+      const h = dependencyBatchFixture(t, '227 228', { issues: [227, 228], recovery: true, argumentless: true,
+        declineRecovery: mode === 'declined' });
+      const first = await h.start();
+      const row = h.runs.get(first.runId);
+      Object.assign(row, { status: 'completed', revision: 2, liveAgentCount: mode === 'live' ? 1 : 0,
+        result: { status: 'blocked', issue: 227, runId: row.runId, endpoint: 'merge' } });
+      if (mode === 'uncertain write') h.journal.claim(`${row.args.repairItem.key}:write:0`, { ordinal: 0 });
+      if (mode === 'historical') h.externalMerge(227);
+      if (mode === 'revoked') h.events.push({ id: 'stop', type: 'user.message', data: { content: 'stop factory' } });
+      if (['declined', 'historical', 'revoked'].includes(mode)) h.reopen();
+      const action = mode === 'live' ? 'release' : 'resume';
+      const result = await h.invoke({ action, batchId: first.batchId, ...(action === 'release' && { issue: 227 }) });
+      if (mode === 'historical') {
+        assert.equal(result.activeIssue, 228, result.reason);
+        assert.deepEqual(result.completed, [227]);
+      } else {
+        assert.equal(result.status, 'blocked', result.reason);
+        assert.match(result.reason, /not verifiably settled|source write.*uncertain|was not confirmed|revoked/);
+        assert.deepEqual(result.removed, []);
+        assert.equal(h.launches.length, 1);
+      }
+    });
+  });
+
+test('#245 competing release and resume keep one live writer', async (t) => {
+  const h = dependencyBatchFixture(t, '227 228', { issues: [227, 228], recovery: true });
+  const { batchId, runId } = await h.start();
+  Object.assign(h.runs.get(runId), { status: 'completed', revision: 2,
+    result: { status: 'blocked', issue: 227, runId, endpoint: 'merge' } });
+  const [resumed, released] = await Promise.all([
+    h.invoke({ action: 'resume', batchId }), h.invoke({ action: 'release', batchId, issue: 227 }),
+  ]);
+  assert.notEqual(resumed.runId, runId, resumed.reason);
+  assert.equal(released.runId, resumed.runId);
+  assert.deepEqual(released.removed, []);
+  assert.match(released.reason, /not verifiably settled/);
+  assert.deepEqual(h.launches.map(([issue]) => issue), [227, 227]);
 });
 
 test('#232 a dependency journal failure does not strand an undelivered slot reservation', async (t) => {

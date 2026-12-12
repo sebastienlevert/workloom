@@ -1,7 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { digest, journalRecordFits } from '../journal.mjs';
 import { githubHost, githubRoot, isCanonicalGitHubRepository } from '../../../../skills/setup-repo/scripts/github-target.mjs';
-import { deliveryLedger, outstandingDelivery } from './evidence.mjs';
+import { checkoutFingerprint, ownsPr } from './decision.mjs';
+import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidence.mjs';
 
 export class BatchHold extends Error {}
 const requireEvidence = (ok, reason) => { if (!ok) throw new BatchHold(reason); };
@@ -210,6 +211,7 @@ export async function readBatchGraph(batch, completed, realityFactory, signal, c
 export function readBatchPosition(journal, batch) {
   const completed = [];
   const deliveries = {};
+  const removed = [];
   let order = batch.order;
   const key = batchKey(batch.id);
   for (let slot = 0; slot < batch.issues.length; slot++) {
@@ -217,26 +219,51 @@ export function readBatchPosition(journal, batch) {
     const settled = journal.read(`${key}:settled:${slot}`);
     if (!reservation) {
       requireEvidence(!settled, 'Factory batch settlement has no reservation.');
-      return { slot, completed, deliveries, order: order.filter((issue) => !completed.includes(issue)) };
+      return { slot, completed, deliveries, removed, order: order.filter((issue) => !completed.includes(issue) && !removed.includes(issue)) };
     }
     requireEvidence(reservation.slot === slot && reservation.order[0] === reservation.issue &&
       batch.issues.some(({ issue }) => issue === reservation.issue) && !completed.includes(reservation.issue),
     'Factory batch cursor does not match its selected issues.');
     order = reservation.order;
-    if (!settled) return { slot, completed, deliveries, order, active: reservation };
+    const release = journal.read(`${key}:release:${reservation.issue}`);
+    if (release) {
+      requireEvidence(!settled && release.slot === slot && release.reservation === digest(reservation),
+        'Batch release does not match its settled member.');
+      removed.push(reservation.issue);
+      continue;
+    }
+    if (!settled) return { slot, completed, deliveries, removed, order, active: reservation };
     requireEvidence(settled.reservation === digest(reservation), 'Factory batch settlement differs from its reservation.');
     completed.push(reservation.issue);
     deliveries[reservation.issue] = settled.delivery;
   }
-  return { slot: completed.length, completed, deliveries, order: [] };
+  return { slot: batch.issues.length, completed, deliveries, order: [], removed };
 }
 
-export function verifyBatchMember(journal, scope, request) {
+function releasedMember(journal, batch, issue) {
+  const key = batchKey(batch.id);
+  const release = journal.read(`${key}:release:${issue}`);
+  if (!release) return;
+  const reservation = journal.read(`${key}:slot:${release.slot}`);
+  requireEvidence(reservation?.issue === issue && reservation.scope && release.reservation === digest(reservation) &&
+    !journal.read(`${key}:settled:${release.slot}`), 'Released member no longer matches its original reservation.');
+  return { reservation, digest: digest(release) };
+}
+
+export function verifyBatchMember(journal, scope, request, released, policyPin) {
   const batch = journal.read(batchKey(request.batchId));
   requireEvidence(batch?.version === 1 && batch.id === request.batchId && digest(batch.request) === digest(request) &&
     batchForMember(journal, scope) === batch.id, 'Original Factory batch membership or authority changed.');
-  const { active } = readBatchPosition(journal, batch);
-  requireEvidence(active?.issue === scope.issue && digest(active.scope) === digest(scope),
+  const active = readBatchPosition(journal, batch).active;
+  if (released) {
+    const record = releasedMember(journal, batch, scope.issue);
+    requireEvidence(record?.digest === released && digest(record.reservation.scope) === digest(scope) &&
+      (policyPin === undefined || record.reservation.policyPin === policyPin),
+      'This attempt does not own the released Factory member.');
+    return batch;
+  }
+  requireEvidence(active?.issue === scope.issue && digest(active.scope) === digest(scope) &&
+    (policyPin === undefined || active.policyPin === policyPin),
     'This issue, attempt scope or destination does not own the active Factory batch slot.');
   return batch;
 }
@@ -267,11 +294,15 @@ async function settledDelivery({ journal, batch, active, record, native, io, sig
       native.liveAgentCount !== 0 || !Number.isSafeInteger(native.attempt)) return;
   const rows = deliveryLedger(journal, active.scope).read();
   requireEvidence(!outstandingDelivery(rows), `Issue #${active.issue} has a native effect without verified attribution; do not replay.`);
-  const owned = rows.filter(({ intent }) => intent.authority === batch.request.id && intent.runId === record.runId &&
-    intent.attempt === record.attempt && Number.isSafeInteger(intent.nativeAttempt) &&
-    intent.nativeAttempt >= 1 && intent.nativeAttempt <= native.attempt && intent.ownerId === batch.actor.id);
+  const attempts = record.attempts ?? [record];
+  const owned = rows.filter(({ intent }) => intent.authority === batch.request.id &&
+    attempts.some(({ runId, attempt }) => runId === intent.runId && attempt === intent.attempt) &&
+    Number.isSafeInteger(intent.nativeAttempt) && intent.nativeAttempt >= 1 &&
+    (intent.runId !== record.runId || intent.nativeAttempt <= native.attempt) && intent.ownerId === batch.actor.id);
   requireEvidence(rows.length === owned.length, `Issue #${active.issue} has foreign or mismatched native delivery evidence.`);
-  const submitted = owned.filter(({ intent }) => ['merge', 'enqueue'].includes(intent.operation));
+  const submitted = owned.filter(({ intent, settlement, outcome }) => ['merge', 'enqueue'].includes(intent.operation) &&
+    !(intent.operation === 'enqueue' && settlement?.status === 'ejected' && settlement.intent === digest(intent) &&
+      settlement.entryId === outcome?.entry?.id));
   requireEvidence(submitted.length <= 1, `Issue #${active.issue} has conflicting delivery effects.`);
   if (!submitted.length) return;
   const { intent, outcome, settlement } = submitted[0];
@@ -312,7 +343,7 @@ async function settledDelivery({ journal, batch, active, record, native, io, sig
 }
 
 export function createBatchController({ session, journal, realityFactory, prepare, observe, confirm, checkMode,
-  readAdmission, bindScope, startItem, foreignOwner, workflowName, observationSignal,
+  readAdmission, bindScope, startItem, foreignOwner, workflowName, observationSignal, recoverAuthority,
   sleep = (ms, signal) => delay(ms, undefined, { signal, ref: false }) }) {
   const observers = new Map();
   const blocking = new Map(), transitions = new Map();
@@ -321,8 +352,103 @@ export function createBatchController({ session, journal, realityFactory, prepar
     requireEvidence(actor?.writeAccess === true && actor.id === batch.actor.id && actor.login === batch.actor.login &&
       actor.role === batch.actor.role, 'GitHub actor or repository access changed from the original Factory batch.');
   };
+  const ensureAuthority = async (batch, signal, action, issue) => {
+    if (action !== 'release') {
+      try { await observe({ batch, original: batch.request }); return; }
+      catch (error) {
+        if (!action || !recoverAuthority || error.message !== 'Original Factory batch confirmation is no longer verifiable.') throw error;
+      }
+    }
+    requireEvidence(recoverAuthority, 'This host does not support exact batch recovery confirmation.');
+    await checkActor(batch, signal);
+    await recoverAuthority({ batch, signal, action, issue });
+    await checkActor(batch, signal);
+    if (action !== 'release') await observe({ batch, original: batch.request });
+  };
+  const readNative = async (active, record) => {
+    requireEvidence(record, `Issue #${active.issue} has no verified native admission receipt; do not start it again.`);
+    const detail = await session.workflow.getRunDetail(record.runId);
+    const run = await session.workflow.getRun(record.runId);
+    requireEvidence(run?.runId === record.runId && detail?.runId === record.runId &&
+      Number.isSafeInteger(detail.liveAgentCount) && detail.liveAgentCount >= 0 &&
+      Number.isSafeInteger(run.attempt) && (!run.workflowName || run.workflowName === workflowName),
+    `Exact native run detail is unavailable for #${active.issue}.`);
+    if (detail.status !== run.status || detail.attempt !== undefined && detail.attempt !== run.attempt) return null;
+    return { ...run, liveAgentCount: detail.liveAgentCount };
+  };
+  const terminal = (native) => native?.liveAgentCount === 0 && ['completed', 'cancelled'].includes(native.status);
+  const claimTransition = (batch, active, record, kind, released) => {
+    const key = `${batchKey(batch.id)}:transition:${active.slot}:${record.attempt}${released ? ':released' : ''}`;
+    const value = { kind, runId: record.runId, reservation: digest(active) };
+    requireEvidence(journal.claim(key, value) || digest(journal.read(key)) === digest(value),
+      'A competing transition owns this attempt; reconcile it before recovery.');
+  };
+  const verifyEffects = async (batch, active, record, signal, historical) => {
+    const key = record.repairItem?.key;
+    requireEvidence(key, 'Same-item recovery requires the original repair journal.');
+    const evidence = readItemEvidence(journal, key);
+    requireEvidence(evidence.writes.every((write) => {
+      const outcome = evidence.outcomes.get(write.ordinal);
+      return outcome && outcome.status !== 'reconciled' &&
+        (outcome.status === 'done' || outcome.checkout === write.checkout);
+    }), 'A source write has an uncertain outcome; reconcile it before recovery.');
+    const io = realityFactory({ ...batch, ...active.scope });
+    const published = journal.read(`${key}:batch-published-pr`);
+    requireEvidence(published || !journal.read(`${key}:batch-publication-intent`), 'Draft publication outcome is uncertain.');
+    const live = await io.findPrByBranch(active.scope.branch, signal);
+    if (live) requireEvidence(ownsPr(active.scope, live) && (live.number === published?.pr && live.nodeId === published.nodeId ||
+      historical && live.number === historical.pr && live.nodeId === historical.nodeId),
+    'Live PR does not match the owned candidate or a verified historical delivery.');
+    else requireEvidence(!published, 'The original published PR could not be verified.');
+    if (live) {
+      const intent = await io.readDeliveryIntent({ pr: live.number, nodeId: live.nodeId,
+        headSha: live.headSha, baseSha: live.baseSha, signal });
+      requireEvidence(!intent.autoMerge && !intent.entry, 'A live PR delivery effect must settle before recovery.');
+    }
+    if (historical) return;
+    const checkout = journal.read(`${key}:batch-created-checkout`);
+    if (checkout) {
+      requireEvidence(checkout.worktree === active.scope.worktree && checkout.branch === active.scope.branch,
+        'Retained checkout does not match the original batch.');
+      await io.verifyWorktree({ ...active.scope, signal });
+      const last = evidence.writes.at(-1);
+      const syncPrefix = `${key}:sync:${last?.ordinal ?? 'admission'}:`;
+      const syncKeys = journal.keysWithPrefix(syncPrefix);
+      const expected = syncKeys.length ? journal.read(`${syncPrefix}${syncKeys.length}`)
+        : last ? evidence.outcomes.get(last.ordinal) : journal.read(`${key}:starting-checkout`);
+      const current = await io.worktreeState({ ...active.scope, includeDirtyContent: true, signal });
+      requireEvidence(expected && current.branch === active.scope.branch &&
+        checkoutFingerprint(current) === expected.checkout && !current.dirtyFiles.length &&
+        !current.conflictFiles.length && !current.mergeHead, 'The original checkout changed; reconcile it before release or recovery.');
+    } else await io.verifyBatchDestination(active.scope, signal);
+  };
+  async function recoverItem(batch, active, record, native, completed, signal, released) {
+    requireEvidence(terminal(native) && (native.status === 'cancelled' ||
+      ['blocked', 'pending-ci'].includes(native.result?.status) && native.result.runId === record.runId &&
+      native.result.issue === active.issue && native.result.endpoint === batch.endpoint),
+      `Issue #${active.issue} is not an eligible settled hold.`);
+    requireEvidence(native.result?.status !== 'pending-ci' ||
+      journal.read(`${record.repairItem.key}:batch-published-pr`)?.pr === native.result.pr,
+    'Pending CI has no exact verified PR receipt.');
+    await verifyEffects(batch, active, record, signal);
+    await checkBatchPrerequisites(batch, active.scope, completed, realityFactory, signal);
+    const currentBase = await realityFactory(batch).readRemoteRef(batch.base, signal);
+    const policy = await realityFactory(batch).readBatchPolicy({ base: batch.base, baseSha: currentBase }, signal);
+    requireEvidence(policy === active.policyPin, 'Trusted target policy changed from the original batch admission.');
+    const hold = await checkMode();
+    requireEvidence(!hold, hold?.reason);
+    await ensureAuthority(batch, signal);
+    const current = await readNative(active, record);
+    requireEvidence(terminal(current) && current.attempt === native.attempt && current.revision === native.revision,
+      'The native attempt changed while verifying recovery.');
+    claimTransition(batch, active, record, 'successor', released);
+    const result = await startItem(batch, active.scope, policy, signal, { runId: record.runId, released });
+    const next = readAdmission(active.scope, batch.request);
+    requireEvidence(next?.runId && next.runId !== record.runId && next.runId === result?.runId,
+      'The same-item successor did not return a verified native admission; inspect status without replay.');
+  }
   const view = async (batch) => {
-    const { slot, completed, order, active } = readBatchPosition(journal, batch);
+    const { slot, completed, order, active, removed = [] } = readBatchPosition(journal, batch);
     const record = active?.scope && readAdmission(active.scope, batch.request);
     const native = record && await session.workflow.getRun(record.runId).catch(() => null);
     const retainedHold = journal.keysWithPrefix(`${batchKey(batch.id)}:hold:${slot}:`).sort().at(-1);
@@ -330,7 +456,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
     const currentOrder = active ? order : hold?.order ?? order;
     const pending = active ? currentOrder.slice(1) : currentOrder;
     const pr = (native?.runId === record?.runId ? native?.result?.pr : undefined) ??
-      (record && journal.candidateEvidence?.read(`${record.repairItem.key}:batch-published-pr`)?.pr) ?? (active?.scope &&
+      (record && journal.read(`${record.repairItem.key}:batch-published-pr`)?.pr) ?? (active?.scope &&
       deliveryLedger(journal, active.scope).read().find(({ intent }) => intent.runId === record?.runId)?.intent.pr);
     const resultStatus = native?.runId === record?.runId ? native?.result?.status ?? null : null;
     const reason = hold?.reason ??
@@ -338,13 +464,15 @@ export function createBatchController({ session, journal, realityFactory, prepar
       (active?.scope && !record ? 'Active reservation has no verified native start receipt; do not retry admission.' :
         record && !native ? 'Exact native run is unavailable.' : undefined);
     return { engine: 'v2', endpoint: 'merge', batchId: batch.id, originalOrder: batch.order, currentOrder,
-      completed, pending, status: completed.length === batch.issues.length ? 'merged' : reason ? 'blocked' :
+      completed, removed, pending, status: completed.length === batch.issues.length ? 'merged' :
+        completed.length + removed.length === batch.issues.length ? 'completed-with-removals' : hold?.waiting ? 'waiting' : reason ? 'blocked' :
         resultStatus === 'queued' || resultStatus === 'pending-ci' ? 'waiting' : 'active',
       activeIssue: active?.issue ?? null, runId: record?.runId ?? null, pr: pr ?? null, nativeStatus: native?.status ?? null,
-      resultStatus,
+      resultStatus, ...(record?.attempts?.length > 1 && { recoveredFrom: record.attempts.at(-2).runId }),
       ...(reason && { reason, nextAction: 'Inspect the held issue and resume this batch when the original evidence can be verified.' }),
       report: `Factory v2 batch ${batch.id}: dependency order ${batch.order.map((issue) => `#${issue}`).join(', ')}.` +
         ` Active: ${active ? `#${active.issue}` : 'none'}; pending: ${pending.map((issue) => `#${issue}`).join(', ') || 'none'}.` +
+        (removed.length ? ` Removed: ${removed.map((issue) => `#${issue}`).join(', ')}.` : '') +
         (resultStatus ? ` Current result: ${resultStatus}.` : '') +
         (reason ? ` ${reason}` : '') };
   };
@@ -353,11 +481,11 @@ export function createBatchController({ session, journal, realityFactory, prepar
     const key = batchKey(batch.id);
     for (let pass = 0; pass <= batch.issues.length; pass++) {
       signal?.throwIfAborted();
-      const { slot, completed, deliveries, active } = readBatchPosition(journal, batch);
+      const { slot, completed, deliveries, active, removed = [] } = readBatchPosition(journal, batch);
       if (slot === batch.issues.length) return 'done';
       requireEvidence(batch.issues.every((target) => batchForMember(journal, target) === batch.id),
         'Batch member reservation is incomplete or belongs to another admission.');
-      await observe({ batch, original: batch.request });
+      await ensureAuthority(batch, signal, resume ? 'resume' : undefined);
       if (active) {
         if (active.delivered) {
           await checkActor(batch, signal);
@@ -369,15 +497,8 @@ export function createBatchController({ session, journal, realityFactory, prepar
           continue;
         }
         const record = readAdmission(active.scope, batch.request);
-        requireEvidence(record, `Issue #${active.issue} has no verified native admission receipt; do not start it again.`);
-        const detail = await session.workflow.getRunDetail(record.runId);
-        const run = await session.workflow.getRun(record.runId);
-        requireEvidence(run?.runId === record.runId && detail?.runId === record.runId &&
-          Number.isSafeInteger(detail.liveAgentCount) && detail.liveAgentCount >= 0 &&
-          Number.isSafeInteger(run.attempt) && (!run.workflowName || run.workflowName === workflowName),
-        `Exact native run detail is unavailable for #${active.issue}.`);
-        if (detail.status !== run.status || detail.attempt !== undefined && detail.attempt !== run.attempt) return 'wait';
-        const native = { ...run, liveAgentCount: detail.liveAgentCount };
+        const native = await readNative(active, record);
+        if (!native) return 'wait';
         if (['pending', 'running', 'waiting', 'waiting-for-input', 'awaiting-approval'].includes(native.status) || native.liveAgentCount) return 'wait';
         await checkActor(batch, signal);
         const outcome = await observed(`Could not reverify delivery and closure for #${active.issue}.`, () =>
@@ -386,13 +507,24 @@ export function createBatchController({ session, journal, realityFactory, prepar
           journal.claim(`${key}:settled:${slot}`, { reservation: digest(active), delivery: outcome });
           continue;
         }
+        if (resume && terminal(native) && native.result?.status !== 'queued') {
+          const proof = await realityFactory(batch).readHistoricalBatchDelivery({ issue: active.issue, base: batch.base, signal });
+          if (proof) {
+            await verifyEffects(batch, active, record, signal, proof);
+            claimTransition(batch, active, record, 'adopt');
+            journal.claim(`${key}:settled:${slot}`, { reservation: digest(active), delivery: proof });
+            continue;
+          }
+          await recoverItem(batch, active, record, native, completed, signal);
+          return 'watch';
+        }
         const resumable = ['paused', 'halted', 'error'].includes(native.status) && native.canResume === true;
         if (resume && resumable) {
           await checkBatchPrerequisites(batch, active.scope, completed, realityFactory, signal);
           const hold = await checkMode();
           requireEvidence(!hold, hold?.reason);
           await observe({ batch, original: batch.request });
-          requireEvidence(journal.claim(`${key}:resume:${slot}:${native.attempt}:${native.revision ?? 'unknown'}`,
+          requireEvidence(journal.claim(`${key}:resume:${slot}:${record.attempt}:${native.attempt}:${native.revision ?? 'unknown'}`,
             { runId: record.runId }), 'The exact native resume is already reserved; inspect its current state.');
           signal?.throwIfAborted();
           const resumed = await session.workflow.resume(record.runId, { notifyOnComplete: true, logPhaseNames: false });
@@ -404,8 +536,15 @@ export function createBatchController({ session, journal, realityFactory, prepar
           (resumable ? ' Resume the original batch to continue the same native run.' : ' Inspect the exact native run for its blocker.'));
       }
       await checkActor(batch, signal);
-      const graph = await readBatchGraph(batch, completed, realityFactory, signal, deliveries);
-      const issue = graph.order[0];
+      const remaining = { ...batch, issues: batch.issues.filter(({ issue }) => !removed.includes(issue)) };
+      const graph = await readBatchGraph(remaining, completed, realityFactory, signal, deliveries);
+      const issue = removed.length ? graph.order.find((number) => !graph.holds[number] &&
+        graph.nodes.find((node) => node.issue === number).refs.every(({ target }) =>
+          !remaining.issues.some((other) => issueIdentity(other) === issueIdentity(target)) || graph.delivered[target.issue]))
+        : graph.order[0];
+      if (removed.length && issue === undefined) throw Object.assign(
+        new BatchHold(graph.holds[graph.order[0]] ?? 'Waiting for verified prerequisite delivery.'),
+        { order: graph.order, waiting: true });
       const hold = graph.holds[issue];
       if (hold) throw Object.assign(new BatchHold(hold), { order: graph.order });
       const destination = batch.destinations.find((entry) => entry.issue === issue);
@@ -430,7 +569,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
       requireEvidence(!scope || !foreignOwner(scope), `Issue #${issue} already has a native delivery owner.`);
       const graphFingerprint = digest(graph);
       saveGraph(`${key}:graph:${slot}:${graphFingerprint}`, graph);
-      const reservation = { slot, issue, order: graph.order, graphFingerprint,
+      const reservation = { slot, issue, order: [issue, ...graph.order.filter((member) => member !== issue)], graphFingerprint,
         ...(scope ? { scope, policyPin } : { delivered: graph.delivered[issue] }) };
       if (!journal.claim(`${key}:slot:${slot}`, reservation)) return 'wait';
       if (scope) {
@@ -451,19 +590,58 @@ export function createBatchController({ session, journal, realityFactory, prepar
     journal.claim(key, header);
   }
 
-  function drive(batch, signal, resume) {
+  async function control(batch, signal, action, issue) {
+    const key = batchKey(batch.id);
+    const { active, slot, completed } = readBatchPosition(journal, batch);
+    const released = releasedMember(journal, batch, issue);
+    const target = action === 'release' ? active : released?.reservation;
+    if (action === 'release' && released) return 'continue';
+    requireEvidence(target?.issue === issue && target.scope, 'No exact active or released batch member matches this request.');
+    await checkActor(batch, signal);
+    const record = readAdmission(target.scope, batch.request);
+    const native = await readNative(target, record);
+    if (action === 'resume-member' && native && !terminal(native) && native.status === 'running') return 'wait';
+    requireEvidence(terminal(native), 'The native attempt is not verifiably settled; do not release or replace it.');
+    const outcome = await settledDelivery({ journal, batch, active: target, record, native, io: realityFactory(batch), signal });
+    requireEvidence(!outcome && native.result?.status !== 'queued',
+      'The member has a merge or queue receipt; resume the original batch to reconcile it.');
+    if (action === 'resume-member') {
+      const proof = await realityFactory(batch).readHistoricalBatchDelivery({ issue, base: batch.base, signal });
+      if (proof) return 'continue';
+      await ensureAuthority(batch, signal, action, issue);
+      await recoverItem(batch, target, record, native, completed, signal, released.digest);
+      return 'wait';
+    }
+    await verifyEffects(batch, target, record, signal);
+    await ensureAuthority(batch, signal, action, issue);
+    const currentRecord = readAdmission(target.scope, batch.request);
+    const current = await readNative(target, currentRecord);
+    requireEvidence(currentRecord?.runId === record.runId && terminal(current) && current.attempt === native.attempt &&
+      current.revision === native.revision, 'Native ownership changed during release confirmation.');
+    await verifyEffects(batch, target, record, signal);
+    signal?.throwIfAborted();
+    claimTransition(batch, target, record, 'release');
+    const release = { slot, reservation: digest(target), runId: record.runId, attempt: record.attempt, nativeAttempt: native.attempt };
+    requireEvidence(journal.claim(`${key}:release:${issue}`, release) ||
+      digest(journal.read(`${key}:release:${issue}`)) === digest(release), 'Release does not match the settled member.');
+    return 'continue';
+  }
+
+  function drive(batch, signal, action, issue) {
     const current = transitions.get(batch.id);
-    if (current) return resume && !current.resume ? current.promise.then(() => drive(batch, signal, true)) : current.promise;
+    if (current) return action && (current.action !== action || current.issue !== issue)
+      ? current.promise.then(() => drive(batch, signal, action, issue)) : current.promise;
     const transition = (async () => {
       try {
-        const state = await step(batch, signal, resume);
+        const controlState = action && action !== 'resume' ? await control(batch, signal, action, issue) : undefined;
+        const state = controlState === 'wait' ? controlState : await step(batch, signal, action === 'resume');
         blocking.set(batch.id, {});
         return state;
       } catch (error) {
         const reason = error instanceof BatchHold ? error.message :
           signal?.aborted ? 'Factory batch observation was cancelled; resume the original batch.' :
             'Factory batch evidence or native receipt could not be verified; inspect the same batch without replay.';
-        const hold = { reason, ...(error.order && { order: error.order }) };
+        const hold = { reason, ...(error.order && { order: error.order }), ...(error.waiting && { waiting: true }) };
         blocking.set(batch.id, hold);
         if (signal?.aborted) return 'hold';
         const { slot } = readBatchPosition(journal, batch);
@@ -475,7 +653,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
         return 'hold';
       }
     })().finally(() => transitions.delete(batch.id));
-    transitions.set(batch.id, { promise: transition, resume });
+    transitions.set(batch.id, { promise: transition, action, issue });
     return transition;
   }
   function watch(batch) {
@@ -542,18 +720,32 @@ export function createBatchController({ session, journal, realityFactory, prepar
       if (state === 'wait' || state === 'watch') watch(batch);
       return view(batch);
     }
-    requireEvidence(['status', 'resume'].includes(args.action) && (args.engine === undefined || args.engine === 'v2') &&
+    const memberControl = ['release', 'resume-member'].includes(args.action);
+    requireEvidence((memberControl || ['status', 'resume'].includes(args.action)) && (args.engine === undefined || args.engine === 'v2') &&
       Object.keys(args).every((key) => ['action', 'engine', 'batchId', 'host', 'repository', 'issue'].includes(key)) &&
-      !(args.batchId && (args.host || args.repository || args.issue)), 'Use only the batch ID or an exact original member.');
+      (memberControl ? args.batchId && !args.host && !args.repository && Number.isSafeInteger(args.issue) && args.issue > 0
+        : !(args.batchId && (args.host || args.repository || args.issue))), memberControl
+      ? 'Use the exact batch ID and member for a release or member recovery.' : 'Use only the batch ID or an exact original member.');
     const id = args.batchId ?? batchForMember(journal, args);
     requireEvidence(idPattern.test(id ?? ''), 'No exact Factory v2 batch was specified.');
     const batch = journal.read(batchKey(id));
-    requireEvidence(batch?.version === 1 && batch.id === id && batch.request.sessionId === session.sessionId,
+    requireEvidence(batch?.version === 1 && batch.id === id && batch.request?.batchId === id &&
+      batch.request.sessionId === session.sessionId && digest([session.sessionId, batch.request.id]) === id,
       'Factory v2 batch was not found in the original owning session.');
-    if (args.action === 'resume') {
-      const state = await drive(batch, signal, true);
+    if (args.action === 'resume' || memberControl) {
+      requireEvidence(!memberControl || batch.issues.some(({ issue }) => issue === args.issue),
+        'No matching member in the original batch.');
+      const state = await drive(batch, signal, args.action, args.issue);
       if (state === 'wait' || state === 'watch') watch(batch);
     }
-    return view(batch);
+    const result = await view(batch);
+    if (args.action === 'resume-member' && result.removed.includes(args.issue)) {
+      const { reservation } = releasedMember(journal, batch, args.issue);
+      const record = readAdmission(reservation.scope, batch.request);
+      const native = await readNative(reservation, record);
+      return { ...result, releasedMember: { issue: args.issue, runId: record.runId,
+        nativeStatus: native?.status ?? null, resultStatus: native?.result?.status ?? null } };
+    }
+    return result;
   };
 }

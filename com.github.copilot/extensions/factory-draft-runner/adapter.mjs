@@ -2319,7 +2319,7 @@ export function createController({ session, journal, workflow, workflowV2,
   baseMovement = baseMovementVersion, workerRecoveryProtocol = workerRecoveryVersion, capabilityProtocol = capabilityVersion,
   schedulePanels = true, coordinationEnabled = true, nativeAssessmentSupport, v2RequestObserver, v2VerifyActor,
   v2RealityFactory = createReality, v2PrepareBatch = prepareV2Batch, v2BatchObserver = observeV2BatchRequest,
-  v2ConfirmBatch = async () => {}, v2BatchSleep, v2BatchSignal, now = Date.now }) {
+  v2ConfirmBatch = async () => {}, v2RecoverBatch, v2BoundedPlan, v2BatchSleep, v2BatchSignal, now = Date.now }) {
   assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
   assert([0, 1, privateCritiqueVersion, critiqueRoundsVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
   assert(workerRecoveryProtocol === 0 || workerRecoveryProtocol === workerRecoveryVersion, 'Unknown worker recovery protocol');
@@ -2340,11 +2340,13 @@ export function createController({ session, journal, workflow, workflowV2,
       }
     },
     confirm: (input) => v2ConfirmBatch({ session, ...input }), checkMode: () => executionModeHold(session),
+    ...(v2RecoverBatch && { recoverAuthority: (input) => v2RecoverBatch({ session, ...input }) }),
     foreignOwner: (target) => hasV2Admission(journal, target) || journal.read(issueKey(target)) ||
       journal.read(promotionKey(target)),
     readAdmission: (scope, request) => readV2BatchAdmission(journal, scope, request),
-    startItem: (batch, scope, policyPin, signal) => handleV2Action({
-      session, journal, workflowV2, batchAdmission: batch, batchPolicyPin: policyPin,
+    startItem: (batch, scope, policyPin, signal, batchRecovery) => handleV2Action({
+      session, journal, workflowV2, batchAdmission: batch, batchPolicyPin: policyPin, batchRecovery,
+      realityFactory: v2RealityFactory, boundedPlan: v2BoundedPlan,
       args: { action: 'start', scope, repoDir: batch.repoDir },
       invocation: { signal }, verifyActor: (target, signal) => v2RealityFactory(target).readDeliveryActor({ signal }),
       observeRequest: () => v2BatchObserver({ session, batch, original: batch.request }),

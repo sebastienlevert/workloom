@@ -62,4 +62,5 @@ const batchObservation = new AbortController();
 session.on('session.shutdown', () => batchObservation.abort());
 handle = createController({ session, journal, workflow, workflowV2, nativeAssessmentSupport,
   v2RequestObserver: authority.observe, v2BatchObserver: authority.observeBatch, v2ConfirmBatch: authority.confirmBatch,
+  v2RecoverBatch: authority.recoverBatch,
   v2BatchSignal: batchObservation.signal });
