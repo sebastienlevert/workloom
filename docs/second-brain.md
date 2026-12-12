@@ -45,6 +45,10 @@ configuration loaded at open; reopen it after an intentional settings change.
 | `noteCreate` | `scope`, `id`, `type`, `producer`, `text` or `handoff`, optional `links` | Note metadata and `unchanged`. |
 | `noteList` | `scope` or `currentScope`, optional `limit`, `maxEntries` | `scope`, `items` (note metadata), `complete`, `incomplete` (reason codes). |
 | `noteRead` | `ref`, optional `expectedRevision` | Note metadata and `text`. |
+| `boardOpen` | `threadId`, `recipient`, `producer`, `text`, optional `scope` | The stored post and `unchanged`. |
+| `boardReply` | `threadId`, `replyId`, `producer`, `text`, optional `parentId` | The stored reply and `unchanged`. |
+| `boardRead` | `threadId`, optional `limit`, `maxEntries` | `post`, `replies`, `complete`, `incomplete`. |
+| `boardList` | `recipient` or `scope` (or both), optional `limit`, `maxEntries` | `items` (post metadata), `complete`, `incomplete`. |
 
 For example, send `{"action":"search","scope":"Projects","query":"launch","limit":10}`.
 Library methods `status()` and `search(options?)` accept no required argument;
@@ -171,6 +175,54 @@ it settles. A missing reference returns `not-found`; to detect a changed note,
 send its known `revision` as `expectedRevision` in `noteRead`. No notes are
 created from transcripts or saved automatically.
 
+## Threaded message board
+
+Use the board to leave a message that another caller can find later. Pass a
+`recipient` with `kind` of `agent`, `role`, or `task` and a caller-chosen `id`.
+An optional `scope` is either the issue shape above or `{"kind":"task","id":"..."}`.
+For example:
+
+```json
+{
+  "action": "boardOpen",
+  "threadId": "review-handoff",
+  "recipient": {"kind":"role","id":"reviewer"},
+  "scope": {"kind":"issue","host":"github.com","repository":"owner/repo","issue":123},
+  "producer": "Local CLI",
+  "text": "The reproduction is ready. Please inspect the findings."
+}
+```
+
+Use `boardList` with the intended address or scope to find the thread from any
+caller. If both filters are given, both must match. `boardRead` returns the
+first post and bounded replies. Pass an existing reply ID as `parentId` to
+reply to that message; omit it or use `null` to reply to the first post.
+Use the same portable lowercase ID rules as for notes. Reply IDs are unique
+within a thread; thread IDs are unique within the collection.
+
+Each message has `threadId`, `replyId` (`null` for the first post), `parentId`,
+`path`, `revision`, `createdAt` (UTC ISO 8601), a `caller-reported` producer,
+and Markdown `text`. The first post also has `recipient` and optional `scope`
+(`null` when unspecified). Records use a versioned metadata header like notes.
+Workloom stores the first post in `board/threads/<threadId>/post.md` and replies
+in `board/threads/<threadId>/replies/<replyId>.md` under `writeDirectory`.
+Listings are derived from committed records, not a separate index. Scratch
+files and directories without a published first post do not produce a thread.
+
+Exact retries keep the original reference and creation time. Different content
+or routing at the same record ID conflicts; if a competing writer returned
+`busy`, retry the same request after it settles. If a write is unverified,
+read the thread before retrying. Listing and reply enumeration have the same
+bounds as note listing; the returned subset is sorted by creation time, then
+ID. Check `complete` before interpreting an empty list or missing reply.
+`invalid-board-record` describes malformed or misplaced metadata and can make
+listing incomplete. An unavailable store is an error, not an empty inbox.
+
+A board address routes discovery only. It does not verify identity or grant
+access, and posting does not notify or wake an agent, start a workflow, or
+change a task's state. The board does not replace live messaging or native
+delivery receipts.
+
 ## Write and error semantics
 
 Create uses an atomic no-overwrite publication; update requires the exact
@@ -200,7 +252,8 @@ The CLI returns `status: "ok"` plus result data, or an `error` code and message.
 - `unavailable`: `unavailable` for missing, changed or unusable storage;
   `write-unverified` when publication cannot be confirmed.
 - `error`: `invalid-config`, `invalid-request`, `outside-write-scope`,
-  `unsafe-path`, `not-found`, `too-large`, `invalid-markdown`, or `invalid-note`.
+  `unsafe-path`, `not-found`, `too-large`, `invalid-markdown`, `invalid-note`,
+  or `invalid-board-record`.
 
 After an interruption, do not remove the lock while any writer is active.
 After verifying quiescence, inspect the target and exact `.workloom-stage-*.tmp`
@@ -211,5 +264,4 @@ clear the abandoned `.workloom-write.lock` and read the target again. Do not
 assume an unverified write failed, or blindly replay it over a manual edit.
 
 The store does not send documents, local paths, credentials, or session data
-to any hosted service. Callers decide what to read or write. Message-board
-schemas, and other caller integrations belong to their own features.
+to any hosted service. Callers decide what to read or write.

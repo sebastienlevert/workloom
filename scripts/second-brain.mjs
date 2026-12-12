@@ -35,6 +35,7 @@ const messages = {
   'too-large': 'The input or document exceeds the supported size.',
   'invalid-markdown': 'The document is not valid UTF-8 text.',
   'invalid-note': 'The note has invalid or mismatched metadata. Read the raw Markdown before correcting it.',
+  'invalid-board-record': 'The board record has invalid or mismatched metadata. Read the raw Markdown before correcting it.',
   unavailable: 'The configured storage is unavailable or changed during the operation.',
   conflict: 'The document changed or the requested destination already exists.',
   'memory-format-conflict': 'Managed memory markers are incomplete or ambiguous. Read the raw Markdown before correcting them.',
@@ -162,17 +163,57 @@ function handoffText(input) {
     .split('\n').map((line) => line ? `> ${line}` : '>').join('\n')}`).join('\n\n');
 }
 
-function decodeNote(document, expectedRef) {
+function decodeMarkdownRecord(document, code, metadata) {
   const prefix = /^---\r?\n([^\r\n]+)\r?\n---\r?\n\r?\n/.exec(document.text);
-  if (!prefix) fail('invalid-note');
+  if (!prefix) fail(code);
   try {
-    const { workloomNote, ref, type, producer, createdAt, links } = JSON.parse(prefix[1]);
+    return { path: document.path, revision: document.revision, ...metadata(JSON.parse(prefix[1])),
+      text: noteText(document.text.slice(prefix[0].length)) };
+  } catch { fail(code); }
+}
+
+function decodeNote(document, expectedRef) {
+  return decodeMarkdownRecord(document, 'invalid-note', ({ workloomNote, ref, type, producer, createdAt, links }) => {
     if (workloomNote !== 1 || JSON.stringify(noteRef(ref)) !== JSON.stringify(expectedRef) || !noteTypes.has(type) ||
         !noteProducer(producer) || typeof createdAt !== 'string' || new Date(createdAt).toISOString() !== createdAt) fail('invalid-note');
-    return { path: document.path, revision: document.revision, ref: expectedRef, type,
-      producer: { name: producer, provenance: 'caller-reported' }, createdAt, links: noteLinks(links),
-      text: noteText(document.text.slice(prefix[0].length)) };
-  } catch { fail('invalid-note'); }
+    return { ref: expectedRef, type, producer: { name: producer, provenance: 'caller-reported' }, createdAt, links: noteLinks(links) };
+  });
+}
+
+const boardDirectory = ['board', 'threads'];
+function boardId(value) {
+  if (typeof value !== 'string' || !portableId.test(value)) fail('invalid-request');
+  segments(value);
+  return value;
+}
+
+function boardAddress(value, kinds) {
+  if (!onlyKeys(value, ['kind', 'id']) || !kinds.includes(value.kind)) fail('invalid-request');
+  return { kind: value.kind, id: boardId(value.id) };
+}
+const boardRecipient = (value) => boardAddress(value, ['agent', 'role', 'task']);
+const boardScope = (value) => value?.kind === 'issue' ? noteScope(value) : boardAddress(value, ['task']);
+
+function boardMetadata(value, threadId, replyId) {
+  if (!noteProducer(value.producer)) fail('invalid-request');
+  if (replyId === null) {
+    return { threadId, replyId, parentId: null, producer: value.producer,
+      recipient: boardRecipient(value.recipient), scope: value.scope == null ? null : boardScope(value.scope) };
+  }
+  const parentId = value.parentId == null ? null : boardId(value.parentId);
+  if (parentId === replyId) fail('invalid-request');
+  return { threadId, replyId, parentId, producer: value.producer };
+}
+
+function decodeBoardRecord(document, threadId, replyId) {
+  return decodeMarkdownRecord(document, 'invalid-board-record', (value) => {
+    const { workloomBoard, createdAt } = value;
+    if (workloomBoard !== 1 || value.threadId !== threadId || value.replyId !== replyId ||
+        !Object.hasOwn(value, 'parentId') || (replyId === null && (value.parentId !== null || !Object.hasOwn(value, 'scope'))) ||
+        typeof createdAt !== 'string' || new Date(createdAt).toISOString() !== createdAt) fail('invalid-board-record');
+    const fields = boardMetadata(value, threadId, replyId);
+    return { ...fields, producer: { name: fields.producer, provenance: 'caller-reported' }, createdAt };
+  });
 }
 
 function readBytes(path, observed, limit) {
@@ -501,43 +542,131 @@ export function openSecondBrain() {
       }
     }
 
-    function listNotes(request) {
-      if (!object(request)) fail('invalid-request');
-      const { scope, currentScope, limit = 25, maxEntries = 2_000 } = request;
-      const selected = noteScope(scope === undefined ? currentScope : scope);
+    function listRecords(parts, { limit = 25, maxEntries = 2_000 }, visit) {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
           !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 10_000) fail('invalid-request');
       const items = [], incomplete = new Set();
       let parent;
-      try { parent = directory([...writeParts, ...noteDirectory(selected)]); } catch (error) {
-        if (error.code === 'not-found') return { scope: selected, items, complete: true, incomplete: [] };
+      try { parent = directory(parts); } catch (error) {
+        if (error.code === 'not-found') return { items, complete: true, incomplete: [] };
         throw error;
       }
       let entries = 0, bytes = 0;
+      const byteLimit = Symbol();
+      const read = (path) => {
+        if (bytes + maxFileBytes > maxScanBytes) throw byteLimit;
+        const document = readDocument(path);
+        bytes += Buffer.byteLength(document.text);
+        return document;
+      };
       verifyDirectory(parent.path, parent.info);
       const handle = opendirSync(parent.path);
       try {
         for (let entry; (entry = handle.readSync());) {
           if (++entries > maxEntries) { incomplete.add('entry-limit'); break; }
-          const id = entry.name.endsWith('.md') ? entry.name.slice(0, -3) : '';
-          if (!portableId.test(id)) continue;
-          if (bytes + maxFileBytes > maxScanBytes) { incomplete.add('byte-limit'); break; }
           try {
-            const ref = noteRef({ scope: selected, id });
-            const document = readDocument(noteParts(ref));
-            bytes += Buffer.byteLength(document.text);
-            const { text: _text, ...summary } = decodeNote(document, ref);
+            const item = visit(entry.name, read);
+            if (!item) continue;
             if (items.length === limit) { incomplete.add('result-limit'); break; }
-            items.push(summary);
+            items.push(item);
           } catch (error) {
+            if (error === byteLimit) { incomplete.add('byte-limit'); break; }
             if (error.code === 'unavailable') throw error;
-            incomplete.add(error.code === 'invalid-note' ? 'invalid-note' : 'unreadable');
+            incomplete.add(['invalid-note', 'invalid-board-record'].includes(error.code) ? error.code : 'unreadable');
           }
         }
       } finally { handle.closeSync(); }
       verifyDirectory(parent.path, parent.info);
-      items.sort((a, b) => a.ref.id < b.ref.id ? -1 : a.ref.id > b.ref.id ? 1 : 0);
-      return { scope: selected, items, complete: !incomplete.size, incomplete: [...incomplete] };
+      return { items, complete: !incomplete.size, incomplete: [...incomplete] };
+    }
+
+    const markdownId = (name) => name.endsWith('.md') && portableId.test(name.slice(0, -3)) ? name.slice(0, -3) : undefined;
+    const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+    function listNotes(request) {
+      if (!object(request)) fail('invalid-request');
+      const selected = noteScope(request.scope === undefined ? request.currentScope : request.scope);
+      const result = listRecords([...writeParts, ...noteDirectory(selected)], request, (name, read) => {
+        const id = markdownId(name);
+        if (id === undefined) return;
+        const ref = noteRef({ scope: selected, id });
+        const { text: _text, ...summary } = decodeNote(read(noteParts(ref)), ref);
+        return summary;
+      });
+      result.items.sort((a, b) => compare(a.ref.id, b.ref.id));
+      return { scope: selected, ...result };
+    }
+
+    const threads = [...writeParts, ...boardDirectory];
+    const boardParts = (threadId, replyId) => replyId === null ? [...threads, threadId, 'post.md']
+      : [...threads, threadId, 'replies', `${replyId}.md`];
+    const readBoard = (threadId, replyId) => decodeBoardRecord(readDocument(boardParts(threadId, replyId)), threadId, replyId);
+    function saveBoardRecord(request, replying) {
+      if (!object(request)) fail('invalid-request');
+      const threadId = boardId(request.threadId);
+      const replyId = replying ? boardId(request.replyId) : null;
+      const fields = boardMetadata(request, threadId, replyId), text = noteText(request.text);
+      if (replying) readBoard(threadId, null);
+      const retry = () => {
+        let stored;
+        try { stored = readBoard(threadId, replyId); } catch (error) {
+          if (error.code === 'not-found') return;
+          if (error.code === 'invalid-board-record') fail('conflict');
+          throw error;
+        }
+        const previous = boardMetadata({ ...stored, producer: stored.producer.name }, threadId, replyId);
+        if (stored.text !== text || JSON.stringify(previous) !== JSON.stringify(fields)) fail('conflict');
+        return { ...stored, unchanged: true };
+      };
+      const existing = retry();
+      if (existing) return existing;
+      if (replying && fields.parentId !== null) readBoard(threadId, fields.parentId);
+      const createdAt = new Date().toISOString();
+      const metadata = { workloomBoard: 1, ...fields, createdAt };
+      const path = boardParts(threadId, replyId).join('/');
+      try {
+        const result = write({ path, text: `---\n${JSON.stringify(metadata)}\n---\n\n${text}` }, false);
+        return { ...result, ...fields, producer: { name: fields.producer, provenance: 'caller-reported' }, createdAt, text };
+      } catch (error) {
+        if (error.code === 'conflict') {
+          const settled = retry();
+          if (settled) return settled;
+        }
+        throw error;
+      }
+    }
+
+    function readThread(request) {
+      if (!object(request)) fail('invalid-request');
+      const threadId = boardId(request.threadId);
+      const post = readBoard(threadId, null);
+      const { items, ...coverage } = listRecords([...threads, threadId, 'replies'], request, (name, read) => {
+        const id = markdownId(name);
+        if (id === undefined) return;
+        const replyId = boardId(id);
+        return decodeBoardRecord(read(boardParts(threadId, replyId)), threadId, replyId);
+      });
+      items.sort((a, b) => compare(a.createdAt, b.createdAt) || compare(a.replyId, b.replyId));
+      return { post, replies: items, ...coverage };
+    }
+
+    function listThreads(request) {
+      if (!object(request) || (request.recipient === undefined && request.scope === undefined)) fail('invalid-request');
+      const recipient = request.recipient === undefined ? undefined : JSON.stringify(boardRecipient(request.recipient));
+      const scope = request.scope === undefined ? undefined : JSON.stringify(boardScope(request.scope));
+      const result = listRecords(threads, request, (name, read) => {
+        if (!portableId.test(name)) return;
+        const threadId = boardId(name);
+        let document;
+        try { document = read(boardParts(threadId, null)); } catch (error) {
+          if (error?.code === 'not-found') return;
+          throw error;
+        }
+        const { text: _text, ...post } = decodeBoardRecord(document, threadId, null);
+        if ((recipient === undefined || recipient === JSON.stringify(post.recipient)) &&
+            (scope === undefined || scope === JSON.stringify(post.scope))) return post;
+      });
+      result.items.sort((a, b) => compare(a.createdAt, b.createdAt) || compare(a.threadId, b.threadId));
+      return result;
     }
 
     const operation = (fn) => (...args) => {
@@ -566,6 +695,10 @@ export function openSecondBrain() {
             (typeof request.expectedRevision !== 'string' || !/^[0-9a-f]{64}$/.test(request.expectedRevision)))) fail('invalid-request');
         return readNote(noteRef(request.ref), request.expectedRevision);
       }),
+      boardOpen: operation((request) => saveBoardRecord(request, false)),
+      boardReply: operation((request) => saveBoardRecord(request, true)),
+      boardRead: operation(readThread),
+      boardList: operation(listThreads),
     });
   } catch (error) {
     throw storageError(error);
