@@ -1856,7 +1856,8 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
   });
 });
 
-  function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), fixtureJournal, workspace, modern = false, ...realityOverrides } = {}) {
+  function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), fixtureJournal, workspace, modern = false,
+    boundedPlan = false, ...realityOverrides } = {}) {
     const receipts = new Map();
     let journal = fixtureJournal ?? (workspace ? openJournal(workspace) : {
       read: (key) => receipts.get(key),
@@ -1892,7 +1893,7 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
         async resume(runId) { const run = runs.get(runId); run.status = 'running'; return run; },
       },
     };
-    const action = (args, invocation = { sessionId: session.sessionId }) => handleV2Action({ session, journal, args, invocation, realityFactory,
+    const action = (args, invocation = { sessionId: session.sessionId }) => handleV2Action({ session, journal, args, invocation, realityFactory, boundedPlan,
       verifyActor: async () => ({ login: 'alice', id: 17, writeAccess: true }),
       observeRequest: async ({ scope, action, original }) => original ?? ({ id: scope.authorityRef,
         sessionId: session.sessionId, invocation: 'synthetic exact selection', action }),
@@ -3137,6 +3138,112 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     t.after(() => rmSync(root, { force: true, recursive: true }));
     return { root, journal: openJournal(join(root, 'session')) };
   };
+
+  test('#243 malformed follow-up dispositions keep usable Plan edits and recover to early acceptance', async (t) => {
+    const { journal } = localJournal(t);
+    const fx = beginRepairScenario({ fixtureJournal: journal, boundedPlan: true });
+    const trace = [];
+    const lenses = ['architecture', 'engineering', 'security'];
+    const admission = await fx.start({ reviewTopology: 'consolidated' });
+    const native = fx.runs.get(admission.runId);
+    assert.equal(native.args.maxPlanRounds, 5);
+    const result = await fx.run(admission, async (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) {
+        assert.match(prompt, /## Accepted plan/);
+        trace.push('Build');
+        return buildHead(fx.state);
+      }
+      return cleanReview({ lensCoverage: lenses, contextRanges: [] });
+    }, { fixtureDelivery: true, planHandler(prompt, { label }) {
+      const round = Number(/:r(\d+)/.exec(label)[1]);
+      const ids = openIds(prompt);
+      if (label.startsWith('v2:plan:')) {
+        trace.push(`Plan ${round}`);
+        if (round === 1) return planDraft(undefined, { paths: ['src/index.mjs', 'src/cli.mjs'] });
+        if (round === 2) return planDraft('Test the primary entry point.', { paths: ['src/cli.mjs', 'src/index.mjs'], responses: [
+          { id: ids[0].id, kind: 'revision', section: 'checks', evidence: 'Test the primary entry point.' },
+        ] });
+        assert.match(prompt, new RegExp(`${ids[0].id}: Missing, malformed, or duplicate disposition`));
+        return planDraft('Test both entry points.', { paths: ['src/index.mjs', 'src/cli.mjs'], responses: [
+          { id: ids[0].id, kind: 'revision', section: 'checks', evidence: 'Test both entry points.' },
+        ] });
+      }
+      if (round === 1) {
+        assert.match(prompt, /Review mode: full/);
+        assert.match(label, /:@consolidated:/);
+        return { verdict: 'changes_requested', findings: [planFinding({ lenses: ['engineering'] }),
+          planFinding({ lenses: ['engineering'], action: 'Cover the secondary implementation path.' })] };
+      }
+      assert.match(prompt, /Review mode: delta/);
+      assert.doesNotMatch(prompt, /UNRELATED_PRIVATE_PLAN_TEXT/);
+      return { verdict: 'clean', dispositions: ids.map(({ id }) => disposition(id)) };
+    } });
+    assert.deepEqual(trace, ['Plan 1', 'Plan 2', 'Plan 3', 'Build']);
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(result.planHandoff, undefined);
+    assert.deepEqual(result.planProgress.open, []);
+  });
+
+  test('#243 five iterations with ordinary disagreement authorize Build once, not approval or delivery', async (t) => {
+    const { journal } = localJournal(t);
+    const fx = beginRepairScenario({ fixtureJournal: journal, boundedPlan: true });
+    const admission = await fx.start();
+    const native = fx.runs.get(admission.runId);
+    const halt = Object.assign(new Error('Interrupted before Test'), { name: 'AbortError' });
+    let drafts = 0, reviews = 0, builds = 0;
+    await assert.rejects(() => fx.run(admission, (prompt, { label }) => {
+      assert.match(label, /^v2:build:/);
+      assert.match(prompt, /ended Plan after 5 iterations without independent Plan approval/);
+      assert.match(prompt, /PRIVATE_FINDING_PROSE/);
+      assert.doesNotMatch(prompt, /## Accepted plan/);
+      builds++;
+      return buildHead(fx.state);
+    }, { afterContext(ctx) { ctx.phase = (phase) => { if (phase === 'Test') throw halt; }; },
+      planHandler(prompt, { label }) {
+        if (label.startsWith('v2:plan:')) {
+          drafts++;
+          if (drafts > 2) assert.match(prompt, /draft is unchanged/);
+          return planDraft();
+        }
+        reviews++;
+        return label.includes(':architecture:') ? { verdict: 'changes_requested', findings: [planFinding()] } : { verdict: 'clean' };
+      } }), halt);
+    assert.equal(drafts, 5);
+    assert.equal(reviews, 3, 'Only the first draft was reviewed; unused iterations did not rerun the full panel');
+    assert.equal(builds, 1);
+    native.status = 'cancelled';
+    const resumed = await fx.run(await fx.start(), (prompt, { label }) => {
+      assert.match(label, /^v2:review:/);
+      assert.match(prompt, /PRIVATE_FINDING_PROSE/);
+      return label.includes(':architecture:') ? { __failed: true } : cleanReview();
+    }, { planHandler: () => assert.fail('Do not replan a recovered Build') });
+    assert.equal(resumed.status, 'blocked', resumed.blocker);
+    assert.equal(resumed.planHold, undefined);
+    assert.deepEqual(resumed.planHandoff, { reason: 'iteration-limit', iterations: 5, round: 1, open: resumed.planProgress.open });
+    assert.equal(resumed.planHandoff.open.length, 1);
+    assert.equal(fx.state.readyCalls, 0);
+    assert.equal(fx.state.mergeCalls, 0);
+    assert.doesNotMatch(JSON.stringify(resumed), /PRIVATE_FINDING_PROSE/);
+  });
+
+  test('#243 an actual Plan prerequisite or unusable plan cannot dispatch Build', async (t) => {
+    for (const mode of ['external', 'no usable Plan']) await t.test(mode, async (t) => {
+      const { journal } = localJournal(t);
+      const fx = beginRepairScenario({ fixtureJournal: journal, boundedPlan: true });
+      const result = await fx.run(await fx.start(), () => assert.fail('Build cannot run'), { planHandler(_prompt, { label }) {
+        if (label.startsWith('v2:plan:')) return mode === 'external' ? planDraft() : planDraft(undefined, { paths: [] });
+        assert.equal(mode, 'external');
+        return label.includes(':architecture:') ? { verdict: 'blocked', findings: [planFinding({
+          kind: 'external', owner: 'Dependency maintainer', requirement: 'Verify the required dependency is available',
+          evidence: 'The required upstream input is unavailable.', action: 'Make the required upstream input available.',
+        })] } : { verdict: 'clean' };
+      } });
+      assert.equal(result.status, 'blocked');
+      assert.equal(result.planHold.kind, mode === 'external' ? 'external' : 'invalid');
+      assert.equal(result.planHandoff, undefined);
+      if (mode !== 'external') assert.match(result.blocker, /No usable Plan/);
+    });
+  });
 
   test('#204 focused Plan deltas retain omitted and new blockers until their original lenses resolve them', async (t) => {
     const { journal } = localJournal(t);

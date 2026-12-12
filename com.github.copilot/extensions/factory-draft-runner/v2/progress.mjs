@@ -197,6 +197,7 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
       '',
       issueLink,
       `Outcome: ${outcome.status} (endpoint: ${outcome.endpoint}${outcome.repairs ? '' : `, iterations: ${outcome.iterations ?? 0}`})`,
+      ...(outcome.planHandoff ? [`Plan handed to Build after ${outcome.planHandoff.iterations} iterations without independent approval. Open: ${outcome.planHandoff.open.join(', ') || 'none'}.`] : []),
       ...(outcome.repairs ? [
         `Repairs: ${outcome.repairs.consumed} consumed, ${outcome.repairs.remaining} remaining (maximum ${outcome.repairs.maximum}).`,
         `Candidate panels: ${outcome.reviewPanels.full} full, ${outcome.reviewPanels.delta} delta${outcome.reviewPanels.latest
