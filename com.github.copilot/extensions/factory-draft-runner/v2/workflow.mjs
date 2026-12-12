@@ -20,7 +20,7 @@ import {
   assessFindings, boundedText, byteHash, completeDiff, defaultReviewLenses, exactLensCoverage, findingLensLabel,
   formatFinding, inlineReviewReceiptKey, issueAcceptance, itemProgress, mergeCandidateFinding, patchManifest,
   readItemEvidence, retainedReviewChain, reviewCoverage, reviewDiffProblem, reviewDispatchBinding, reviewLimits, sectionReceiptKey,
-  reviewUnitLabel, reviewUnits, touchesBroadContract, validFindingLenses,
+  reviewUnitLabel, reviewUnits, touchesBroadContract, validContextRange, validFindingLenses,
 } from './evidence.mjs';
 
 export const workflowV2Name = 'workloom-factory-v2';
@@ -41,8 +41,8 @@ const sameLenses = (a, b) => a.length === b.length && a.every((lens, i) => lens 
 const isReviewHold = ({ verdict }) => verdict === 'blocked' || verdict === 'conflict';
 const patchHash = (diff) => diff.hash ?? byteHash(Buffer.from(diff.patch));
 const hasCoverageReceipt = (panel) => Boolean(panel?.manifest || panel?.reviewTopology === 'consolidated');
-const hasBlockingFindings = (result) => result?.verdict === 'changes_requested' ||
-  Boolean(result?.lensCoverage !== undefined && result?.findings.length);
+const hasBlockingFindings = (result) => result?.lensCoverage !== undefined
+  ? Boolean(result.findings.length) : result?.verdict === 'changes_requested';
 
 function reviewHold(panel, bytes, limit, missing) {
   return new CandidateHold(`Complete ${panel.mode} patch review held (from ${panel.fromSha}, head ${panel.headSha}, base ${panel.baseSha}; ${bytes} measured patch bytes): missing ${missing}; limit: ${limit}. Split the change or arrange a complete independent review within the evidence limits, then retry.`);
@@ -69,10 +69,20 @@ function candidateVerdict(raw, dimensions, outstanding) {
   const normalize = (response) => normalizeReviewResult(response?.verdict === 'changes_requested' && response?.findings?.length
     ? { ...response, blockingFindings: response.findings.join('\n') } : response);
   if (!dimensions || !raw || raw.__failed) return boundCandidateResult(raw, normalize(raw));
-  if (!Array.isArray(raw.findings) || !raw.findings.every((item) => typeof item?.text === 'string' &&
-      item.text.trim() && validFindingLenses(item.lenses, dimensions)) ||
-      raw.verdict === 'changes_requested' && !raw.findings.length) return null;
-  const response = { ...raw, findings: raw.findings.map(({ text }) => text) };
+  if (!Array.isArray(raw.findings)) return null;
+  const findings = raw.findings.filter((item) => {
+    if (typeof item?.text !== 'string' || !validFindingLenses(item.lenses, dimensions)) return false;
+    const text = sanitizeText(item.text);
+    return text.trim() && text.length <= 4_000;
+  });
+  const malformedFindings = findings.length !== raw.findings.length;
+  const response = { ...raw, findings: findings.map(({ text }) => text) };
+  const verdictConsistent = raw.verdict === 'clean' ? !raw.findings.length && typeof raw.blockingFindings === 'string' && !raw.blockingFindings.trim()
+    : raw.verdict !== 'changes_requested' || findings.length > 0;
+  if (raw.verdict === 'clean' && typeof raw.blockingFindings === 'string') {
+    response.findings = [];
+    response.blockingFindings = '';
+  }
   const verdict = boundCandidateResult(response, normalize(response));
   if (!verdict || !raw.summary.trim()) return null;
   const openIds = new Set(outstanding.map(({ id }) => id));
@@ -81,8 +91,10 @@ function candidateVerdict(raw, dimensions, outstanding) {
     (entry.status === 'open' || entry.evidence.trim())) &&
     Buffer.byteLength(JSON.stringify(raw.dispositions)) <= reviewLimits.findingBytes;
   // An incomplete reply may preserve reported blockers, but cannot settle any finding.
-  return { ...verdict, findings: raw.findings.map(({ text, lenses }) => ({ text, lenses })),
-    lensCoverage: exactLensCoverage(raw.lensCoverage, dimensions) && validDispositions ? dimensions : null };
+  const complete = !malformedFindings && verdictConsistent && exactLensCoverage(raw.lensCoverage, dimensions) && validDispositions;
+  return { ...verdict, findings: findings.map(({ text, lenses }) => ({ text, lenses })),
+    dispositions: complete ? verdict.dispositions : [], lensCoverage: complete ? dimensions : null,
+    ...(malformedFindings && { malformedFindings }) };
 }
 
 const defaultSleep = (ms, signal) => new Promise((resolve, reject) => {
@@ -129,6 +141,97 @@ async function callReadOnlyAgent(ctx, labelBase, prompt, options, maxRetries = 2
   return null;
 }
 
+async function addPinnedReviewContext({ requests, panel, context, readContext, signal, stop, privateEvidence }) {
+  let added = false;
+  const revisions = new Map([['from', panel.fromSha], ['head', panel.headSha], ['base', panel.baseSha]]);
+  for (const request of requests) {
+    const revision = revisions.get(request?.revision);
+    if (!revision || !validContextRange(request)) stop(`valid pinned path and at most ${reviewLimits.contextLines} lines per range`);
+    const { path, start, end } = request;
+    const key = JSON.stringify([revision, path, start, end]);
+    if (context.has(key)) continue;
+    if (context.size >= reviewLimits.contextRanges) stop(`${reviewLimits.contextRanges} pinned ranges per verdict`);
+    let result;
+    try { result = await readContext({ revision, path, start, end }); }
+    catch (error) {
+      if (isHardAbort(error) || signal?.aborted) throw error;
+      stop(`pinned UTF-8 blob (${reviewLimits.blobBytes} bytes) and range (${reviewLimits.contextBytes} bytes)`,
+        privateEvidence ? 'requested source range unavailable' :
+          `unavailable ${request.revision}:${boundedText(path, 120)}:${start}-${end}: ${boundedText(error.message, 220)}`);
+    }
+    if (result?.revision !== revision || result.path !== path || result.start !== start || result.end !== end ||
+        !/^[a-f0-9]{64}$/.test(result.blobHash ?? '') || typeof result.text !== 'string' ||
+        Buffer.byteLength(result.text) > reviewLimits.contextBytes) {
+      stop('matching pinned source evidence', 'mismatched revision or range');
+    }
+    context.set(key, result);
+    added = true;
+  }
+  return added;
+}
+
+function retainPanelFindings({ verdict, lens, newFindings, store, key, dimensions, hold }) {
+  if (!hasBlockingFindings(verdict)) return;
+  let receipt;
+  try {
+    const observed = assessFindings([{ ...verdict, lens, dispositions: [] }], []).outstanding;
+    receipt = { outstanding: observed };
+  } catch (error) {
+    receipt = { blocker: hold(error).message };
+  }
+  if (receipt.outstanding) receipt.outstanding = receipt.outstanding.filter((finding) => {
+    const prior = newFindings.get(finding.id);
+    if (!prior) return true;
+    return dimensions && digest(prior) !== digest(mergeCandidateFinding(newFindings, finding));
+  });
+  if (receipt.blocker || receipt.outstanding.length) store(key, receipt);
+  if (receipt.blocker) throw new CandidateHold(receipt.blocker);
+  for (const finding of receipt.outstanding) mergeCandidateFinding(newFindings, finding);
+}
+
+function mergePanelFindings(outstanding, newFindings) {
+  const ledger = new Map(outstanding.map((finding) => [finding.id, finding]));
+  for (const finding of newFindings.values()) mergeCandidateFinding(ledger, finding);
+  return [...ledger.values()];
+}
+
+async function reviewInline({ ctx, label, panel, diff, lens, dimensions, reviewerRole, render, modelOpts, readContext,
+  store, charge, outstanding, privateEvidence }) {
+  const bytes = diff.bytes ?? Buffer.byteLength(diff.patch);
+  const hold = (limit, detail) => reviewHold(panel, bytes, limit, `consolidated verdict${detail ? ` (${detail})` : ''}`);
+  const stop = (limit, detail) => { throw hold(limit, detail); };
+  const context = new Map();
+  const newFindings = new Map();
+  for (let comparison = 0; ; comparison++) {
+    const open = mergePanelFindings(outstanding, newFindings);
+    const prompt = render(undefined, open, [...context.values()]);
+    if (Buffer.byteLength(prompt) > reviewLimits.inlinePromptBytes) stop(`${reviewLimits.inlinePromptBytes} inline prompt bytes`);
+    const raw = await callReadOnlyAgent(ctx, comparison ? `${label}:context-${comparison}` : label, prompt,
+      { schema: consolidatedCandidateReviewerSchema, ...modelOpts, ...(reviewerRole && { agent: reviewerRole }) },
+      2, () => { if (!charge()) stop(`${reviewLimits.calls} panel calls including retries`); }, privateEvidence);
+    const verdict = candidateVerdict(raw, dimensions, open);
+    retainPanelFindings({ verdict, lens, dimensions, newFindings, store, key: `inline-findings:${panel.sequence}:${comparison}`,
+      hold: (error) => hold(`${reviewLimits.findingBytes} retained finding bytes`,
+        privateEvidence ? 'complete finding evidence' : boundedText(error.message, 240)) });
+    if (!verdict || verdict.__failed || !Array.isArray(raw.contextRanges)) stop('a usable inline review response');
+    if (verdict.malformedFindings) stop('valid lens attribution for each finding');
+    if (!raw.contextRanges.length) {
+      if (!verdict.lensCoverage) stop('complete assigned lens coverage and current dispositions');
+      const ranges = [...context.values()].map(({ revision, path, start, end, blobHash, text }) =>
+        ({ revision, path, start, end, blobHash, rangeHash: byteHash(Buffer.from(text)) }));
+      store(inlineReviewReceiptKey(panel.sequence), {
+        binding: reviewDispatchBinding(panel, lens, null), promptHash: byteHash(Buffer.from(prompt)),
+        resultHash: digest(verdict), lensCoverage: verdict.lensCoverage, ...(ranges.length && { context: ranges }),
+      });
+      return { result: verdict, newFindings: [...newFindings.values()] };
+    }
+    if (comparison >= reviewLimits.comparisons) stop(`${reviewLimits.comparisons} comparison reads per verdict`);
+    if (raw.contextRanges.length > reviewLimits.contextRanges) stop(`${reviewLimits.contextRanges} pinned ranges per verdict`);
+    if (!await addPinnedReviewContext({ requests: raw.contextRanges, panel, context, readContext,
+      signal: ctx.signal, stop, privateEvidence })) stop('one usable verdict after receiving requested evidence', 'repeated comparison without progress');
+  }
+}
+
 async function reviewSections({ ctx, label, panel, diff, lens, dimensions, reviewerRole, render, modelOpts, readContext,
   store, charge, outstanding, privateEvidence }) {
   const observations = [];
@@ -142,9 +245,7 @@ async function reviewSections({ ctx, label, panel, diff, lens, dimensions, revie
     const related = new Map();
     const context = new Map();
     for (let comparison = 0; ; comparison++) {
-      const currentLedger = new Map(outstanding.map((finding) => [finding.id, finding]));
-      for (const finding of newFindings.values()) mergeCandidateFinding(currentLedger, finding);
-      const currentFindings = [...currentLedger.values()];
+      const currentFindings = mergePanelFindings(outstanding, newFindings);
       if (Buffer.byteLength(JSON.stringify(currentFindings)) > reviewLimits.findingBytes) {
         stop(`${reviewLimits.findingBytes} retained finding bytes`);
       }
@@ -157,31 +258,17 @@ async function reviewSections({ ctx, label, panel, diff, lens, dimensions, revie
           if (!charge()) stop(`${reviewLimits.calls} panel calls including retries`);
         }, privateEvidence);
       const verdict = candidateVerdict(raw, dimensions, currentFindings);
-      if (hasBlockingFindings(verdict)) {
-        let receipt;
-        try {
-          const observed = assessFindings([{ ...verdict, lens, dispositions: [] }], []).outstanding;
-          receipt = { outstanding: observed };
-        } catch (error) {
-          receipt = { blocker: reviewHold(panel, diff.bytes, `${reviewLimits.findingBytes} retained finding bytes`,
-            privateEvidence ? `${scope}: complete finding evidence` : `${scope}: ${boundedText(error.message, 240)}`).message };
-        }
-        const key = `section-findings:${panel.sequence}:${lens}:${id}:${comparison}`;
-        if (receipt.outstanding) receipt.outstanding = receipt.outstanding.filter((finding) => {
-          const prior = newFindings.get(finding.id);
-          if (!prior) return true;
-          return dimensions && digest(prior) !== digest(mergeCandidateFinding(newFindings, finding));
-        });
-        if (receipt.blocker || receipt.outstanding.length) store(key, receipt);
-        if (receipt.blocker) throw new CandidateHold(receipt.blocker);
-        for (const finding of receipt.outstanding) mergeCandidateFinding(newFindings, finding);
-      }
+      retainPanelFindings({ verdict, lens, dimensions, newFindings, store,
+        key: `section-findings:${panel.sequence}:${lens}:${id}:${comparison}`,
+        hold: (error) => reviewHold(panel, diff.bytes, `${reviewLimits.findingBytes} retained finding bytes`,
+          privateEvidence ? `${scope}: complete finding evidence` : `${scope}: ${boundedText(error.message, 240)}`) });
       if (!verdict || verdict.__failed || !raw.summary.trim() ||
           !Array.isArray(raw.relatedSections) || !Array.isArray(raw.contextRanges) ||
           !raw.dispositions.every((d) => typeof d?.id === 'string' && ['verified-resolved', 'open'].includes(d.status) &&
             typeof d.evidence === 'string') || Buffer.byteLength(JSON.stringify(raw.dispositions)) > reviewLimits.findingBytes) {
         stop('one usable result per lens and section (up to 3 attempts)', 'missing or malformed verdict');
       }
+      if (verdict.malformedFindings) stop('valid lens attribution for each finding', 'incomplete consolidated response');
       if (verdict.broaderImpact) broader.add(verdict.broaderImpact);
       if (!raw.relatedSections.length && !raw.contextRanges.length) {
         if (dimensions && !verdict.lensCoverage) {
@@ -218,32 +305,9 @@ async function reviewSections({ ctx, label, panel, diff, lens, dimensions, revie
         }
       }
       if (related.size > reviewLimits.related) stop(`${reviewLimits.related} related sections per verdict`);
-      for (const request of raw.contextRanges) {
-        const revision = new Map([['from', panel.fromSha], ['head', panel.headSha], ['base', panel.baseSha]]).get(request?.revision);
-        const { path, start, end } = request ?? {};
-        if (!revision || typeof path !== 'string' || Buffer.byteLength(path) > 1024 ||
-            !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start ||
-            end - start >= reviewLimits.contextLines) stop(`valid pinned path and at most ${reviewLimits.contextLines} lines per range`);
-        const key = JSON.stringify([revision, path, start, end]);
-        if (context.has(key)) continue;
-        if (context.size >= reviewLimits.contextRanges) stop(`${reviewLimits.contextRanges} pinned ranges per verdict`);
-        let result;
-        try { result = await readContext({ revision, path, start, end }); }
-        catch (error) {
-          if (isHardAbort(error) || ctx.signal?.aborted) throw error;
-          stop(`pinned UTF-8 blob (${reviewLimits.blobBytes} bytes) and range (${reviewLimits.contextBytes} bytes)`,
-            privateEvidence ? 'requested source range unavailable' :
-              `unavailable ${request.revision}:${boundedText(path, 120)}:${start}-${end}: ${boundedText(error.message, 220)}`);
-        }
-        if (result?.revision !== revision || result.path !== path || result.start !== start || result.end !== end ||
-            !/^[a-f0-9]{64}$/.test(result.blobHash ?? '') || typeof result.text !== 'string' ||
-            Buffer.byteLength(result.text) > reviewLimits.contextBytes) {
-          stop('matching pinned source evidence', 'mismatched revision or range');
-        }
-        context.set(key, result);
-        added = true;
-      }
-      if (!added) stop('one usable verdict after receiving requested evidence', 'repeated comparison without progress');
+      const addedContext = await addPinnedReviewContext({ requests: raw.contextRanges, panel, context, readContext,
+        signal: ctx.signal, stop, privateEvidence });
+      if (!added && !addedContext) stop('one usable verdict after receiving requested evidence', 'repeated comparison without progress');
     }
   }
 }
@@ -910,7 +974,7 @@ export function defineAutonomousWorkflow({
         let findingHold;
         const store = (key, value) => {
           if (findingHold) throw findingHold;
-          if (key.startsWith('section-findings:')) {
+          if (/^(?:section|inline)-findings:/.test(key)) {
             for (const finding of value.outstanding ?? []) mergeCandidateFinding(observedFindings, finding);
             if (Buffer.byteLength(JSON.stringify([...observedFindings.values()])) > reviewLimits.findingBytes) {
               findingHold = reviewHold(dispatch, diff.bytes, `${reviewLimits.findingBytes} retained finding bytes`, 'complete open finding ledger');
@@ -928,7 +992,7 @@ export function defineAutonomousWorkflow({
           units.map((lens) => async () => {
             const lensStart = now();
             const label = `${labelPrefix}:${lens}`;
-            const render = (sectionReview, outstanding = reviewScope?.outstanding) => reviewPrompt({
+            const render = (sectionReview, outstanding = reviewScope?.outstanding, inlineContext) => reviewPrompt({
               lens,
               dimensions,
               issue,
@@ -946,12 +1010,14 @@ export function defineAutonomousWorkflow({
               ...reviewScope,
               outstanding,
               sectionReview,
+              inlineContext,
             });
             let normalized;
             let newFindings = [];
-            if (dispatch?.manifest) {
+            if (dispatch?.manifest || dimensions) {
               try {
-                ({ result: normalized, newFindings } = await reviewSections({
+                const review = dispatch.manifest ? reviewSections : reviewInline;
+                ({ result: normalized, newFindings } = await review({
                   ctx, label, panel: dispatch, diff, lens, dimensions, reviewerRole, render, modelOpts: cfg.modelOpts, store,
                   charge: () => {
                     if (findingHold) throw findingHold;
@@ -962,7 +1028,8 @@ export function defineAutonomousWorkflow({
               } catch (error) {
                 if (isHardAbort(error) || ctx.signal?.aborted) throw error;
                 return { hold: error instanceof CandidateHold ? error.message
-                  : reviewHold(dispatch, diff.bytes, 'complete verified section and final receipts',
+                  : reviewHold(dispatch, diff.bytes ?? Buffer.byteLength(diff.patch), dispatch.manifest
+                    ? 'complete verified section and final receipts' : 'complete verified inline review evidence',
                     `${dimensions ? reviewUnitLabel(lens) : `${lens} lens`}${plan ? '' : `: ${boundedText(error.message, 240)}`}`).message };
               }
             } else {
@@ -973,16 +1040,11 @@ export function defineAutonomousWorkflow({
               }
               const requireDispositions = item || reviewScope?.outstanding?.length;
               const raw = await callReadOnlyAgent(ctx, label, prompt,
-                { schema: dimensions ? consolidatedCandidateReviewerSchema
-                  : requireDispositions ? candidateReviewerSchema : reviewerSchema,
-                ...cfg.modelOpts, ...(reviewerRole && { agent: reviewerRole }) }, 2, undefined, Boolean(plan));
-              normalized = requireDispositions ? candidateVerdict(raw, dimensions, reviewScope.outstanding) : normalizeReviewResult(raw);
-              if (dimensions && normalized?.lensCoverage) store(inlineReviewReceiptKey(sequence), {
-                binding: reviewDispatchBinding(dispatch, lens, null), promptHash: byteHash(Buffer.from(prompt)),
-                resultHash: digest(normalized), lensCoverage: normalized.lensCoverage,
-              });
+                { schema: requireDispositions ? candidateReviewerSchema : reviewerSchema,
+                  ...cfg.modelOpts }, 2, undefined, Boolean(plan));
+              normalized = requireDispositions ? candidateVerdict(raw, undefined, reviewScope.outstanding) : normalizeReviewResult(raw);
             }
-            if (sequence !== null && !dispatch?.manifest && hasBlockingFindings(normalized)) {
+            if (sequence !== null && !dimensions && !dispatch?.manifest && hasBlockingFindings(normalized)) {
               let receipt;
               try {
                 const { outstanding } = assessFindings([{ ...normalized, lens, dispositions: [] }], []);
@@ -993,10 +1055,6 @@ export function defineAutonomousWorkflow({
               }
               claim(`lens-findings:${sequence}:${lens}`, receipt);
               if (receipt.blocker) throw new CandidateHold(receipt.blocker);
-            }
-            if (dimensions && normalized && !normalized.__failed && !normalized.lensCoverage) {
-              return { hold: reviewHold(dispatch, diff.bytes ?? Buffer.byteLength(diff.patch),
-                'complete assigned lens coverage and current dispositions', 'consolidated verdict').message };
             }
             if (normalized && !normalized.__failed) {
               reporter.logPhase(

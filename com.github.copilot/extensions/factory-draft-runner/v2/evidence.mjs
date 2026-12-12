@@ -47,6 +47,9 @@ export const reviewLimits = Object.freeze({
   blobBytes: 512_000, contextBytes: 24_000, findingBytes: 24_000,
 });
 export const byteHash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+export const validContextRange = ({ path, start, end } = {}) => typeof path === 'string' && Buffer.byteLength(path) <= 1024 &&
+  !/[\0\\]/.test(path) && !path.split('/').some((part) => !part || part === '.' || part === '..') &&
+  Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 1 && end >= start && end - start < reviewLimits.contextLines;
 export function exactUtf8(bytes) {
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   assert(Buffer.from(text).equals(bytes), 'UTF-8 does not round-trip.');
@@ -143,6 +146,9 @@ export function reviewCoverage(panel, read) {
     (!consolidated || exactLensCoverage(receipt.lensCoverage, panel.lenses));
   if (!manifest && consolidated) {
     const receipt = read(inlineReviewReceiptKey(panel.sequence));
+    if (receipt?.context !== undefined && (!Array.isArray(receipt.context) || !receipt.context.length ||
+        receipt.context.length > reviewLimits.contextRanges || !receipt.context.every((range) => range && validContextRange(range) &&
+          [panel.fromSha, panel.headSha, panel.baseSha].includes(range.revision) && hash(range.blobHash) && hash(range.rangeHash)))) return null;
     return hash(panel.patchHash) && matches(receipt, consolidatedUnit, null) ? digest([receipt]) : null;
   }
   if (!manifest || !Array.isArray(manifest.sections) || !manifest.sections.length ||
@@ -213,13 +219,13 @@ export function readItemEvidence(journal, itemKey) {
       'Rejected review receipt does not match its original panel.');
     rejectedReviews.add(sequence);
   }
-  const sectionFindings = new Map();
+  const partialFindings = new Map();
   for (const [key, receipt] of entries) {
-    const match = /^section-findings:(\d+):/.exec(key);
+    const match = /^(?:section|inline)-findings:(\d+):/.exec(key);
     if (!match) continue;
     const sequence = Number(match[1]);
-    if (!sectionFindings.has(sequence)) sectionFindings.set(sequence, []);
-    sectionFindings.get(sequence).push(receipt);
+    if (!partialFindings.has(sequence)) partialFindings.set(sequence, []);
+    partialFindings.get(sequence).push(receipt);
   }
   const assessments = [];
   for (const panel of panels) {
@@ -237,7 +243,7 @@ export function readItemEvidence(journal, itemKey) {
     const partial = [
       ...[assessment, review].filter(Boolean),
       ...reviewUnits(lenses ?? [], reviewTopology).map((lens) => byKey.get(`lens-findings:${sequence}:${lens}`)).filter(Boolean),
-      ...(sectionFindings.get(sequence) ?? []),
+      ...(partialFindings.get(sequence) ?? []),
     ];
     const previous = assessments.at(-1);
     if (!partial.length && !(panel.mode === 'delta' && previous?.outstanding?.length)) continue;

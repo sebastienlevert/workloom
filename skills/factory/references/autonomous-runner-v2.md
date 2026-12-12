@@ -110,6 +110,8 @@ and optional `guidance`):
   independent reviewer verifies their resolution in a complete panel with current
   inputs. Incomplete or stale panels retain reported blockers for reassessment,
   but their verdicts and dispositions cannot authorize delivery.
+  Malformed finding entries do not discard sound blockers from the same
+  revision-bound reply; they invalidate its coverage and dispositions.
   Blocked or conflicted panels are reassessed on follow-up, even on the same
   head. Changed base/review inputs, broader contracts, missing evidence, or
   unverifiable ancestry or delta widen review; an incomplete full patch holds
@@ -135,8 +137,12 @@ and optional `guidance`):
   from/head/base, measured patch bytes, the limit and missing coverage.
   Split the change or arrange complete independent review within the limits;
   neither a truncated diff nor a sample can satisfy the gate.
-- **Reviewer continuation:** Plan context and candidate section follow-ups use
-  the same workflow-scoped reviewer role when exposed by the host. A role is
+- **Reviewer continuation:** Plan context and candidate follow-ups use the same
+  workflow-scoped reviewer role when exposed by the host. Consolidated inline
+  reviews can request exact source ranges under the same read bounds as
+  sectioned reviews. Only the final response can record coverage or settle
+  findings. Its receipt binds the pinned blob and range hashes, not source text.
+  A role is
   not a persistent conversation handle: each follow-up gets bounded,
   controller-retained evidence and exact requested context. Without named-role
   support the controller still uses one independent route, not a per-lens

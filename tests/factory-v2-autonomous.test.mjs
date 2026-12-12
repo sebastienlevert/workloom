@@ -2244,7 +2244,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
       assertReviewer(prompt, agent);
       if (label.includes(':panel-1:')) {
         calls.inline++;
-        return cleanReview({ ...coverage, verdict: 'changes_requested', findings: [
+        return cleanReview({ ...coverage, contextRanges: [], verdict: 'changes_requested', findings: [
           { text: 'Duplicate schedule event', lenses: ['architecture'] },
           { text: 'Duplicate schedule event', lenses: ['engineering'] },
           { text: 'Notification state is logged', lenses: ['security'] },
@@ -2330,7 +2330,7 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
           return buildHead(fx.state);
         }
         if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
-        if (label.includes(':panel-1:')) return cleanReview({ verdict: 'changes_requested', lensCoverage: reviewLenses,
+        if (label.includes(':panel-1:')) return cleanReview({ verdict: 'changes_requested', contextRanges: [], lensCoverage: reviewLenses,
           findings: [{ text: 'Duplicate schedule event', lenses: ['architecture'] }] });
         const id = /^- \[([a-f0-9]{16})\] \[architecture\]/m.exec(prompt)?.[1];
         assert.ok(id);
@@ -2386,6 +2386,154 @@ test('createReality.readPrFeedback filters untrusted external users, self replie
     assert.equal(panel.reviewTopology, undefined);
     assert.equal(fx.journal.read(`${item.key}:review:1`).coverage, undefined);
     assert.equal(fx.journal.keysWithPrefix(`${item.key}:plan-v3:lens:`).length, 3);
+  });
+
+  test('S217-1 consolidated inline repair review uses exact caller context before accepting dispositions', async (t) => {
+    for (const mode of ['pinned', 'malformed request', 'stale response']) await t.test(mode, async () => {
+      const lenses = ['architecture', 'engineering', 'security'];
+      const expectedRange = { revision: HEAD_SHA_2, path: 'src/unchanged-caller.mjs', start: 5, end: 5 };
+      const text = 'return callUsingCursor(request);\n';
+      const blobHash = 'b'.repeat(64);
+      const role = { fixture: 'independent' };
+      let reads = 0;
+      let finalReplies = 0;
+      let key;
+      let fx;
+      fx = beginRepairScenario({
+        readDiff: (_state, { baseSha }) => ({ stat: 'src/scheduler.mjs | 2 +-', files: ['src/scheduler.mjs'],
+          patch: baseSha === HEAD_SHA_1 ? repairPatch : fullPatch, truncated: false }),
+        readReviewContext(_state, { revision, path, start, end }) {
+          reads++;
+          assert.deepEqual({ revision, path, start, end }, expectedRange);
+          assert.equal(fx.journal.read(`${key}:inline-review:2`), undefined, 'Request is not a verdict receipt');
+          return { ...expectedRange, revision: mode === 'stale response' ? HEAD_SHA_1 : revision, text, blobHash };
+        },
+      });
+      const admission = await fx.start({ reviewTopology: undefined });
+      key = fx.runs.get(admission.runId).args.repairItem.key;
+      const result = await fx.run(admission, (prompt, { label, agent }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+        assert.equal(agent, role);
+        const reply = (extra) => cleanReview({ contextRanges: [], lensCoverage: lenses, ...extra });
+        if (label.includes(':panel-1:')) return reply({ verdict: 'changes_requested',
+          findings: [{ text: 'Schedule repeats via the unchanged caller', lenses: ['architecture'] }] });
+        assert.match(prompt, /Review scope: affected repair delta/);
+        assert.ok(prompt.includes(repairPatch));
+        const id = /^- \[([a-f0-9]{16})\] \[architecture\]/m.exec(prompt)?.[1];
+        assert.ok(id);
+        if (!label.includes(':context-')) {
+          assert.doesNotMatch(prompt, /callUsingCursor/);
+          return reply({ contextRanges: [{ revision: 'head', start: 5, end: 5,
+            path: mode === 'malformed request' ? '../caller.mjs' : expectedRange.path }], dispositions: [disposition(id)] });
+        }
+        finalReplies++;
+        assert.equal(fx.journal.read(`${key}:inline-review:2`), undefined, 'No coverage until the final response');
+        assert.ok(prompt.includes(`Pinned source ${HEAD_SHA_2}:"${expectedRange.path}" lines 5–5; blob sha256 ${blobHash}`));
+        assert.ok(prompt.includes(text));
+        return reply({ dispositions: [disposition(id)] });
+      }, {
+        afterContext(ctx) { ctx.agents = { [fx.reviewerName]: role }; },
+        planHandler: (_prompt, { label }) => label.startsWith('v2:plan:') ? planDraft() : { verdict: 'clean', lensCoverage: lenses },
+      });
+      assert.equal(reads, mode === 'malformed request' ? 0 : 1);
+      if (mode === 'pinned') {
+        assert.equal(finalReplies, 1);
+        assert.equal(result.status, 'verified-draft', result.blocker);
+        assert.equal(fx.journal.read(`${key}:review:2`).resolved.length, 1);
+        assert.deepEqual(fx.journal.read(`${key}:inline-review:2`).context, [
+          { ...expectedRange, blobHash, rangeHash: byteHash(Buffer.from(text)) },
+        ]);
+        assert.doesNotMatch(JSON.stringify({ reviews: fx.state.reviews, comments: fx.state.comments }), /callUsingCursor/);
+      } else {
+        assert.equal(finalReplies, 0);
+        assert.equal(result.status, 'blocked');
+        assert.match(result.blocker, mode === 'malformed request' ? /valid pinned path/ : /mismatched revision or range/);
+        assert.equal(fx.journal.read(`${key}:inline-review:2`), undefined);
+        assert.equal(fx.journal.read(`${key}:review:2`), undefined);
+        assert.equal(fx.state.reviews.length, 1);
+        assert.deepEqual(fx.state.comments, []);
+      }
+    });
+  });
+
+  test('S217-2 a mixed Plan response carries valid findings and rejects its dispositions', async () => {
+    const lenses = ['architecture', 'engineering', 'security'];
+    const fx = beginRepairScenario();
+    const first = await fx.start({ reviewTopology: undefined });
+    const { repairItem: { key } } = fx.runs.get(first.runId).args;
+    const firstText = 'First independent Plan blocker.';
+    const secondText = 'Second independent Plan blocker.';
+    const review = (prompt, { label }) => {
+      const round = Number(/:r(\d+):/.exec(label)[1]);
+      const ids = [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) => id);
+      const responses = ids.map((id) => ({ id, kind: 'revision', section: 'checks', evidence: `Plan adjustment ${round}.` }));
+      if (label.startsWith('v2:plan:')) {
+        if (round === 3) {
+          assert.equal(ids.length, 2);
+          assert.ok(prompt.includes(firstText) && prompt.includes(secondText));
+          assert.doesNotMatch(prompt, /Invalid Plan blocker/);
+        }
+        return planDraft(`Plan adjustment ${round}.`, { responses });
+      }
+      if (round === 1) return { verdict: 'changes_requested', lensCoverage: lenses,
+        findings: [planFinding({ evidence: firstText, lenses: ['engineering'] })] };
+      if (round === 2) return { verdict: 'changes_requested', lensCoverage: lenses, dispositions: ids.map(disposition),
+        findings: [planFinding({ evidence: 'Invalid Plan blocker', lenses: ['unassigned'] }),
+          planFinding({ evidence: secondText, lenses: ['security'] })] };
+      return { verdict: 'clean', lensCoverage: lenses };
+    };
+    const noDispatch = (_prompt, { label }) => assert.fail(`Unexpected dispatch: ${label}`);
+    const held = await fx.run(first, noDispatch, { planHandler: review });
+    assert.equal(held.planHold?.kind, 'incomplete', held.blocker);
+    const partial = fx.journal.read(`${key}:plan-v3:assessment:2`);
+    assert.equal(partial.complete, false);
+    assert.deepEqual(partial.closed, []);
+    assert.deepEqual(partial.outstanding.map(({ evidence }) => evidence), [firstText, secondText]);
+    const following = await fx.start({ reviewTopology: undefined });
+    const continued = await fx.run(following, noDispatch, { planHandler: review });
+    assert.deepEqual(continued.planProgress.open, partial.outstanding.map(({ id }) => id));
+    assert.equal(fx.state.pr, null);
+  });
+
+  test('S217-2 mixed candidate replies carry sound blockers across continuation', async (t) => {
+    for (const mode of ['inline', 'sectioned']) await t.test(mode, async () => {
+      const lenses = ['architecture', 'engineering', 'security'];
+      const source = measuredReality((from) => mode === 'sectioned' && from === HEAD_SHA_1 ? largeDelta : fullPatch);
+      const fx = beginRepairScenario({ readDiff: (_state, params) => source.readDiff(params) });
+      const first = await fx.start({ reviewTopology: undefined });
+      const { repairItem: { key } } = fx.runs.get(first.runId).args;
+      const reply = (extra) => sectionClean({ lensCoverage: lenses, ...extra });
+      const retained = (prompt) => [...prompt.matchAll(/^- \[([a-f0-9]{16})\] \[/gm)].map(([, id]) => id);
+      const planHandler = (_prompt, { label }) => label.startsWith('v2:plan:') ? planDraft() : { verdict: 'clean', lensCoverage: lenses };
+      const held = await fx.run(first, (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+        if (label.includes(':panel-1:')) return reply({ verdict: 'changes_requested',
+          findings: [{ text: 'First valid candidate blocker', lenses: ['architecture'] }] });
+        const prior = retained(prompt);
+        assert.equal(prior.length, 1);
+        return reply({ verdict: 'changes_requested', dispositions: prior.map(disposition), findings: [
+          { text: 'Invalid candidate finding', lenses: ['unassigned'] },
+          { text: 'Second valid candidate blocker', lenses: ['security'] },
+        ] });
+      }, { planHandler });
+      assert.equal(held.status, 'blocked');
+      assert.match(held.blocker, /valid lens attribution/);
+      assert.equal(fx.journal.read(`${key}:review:2`), undefined);
+      assert.deepEqual(fx.state.comments, []);
+      const continued = await fx.run(await fx.start({ reviewTopology: undefined }), (prompt, { label }) => {
+        assert.match(label, /^v2:review:/);
+        assert.match(prompt, /First valid candidate blocker/);
+        assert.match(prompt, /Second valid candidate blocker/);
+        assert.doesNotMatch(prompt, /Invalid candidate finding/);
+        const ids = retained(prompt);
+        assert.equal(ids.length, 2);
+        return reply({ dispositions: ids.map(disposition) });
+      });
+      assert.equal(continued.status, 'verified-draft', continued.blocker);
+      assert.equal(fx.journal.read(`${key}:review:3`).resolved.length, 2);
+    });
   });
 
   test('#195 reviews all bytes of an oversized repair delta without widening, including a pinned cross-file comparison', async () => {

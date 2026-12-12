@@ -189,8 +189,8 @@ function lensResult(raw, lens, revision, review, open, contextHash, dimensions) 
   assert(raw?.revision === revision && bytes(raw) <= 24_000 && ['clean', 'changes_requested', 'conflict', 'blocked'].includes(raw.verdict) &&
     Array.isArray(raw.coverage) && Array.isArray(raw.findings) && Array.isArray(raw.dispositions) &&
     typeof raw.broaderImpact === 'string' && typeof raw.advisoryNotes === 'string', 'Missing, stale, or unbounded Plan lens response.');
-  const findings = raw.findings.map((item) => {
-    assert(['P0', 'P1'].includes(item.severity) && ['revision', 'fact', 'decision', 'external'].includes(item.kind) &&
+  const normalizeFinding = (item) => {
+    assert(['P0', 'P1'].includes(item?.severity) && ['revision', 'fact', 'decision', 'external'].includes(item.kind) &&
       (item.section === '*' || review.sections.includes(item.section)) &&
       (!dimensions || validFindingLenses(item.lenses, dimensions)), 'Plan finding is missing its severity, category, section or lens attribution.');
     const fields = ['requirement', 'source', 'impact', 'evidence', 'cause', 'action',
@@ -202,6 +202,16 @@ function lensResult(raw, lens, revision, review, open, contextHash, dimensions) 
     return { id: identity.slice(0, 16), identity, group: digest(evidence.cause.toLowerCase()).slice(0, 12),
       lens, origin: revision, kind: item.kind, section: item.section, severity: item.severity, ...evidence,
       ...(dimensions && { lenses: [...item.lenses].sort() }) };
+  };
+  let malformedFindings = false;
+  const findings = raw.findings.flatMap((item) => {
+    if (!dimensions) return [normalizeFinding(item)];
+    try { return [normalizeFinding(item)]; }
+    catch (error) {
+      if (error?.code !== 'ERR_ASSERTION') throw error;
+      malformedFindings = true;
+      return [];
+    }
   });
   const unique = [...mergeFindings(new Map(), findings).values()];
   const expected = unique.some(({ kind }) => kind === 'decision') ? 'conflict'
@@ -211,19 +221,19 @@ function lensResult(raw, lens, revision, review, open, contextHash, dimensions) 
   const lensCoverage = dimensions && exactLensCoverage(raw.lensCoverage, dimensions) ? dimensions : null;
   const sectionsCovered = dimensions ? exactLensCoverage(raw.coverage, review.sections)
     : equal([...new Set(raw.coverage)].sort(), [...review.sections].sort());
-  let valid = expected === raw.verdict && sectionsCovered && (!dimensions || Boolean(lensCoverage));
+  let valid = !malformedFindings && expected === raw.verdict && sectionsCovered && (!dimensions || Boolean(lensCoverage));
   for (const disposition of raw.dispositions) {
-    if (!owned.delete(disposition.id) || !['verified-resolved', 'open'].includes(disposition.status) ||
+    if (!owned.delete(disposition?.id) || !['verified-resolved', 'open'].includes(disposition.status) ||
         typeof disposition.evidence !== 'string' || !disposition.evidence.trim() || bytes(disposition.evidence) > 2_000) {
       valid = false;
       continue;
     }
     dispositions.push({ id: disposition.id, status: disposition.status, evidence: planText(disposition.evidence) });
   }
-  return { lens, revision, verdict: expected, valid, findings: unique, dispositions,
+  return { lens, revision, verdict: expected, valid, findings: unique, dispositions: dimensions && !valid ? [] : dispositions,
     coverage: review.sections, boundaryVerified: raw.boundaryVerified === true,
     broader: raw.broaderImpact.trim() !== '', ...(contextHash && { contextHash }),
-    ...(dimensions && { lensCoverage }) };
+    ...(dimensions && { lensCoverage: valid ? lensCoverage : null }), ...(malformedFindings && { malformedFindings }) };
 }
 
 function mergeFindings(ledger, findings) {
@@ -439,6 +449,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         if (raw.fullPlan || raw.contextRanges.length) {
           const provisional = lensResult(raw, lens, snapshot.revision, review, open, undefined, dimensions);
           store(`provisional:${round}:${stage}:${lens}`, { dispatch: digest(dispatch), result: provisional });
+          assert(!provisional.malformedFindings, 'Plan review contains malformed finding attribution.');
           const ranges = [];
           for (const { path, start, end } of raw.contextRanges) {
             const got = await readContext({ path, start, end, revision: binding.baseSha });
