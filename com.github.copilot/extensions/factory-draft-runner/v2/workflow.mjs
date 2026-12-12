@@ -2224,6 +2224,10 @@ export function defineAutonomousWorkflow({
         const heldBaseline = sameReviewInputs && baseline.round.lenses.some(isReviewHold);
         const chain = sameReviewInputs && !heldBaseline
           ? retainedReviewChain(savedPanel, (key) => journal.read(`${item.key}:${key}`), itemEvidence.panels, itemEvidence) : null;
+        const inheritedRisk = chain?.flatMap(({ review }) => review.round.lenses) ?? [];
+        const needsFullRisk = candidateVersion !== undefined && endpoint !== 'draft' &&
+          (savedPanel?.mode === 'delta' || baseline?.headSha !== headSha) &&
+          inheritedRisk.some(({ risk }) => !risk || ['high', 'unknown'].includes(risk.value) || !risk.recovery);
         let verifiedBaseline = Boolean(chain) &&
           !chain.some(({ panel }) => itemEvidence.rejectedReviews.has(panel.sequence));
         for (const { panel: retainedPanel, review: retainedReview } of (verifiedBaseline ? chain : [])) {
@@ -2239,7 +2243,7 @@ export function defineAutonomousWorkflow({
           refreshEvidence();
           verifiedBaseline = false;
         }
-        if (verifiedBaseline && baseline.headSha === headSha) {
+        if (verifiedBaseline && baseline.headSha === headSha && !needsFullRisk) {
           reused = true;
           panel = { ok: true, results: baseline.round.lenses };
           reviewUrl = baseline.publication.url;
@@ -2252,6 +2256,7 @@ export function defineAutonomousWorkflow({
           else if (baseline.inputs !== inputs) wideningReason = 'review inputs or applicable policy changed';
           else if (heldBaseline) wideningReason = 'prior panel was blocked or conflicted';
           else if (!verifiedBaseline) wideningReason = 'saved panel evidence or publication is incomplete';
+          else if (needsFullRisk) wideningReason = 'complete current risk and recovery assessment is required for delivery';
           else {
             let ancestor = false;
             try {
@@ -2680,10 +2685,12 @@ export function defineAutonomousWorkflow({
         if (!completeDiff(fullDiff)) candidateHold('Complete authored patch is unavailable for delivery.');
         const pins = await observed('Could not pin trusted base policy', () =>
           reality.readPolicyPins({ worktree: scope.worktree, baseSha, files: fullDiff.files.map((path) => ({ path })), signal: ctx.signal }));
-        const risk = panel.results.some(({ risk: assessment }) => assessment?.value === 'high') ? { value: 'high' } :
-          panel.results.every(({ risk: assessment }) => ['low', 'moderate'].includes(assessment?.value) && assessment.recovery)
-            ? { value: panel.results.some(({ risk: assessment }) => assessment.value === 'moderate') ? 'moderate' : 'low',
-              recovery: panel.results.map(({ lens, risk: assessment }) => [lens, assessment.recovery]) }
+        const riskResults = reviewedDispatch?.mode === 'delta' && verifiedBaseline ? [...inheritedRisk, ...panel.results] : panel.results;
+        const risk = riskResults.some(({ risk: assessment }) => assessment?.value === 'high') ? { value: 'high' } :
+          riskResults.every(({ risk: assessment }) => ['low', 'moderate'].includes(assessment?.value) && assessment.recovery)
+            ? { value: riskResults.some(({ risk: assessment }) => assessment.value === 'moderate') ? 'moderate' : 'low',
+              recovery: [...new Map(riskResults.map(({ lens, risk: assessment }) =>
+                [digest([lens, assessment.recovery]), [lens, assessment.recovery]])).values()] }
             : null;
         const saved = item && readItemEvidence(journal, item.key);
         const plan = sourcePlanBinding();
@@ -2693,7 +2700,7 @@ export function defineAutonomousWorkflow({
             ? { plan: planRef.publication } : {}),
           planHash: digest(plan),
           validation: validation.passed, risk,
-          broadImpact: Boolean(fullDiff.broadImpact || panel.results.some((result) => result.broaderImpact || result.broadImpact)),
+          broadImpact: Boolean(fullDiff.broadImpact || riskResults.some((result) => result.broaderImpact || result.broadImpact)),
           diffHash: digest(fullDiff),
           ...(candidateVersion !== undefined && { evidenceVersion: candidateVersion }),
           ...(item ? { reviewHash: digest(saved.reviews.at(-1)), panelHash: digest(saved.panels.at(-1)) } : {}),

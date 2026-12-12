@@ -1835,6 +1835,37 @@ test('#201 paged exact candidate review binds delivery risk to the complete patc
   });
 });
 
+test('#201 a low-risk repair does not downgrade the verified full candidate risk', async (t) => {
+  const path = 'src/index.mjs';
+  const real = measuredReality(() => largeFile(path, 'export const candidate = true;'), { files: [path] });
+  const finding = 'Retain the mandatory completion signal.';
+  const fx = beginRepairScenario({
+    modern: true, fixtureJournal: localJournal(t).journal,
+    scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }),
+    readDiff: (_, params) => real.readDiff(params),
+    evaluateMergeGate(_state, { evidence }) {
+      assert.equal(evidence.risk.value, 'moderate');
+      assert.ok(evidence.risk.recovery.some(([, recovery]) => recovery === 'Revert the original integration.'));
+      return { eligible: true, fingerprint: 'test-gate', policyPin: 'verified-pins' };
+    },
+  });
+  const result = await fx.run(await fx.start(), (prompt, { label }) => {
+    if (label.startsWith('v2:build:')) return buildHead(fx.state);
+    if (label.startsWith('v2:address:')) return buildHead(fx.state, HEAD_SHA_2);
+    const first = label.includes(':panel-1:');
+    const owner = label.includes(':architecture:');
+    return cleanReview({
+      relatedSections: [], contextRanges: [], contextPage: pageId(prompt),
+      risk: first ? { value: 'moderate', recovery: 'Revert the original integration.' }
+        : { value: 'low', recovery: 'Revert the scoped repair.' },
+      ...(owner && (first ? { verdict: 'changes_requested', findings: [finding] }
+        : { dispositions: [disposition(architectureFindingId(finding))] })),
+    });
+  });
+  assert.equal(result.reviewScope.mode, 'delta', result.blocker);
+  assert.equal(result.status, 'merged', result.blocker);
+});
+
 test('v2 controller only admits original human selections and preserves the exact endpoint', async () => {
   const h = deliveryHarness({ endpoint: 'draft' });
   h.hostRequest({ endpoint: 'draft', trigger: 'agent-invoked' });
