@@ -15,6 +15,8 @@ import { createV2RequestAuthority, factoryCommandName, guardV2Delivery, handleV2
 import { issueAcceptance } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { createFeedbackLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/feedback.mjs';
 import { integrationScope } from '../com.github.copilot/extensions/factory-draft-runner/v2/base-integration.mjs';
+import { batchForMember, issueIdentity } from '../com.github.copilot/extensions/factory-draft-runner/v2/batch.mjs';
+import { deliveryLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
 import { byteHash, readItemEvidence, reviewLimits } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageWriter, writeCandidateIndex, writeCandidateOutcome }
@@ -43,6 +45,8 @@ function memoryJournal(entries = new Map()) {
   return {
     read: (key) => entries.get(key),
     keysWithPrefix: (prefix) => [...entries.keys()].filter((key) => key.startsWith(prefix)),
+    scanEntries: (matches) => ({ entries: [...entries].filter(([key]) => matches(key))
+      .map(([key, value]) => ({ key, value })), incomplete: false }),
     claim(key, value) {
       if (entries.has(key)) return false;
       entries.set(key, structuredClone(value));
@@ -315,6 +319,179 @@ test('#235 legacy native command uses shared intake and exactly one scoped confi
   assert.equal(fixture.forms.length, 1);
   assert.equal((await fixture.dispatch(selected)).status, 'existing');
   assert.equal(fixture.env.starts.length, 1);
+});
+
+function resetFixture({ cancelSettles = true } = {}) {
+  const journal = memoryJournal();
+  const states = new Map(), cancelled = [], confirmations = [], remoteReads = [];
+  const sessionId = 'reset-fixture';
+  const session = { sessionId, getEvents: async () => [], rpc: { mode: { get: async () => 'interactive' } },
+    workflow: {
+      listRuns: async () => ({ runs: [...states.values()], omittedOlder: 0 }),
+      getRun: async (id) => states.get(id),
+      getRunDetail: async (id) => states.get(id),
+      async cancel(id) {
+        assert.ok(states.has(id));
+        cancelled.push(id);
+        if (cancelSettles) states.set(id, { ...states.get(id), status: 'cancelled', canResume: false, liveAgentCount: 0 });
+        else throw new Error('Cancellation acknowledgment lost');
+        return states.get(id);
+      },
+      async start(_workflow, { args }) {
+        return addNative(`new-${states.size + 1}`, 'running', args);
+      },
+      resume() { assert.fail('Reset must never resume a workflow'); },
+    },
+  };
+  const actor = { id: 17, login: 'alice', writeAccess: true };
+  const target = { host: 'github.com', repository: 'octo/demo' };
+  const prs = new Map();
+  const controller = () => createController({ session, journal, workflowV2: workflowV2Name,
+    resolveCheckout: async () => ({ target, repoDir: 'E:\\octo\\demo' }),
+    v2PrepareBatch: async () => ({ ...target, repoDir: 'E:\\octo\\demo', base: 'main', actor,
+      destination: (id, issue) => {
+        const name = `fresh-${id.slice(0, 20)}-${issue}`;
+        return { issue, base: 'main', branch: `feat/${name}`, worktree: `E:\\octo\\${name}` };
+      } }),
+    v2VerifyActor: async () => actor,
+    v2RequestObserver: async ({ scope, action }) => ({ id: scope.authorityRef, sessionId, action }),
+    v2RealityFactory: () => ({
+      readIssue: async (number) => ({ number, state: 'open' }),
+      verifyBatchDestination: async () => {},
+      readRemoteRef: async () => BASE_SHA,
+      findPrByBranch: async (branch) => { remoteReads.push(branch); return prs.get(branch) ?? null; },
+      readResetPublishedBranch: async ({ branch }) => prs.get(branch)?.headSha ?? null,
+      readPr: async (number) => [...prs.values()].find((pr) => pr.number === number),
+      readDeliveryIntent: async () => ({ autoMerge: false, entry: null }),
+    }),
+    confirmReset: async (_session, message) => {
+      confirmations.push(message);
+      return { state: 'answered', selection: 'reset' };
+    },
+  });
+  const addNative = (runId, status, args) => {
+    const run = { runId, workflowName: workflowV2Name, status, attempt: 1, revision: 1,
+      canResume: status === 'halted', liveAgentCount: Number(status === 'running'), ...(args && { args }) };
+    states.set(runId, run);
+    return run;
+  };
+  const add = (issue, status, { batchId, id = `old-${issue}` } = {}) => {
+    const scope = makeScope({ ...target, actor: 'alice', issue, branch: `feat/old-${issue}`, worktree: `E:\\octo\\old-${issue}`,
+      ...(batchId && { authorityRef: batchId, endpoint: 'merge', mergeConsent: '--runner --merge' }) });
+    const key = v2IssueKey(scope);
+    const admission = { attempt: 1, actor, request: { id: 'original', sessionId, action: 'start', ...(batchId && { batchId }) } };
+    const repairItem = { key: `${key}:item-1`, attempt: 1, admission: 1, maximum: 1 };
+    const pin = { version: 2, scope, admission, repairItem, attempt: 1 };
+    journal.claim(`${key}:attempt-1:reserve`, pin);
+    journal.claim(`${key}:attempt-1:native`, { ...pin, runId: id });
+    addNative(id, status);
+    return { scope, repairItem, id };
+  };
+  const makeController = () => {
+    const handle = controller();
+    return (args) => handle(args, { sessionId });
+  };
+  const call = makeController();
+  const reset = async (doCall = call) => {
+    const preview = await doCall({ action: 'preflight', request: '--reset' });
+    return doCall({ action: 'dispatch', request: '--reset', intakeFingerprint: preview.intakeFingerprint });
+  };
+  return { journal, states, cancelled, confirmations, sessionId, target, prs, remoteReads, add, call, reset, makeController };
+}
+
+test('#272 reset stops owned runs, drops the pending batch and permits a new admission', async () => {
+  const fx = resetFixture();
+  const batchId = digest([fx.sessionId, 'original']);
+  const job = fx.add(42, 'running', { batchId });
+  fx.add(44, 'halted');
+  fx.add(45, 'cancelled');
+  const issues = [42, 43].map((issue) => ({ ...fx.target, issue }));
+  fx.journal.claim(`v2:batch:${batchId}`, { version: 1, id: batchId, issues, order: [42, 43],
+    request: { id: 'original', sessionId: fx.sessionId, batchId } });
+  for (const issue of issues) fx.journal.claim(`v2:batch-member:${digest(issueIdentity(issue))}`, { batchId });
+  fx.journal.claim(`v2:batch:${batchId}:slot:0`, { slot: 0, issue: 42, order: [42, 43], scope: job.scope });
+  fx.states.set('unrelated', { runId: 'unrelated', workflowName: 'different-workflow', status: 'running' });
+  const preview = await fx.call({ action: 'preflight', request: '--reset --dry-run' });
+  assert.deepEqual(preview.batches[0].pending, [43]);
+  assert.deepEqual(fx.cancelled, []);
+  assert.deepEqual(fx.confirmations, []);
+  await assert.rejects(fx.call({ action: 'dispatch', request: '--reset --dry-run', intakeFingerprint: preview.intakeFingerprint }), /changed after preview/);
+  const done = await fx.reset();
+  assert.equal(done.status, 'reset');
+  assert.deepEqual(fx.cancelled, ['old-42', 'old-44']);
+  assert.deepEqual(done.retired.map(({ issue }) => issue), [42, 44, 45]);
+  assert.deepEqual(done.dropped, [{ batchId, pending: [43] }]);
+  assert.equal(batchForMember(fx.journal, issues[1]), undefined);
+  assert.equal((await fx.call({ action: 'resume', continuationTarget: batchId })).status, 'reset');
+  assert.equal((await fx.call({ action: 'resume', continuationTarget: '42' })).status, 'reset');
+  const old = await currentWorkflow({ journal: fx.journal, realityFactory() { assert.fail('No stale worker may start'); } })
+    .run({ runId: job.id, args: { scope: job.scope } });
+  assert.equal(old.status, 'blocked');
+  assert.match(old.blocker, /reset fenced this run/);
+  assert.equal(fx.states.get('unrelated').status, 'running');
+  assert.equal((await fx.reset()).status, 'empty');
+  const start = await fx.call({ action: 'preflight', request: '42' });
+  assert.equal(start.status, 'ready');
+  const admitted = await fx.call({ action: 'dispatch', request: '42', intakeFingerprint: start.intakeFingerprint });
+  assert.match(admitted.runId, /^new-/);
+  assert.ok(fx.journal.read(`${v2IssueKey(job.scope)}:attempt-1:native`));
+  assert.equal(fx.journal.read(`${v2IssueKey(job.scope)}:attempt-2:native`).repairItem.admission, 2);
+});
+
+test('#272 reset does not replay uncertain cancellation, and retains unresolved native effects', async () => {
+  const fx = resetFixture({ cancelSettles: false });
+  const job = fx.add(42, 'running');
+  const unsettled = fx.add(43, 'cancelled');
+  deliveryLedger(fx.journal, unsettled.scope).reserve({ nodeId: 'pr43', operation: 'merge', authority: 'original' });
+  const publication = fx.add(44, 'cancelled');
+  fx.journal.claim(`${publication.repairItem.key}:batch-publication-intent`, { headSha: HEAD_SHA_1 });
+  fx.states.set('legacy', { runId: 'legacy', workflowName: 'workloom-factory-draft-v1', status: 'running' });
+  assert.equal((await fx.reset()).status, 'blocked');
+  const reconnected = fx.makeController();
+  const second = await fx.reset(reconnected);
+  assert.equal(second.status, 'blocked');
+  assert.deepEqual(fx.cancelled, [job.id]);
+  assert.match(second.held.find(({ issue }) => issue === 42).reason, /Cancellation has not been verified/);
+  assert.match(second.held.find(({ issue }) => issue === 43).reason, /delivery or queue effect/);
+  assert.match(second.held.find(({ issue }) => issue === 44).reason, /publication has no verified outcome/);
+  assert.match(second.held.find(({ runId }) => runId === 'legacy').reason, /Legacy Factory run lacks/);
+  assert.equal((await reconnected({ action: 'resume', continuationTarget: '42' })).status, 'blocked');
+  fx.states.set(job.id, { ...fx.states.get(job.id), status: 'cancelled', liveAgentCount: 0 });
+  const settled = await fx.reset(reconnected);
+  assert.equal(settled.status, 'partial');
+  assert.deepEqual(settled.retired.map(({ issue }) => issue), [42]);
+  assert.deepEqual(fx.cancelled, [job.id]);
+});
+
+test('#272 reset preserves a verified open PR and fresh admission does not duplicate it', async () => {
+  const fx = resetFixture();
+  const job = fx.add(42, 'cancelled');
+  const live = { number: 255, nodeId: 'old-pr', state: 'open', headSha: HEAD_SHA_1, baseSha: BASE_SHA,
+    baseRef: job.scope.base, headRef: job.scope.branch, baseRepoFullName: job.scope.repository, headRepoFullName: job.scope.repository };
+  fx.prs.set(job.scope.branch, live);
+  fx.states.set(job.id, { ...fx.states.get(job.id), result: { status: 'blocked', pr: live.number, headSha: live.headSha } });
+  assert.equal((await fx.reset()).status, 'reset');
+  assert.deepEqual(fx.prs.get(job.scope.branch), live);
+  const preview = await fx.call({ action: 'preflight', request: '42' });
+  await assert.rejects(fx.call({ action: 'dispatch', request: '42', intakeFingerprint: preview.intakeFingerprint }), /preserved existing PR #255/);
+  assert.equal(fx.states.size, 1);
+});
+
+test('#272 repeating the same start command after reset selects a distinct destination', async () => {
+  const fx = resetFixture();
+  const start = async () => {
+    const preview = await fx.call({ action: 'preflight', request: '42' });
+    assert.equal(preview.status, 'ready');
+    const result = await fx.call({ action: 'dispatch', request: '42', intakeFingerprint: preview.intakeFingerprint });
+    return fx.states.get(result.runId).args;
+  };
+  const first = await start();
+  assert.equal((await fx.reset()).status, 'reset');
+  const next = await start();
+  assert.notEqual(next.scope.branch, first.scope.branch);
+  assert.notEqual(next.scope.worktree, first.scope.worktree);
+  assert.notEqual(next.scope.authorityRef, first.scope.authorityRef);
+  assert.equal(next.repairItem.admission, first.repairItem.admission + 1);
 });
 
 function makeScope(overrides = {}) {

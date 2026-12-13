@@ -65,6 +65,18 @@ the original batch to observe its verified delivery and continue any
 dependents. Neither action accepts generated authority, new issue scope, or
 additional budget.
 
+### Session reset
+
+`/workloom:factory --reset --dry-run` previews native Factory jobs and batches
+owned by this session. `--reset` confirms that roster, fences it against new
+dispatch, and cancels only exact owned runs that are active or resumable. Factory
+releases the old reservation only after verifying native settlement, zero live
+workers, and the absence of unresolved source, publication, and delivery effects.
+Unknown effects and unsupported legacy ownership stay held. An old run or batch
+cannot continue once fenced. Reset preserves history, issues, PRs, branches and
+worktrees. It does not start replacement work; a later start still checks for
+existing PRs and must select its own fresh destination.
+
 ## Core split of responsibilities
 
 | Layer | Owns |

@@ -36,6 +36,8 @@ the [executor contract](references/executor-contract.md), not another batch.
 /workloom:factory owner/repo --auto --limit 3
 /workloom:factory owner/repo#123 --dry-run
 /workloom:factory --status
+/workloom:factory --reset
+/workloom:factory --reset --dry-run
 /workloom:factory #227 --continue
 /workloom:factory status <batch-id>
 /workloom:factory resume <batch-id>
@@ -52,6 +54,15 @@ Report incomplete or unavailable coverage as such; do not start, resume or
 watch work. Do not add an issue or batch ID. Targeted status forms are unchanged.
 For other requests, resolve the exact repository, ordered issue references,
 selected endpoint and explicit finite limits.
+
+For an exact `/workloom:factory --reset` or `--reset --dry-run`, use only the
+packaged runner, with `{ "action": "preflight", "request": "<original arguments>" }`.
+Report the exact session-scoped job and batch preview. For a non-dry-run reset,
+call `dispatch` once with the unchanged `request` and the returned
+`intakeFingerprint`; the runner obtains confirmation for that roster. Report
+which runs were retired, which pending entries were dropped, and any holds.
+Do not retry uncertain cancellation, change the issue queue elsewhere, remove
+project artifacts, or start replacement work.
 
 For exactly one issue reference or batch ID followed by `--continue`, call
 `workloom_factory_runner` with only `{ "action": "resume", "continuationTarget": "<target>" }`.
