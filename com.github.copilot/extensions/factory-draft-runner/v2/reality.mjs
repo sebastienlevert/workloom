@@ -496,14 +496,30 @@ export function createReality({
     assert(flags.every((entry) => entry.startsWith('H ')), 'Checkout index has unsupported visibility flags.');
   }
 
-  async function syncBase({ worktree, branch, base, expectedHead, expectedBase, signal, integration }) {
-    if (integration) assertWorktreeEnvironment();
+  async function fetchIntegrationTarget({ worktree, branch, base, signal }) {
     await verifyWorktree({ worktree, branch, signal });
     await git(worktree, ['fetch', 'origin', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
-    const baseSha = await git(worktree, ['rev-parse', `refs/remotes/origin/${base}`], { signal });
+    return git(worktree, ['rev-parse', `refs/remotes/origin/${base}`], { signal });
+  }
+
+  async function verifyIntegrationStart({ worktree, branch, intent, signal }) {
+    const { gitDir, id } = await worktreeIdentity({ worktree, branch, signal });
+    await assertIdleIndex(worktree, gitDir, signal);
+    const state = await worktreeState({ worktree, baseSha: intent.baseSha, includeDirtyContent: true, signal });
+    assert(id === intent.identity && state.branch === branch && state.headSha === intent.headSha &&
+      state.headTree === intent.headTree && !state.dirtyFiles.length && !state.mergeHead && !state.conflictFiles.length,
+    'Unattributable checkout: clean starting state changed before integration.');
+    await assertIdleIndex(worktree, gitDir, signal);
+    return state;
+  }
+
+  async function syncBase({ worktree, branch, base, expectedHead, expectedBase, signal, integration }) {
+    if (integration) assertWorktreeEnvironment();
+    const baseSha = await fetchIntegrationTarget({ worktree, branch, base, signal });
     let headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
     if (expectedHead && headSha !== expectedHead) throw new Error('Checkout head changed before base sync.');
     if (expectedBase && baseSha !== expectedBase) throw new Error('Target base changed before decision continuation.');
+    await integration?.beforeTarget?.(baseSha);
     const mergeHead = await readMergeHead(worktree, signal);
     if (mergeHead) {
       if (integration) throw new Error('Unattributable checkout: a merge already exists without an owned integration witness.');
@@ -522,14 +538,16 @@ export function createReality({
     if (integration) {
       const { gitDir, id } = await worktreeIdentity({ worktree, branch, signal });
       await assertIdleIndex(worktree, gitDir, signal);
-      intent = await integration.beforeMerge({ headSha, baseSha, identity: id });
-      await integration.beforeWrite(intent);
-      const current = await worktreeState({ worktree, baseSha, includeDirtyContent: true, signal });
-      assert(current.branch === branch && current.headSha === headSha && current.headTree === intent.headTree &&
-        !current.dirtyFiles.length && !current.mergeHead && !current.conflictFiles.length &&
-        (await worktreeIdentity({ worktree, branch, signal })).id === id, 'Clean starting checkout changed before integration.');
-      await assertIdleIndex(worktree, gitDir, signal);
-      signal?.throwIfAborted();
+      intent = await integration.beforeMerge({ headSha, baseSha, identity: id, launchProtocol: 1 });
+      try {
+        await integration.beforeWrite(intent);
+        await verifyIntegrationStart({ worktree, branch, intent, signal });
+        signal?.throwIfAborted();
+      } catch (error) {
+        integration.recordNotStarted?.(intent);
+        throw error;
+      }
+      integration.recordLaunch?.(intent);
     }
     try {
       await git(worktree, [...(integration ? ['-c', 'rerere.enabled=false'] : []),
@@ -2279,6 +2297,7 @@ export function createReality({
     readPr,
     ensureWorktree,
     verifyWorktree,
+    fetchIntegrationTarget, verifyIntegrationStart,
     syncBase,
     conflictWitness,
     verifyIntegrationCommit,
