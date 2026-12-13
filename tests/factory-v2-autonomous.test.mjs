@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
@@ -6957,10 +6958,14 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     fx.journal.keysWithPrefix(`${fx.runs.get(admission.runId).args.repairItem.key}:test:v1:`);
 
   async function ownedIntegrationFixture(t, { maximum = 1, fault = 'unstable', clean = false } = {}) {
-    const directory = mkdtempSync(join(process.cwd(), '.factory-owned-sync-'));
+    const checkout = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
+    const directory = mkdtempSync(join(dirname(checkout), '.factory-owned-sync-'));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
     const source = join(directory, 'source');
     const worktree = join(directory, 'candidate');
+    for (const path of [source, worktree]) {
+      assert.ok(relative(checkout, path).startsWith(`..${sep}`), `Git fixture must be outside the checkout: ${path}`);
+    }
     mkdirSync(source);
     const run = async (cwd, ...args) => (await defaultExec('git', args, { cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } })).stdout.trim();
     const git = (...args) => run(worktree, ...args);
