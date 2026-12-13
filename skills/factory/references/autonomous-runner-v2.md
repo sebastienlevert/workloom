@@ -158,7 +158,17 @@ and requests one confirmation for the exact retirement and selected endpoint.
 `--force` instead requires a current, exact host-verified user invocation and
 never prompts. Use `--dry-run` to inspect without retiring anything. This is a
 new admission with current acceptance and target, not `--continue` with a
-different endpoint. An existing batch reservation remains held and unchanged.
+different endpoint.
+
+In an existing native sequential batch, use
+`/workloom:factory <current-issue> --ship --force` (or the equivalent original
+merge endpoint) only for the current worker-settled, undelivered member. The
+preview identifies its slot and the artifacts to retire. The batch ID,
+completed prefix and pending order stay intact. The fresh user command
+authorizes only that replacement; the original batch request still governs
+queue advancement. The batch waits for verified replacement delivery before
+admitting the next member. Pending, released and delivered members are not
+eligible.
 
 Only provably owned clean worktrees and exact branch tips may be removed, and
 only the exact unmerged PR may be closed. Unknown ownership, ignored local

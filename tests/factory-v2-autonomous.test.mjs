@@ -437,7 +437,7 @@ test('#267 #271 start-over holds without exact authority, quiescence, effects or
     ['worker', (f) => { f.old.liveAgentCount = 1; }, /not verifiably settled/],
     ['foreign checkout', (f) => { f.fixture.checkout.state.headSha = HEAD_SHA_2; }, /differs from its recorded/],
     ['queue', (f) => { f.fixture.queued = { id: 'unknown' }; }, /queue effect/],
-    ['batch', (f) => { f.journal.claim(`v2:batch-member:${digest(issueIdentity({ host: 'github.com', repository: 'octo/demo', issue: 42 }))}`, { batchId: 'b'.repeat(64) }); }, /existing Factory batch/],
+    ['batch without verified owner', (f) => { f.journal.claim(`v2:batch-member:${digest(issueIdentity({ host: 'github.com', repository: 'octo/demo', issue: 42 }))}`, { batchId: 'b'.repeat(64) }); }, /exact native batch is not available/],
   ]) await t.test(name, async () => {
     const f = restartFixture();
     change(f);
@@ -3031,6 +3031,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
   const actor = { login: 'alice', id: 17, role: 'maintain', writeAccess: true };
   const pin = digest('trusted batch policy');
   const launches = [], worktrees = [], effects = [], resumes = [], forms = [];
+  const retiredPulls = new Map(), disposable = new Map(), cleanup = [];
   let failSlotGraph = options.failSlotGraph;
   const events = [{ type: 'skill.invoked', id: 'original-batch', data: {
     name: 'factory', pluginName: 'workloom', trigger: 'user-invoked',
@@ -3064,13 +3065,15 @@ function dependencyBatchFixture(t, selection, options = {}) {
       async ensureWorktree({ worktree, branch }) {
         state.headSha = state.baseSha = tip;
         worktrees.push(issue);
+        if (options.forceAt) disposable.set(branch, worktree);
         return { worktree, branch };
       },
       async ensureDraftPr(args) {
         const pr = await io.ensureDraftPr(args);
-        pr.number = issue + 1000;
+        pr.number = issue + 1000 + (options.forceAt && [...retiredPulls.values()].some((old) => old.number === issue + 1000) ? 1000 : 0);
         pr.nodeId = `PR_${pr.number}`;
         pr.url = `${PUBLIC_ROOT}/pull/${pr.number}`;
+        if (options.forceAt) pr.author = actor.login;
         return { ...pr, created: true };
       },
       async squashMerge({ beforeDispatch, recordMergeResponse, headSha, baseSha }) {
@@ -3099,6 +3102,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
     },
     async readRemoteRef() { return tip; },
     async verifyBatchDestination({ issue }) {
+      if (options.forceAt) return;
       assert.ok(!worktrees.includes(issue));
     },
     async readBatchActor() { return { ...actor }; },
@@ -3112,6 +3116,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
       return delivery;
     },
     async readPr(number) {
+      if (retiredPulls.has(number)) return { ...retiredPulls.get(number) };
       const item = [...byIssue.values()].find(({ state }) => state.pr?.number === number);
       return item?.io.readPr(number);
     },
@@ -3119,6 +3124,32 @@ function dependencyBatchFixture(t, selection, options = {}) {
       const item = [...byIssue.values()].find(({ state }) => state.pr?.number === pr);
       return item?.io.readDeliveryIntent();
     },
+    ...(options.forceAt && {
+      async readRestartCheckout(scope) {
+        const entry = byIssue.get(scope.issue);
+        const worktree = disposable.get(scope.branch) ?? null;
+        const state = await entry.io.worktreeState();
+        return { worktree, local: entry.state.deletedLocal ? null : state.headSha,
+          ...(worktree && { identity: 'fixture-owned-checkout', state }) };
+      },
+      async readResetPublishedBranch(scope) {
+        return byIssue.get(scope.issue).state.publishedBranchHead ?? null;
+      },
+      async verifyRestartIssuePulls() {},
+      async closeRestartPr(pr) {
+        const entry = [...byIssue.values()].find(({ state }) => state.pr?.number === pr.number);
+        cleanup.push('close');
+        await options.onClose?.();
+        entry.state.pr.state = 'closed';
+        if (options.lostClose) throw new Error('Lost close acknowledgement');
+      },
+      async deleteRestartRemote(scope) {
+        cleanup.push('remote');
+        if (!options.unknownCleanup) byIssue.get(scope.issue).state.publishedBranchHead = null;
+      },
+      async removeRestartWorktree(scope) { cleanup.push('worktree'); disposable.delete(scope.branch); },
+      async deleteRestartLocal(scope) { cleanup.push('local'); byIssue.get(scope.issue).state.deletedLocal = true; },
+    }),
   });
   const session = {
     sessionId: 'batch-owner', getEvents: async () => events,
@@ -3128,17 +3159,25 @@ function dependencyBatchFixture(t, selection, options = {}) {
       async start(_workflow, { args }) {
         assert.equal([...runs.values()].filter(({ status }) => status === 'running').length, 0, 'overlapping native runs');
         const issue = args.scope.issue, state = byIssue.get(issue).state;
+        if (options.forceAt && state.deletedLocal) {
+          assert.equal(state.pr.state, 'closed');
+          retiredPulls.set(state.pr.number, { ...state.pr });
+          state.pr = null;
+          state.headSha = state.baseSha = args.scope.baseSha;
+          state.deletedLocal = false;
+        }
         if (!launches.some(([number]) => number === issue)) state.headSha = state.baseSha = args.scope.baseSha;
         state.branch = args.scope.branch;
         launches.push([issue, args.scope.baseSha]);
         const runId = `batch-run-${launches.length}`;
         const row = { runId, args, attempt: 1, revision: 1, status: 'running', liveAgentCount: 0, workflowName: workflowV2Name };
         runs.set(runId, row);
+        if (options.lostStart && args.supersededPr) throw new Error('Lost native start acknowledgement');
         return row;
       },
       async getRun(id) { return runs.get(id); },
       async getRunDetail(id) { return options.foreignDetail ? { ...runs.get(id), runId: 'foreign' } : runs.get(id); },
-      async listRuns() { return { runs: [...runs.values()].map((row) => ({ ...row })) }; },
+      async listRuns() { return { omittedOlder: 0, runs: [...runs.values()].map((row) => ({ ...row })) }; },
       async resume(id) {
         resumes.push(id);
         const current = runs.get(id);
@@ -3173,8 +3212,9 @@ function dependencyBatchFixture(t, selection, options = {}) {
       v2BatchSignal: observation.signal,
       resolveCheckout: async () => ({ target: { host: 'github.com', repository: 'octo/demo' } }),
       v2PrepareBatch: async () => ({ host: 'github.com', repository: 'octo/demo', actor: { ...actor }, base: 'main',
-        repoDir: 'E:\\octo\\demo', destination: (_, issue) => ({
-          issue, base: 'main', branch: `feat/batch-${issue}`, worktree: `E:\\octo\\batch-${issue}`,
+        repoDir: 'E:\\octo\\demo', destination: (id, issue) => ({
+          issue, base: 'main', branch: `feat/batch-${issue}${options.forceAt ? `-${id.slice(0, 12)}` : ''}`,
+          worktree: `E:\\octo\\batch-${issue}${options.forceAt ? `-${id.slice(0, 12)}` : ''}`,
         }) }),
     });
   }
@@ -3183,7 +3223,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
   const invoke = async (args) => {
     const request = new AbortController();
     try {
-      const input = args.continuationTarget === undefined && !['preflight', 'dispatch'].includes(args.action)
+        const input = args.continuationTarget === undefined && !['preflight', 'dispatch'].includes(args.action)
         ? { engine: 'v2', ...args } : args;
       return await controller(input, { sessionId: session.sessionId, signal: request.signal });
     } finally {
@@ -3192,7 +3232,8 @@ function dependencyBatchFixture(t, selection, options = {}) {
   };
   async function finish(runId, planHandler) {
     const native = runs.get(runId), state = byIssue.get(native.args.scope.issue).state;
-    const { ctx } = makeFakeContext({ ...native.args, fixtureDelivery: true }, async (prompt, { label }) => {
+    const holdForForce = native.args.scope.issue === options.forceAt && !native.args.supersededPr;
+    const { ctx } = makeFakeContext({ ...native.args, fixtureDelivery: true, ...(holdForForce && { ciMaxPolls: 1, ciPollMs: 0 }) }, async (prompt, { label }) => {
       if (planHandler && (label.startsWith('v2:plan:') || label.startsWith('v2:plan-review:'))) return planHandler(prompt, label);
       if (label.startsWith('v2:plan:')) return { plan: 'Implement the original acceptance.', blocked: false };
       if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
@@ -3205,7 +3246,10 @@ function dependencyBatchFixture(t, selection, options = {}) {
     });
     Object.assign(ctx, { session, runId, signal: observation.signal });
     const result = await currentWorkflow({ journal, legacyCandidateProtocol: true,
-      realityFactory: (scope) => realityFactory({ ...scope, issue: native.args.scope.issue }),
+      realityFactory: (scope) => ({
+        ...realityFactory({ ...scope, issue: native.args.scope.issue }),
+        ...(holdForForce && { inspectCi: async () => pendingCi() }),
+      }),
       authorizeDelivery: (input) => guardV2Delivery({ ...input, journal, realityFactory,
         ...(options.argumentless && { observeBatch: (batchInput) => authority.observeBatch({ ...batchInput, session }) }) }),
     }).run(ctx);
@@ -3231,6 +3275,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
     return tip;
   }
   return { invoke, reopen, finish, waitFor, launches, worktrees, effects, byIssue, events, actor, runs, resumes, forms, externalMerge,
+    cleanup, retiredPulls,
     recoverProvider: () => controller.recoverProvider(),
     get journal() { return journal; },
     start: () => invoke({ action: 'start', batch: true }) };
@@ -3636,6 +3681,161 @@ test('#241 automatic recovery shares the active batch member claim with explicit
   assert.deepEqual(native.args, original);
   assert.deepEqual(h.effects, []);
   assert.equal(h.forms.length, 1, 'The original batch confirmation survives provider recreation');
+});
+
+function addForceCommand(h, request) {
+  h.events.push({ type: 'skill.invoked', id: `force-${h.events.length}`,
+    data: { name: 'factory', pluginName: 'workloom', trigger: 'user-invoked', arguments: request } });
+}
+
+test('#289 force replaces one batch slot and advances only after its own verified delivery', async (t) => {
+  const h = dependencyBatchFixture(t, '227 228 229', { issues: [227, 228, 229], forceAt: 228, lostClose: true });
+  const batch = await h.start();
+  assert.equal((await h.finish(batch.runId)).status, 'merged');
+  const old = await h.waitFor(async () => {
+    const view = await h.invoke({ action: 'status', batchId: batch.batchId });
+    return view.activeIssue === 228 && view.runId && view;
+  });
+  const held = await h.finish(old.runId);
+  assert.equal(held.status, 'pending-ci', held.blocker);
+  assert.equal(held.pr, 1228);
+  const prior = h.runs.get(old.runId).args;
+  h.byIssue.get(228).issue.body += '\nNew acceptance after the old candidate.';
+  const request = '228 --ship --force';
+  addForceCommand(h, request);
+  const readOnly = await h.invoke({ action: 'preflight', request: `${request} --dry-run` });
+  assert.equal(readOnly.batchId, batch.batchId);
+  assert.equal(readOnly.slot, 1);
+  assert.equal(readOnly.artifacts.pr.number, 1228);
+  assert.deepEqual(readOnly.pending, [229]);
+  assert.deepEqual(h.cleanup, []);
+  const preview = await h.invoke({ action: 'preflight', request });
+  const dispatch = () => h.invoke({ action: 'dispatch', request, intakeFingerprint: preview.intakeFingerprint });
+  const replacement = await dispatch();
+  assert.equal(replacement.runId, 'batch-run-3', replacement.reason);
+  assert.equal((await dispatch()).runId, replacement.runId);
+  assert.deepEqual(h.cleanup, ['close', 'remote', 'worktree', 'local']);
+  assert.equal(h.forms.length, 0);
+  assert.ok(resetRunRetired(h.journal, old.runId));
+  const fresh = h.runs.get(replacement.runId).args;
+  assert.notEqual(fresh.scope.worktree, prior.scope.worktree);
+  assert.notEqual(fresh.repairItem.key, prior.repairItem.key);
+  assert.equal(fresh.repairItem.predecessor, undefined);
+  assert.equal(fresh.admission.request.id, prior.admission.request.id);
+  assert.equal(fresh.supersededPr.number, 1228);
+  const active = await h.invoke({ action: 'status', batchId: batch.batchId });
+  assert.deepEqual([active.completed, active.activeIssue, active.pending], [[227], 228, [229]]);
+  assert.deepEqual(h.launches.map(([id]) => id), [227, 228, 228]);
+  const done = await h.finish(replacement.runId);
+  assert.equal(done.status, 'merged', done.blocker);
+  assert.equal(done.pr, 2228);
+  assert.equal(h.retiredPulls.get(1228).state, 'closed');
+  const next = await h.waitFor(async () => {
+    const view = await h.invoke({ action: 'status', batchId: batch.batchId });
+    return view.activeIssue === 229 && view;
+  });
+  assert.deepEqual(next.completed, [227, 228]);
+  assert.deepEqual(h.launches.map(([id]) => id), [227, 228, 228, 229]);
+  h.reopen();
+  assert.equal((await dispatch()).runId, replacement.runId);
+  await assert.rejects(h.invoke({ action: 'preflight', request }), /only the current undelivered member/);
+  assert.deepEqual(h.launches.map(([id]) => id), [227, 228, 228, 229]);
+});
+
+test('#289 held effects or an uncertain retirement cannot reset or advance the batch', async (t) => {
+  const request = '227 --ship --force';
+  const h = dependencyBatchFixture(t, '227 228', { issues: [227, 228], forceAt: 227, unknownCleanup: true });
+  const batch = await h.start();
+  assert.equal((await h.finish(batch.runId)).status, 'pending-ci');
+  await assert.rejects(h.invoke({ action: 'preflight', request: '228 --ship --force' }), /only the current undelivered member/);
+  await assert.rejects(h.invoke({ action: 'preflight', request: '227 --force' }), /original endpoint/);
+  addForceCommand(h, request);
+  const preview = await h.invoke({ action: 'preflight', request });
+  const dispatch = () => h.invoke({ action: 'dispatch', request, intakeFingerprint: preview.intakeFingerprint });
+  await assert.rejects(dispatch(), /remote branch outcome could not be verified/);
+  await assert.rejects(dispatch(), /remote branch outcome is uncertain/);
+  const view = await h.invoke({ action: 'resume', batchId: batch.batchId });
+  assert.deepEqual([view.activeIssue, view.pending, view.completed], [227, [228], []]);
+  assert.match(view.reason, /unresolved force replacement/);
+  const reset = await h.invoke({ action: 'preflight', request: '--reset --dry-run' });
+  assert.deepEqual(reset.batches, []);
+  assert.deepEqual(reset.jobs, []);
+  assert.match(reset.held[0].reason, /force replacement is unresolved/);
+  assert.deepEqual(h.cleanup, ['close', 'remote']);
+  assert.deepEqual(h.launches.map(([id]) => id), [227]);
+});
+
+test('#289 force holds before cleanup when authority, native state or artifact evidence changes', async (t) => {
+  const request = '227 --ship --force';
+  const h = dependencyBatchFixture(t, '227 228', { issues: [227, 228], forceAt: 227 });
+  const batch = await h.start();
+  await assert.rejects(h.invoke({ action: 'preflight', request }), /workers are not verifiably settled/);
+  assert.equal((await h.finish(batch.runId)).status, 'pending-ci');
+  const old = h.runs.get(batch.runId);
+  const { state, issue } = h.byIssue.get(227);
+  const preview = () => h.invoke({ action: 'preflight', request });
+  const { intakeFingerprint } = await preview();
+  const dispatch = () => h.invoke({ action: 'dispatch', request, intakeFingerprint });
+  await assert.rejects(dispatch(), /No current host-verified exact start-over command/);
+  addForceCommand(h, request);
+  h.events.push({ type: 'user.message', data: { content: 'Stop Factory.' } });
+  await assert.rejects(dispatch(), /stopped, replaced/);
+  h.events.pop();
+  const originalHead = state.pr.headSha;
+  state.pr.headSha = BASE_SHA;
+  await assert.rejects(preview(), /prior PR or remote branch cannot be attributed/);
+  state.pr.headSha = originalHead;
+  const originalLocal = state.headSha;
+  state.headSha = BASE_SHA;
+  await assert.rejects(preview(), /old task checkout differs/);
+  state.headSha = originalLocal;
+  state.autoMerge = true;
+  await assert.rejects(preview(), /merge or queue effect is still pending/);
+  state.autoMerge = false;
+  const { scope, repairItem: item } = old.args;
+  const intent = { item: item.key, admission: item.admission, attempt: item.attempt, predecessor: null,
+    runId: batch.runId, scope: integrationScope(scope), acceptance: issueAcceptance(issue, 227), after: 'admission',
+    identity: digest('owned checkout'), headSha: originalHead, headTree: originalHead, checkout: digest('clean start'),
+    baseSha: BASE_SHA, pr: state.pr.number, nodeId: state.pr.nodeId, prHead: originalHead };
+  h.journal.claim(`${item.key}:base-integration:1:intent`, intent);
+  await assert.rejects(preview(), /source or integration effect is unresolved/);
+  assert.deepEqual(h.cleanup, []);
+  assert.equal(resetRunRetired(h.journal, batch.runId), undefined);
+  assert.deepEqual(h.launches.map(([id]) => id), [227]);
+});
+
+test('#289 a lost admission acknowledgement cannot admit a second writer or release its slot', async (t) => {
+  const request = '227 --ship --force';
+  let racing;
+  const h = dependencyBatchFixture(t, '227 228', {
+    issues: [227, 228], forceAt: 227, lostStart: true,
+    async onClose() {
+      racing = await Promise.allSettled([
+        h.invoke({ action: 'resume', batchId: batch.batchId }),
+        h.invoke({ action: 'release', batchId: batch.batchId, issue: 227 }),
+        h.invoke({ action: 'preflight', request: '--reset --dry-run' }),
+      ]);
+    },
+  });
+  const batch = await h.start();
+  assert.equal((await h.finish(batch.runId)).status, 'pending-ci');
+  addForceCommand(h, request);
+  const { intakeFingerprint } = await h.invoke({ action: 'preflight', request });
+  const dispatch = () => h.invoke({ action: 'dispatch', request, intakeFingerprint });
+  await assert.rejects(dispatch(), /Lost native start acknowledgement/);
+  assert.equal(racing.length, 3);
+  for (const result of racing) {
+    assert.equal(result.status, 'rejected');
+    assert.match(result.reason.message, /reconciling jobs|control is in flight/);
+  }
+  h.reopen();
+  const replay = await dispatch();
+  assert.equal(replay.status, 'admission-uncertain');
+  const released = await h.invoke({ action: 'release', batchId: batch.batchId, issue: 227 });
+  assert.deepEqual([released.activeIssue, released.removed, released.pending], [227, [], [228]]);
+  assert.match(released.reason, /unresolved force replacement/);
+  assert.deepEqual(h.cleanup, ['close', 'remote', 'worktree', 'local']);
+  assert.deepEqual(h.launches.map(([id]) => id), [227, 227]);
 });
 
 test('#241 neither recovery route replays an older uncertain batch resume', async (t) => {

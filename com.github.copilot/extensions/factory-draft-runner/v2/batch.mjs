@@ -6,7 +6,7 @@ import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidence.mjs';
 import { RecoveryHold, resumeNativeAttempt, resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
 import { readBaseIntegrations, verifyOwnedIntegration } from './base-integration.mjs';
-import { resetBatchFence, resetBatchRetired } from './reset-fence.mjs';
+import { resetBatchFence, resetBatchRetired, resetRunRetired } from './reset-fence.mjs';
 
 export class BatchHold extends Error {}
 const requireEvidence = (ok, reason) => { if (!ok) throw new BatchHold(reason); };
@@ -185,6 +185,53 @@ export async function readBatchGraph(batch, completed, realityFactory, signal, c
     nodes: [...nodes.values()], deliveries: [...deliveries] };
 }
 
+const forceKey = (id, active) => `${batchKey(id)}:slot:${active.slot}:force:${digest(active)}`;
+
+export function pendingBatchForce(journal, batch, active) {
+  if (!active?.scope) return false;
+  const next = journal.read(forceKey(batch.id, active));
+  return [active.replacement?.operationKey, next?.operationKey].some((key) => key && !journal.read(`${key}:done`));
+}
+
+export function reserveBatchForce(journal, { batch, position }, operationKey) {
+  const { active } = position;
+  if (active.replacement?.operationKey === operationKey) return;
+  requireEvidence((active.replacement?.generation ?? 0) < 99, 'Factory batch replacement history reached its bound.');
+  const key = forceKey(batch.id, active);
+  requireEvidence(journal.claim(key, { operationKey }) || journal.read(key)?.operationKey === operationKey,
+    'A competing force replacement owns the slot.');
+}
+
+function slotReservation(journal, id, slot) {
+  const key = batchKey(id);
+  let reservation = journal.read(`${key}:slot:${slot}`);
+  const prefix = `${key}:slot:${slot}:replacement:`;
+  for (let generation = 1; generation <= 100; generation++) {
+    const row = journal.read(`${prefix}${generation}`);
+    if (row === undefined) return reservation;
+    const operation = row && journal.read(row.operationKey);
+    requireEvidence(reservation?.scope && row?.from === digest(reservation) && operation?.batch?.id === id &&
+      journal.read(forceKey(id, reservation))?.operationKey === row.operationKey &&
+      operation.batch.slot === slot && operation.batch.reservation === row.from && row.policyPin === reservation.policyPin,
+    'Factory batch replacement evidence does not match its slot and original reservation.');
+    requireEvidence(row.scope?.issue === reservation.issue &&
+      row.scope.host === reservation.scope.host && row.scope.repository === reservation.scope.repository &&
+      row.scope.base === reservation.scope.base && row.scope.endpoint === reservation.scope.endpoint &&
+      row.scope.actor === reservation.scope.actor && row.scope.branch !== reservation.scope.branch &&
+      row.scope.worktree !== reservation.scope.worktree,
+    'Factory batch replacement scope does not match its original target or fresh destination.');
+    requireEvidence(row.operationKey.endsWith(`:${row.scope.authorityRef}`) &&
+      operation.authority?.id && operation.endpoint === row.scope.endpoint,
+    'Factory batch replacement lacks matching authority.');
+    requireEvidence(operation.previous?.owners?.length && operation.previous.owners.every(({ runId }) =>
+      resetRunRetired(journal, runId)?.restart === row.scope.authorityRef),
+    'Factory batch replacement lacks verified retirement of its original owners.');
+    reservation = { ...reservation, scope: row.scope, policyPin: row.policyPin,
+      replacement: { generation, operationKey: row.operationKey, authority: operation.authority } };
+  }
+  throw new BatchHold('Factory batch replacement history exceeds its bounded recovery scan.');
+}
+
 export function readBatchPosition(journal, batch) {
   const completed = [];
   const deliveries = {};
@@ -192,7 +239,7 @@ export function readBatchPosition(journal, batch) {
   let order = batch.order;
   const key = batchKey(batch.id);
   for (let slot = 0; slot < batch.issues.length; slot++) {
-    const reservation = journal.read(`${key}:slot:${slot}`);
+    const reservation = slotReservation(journal, batch.id, slot);
     const settled = journal.read(`${key}:settled:${slot}`);
     if (!reservation) {
       requireEvidence(!settled, 'Factory batch settlement has no reservation.');
@@ -221,7 +268,7 @@ function releasedMember(journal, batch, issue) {
   const key = batchKey(batch.id);
   const release = journal.read(`${key}:release:${issue}`);
   if (!release) return;
-  const reservation = journal.read(`${key}:slot:${release.slot}`);
+  const reservation = slotReservation(journal, batch.id, release.slot);
   requireEvidence(reservation?.issue === issue && reservation.scope && release.reservation === digest(reservation) &&
     !journal.read(`${key}:settled:${release.slot}`), 'Released member no longer matches its original reservation.');
   return { reservation, digest: digest(release) };
@@ -244,6 +291,40 @@ export function verifyBatchMember(journal, scope, request, released, policyPin) 
     (policyPin === undefined || active.policyPin === policyPin),
     'This issue, attempt scope or destination does not own the active Factory batch slot.');
   return batch;
+}
+
+export function batchForceMember(journal, target, sessionId) {
+  const id = batchForMember(journal, target);
+  if (!id) return null;
+  const batch = journal.read(batchKey(id));
+  requireEvidence(batch?.version === 1 && batch.id === id && batch.request?.batchId === id &&
+      batch.request.sessionId === sessionId && digest([sessionId, batch.request.id]) === id && !resetBatchFence(journal, id),
+    'The exact native batch is not available in this owning session.');
+  const position = readBatchPosition(journal, batch);
+  requireEvidence(position.active?.scope && position.active.issue === target.issue,
+      'Force can replace only the current undelivered member, not a completed, released or pending slot.');
+  return { batch, position };
+}
+
+export function replaceBatchSlot(journal, { batch, position }, scope, operationKey) {
+  const { active, slot } = position;
+  if (active.replacement?.operationKey === operationKey) {
+      requireEvidence(digest(active.scope) === digest(scope), 'Replacement scope differs from the retained slot.');
+      return;
+  }
+  const generation = (active.replacement?.generation ?? 0) + 1;
+  requireEvidence(generation < 100, 'Factory batch replacement history reached its bound.');
+  const row = { from: digest(active), scope, operationKey, policyPin: active.policyPin };
+  const key = `${batchKey(batch.id)}:slot:${slot}:replacement:${generation}`;
+  requireEvidence(journal.claim(key, row) || digest(journal.read(key)) === digest(row),
+      'A competing replacement owns the current batch slot.');
+}
+
+export function batchReplacementAuthority(journal, batch, scope, released) {
+  const member = released ? releasedMember(journal, batch, scope.issue)?.reservation : readBatchPosition(journal, batch).active;
+  if (!member?.replacement) return;
+  requireEvidence(digest(member.scope) === digest(scope), 'The replacement no longer owns this batch slot.');
+  return member.replacement.authority;
 }
 
 export async function checkBatchPrerequisites(batch, scope, completed, realityFactory, signal) {
@@ -320,7 +401,7 @@ async function settledDelivery({ journal, batch, active, record, native, io, sig
   return { ...delivery, runId: native.runId, attempt: native.attempt };
 }
 
-export function createBatchController({ session, journal, realityFactory, prepare, observe, confirm, checkMode,
+export function createBatchController({ session, journal, realityFactory, prepare, observe, observeMember = async () => {}, confirm, checkMode,
   readAdmission, bindScope, startItem, foreignOwner, workflowName, observationSignal, recoverAuthority,
   sleep = (ms, signal) => delay(ms, undefined, { signal, ref: false }) }) {
   const observers = new Map();
@@ -428,6 +509,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
     requireEvidence(!hold, hold?.reason);
     requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this recovery.');
     await ensureAuthority(batch, signal);
+    await observeMember(batch, active);
     const current = await readNative(active, record);
     requireEvidence(terminal(current) && current.attempt === native.attempt && current.revision === native.revision,
       'The native attempt changed while verifying recovery.');
@@ -451,10 +533,11 @@ export function createBatchController({ session, journal, realityFactory, prepar
     const resultStatus = native?.runId === record?.runId ? native?.result?.status ?? null : null;
     const recovery = native?.runId === record?.runId && native && (resumeReceipt(journal, native) ??
       journal.read(`v2:run:${native.runId}:recovery:${native.attempt}:auto-hold`));
-    const reason = hold?.reason ?? recovery?.reason ?? (resultStatus === 'blocked' ? native.result.blocker : undefined) ??
+    const reason = (pendingBatchForce(journal, batch, active) && 'The current member has an unresolved force replacement.') ||
+      (hold?.reason ?? recovery?.reason ?? (resultStatus === 'blocked' ? native.result.blocker : undefined) ??
       (!active && !completed.length ? batch.holds[order[0]] : undefined) ??
       (active?.scope && !record ? 'Active reservation has no verified native start receipt; do not retry admission.' :
-        record && !native ? 'Exact native run is unavailable.' : undefined);
+        record && !native ? 'Exact native run is unavailable.' : undefined));
     return { engine: 'v2', endpoint: 'merge', batchId: batch.id, originalOrder: batch.order, currentOrder,
       completed, removed, pending, status: completed.length === batch.issues.length ? 'merged' :
         completed.length + removed.length === batch.issues.length ? 'completed-with-removals' : hold?.waiting ? 'waiting' : reason ? 'blocked' :
@@ -476,6 +559,8 @@ export function createBatchController({ session, journal, realityFactory, prepar
       requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this batch; it cannot advance.');
       const { slot, completed, deliveries, active, removed = [] } = readBatchPosition(journal, batch);
       if (slot === batch.issues.length) return 'done';
+      requireEvidence(!pendingBatchForce(journal, batch, active),
+        'Reconcile the current member force replacement before advancing the batch.');
       requireEvidence(batch.issues.every((target) => batchForMember(journal, target) === batch.id),
         'Batch member reservation is incomplete or belongs to another admission.');
       await ensureAuthority(batch, signal, resume ? 'resume' : undefined);
@@ -524,6 +609,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
             reality: realityFactory, signal });
           requireEvidence(!before.merged, 'Delivery settled during recovery; inspect the current batch without replay.');
           await observe({ batch, original: batch.request });
+          await observeMember(batch, active);
           requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this resume.');
           const result = await resumeNativeAttempt({ session, journal, native, batchId: batch.id, signal, verifyCurrent: async () => {
             const latest = await readNative(active, record);
@@ -531,6 +617,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
               (!latest.liveAgentCount || ['running', 'pending'].includes(latest.status)),
             'The native attempt or its original batch ownership changed before resume.');
             await observe({ batch, original: batch.request });
+            await observeMember(batch, active);
             return latest;
           } });
           requireEvidence(!result.reason, result.reason);
@@ -603,6 +690,9 @@ export function createBatchController({ session, journal, realityFactory, prepar
     const target = action === 'release' ? active : released?.reservation;
     if (action === 'release' && released) return 'continue';
     requireEvidence(target?.issue === issue && target.scope, 'No exact active or released batch member matches this request.');
+    requireEvidence(!pendingBatchForce(journal, batch, target), 'The force replacement owns this slot; do not release or resume it.');
+    requireEvidence(action !== 'release' || !target.replacement,
+      'The replacement must reach its original verified endpoint before the batch can advance.');
     await checkActor(batch, signal);
     const record = readAdmission(target.scope, batch.request);
     const native = await readNative(target, record);
@@ -681,7 +771,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
     }).finally(() => observers.delete(batch.id));
     observers.set(batch.id, runner);
   }
-  return async (args, invocation, expectedInvocation) => {
+  const controller = async (args, invocation, expectedInvocation) => {
     const signal = invocation.signal;
     if (args.action === 'start') {
       requireEvidence(args.engine === 'v2' && args.batch === true &&
@@ -771,4 +861,21 @@ export function createBatchController({ session, journal, realityFactory, prepar
     }
     return result;
   };
+  controller.replace = async (batch, execute) => {
+    if (transitions.has(batch.id)) await transitions.get(batch.id).promise;
+    requireEvidence(!transitions.has(batch.id) && !resetBatchFence(journal, batch.id), 'Batch control changed before force replacement.');
+    const promise = Promise.resolve().then(execute);
+    transitions.set(batch.id, { promise: promise.then(() => 'watch', () => 'hold'), action: 'force' });
+    try {
+      const result = await promise;
+      if (result.runId && ['running', 'existing', 'active', 'pending'].includes(result.status)) {
+        blocking.set(batch.id, {});
+        watch(batch);
+      }
+      return result;
+    } finally {
+      transitions.delete(batch.id);
+    }
+  };
+  return controller;
 }

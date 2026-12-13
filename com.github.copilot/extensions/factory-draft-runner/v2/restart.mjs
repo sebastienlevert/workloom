@@ -1,5 +1,5 @@
 import { digest } from '../journal.mjs';
-import { BatchHold, batchForMember } from './batch.mjs';
+import { BatchHold, batchForceMember, checkBatchPrerequisites, replaceBatchSlot, reserveBatchForce } from './batch.mjs';
 import { readBaseIntegrations } from './base-integration.mjs';
 import { checkoutFingerprint, ownsPr, readDecision, v2IssueKey } from './decision.mjs';
 import { deliveryLedger, issueAcceptance, readItemEvidence } from './evidence.mjs';
@@ -17,7 +17,11 @@ export function pendingRestart(journal, target) {
     !journal.read(`${key}:done`));
 }
 
-export function createFactoryRestart({ session, journal, realityFactory, confirm, readAttempts, observeRequest, start }) {
+export function readRestartReceipt(journal, target, fingerprint) {
+  return journal.read(`${keyFor(target)}${fingerprint}:done`);
+}
+
+export function createFactoryRestart({ session, journal, realityFactory, bindScope, confirm, readAttempts, observeRequest, observeBatch, start }) {
   const native = async (record) => {
     const run = await readRecoveryAttempt(session.workflow, record.runId, workflowName);
     check(['completed', 'cancelled', 'halted', 'error'].includes(run.status) &&
@@ -32,8 +36,25 @@ export function createFactoryRestart({ session, journal, realityFactory, confirm
       actor.role === prepared.actor.role, 'The authenticated writer or access changed.');
   };
 
-  async function inspect({ target, prepared, operation, signal }) {
-    check(!batchForMember(journal, target), 'This issue belongs to an existing Factory batch. Start over cannot safely replace that reservation; nothing was changed.');
+  async function inspect({ target, prepared, request, operation, operationKey, signal }) {
+    const member = batchForceMember(journal, target, session.sessionId);
+    const batch = member?.batch;
+    const position = member?.position;
+    const active = position?.active;
+    let batchPin;
+    if (batch) {
+      check(request.restart === 'force' && request.endpoint === batch.endpoint && prepared.base === batch.base &&
+        same(prepared.actor, batch.actor), 'Batch force requires the original endpoint and verified batch actor.');
+      check(same(await observeBatch({ batch, original: batch.request }), batch.request),
+        'The original batch authority is no longer verifiable.');
+      batchPin = { id: batch.id, slot: position.slot, reservation: digest(active), policyPin: active.policyPin };
+      if (operation && active.replacement?.operationKey === operationKey) {
+        check(operation.batch?.id === batch.id && operation.batch.slot === position.slot,
+          'The replacement no longer owns the original batch slot.');
+        batchPin = operation.batch;
+      }
+      check(!operation || same(operation.batch, batchPin), 'The original batch slot changed during force replacement.');
+    }
     const history = readAttempts(journal, v2IssueKey(target));
     check(history.every(({ record, reservation }) => record && reservation),
       'The prior admission is incomplete; no replacement was started.');
@@ -44,12 +65,14 @@ export function createFactoryRestart({ session, journal, realityFactory, confirm
     const item = record?.repairItem?.key;
     const ownedDestination = scope && prepared.destination(scope.authorityRef, target.issue);
     check(item && record.runId && record.admission?.request.sessionId === session.sessionId &&
-      !record.admission.request.batchId && record.admission.actor?.id === prepared.actor.id &&
+      record.admission.request.batchId === batch?.id && record.admission.actor?.id === prepared.actor.id &&
       scope.actor === prepared.actor.login && scope.base === prepared.base &&
       v2IssueKey(scope) === v2IssueKey(target) && scope.branch === ownedDestination.branch &&
       scope.worktree === ownedDestination.worktree && scope.branch !== prepared.base &&
+      (!batch || (same(scope, active.scope) || operation && active.replacement?.operationKey === operationKey) &&
+        same(record.admission.request, batch.request) && record.batchPolicyPin === batchPin.policyPin) &&
       same(previous.reservation.scope, scope) && same(previous.reservation.admission, record.admission) &&
-      same(previous.reservation.repairItem, record.repairItem), 'No exact prior standalone Factory attempt belongs to this writer and session.');
+      same(previous.reservation.repairItem, record.repairItem), 'No exact prior Factory attempt belongs to this writer, session and slot.');
     const family = history.filter(({ record: other }) => other.repairItem?.key === item);
     check(liveHistory.every(({ record: other }) => other.repairItem?.key === item),
       'A competing Factory admission owns this issue.');
@@ -69,6 +92,11 @@ export function createFactoryRestart({ session, journal, realityFactory, confirm
     check(!await io.readHistoricalBatchDelivery({ issue: target.issue, base: prepared.base, signal }),
       'The issue already has verified delivered work.');
     const baseSha = await io.readRemoteRef(prepared.base, signal);
+    if (batch) {
+      check(await io.readBatchPolicy({ base: scope.base, baseSha }, signal) === batchPin.policyPin,
+        'Trusted target policy changed from the original batch reservation.');
+      await checkBatchPrerequisites(batch, scope, position.completed, realityFactory, signal);
+    }
     const evidence = readItemEvidence(journal, item);
     check(!readBaseIntegrations(journal, item).pending && evidence.writes.every((write) => {
       const outcome = evidence.outcomes.get(write.ordinal);
@@ -103,21 +131,26 @@ export function createFactoryRestart({ session, journal, realityFactory, confirm
       'The local branch has no verified task worktree.');
     const found = await io.findPrByBranch(scope.branch, signal);
     const pr = found && await io.readPr(found.number, signal);
+    const published = journal.read(`${item}:batch-published-pr`);
+    check(!journal.read(`${item}:batch-publication-intent`) || published, 'The old batch draft publication is unresolved.');
     if (pr) {
       check(ownsPr(scope, pr) && ['open', 'closed'].includes(pr.state) && pr.nodeId === found.nodeId &&
-        nativeRun.pr === pr.number && nativeRun.headSha === pr.headSha && pr.author?.toLowerCase() === scope.actor.toLowerCase() &&
+        (nativeRun.pr === pr.number && nativeRun.headSha === pr.headSha ||
+          !nativeRun.pr && published?.pr === pr.number && published.nodeId === pr.nodeId && retained?.headSha === pr.headSha) &&
+        (!batch || published?.pr === pr.number && published.nodeId === pr.nodeId) &&
+        pr.author?.toLowerCase() === scope.actor.toLowerCase() &&
         (remote === pr.headSha || !remote && pr.state === 'closed' &&
           (!operation || operation.artifacts.pr?.number === pr.number)),
       'The prior PR or remote branch cannot be attributed exactly; nothing was discarded.');
       const activity = await io.readDeliveryIntent({ pr: pr.number, nodeId: pr.nodeId, headSha: pr.headSha, baseSha: pr.baseSha, signal });
       check(activity && !activity.autoMerge && !activity.entry, 'A GitHub merge or queue effect is still pending.');
-    } else check(!remote && !nativeRun.pr, 'A prior remote branch or PR publication is unresolved.');
+    } else check(!remote && !nativeRun.pr && !published, 'A prior remote branch or PR publication is unresolved.');
     await io.verifyRestartIssuePulls({ issue: target.issue, prior: pr?.number, signal });
     const { state: _state, ...owned } = checkout;
     const artifacts = { ...owned, remote,
       pr: pr ? { number: pr.number, nodeId: pr.nodeId, headSha: pr.headSha, state: pr.state, url: pr.url } : null };
     const previousIdentity = { runId: record.runId, scope: digest(scope), owners };
-    return { io, scope, artifacts, previous: previousIdentity, acceptance: issueAcceptance(issue, target.issue), baseSha };
+    return { io, scope, artifacts, previous: previousIdentity, acceptance: issueAcceptance(issue, target.issue), baseSha, member, batchPin };
   }
 
   return async ({ target, prepared, request, literal, invocation, fingerprint }) => {
@@ -136,7 +169,7 @@ export function createFactoryRestart({ session, journal, realityFactory, confirm
     if (existing && (existing.literal !== literal || existing.endpoint !== request.endpoint)) {
       return { status: 'blocked', reason: 'The retained restart is bound to a different invocation.' };
     }
-    const done = operationKey && journal.read(`${operationKey}:done`);
+    const done = operationKey && readRestartReceipt(journal, target, fingerprint);
     if (done) return done;
     if (existing) {
       const admission = readAttempts(journal, v2IssueKey(target)).find(({ reservation }) => reservation?.scope?.authorityRef === fingerprint);
@@ -147,12 +180,16 @@ export function createFactoryRestart({ session, journal, realityFactory, confirm
         return result;
       }
     }
-    const current = await inspect({ target, prepared, operation: existing, signal });
+    const read = (operation) => inspect({ target, prepared, request, operation, operationKey, signal });
+    const current = await read(existing);
     const pin = { target, previous: current.previous, artifacts: current.artifacts, actor: prepared.actor,
-      acceptance: current.acceptance, baseSha: current.baseSha, literal, endpoint: request.endpoint };
+      acceptance: current.acceptance, baseSha: current.baseSha, literal, endpoint: request.endpoint,
+      ...(current.batchPin && { batch: current.batchPin }) };
     const hash = digest([session.sessionId, pin]);
     const preview = { status: 'ready', route: 'native-v2', phase: 'restart', target, endpoint: request.endpoint,
       previousRun: pin.previous.runId, artifacts: pin.artifacts, preserves: ['issue and discussion', 'historical journal and run evidence'],
+      ...(current.member && { batchId: current.member.batch.id, slot: current.member.position.slot,
+        pending: current.member.position.order.slice(1) }),
       intakeFingerprint: hash, dryRun: request.dryRun };
     if (!send) return preview;
     check(existing || hash === fingerprint, 'The prior attempt, authority, acceptance or artifacts changed after preview.');
@@ -161,13 +198,21 @@ export function createFactoryRestart({ session, journal, realityFactory, confirm
       same(current.previous, operation.previous) && current.acceptance === operation.acceptance && current.baseSha === operation.baseSha,
     'Current restart evidence differs from the original operation.');
     const destination = prepared.destination(fingerprint, target.issue);
-    const scope = { ...target, ...destination, baseSha: current.baseSha, actor: prepared.actor.login, backend: 'subagent',
-      authorityRef: fingerprint, endpoint: request.endpoint, ...(request.endpoint === 'merge' && { mergeConsent: '--runner --merge' }) };
+    const scope = bindScope({ ...target, ...destination, baseSha: current.baseSha, actor: prepared.actor.login, backend: 'subagent',
+      authorityRef: fingerprint, endpoint: request.endpoint, ...(request.endpoint === 'merge' && { mergeConsent: '--runner --merge' }) });
     await current.io.verifyBatchDestination(destination, signal);
     // Exact host user evidence is mandatory before destruction; no synthetic arguments can authorize force.
     const readAuthority = (original) => observeRequest({ session, scope, action: 'start', invocation,
       expectedInvocation: literal, ...(original && { original }) });
     const authority = await readAuthority(existing?.authority);
+    const verifyBatchAuthority = async () => {
+      if (current.member) {
+        const { batch } = current.member;
+        check(same(await observeBatch({ batch, original: batch.request }), batch.request),
+          'The original batch authority is no longer verifiable.');
+      }
+    };
+    await verifyBatchAuthority();
     const replayKey = `${prefix}command:${digest([authority.sessionId, authority.id])}`;
     check(!journal.read(replayKey) || journal.read(replayKey).operation === operationKey,
       'This user command already belongs to a different restart operation.');
@@ -185,14 +230,23 @@ export function createFactoryRestart({ session, journal, realityFactory, confirm
         check(answer.state === 'answered' && answer.selection === 'restart', 'Start over was not confirmed. Nothing was discarded.');
       }
       await readAuthority(authority);
-      const again = await inspect({ target, prepared, signal });
+      const again = await read();
       check(same(again.previous, pin.previous) && same(again.artifacts, pin.artifacts) &&
+        same(again.batchPin, pin.batch) &&
         again.acceptance === pin.acceptance && again.baseSha === pin.baseSha, 'The verified restart preview changed before cleanup.');
       signal?.throwIfAborted();
       check(journal.claim(operationKey, { ...operation, authority }), 'A competing operation owns this restart.');
     }
     check(journal.claim(replayKey, { operation: operationKey }) || journal.read(replayKey)?.operation === operationKey,
       'The exact user command already owns another replacement.');
+    if (current.member) {
+      const member = batchForceMember(journal, target, session.sessionId);
+      check(member.batch.id === operation.batch.id && member.position.slot === operation.batch.slot &&
+        (digest(member.position.active) === operation.batch.reservation ||
+          member.position.active.replacement?.operationKey === operationKey),
+      'The original slot changed before force replacement.');
+      reserveBatchForce(journal, member, operationKey);
+    }
     for (const owner of operation.previous.owners) {
       const fence = { sessionId: session.sessionId, scope: operation.previous.scope, restart: fingerprint };
       check(journal.claim(`${operationKey}:owner:${digest(owner.runId)}`, owner) ||
@@ -203,7 +257,8 @@ export function createFactoryRestart({ session, journal, realityFactory, confirm
     const original = operation.artifacts;
     const inspectCurrent = async () => {
       await readAuthority(authority);
-      const next = await inspect({ target, prepared, operation, signal });
+      await verifyBatchAuthority();
+      const next = await read(operation);
       check(same(next.previous, operation.previous) && next.acceptance === operation.acceptance && next.baseSha === operation.baseSha,
         'Target, acceptance or native ownership changed during restart.');
       const a = next.artifacts;
@@ -249,8 +304,16 @@ export function createFactoryRestart({ session, journal, realityFactory, confirm
       retireResetRun(journal, owner.runId, { sessionId: session.sessionId, scope: operation.previous.scope, restart: fingerprint });
       check(resetRunRetired(journal, owner.runId)?.restart === fingerprint, 'Old run retirement could not be verified.');
     }
+    if (current.member) {
+      const member = batchForceMember(journal, target, session.sessionId);
+      check(member.batch.id === operation.batch.id && member.position.slot === operation.batch.slot &&
+        (digest(member.position.active) === operation.batch.reservation ||
+          member.position.active.replacement?.operationKey === operationKey),
+      'The original slot changed before admitting its replacement.');
+      replaceBatchSlot(journal, member, scope, operationKey);
+    }
     const result = await start({ scope, repoDir: prepared.repoDir, authority, literal, invocation,
-      operationKey, priorPr: original.pr ?? null });
+      operationKey, priorPr: original.pr ?? null, batch: current.member?.batch, policyPin: current.batchPin?.policyPin });
     const receipt = { ...preview, ...result, status: result.status ?? result.nativeStatus ?? 'unknown', phase: 'admission' };
     if (result.runId) journal.claim(`${operationKey}:done`, receipt);
     return receipt;
