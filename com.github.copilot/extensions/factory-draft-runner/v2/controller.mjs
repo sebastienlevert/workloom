@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, normalize, win32 } from 'node:path';
 import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../../skills/setup-repo/scripts/github-target.mjs';
-import { readFactoryConfig, resolveCorrectionBudget } from '../../../../skills/factory/scripts/phase-config.mjs';
+import { readFactoryConfig, resolveCorrectionBudget, validateValidationPolicy } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { factoryStartOptions, normalizeFactoryStart, routeFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
 import { digest } from '../journal.mjs';
 import { elicitFactoryDecision, executionModeHold } from '../human-input.mjs';
@@ -889,8 +889,22 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         batchPlanRecovery = { runId: prior.runId, rounds, outstanding };
       }
     }
+    const validationSettings = predecessor ? predecessor.validationSettings : {
+      version: 1, defaults: readFactoryConfig().validation ?? { timeoutMs: 1_800_000 },
+    };
+    if (validationSettings !== undefined) {
+      assert(validationSettings?.version === 1, 'Unsupported admitted validation protocol.');
+      validateValidationPolicy(validationSettings.defaults);
+      assert(Number.isSafeInteger(validationSettings.defaults.timeoutMs), 'Admitted validation defaults require a finite deadline.');
+    }
+    assert(!predecessor || matching.every(({ reservation, record }) =>
+      digest(reservation.validationSettings ?? null) === digest(validationSettings ?? null) &&
+      digest(record.validationSettings ?? null) === digest(validationSettings ?? null) &&
+      digest(record.workflowArgs?.validationSettings ?? null) === digest(validationSettings ?? null)),
+    'Retained validation settings disagree with the original admission.');
     const binding = {
       scope,
+      ...(validationSettings && { validationSettings }),
       ...(admission ? { admission } : {}),
       ...(batchAdmission && { batchPolicyPin }),
       ...(batchRecovery?.released && { releasedBatchMember: batchRecovery.released }),

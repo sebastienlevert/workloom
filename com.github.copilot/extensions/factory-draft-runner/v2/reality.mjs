@@ -4,15 +4,17 @@ import { constants as bufferLimits } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { lstat, open, readFile, readlink, realpath } from 'node:fs/promises';
-import { dirname, join, win32 } from 'node:path';
+import { dirname, join, resolve, win32 } from 'node:path';
 import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
+import { parseFactoryRouting, validateValidationPolicy } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
 import { byteHash, exactUtf8, issueAcceptance, reviewLimits, sectionPatch, validContextPath, validSourceSelector } from './evidence.mjs';
 
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
+const validationsInFlight = new Set();
 const otherGitOperations = ['CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'MERGE_AUTOSTASH',
   'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_START', 'index.lock'];
 const gitBlobHash = (bytes) => createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
@@ -49,7 +51,12 @@ export function defaultExec(file, args, options = {}) {
   const hash = measureStdout === undefined ? null : createHash('sha256');
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      return reject(signal.reason ?? new Error('Aborted'));
+      const error = signal.reason ?? new Error('Aborted');
+      if (error && typeof error === 'object') {
+        error.executionStarted = false;
+        error.executionSettled = true;
+      }
+      return reject(error);
     }
     const child = spawn(file, args, {
       cwd,
@@ -73,6 +80,8 @@ export function defaultExec(file, args, options = {}) {
       if (settled) return;
       settled = true;
       cleanup();
+      err.executionStarted = Boolean(child.pid);
+      err.executionSettled = !child.pid;
       try { child.kill(); } catch { /* Best-effort kill. */ }
       if (!hash) err.stdout = Buffer.concat(stdoutChunks).toString('utf8');
       err.stderr = Buffer.concat(stderrChunks).toString('utf8');
@@ -1243,7 +1252,41 @@ export function createReality({
     return exactUtf8(blob.buffer);
   }
 
-  async function resolveValidation({ worktree, headSha, baseSha, commands: explicit, signal }) {
+  async function resolveValidationPolicy({ worktree, baseSha, validation, signal }) {
+    assert(validation?.version === 1, 'Unsupported validation protocol');
+    const defaults = validateValidationPolicy(validation.defaults);
+    let tree = baseSha, present = true;
+    for (const [index, name] of ['.workloom', 'factory.json'].entries()) {
+      const limit = reviewLimits.blobBytes;
+      const listing = await exec('git', ['--no-pager', '--no-replace-objects', 'ls-tree', '-z', tree],
+        { cwd: worktree, signal, measureStdout: limit });
+      assertMeasurement(listing, limit);
+      assert(listing.buffer, 'Validation configuration tree exceeds the inspection capacity');
+      const records = nulRecords(exactUtf8(listing.buffer), 'validation configuration tree', true).map((line) => {
+        const entry = /^(\d{6}) (blob|tree|commit) ([a-f0-9]{40})\t(.+)$/s.exec(line);
+        assert(entry, 'Malformed validation configuration tree');
+        return { mode: entry[1], type: entry[2], oid: entry[3], path: entry[4] };
+      });
+      const matches = records.filter(({ path }) => path.toLowerCase() === name.toLowerCase());
+      assert(matches.length <= 1 && (!matches.length || matches[0].path === name), 'Ambiguous validation configuration path');
+      if (!matches.length) { present = false; break; }
+      const entry = matches[0];
+      assert(index === 0 ? entry.mode === '040000' && entry.type === 'tree'
+        : ['100644', '100755'].includes(entry.mode) && entry.type === 'blob',
+      'Validation configuration requires a regular tree and file');
+      tree = entry.oid;
+    }
+    const source = present ? await readValidationInput({ worktree, revision: baseSha, path: '.workloom/factory.json', signal }) : null;
+    assert(!present || source !== null, 'Declared validation configuration could not be verified');
+    assert(!present || gitBlobHash(Buffer.from(source)) === tree, 'Validation configuration differs from its declared Git tree entry');
+    const override = source === null ? undefined : parseFactoryRouting(Buffer.from(source)).validation;
+    const policy = { ...defaults, ...override,
+      commandTimeouts: { ...defaults.commandTimeouts, ...override?.commandTimeouts } };
+    assert(Number.isSafeInteger(policy.timeoutMs) && policy.timeoutMs > 0, 'Missing admitted validation deadline');
+    return { version: 1, policy, source: source === null ? null : { path: '.workloom/factory.json', blob: tree } };
+  }
+
+  async function resolveValidation({ worktree, headSha, baseSha, commands: explicit, validation, signal }) {
     const whitespace = { label: 'git diff --check', file: 'git', args: ['--no-pager', 'diff', '--check', baseSha] };
     const npmCommand = (script, run = script !== 'test') => {
       const args = run ? ['run', script] : ['test'];
@@ -1251,9 +1294,10 @@ export function createReality({
         ? { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', 'npm', ...args] }
         : { file: 'npm', args }) };
     };
-    const incomplete = (failedCommand, source, action) => ({
+    const incomplete = (failedCommand, source, action, kind) => ({
       ok: false, incomplete: true, failedCommand, passed: [],
       outputTail: `Required check ${failedCommand} (${source}) cannot be established. ${action}`,
+      ...(kind && { kind, executionSettled: true }),
     });
     const pinned = (revision, path) => readValidationInput({ worktree, revision, path, signal });
     const policy = await pinned(baseSha, 'APPROVALS.md');
@@ -1303,7 +1347,7 @@ export function createReality({
     }
     for (const { command, source, script } of required) {
       if (script && !scriptDefinition(script)) {
-        return incomplete(command.label, source, `Restore a valid tracked package.json with a nonempty "${script}" script on the candidate.`);
+        return incomplete(command.label, source, `Restore a valid tracked package.json with a nonempty "${script}" script on the candidate.`, 'test-failed');
       }
       const named = effective.filter(({ label }) => label === command.label);
       if (named.length !== 1 || digest(named[0]) !== digest(command)) {
@@ -1325,28 +1369,76 @@ export function createReality({
         return incomplete(label, source, 'Restore the owned checkout of the tracked candidate package.json before running npm.');
       }
     }
+    let validationInputs;
+    if (validation !== undefined) {
+      try {
+        const selected = await resolveValidationPolicy({ worktree, baseSha, validation, signal });
+        const { policy } = selected;
+        for (const command of effective) command.timeoutMs = Object.hasOwn(policy.commandTimeouts, command.label)
+          ? policy.commandTimeouts[command.label] : policy.timeoutMs;
+        const environment = Object.entries(process.env).sort(([a], [b]) => a.localeCompare(b));
+        validationInputs = { ...selected,
+          runtime: { node: process.version, platform: process.platform, arch: process.arch, environment: digest(environment) } };
+      } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') throw error;
+        return { ...incomplete('validation deadline configuration', `.workloom/factory.json at ${baseSha}`,
+          'Verify the trusted validation policy and admitted defaults; no command was dispatched.'),
+        kind: 'configuration', executionSettled: true };
+      }
+    }
     return { ok: true, commands: effective, requirements: required,
-      scripts: npmChecks.map(([name]) => [name, ...['pre', '', 'post'].map((prefix) => scriptDefinition(`${prefix}${name}`))]) };
+      scripts: npmChecks.map(([name]) => [name, ...['pre', '', 'post'].map((prefix) => scriptDefinition(`${prefix}${name}`))]),
+      ...(validationInputs && { validation: validationInputs }) };
   }
 
   async function runValidation({ worktree, suite, signal }) {
-    const passed = [];
-    for (const cmd of suite.commands) {
-      try {
-        await exec(cmd.file, cmd.args, { cwd: worktree, timeout: 600_000, signal });
-        passed.push(cmd.label);
-      } catch (error) {
-        if (signal?.aborted || error?.name === 'AbortError') throw error;
-        const combined = [error.stdout, error.stderr, error.message].filter(Boolean).join('\n');
-        return {
-          ok: false,
-          passed,
-          failedCommand: cmd.label,
-          outputTail: clipTail(combined, 8192),
-        };
+    assert(suite.validation === undefined || suite.validation?.version === 1, 'Unsupported resolved validation protocol');
+    const modern = suite.validation?.version === 1;
+    let key;
+    if (modern) {
+      assert(suite.commands.every(({ timeoutMs }) => Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 3_600_000),
+        'Resolved validation commands require finite positive deadlines');
+      let path;
+      try { path = await realpath(worktree); }
+      catch (error) {
+        if (error.code === 'ENOENT') path = resolve(worktree);
+        else return { ok: false, incomplete: true, kind: 'launch-failed', executionSettled: true,
+          passed: [], failedCommand: 'validation working directory', outputTail: 'Validation working directory could not be verified; no command was dispatched.' };
       }
+      key = process.platform === 'win32' ? path.toLowerCase() : path;
+      if (validationsInFlight.has(key)) return { ok: false, incomplete: true, kind: 'in-flight', executionSettled: false,
+        passed: [], failedCommand: 'validation', outputTail: 'Prior validation execution has not verifiably settled; do not overlap or replay it.' };
+      validationsInFlight.add(key);
     }
-    return { ok: true, passed, failedCommand: null, outputTail: '' };
+    const passed = [];
+    let executionSettled = true;
+    try {
+      for (const cmd of suite.commands) {
+        try {
+          await exec(cmd.file, cmd.args, { cwd: worktree, timeout: modern ? cmd.timeoutMs : 600_000, signal });
+          passed.push(cmd.label);
+        } catch (error) {
+          if (signal?.aborted || error?.name === 'AbortError' ||
+              ['workflow_limit_reached', 'workflow_cancelled'].includes(error?.data?.code ?? error?.code)) {
+            executionSettled = error?.executionSettled === true;
+            throw error;
+          }
+          const combined = [error.stdout, error.stderr, error.message].filter(Boolean).join('\n');
+          const kind = error.killed || error.code === 'ETIMEDOUT' ? 'timeout'
+            : ['ENOENT', 'EACCES', 126, 127, 9009].includes(error.code) ? 'launch-failed'
+              : error.exited === true ? 'test-failed' : 'unknown';
+          executionSettled = kind === 'test-failed' || kind === 'launch-failed' &&
+            (error.executionStarted === false || error.exited === true);
+          return {
+            ok: false, passed, failedCommand: cmd.label, outputTail: clipTail(combined, 8192),
+            ...(modern && { kind, incomplete: kind !== 'test-failed', executionSettled, timeoutMs: cmd.timeoutMs }),
+          };
+        }
+      }
+      return { ok: true, passed, failedCommand: null, outputTail: '', ...(modern && { executionSettled: true }) };
+    } finally {
+      if (modern && executionSettled) validationsInFlight.delete(key);
+    }
   }
 
   async function pushBranch({ worktree, branch, expectedHead, signal }) {
@@ -2201,7 +2293,7 @@ export function createReality({
     readReviewPolicy,
     readChangedFiles,
     readPrFeedback,
-    resolveValidation,
+    resolveValidationPolicy, resolveValidation,
     runValidation,
     pushBranch,
     ensureDraftPr,

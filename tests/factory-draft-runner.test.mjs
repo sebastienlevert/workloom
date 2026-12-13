@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
-import { createController, defineDraftWorkflow, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
+import { createController, defineDraftWorkflow, legacySourceOwner, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { observeHoldCheckout } from '../com.github.copilot/extensions/factory-draft-runner/hold-checkout.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
@@ -5034,6 +5034,18 @@ test('a pre-host kickoff resumes against its exact pinned owners, without loosen
   assert.throws(() => pinnedOwnerInstructions({
     triage: 'original\n\n<!-- workloom:github-target:v1 -->\n<!-- workloom:github-target:v1 -->',
   }, digest(prior), true), /Ambiguous/);
+});
+
+test('#277 native source guidance preserves exact legacy owner bytes and rejects ambiguous overlays', () => {
+  const marker = '\n<!-- workloom:controller-validation:v1 -->\n';
+  for (const newline of ['\n', '\r\n']) {
+    const original = `Original owner.${newline}`;
+    assert.equal(legacySourceOwner(`${original}${marker.replaceAll('\n', newline)}Native v2 only.`), original);
+    assert.equal(legacySourceOwner(original), original);
+  }
+  assert.throws(() => legacySourceOwner(`Original${marker}Native${marker}Repeated`), /Ambiguous native/);
+  assert.throws(() => pinnedOwnerInstructions({ implement: legacySourceOwner(`Changed${marker}Native`) },
+    digest({ implement: 'Original' }), false), /Pinned owning skills changed/);
 });
 
 test('the rename projection holds on unrelated owner drift and repeated discovery text', () => {

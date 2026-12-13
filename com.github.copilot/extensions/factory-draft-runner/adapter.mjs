@@ -127,6 +127,12 @@ const ownerVersion = (text, movement) => {
   return routing < 0 ? base : base + overlay.slice(routing);
 };
 
+export function legacySourceOwner(text) {
+  const parts = text.split(/\r?\n<!-- workloom:controller-validation:v1 -->/);
+  assert(parts.length <= 2, 'Ambiguous native source-worker guidance; hold original run');
+  return parts[0];
+}
+
 function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validationProtocol, panelProtocol, baseMovement) {
   const mergeOwners = endpoint === 'merge' ? ['merge-runner', 'ship', 'merge'] : [];
   return Object.fromEntries([...owners, 'draft-runner', ...mergeOwners, ...(endpoint === 'ready' ? ['ready-runner'] : []),
@@ -141,7 +147,8 @@ function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validati
     const file = lstatSync(path);
     assert(file.isFile() && file.size <= (owner === 'ship' ? 49152 : 32768),
       `Bundled ${owner} instructions unavailable`);
-    const text = readFileSync(path, 'utf8');
+    const raw = readFileSync(path, 'utf8');
+    const text = owner === 'implement' ? legacySourceOwner(raw) : raw;
     // Terminal reporting is controller guidance, not part of a worker's pinned instructions.
     return [owner, owner === 'draft-runner' ? ownerVersion(text.split(terminalHoldGuide)[0], baseMovement) :
       owner === 'review-panel' ? text.split(schedulingGuide)[0] : text];
