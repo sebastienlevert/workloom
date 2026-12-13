@@ -861,7 +861,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       }
       assert(observed?.id && observed.sessionId === session.sessionId &&
         (!request || digest(observed) === digest(request)), 'Factory request does not match the owning session.');
-      if (!request) assert(!attempts.some(({ record }) => record.admission?.request?.id === observed.id),
+      if (!request) assert(!history.some(({ record }) => record.admission?.request?.id === observed.id),
         'A distinct admission requires a new host-verified request.');
       request = observed;
       actor = await readActor();

@@ -2444,7 +2444,10 @@ export function createController({ session, journal, workflow, workflowV2,
         throw new BatchHold('Factory checkout changed after selecting the request; no delivery started.');
       }
       const [{ issue }] = issues;
-      const authorityRef = digest([session.sessionId, target.host, target.repository, issue, expectedInvocation]);
+      const retiredOwner = findV2Record(journal, issues[0]);
+      const resetGeneration = resetRunRetired(journal, retiredOwner?.runId) && retiredOwner.runId;
+      const authorityRef = digest([session.sessionId, target.host, target.repository, issue, expectedInvocation,
+        ...(resetGeneration ? [resetGeneration] : [])]);
       const destination = prepared.destination(authorityRef, issue);
       const io = v2RealityFactory({ ...target, repoDir: prepared.repoDir });
       let baseSha;

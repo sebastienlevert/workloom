@@ -349,7 +349,10 @@ function resetFixture({ cancelSettles = true } = {}) {
   const controller = () => createController({ session, journal, workflowV2: workflowV2Name,
     resolveCheckout: async () => ({ target, repoDir: 'E:\\octo\\demo' }),
     v2PrepareBatch: async () => ({ ...target, repoDir: 'E:\\octo\\demo', base: 'main', actor,
-      destination: (_id, issue) => ({ issue, base: 'main', branch: `feat/fresh-${issue}`, worktree: `E:\\octo\\fresh-${issue}` }) }),
+      destination: (id, issue) => {
+        const name = `fresh-${id.slice(0, 20)}-${issue}`;
+        return { issue, base: 'main', branch: `feat/${name}`, worktree: `E:\\octo\\${name}` };
+      } }),
     v2VerifyActor: async () => actor,
     v2RequestObserver: async ({ scope, action }) => ({ id: scope.authorityRef, sessionId, action }),
     v2RealityFactory: () => ({
@@ -472,6 +475,23 @@ test('#272 reset preserves a verified open PR and fresh admission does not dupli
   const preview = await fx.call({ action: 'preflight', request: '42' });
   await assert.rejects(fx.call({ action: 'dispatch', request: '42', intakeFingerprint: preview.intakeFingerprint }), /preserved existing PR #255/);
   assert.equal(fx.states.size, 1);
+});
+
+test('#272 repeating the same start command after reset selects a distinct destination', async () => {
+  const fx = resetFixture();
+  const start = async () => {
+    const preview = await fx.call({ action: 'preflight', request: '42' });
+    assert.equal(preview.status, 'ready');
+    const result = await fx.call({ action: 'dispatch', request: '42', intakeFingerprint: preview.intakeFingerprint });
+    return fx.states.get(result.runId).args;
+  };
+  const first = await start();
+  assert.equal((await fx.reset()).status, 'reset');
+  const next = await start();
+  assert.notEqual(next.scope.branch, first.scope.branch);
+  assert.notEqual(next.scope.worktree, first.scope.worktree);
+  assert.notEqual(next.scope.authorityRef, first.scope.authorityRef);
+  assert.equal(next.repairItem.admission, first.repairItem.admission + 1);
 });
 
 function makeScope(overrides = {}) {
