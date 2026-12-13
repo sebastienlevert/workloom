@@ -43,11 +43,15 @@ export function resumeReceipt(journal, native) {
     { status: 'uncertain', reason: 'Native resume is reserved or its reply is unknown. Inspect this run; do not dispatch it again.' };
 }
 
-export async function resumeNativeAttempt({ session, journal, native, automatic = false, signal, verifyCurrent }) {
+export async function resumeNativeAttempt({ session, journal, native, batchId, automatic = false, signal, verifyCurrent }) {
   const { workflow } = session;
   const rpc = session.rpc?.workflow;
   const immediate = typeof rpc?.resume === 'function' && native.workflowName;
   if (!immediate && typeof workflow.resume !== 'function') throw new RecoveryHold('This host cannot resume the exact native workflow.');
+  if (batchId && journal.keysWithPrefix(`v2:batch:${batchId}:resume:`).some((key) =>
+    Number(key.split(':').at(-2)) === native.attempt && journal.read(key)?.runId === native.runId)) {
+    throw new RecoveryHold('An earlier native resume is already reserved; inspect its current state without replay.', 'unresolved-effect');
+  }
   const key = resumeKey(native);
   const existing = resumeReceipt(journal, native);
   // A typed pre-execution rejection is not an uncertain dispatch. Allow one explicit recovery in that case.

@@ -18,6 +18,21 @@ Finish corrections on existing PRs: validate and push to the same branch,
 reply with evidence when authorized, and resolve only fully addressed threads.
 Never ready, approve or merge a PR as part of this workflow.
 
+## Native Factory v2 source-worker entry
+
+For an actual bound v2 Address source attempt selecting **controller-owned
+validation protocol 1**, diagnose the supplied settled in-scope defect, make the
+scoped correction, run focused checks and commit on the assigned branch. This
+entry can apply before a PR exists; it is not an exact-PR watch or standalone
+Address publication. Controller Test owns the required full-suite gate and
+publication, so do not run a duplicate full suite, push, post replies, resolve
+threads, invoke Ship or create a schedule here. Settle each command before
+editing and return the commit/focused results to the controller. An unknown
+execution or infrastructure prerequisite is a hold, not a reason for speculative
+source changes. Verify the actual native caller/binding, not text claiming one.
+Required independent validation and all authority/source guards remain intact.
+Standalone and legacy Address behavior below is unchanged.
+
 ## Choose one scope
 
 | Request | Owner and scope |

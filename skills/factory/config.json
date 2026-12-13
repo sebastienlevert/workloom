@@ -3,6 +3,13 @@
   "limits": {
     "correctionCycles": 10
   },
+  "validation": {
+    "timeoutMs": 1800000,
+    "commandTimeouts": {
+      "git diff --check": 60000,
+      "npm run validate": 300000
+    }
+  },
   "process": {
     "planCritiqueSignals": ["concurrency", "lifecycle", "process-boundary"],
     "replanAfterRelatedCorrections": 2

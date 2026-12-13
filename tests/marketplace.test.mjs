@@ -123,7 +123,12 @@ test('all native catalogs resolve the same toolkit and discover bundled skills',
   assert.doesNotMatch(init, /^\/init(?:\s|$)/m);
   assert(result.skills.includes('implement'));
   assert(result.skills.includes('video'));
-  assert(result.skills.includes('new-issue'));
+  for (const name of ['adr', 'issue', 'spec', 'new-epic']) {
+    assert(result.skills.includes(name), `${name} must resolve through the shared skill directory`);
+  }
+  for (const replaced of ['new-adr', 'new-issue', 'new-spec']) {
+    assert(!result.skills.includes(replaced), `${replaced} must not remain registered`);
+  }
   assert(result.skills.includes('glossary'));
   assert(result.skills.includes('clarify'));
   assert(result.skills.includes('plan-issue'));
@@ -185,7 +190,7 @@ test('clarify requires artifact-specific readiness and confirmation without expa
 });
 
 test('artifact owners share clarify only for material gaps and reuse its confirmed brief', () => {
-  for (const name of ['new-adr', 'new-epic', 'new-issue']) {
+  for (const name of ['adr', 'new-epic', 'issue']) {
     const text = readFileSync(join(root, 'skills', name, 'SKILL.md'), 'utf8');
     assert.ok(text.includes('[clarify](../clarify/SKILL.md)'), name);
     assert.match(text, /reuse its confirmed brief without restarting\s+the interview/i, name);
@@ -213,13 +218,15 @@ test('ship and its independent PR owners are discoverable with complete local co
 
 test('renamed skills leave no stale routing, policy or bundled contract references', () => {
   const skills = join(root, 'skills');
-  const files = ['README.md', 'APPROVALS.yml'].map((path) => join(root, path));
+  const files = ['README.md', 'AGENTS.md', 'APPROVALS.yml', 'docs/factory-guide.md'].map((path) => join(root, path));
   files.push(...readdirSync(skills, { recursive: true })
     .filter((path) => path.endsWith('.md'))
     .map((path) => join(skills, path)));
   for (const file of files) {
     const text = readFileSync(file, 'utf8');
     assert.doesNotMatch(text, /address-pr-feedback|post-pr-comments|init-toolkit/, `${file}: stale skill reference`);
+    const liveText = text.replaceAll(/https:\/\/github\.com\/sebastienlevert\/workloom\/blob\/[a-f0-9]{40}\/[^\s)]+/g, '');
+    assert.doesNotMatch(liveText, /new-(?:adr|issue|spec)\b/i, `${file}: stale authoring owner`);
     if (!file.startsWith(skills)) continue;
     for (const [, target] of text.matchAll(/\]\(([^)#]+)(?:#[^)]*)?\)/g)) {
       if (/^[a-z]+:/i.test(target)) continue;
@@ -241,7 +248,7 @@ test('PR creators require closing links for completed issues without closing par
   assert.match(pr, /default branch[\s\S]*non-default-base PR[\s\S]*automatic closure pending/);
   assert.match(pr, /Do not[\s\S]*manually close an issue to work around this limitation/);
   assert.match(pr, /After publication[\s\S]*closingIssuesReferences[\s\S]*no unintended[\s\S]*unavailable[\s\S]*delivery gap/);
-  for (const name of ['implement', 'new-spec', 'new-adr']) {
+  for (const name of ['implement', 'spec', 'adr']) {
     const text = readFileSync(join(root, 'skills', name, 'SKILL.md'), 'utf8');
     assert.ok(text.includes('[issue-closure contract](../pr/SKILL.md#issue-closure)'), name);
     assert.ok(text.includes('Closes #ID'), `${name}: completed issues require closing clauses`);
@@ -257,7 +264,7 @@ test('PR publication requires Conventional Commit subjects and titles without re
   assert.match(conventional, /assessment and ready-only actions report mismatches without editing/);
   assert.match(conventional, /read back the actual title/);
   assert.match(conventional, /Never rewrite existing history, amend another commit or force-push/);
-  for (const name of ['implement', 'new-spec', 'new-adr']) {
+  for (const name of ['implement', 'spec', 'adr']) {
     const text = readFileSync(join(root, 'skills', name, 'SKILL.md'), 'utf8');
     assert.ok(text.includes('[Conventional Commit contract](../pr/SKILL.md#conventional-publication)'), name);
     assert.match(text, /Conventional Commit title/);
@@ -271,7 +278,7 @@ test('PR missing-issue publication creates one scoped verified issue but cannot 
   assert.match(missing, /actual publication request authorizes one scoped delivery-tracking issue/);
   assert.match(missing, /assessment,[\s\S]*ready-only requests and plan\/dry-run modes never grant issue-creation authority/);
   assert.match(missing, /do not create a second tracking issue/);
-  assert.match(missing, /actual \[new-issue\][\s\S]*original publication request\/actor/);
+  assert.match(missing, /actual \[`\/workloom:issue`\][\s\S]*original publication request\/actor/);
   assert.match(missing, /Recover the same[\s\S]*never create a[\s\S]*second copy/);
   assert.match(missing, /open state, full scoped body and receipt/);
   assert.match(missing, /block[\s\S]*publication[\s\S]*Do not silently publish without[\s\S]*an issue/);
@@ -279,7 +286,7 @@ test('PR missing-issue publication creates one scoped verified issue but cannot 
   assert.match(missing, /not proof that an issue is already closed or a WIP candidate is validated/);
   const implement = readFileSync(join(root, 'skills', 'implement', 'SKILL.md'), 'utf8');
   assert.match(implement, /Before committing,[\s\S]*original work issue[\s\S]*If none qualifies, block publication; do not create a second delivery/);
-  for (const name of ['new-spec', 'new-adr']) {
+  for (const name of ['spec', 'adr']) {
     const text = readFileSync(join(root, 'skills', name, 'SKILL.md'), 'utf8');
     assert.match(text, /including one missing scoped delivery issue/);
     assert.match(text, /before committing\/publishing/);
@@ -690,11 +697,11 @@ test('rejects Codex catalog identity and source drift', (t) => {
 
 test('rejects renamed skills and missing descriptions', (t) => {
   for (const [label, edit, expected] of [
-    ['name', (text) => text.replace('name: new-issue', 'name: wrong'), /must match directory/],
+    ['name', (text) => text.replace('name: issue', 'name: wrong'), /must match directory/],
     ['description', (text) => text.replace(/description: >[\s\S]*?\n---/, 'description: ""\n---'), /empty description/],
   ]) {
     const directory = fixture(t);
-    const file = join(directory, 'skills', 'new-issue', 'SKILL.md');
+    const file = join(directory, 'skills', 'issue', 'SKILL.md');
     writeFileSync(file, edit(readFileSync(file, 'utf8')));
     assert.throws(() => validateMarketplace(directory), expected, label);
   }
@@ -702,13 +709,13 @@ test('rejects renamed skills and missing descriptions', (t) => {
 
 test('rejects missing skill entrypoints and undocumented bundled skills', (t) => {
   const directory = fixture(t);
-  const skillFile = join(directory, 'skills', 'new-issue', 'SKILL.md');
+  const skillFile = join(directory, 'skills', 'issue', 'SKILL.md');
   const text = readFileSync(skillFile, 'utf8');
   rmSync(skillFile);
   assert.throws(() => validateMarketplace(directory), /ENOENT/);
   writeFileSync(skillFile, text);
   const readme = join(directory, 'README.md');
-  writeFileSync(readme, readFileSync(readme, 'utf8').replaceAll('skills/new-issue/SKILL.md', 'removed'));
+  writeFileSync(readme, readFileSync(readme, 'utf8').replaceAll('skills/issue/SKILL.md', 'removed'));
   assert.throws(() => validateMarketplace(directory), /README must link/);
 });
 

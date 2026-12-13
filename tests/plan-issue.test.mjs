@@ -37,7 +37,7 @@ test('plan updates and recovery reuse the exact owned comment rather than the la
 
 test('implementation, Factory, PR provenance and routing use one work issue plus its plan comment', () => {
   const implement = skill('implement'), factory = skill('factory'), pr = skill('pr');
-  assert.match(implement, /no issue exists[\s\S]*new-issue[\s\S]*one actual work item before planning/);
+  assert.match(implement, /no issue exists[\s\S]*\/workloom:issue[\s\S]*one actual work item before planning/);
   assert.match(implement, /original issue and verified plan-comment receipt before/);
   assert.match(implement, /update and verify that same comment before editing/);
   assert.match(implement, /original issue and verified plan-comment\s+permalink/);

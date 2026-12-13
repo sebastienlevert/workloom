@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
-import { createController, defineDraftWorkflow, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
+import { createController, defineDraftWorkflow, legacySourceOwner, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { observeHoldCheckout } from '../com.github.copilot/extensions/factory-draft-runner/hold-checkout.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
@@ -5036,6 +5036,18 @@ test('a pre-host kickoff resumes against its exact pinned owners, without loosen
   }, digest(prior), true), /Ambiguous/);
 });
 
+test('#277 native source guidance preserves exact legacy owner bytes and rejects ambiguous overlays', () => {
+  const marker = '\n<!-- workloom:controller-validation:v1 -->\n';
+  for (const newline of ['\n', '\r\n']) {
+    const original = `Original owner.${newline}`;
+    assert.equal(legacySourceOwner(`${original}${marker.replaceAll('\n', newline)}Native v2 only.`), original);
+    assert.equal(legacySourceOwner(original), original);
+  }
+  assert.throws(() => legacySourceOwner(`Original${marker}Native${marker}Repeated`), /Ambiguous native/);
+  assert.throws(() => pinnedOwnerInstructions({ implement: legacySourceOwner(`Changed${marker}Native`) },
+    digest({ implement: 'Original' }), false), /Pinned owning skills changed/);
+});
+
 test('the rename projection holds on unrelated owner drift and repeated discovery text', () => {
   const old = 'Discover the packaged `workloom_factory_draft_runner` tool and call `start`:';
   const current = 'Use the tool named in the [Factory skill](../SKILL.md) and call `start`:';
@@ -5047,6 +5059,18 @@ test('the rename projection holds on unrelated owner drift and repeated discover
       { 'draft-runner': `${current}\n${current}` }, digest({ 'draft-runner': `${old}\n${current}` }), legacyPublic),
       /Ambiguous runner tool discovery/);
   }
+});
+
+test('prior authoring handoffs match the exact owner pin while resumed prompts keep the canonical route', () => {
+  const prior = { triage: 'Use [new-issue](../new-issue/SKILL.md) only for one authorized issue.',
+    'plan-issue': 'Recover the existing issue through new-issue.' };
+  const live = { triage: 'Use [`/workloom:issue`](../issue/SKILL.md) only for one authorized issue.',
+    'plan-issue': 'Recover the existing issue through `/workloom:issue`.' };
+  assert.deepEqual(pinnedOwnerInstructions(live, digest(prior), false), live);
+  assert.throws(() => pinnedOwnerInstructions({ ...live, triage: live.triage.replace('one authorized', 'every') },
+    digest(prior), false), /Pinned owning skills changed/);
+  assert.throws(() => pinnedOwnerInstructions({ review: live.triage }, digest({ review: prior.triage }), false),
+    /Pinned owning skills changed/);
 });
 
 test('an explicit-public batch reuses the historical public reservation and derived run ID', async (t) => {

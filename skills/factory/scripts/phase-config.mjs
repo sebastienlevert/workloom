@@ -18,8 +18,24 @@ function keys(value, allowed, label) {
   assert(Object.keys(value).every((key) => allowed.includes(key)), `${label} has unknown fields`);
 }
 
+export function validateValidationPolicy(value) {
+  keys(value, ['timeoutMs', 'commandTimeouts'], 'Factory validation');
+  const deadline = (timeout) => Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 3_600_000;
+  assert(value.timeoutMs !== undefined || value.commandTimeouts !== undefined, 'Factory validation requires a deadline');
+  assert(value.timeoutMs === undefined || deadline(value.timeoutMs), 'Factory validation deadline must be between 1ms and one hour');
+  const commands = value.commandTimeouts;
+  assert(commands === undefined || object(commands) && Object.keys(commands).length <= 32 &&
+    Object.entries(commands).every(([label, timeout]) => label.trim() === label && label.length > 0 &&
+      label.length <= 200 && !/[\x00-\x1f\x7f]/.test(label) && deadline(timeout)),
+  'Factory validation command deadlines must have bounded labels and finite positive millisecond values');
+  return {
+    ...(value.timeoutMs !== undefined && { timeoutMs: value.timeoutMs }),
+    ...(commands !== undefined && { commandTimeouts: Object.fromEntries(Object.entries(commands).sort(([a], [b]) => a.localeCompare(b))) }),
+  };
+}
+
 export function validateFactoryConfig(config) {
-  keys(config, ['version', 'limits', 'process', 'continuation', 'phases'], 'Factory config');
+  keys(config, ['version', 'limits', 'process', 'continuation', 'phases', 'validation'], 'Factory config');
   assert.equal(config.version, 1, 'Unsupported Factory config version');
   if (config.limits !== undefined) {
     keys(config.limits, ['correctionCycles'], 'Factory limits');
@@ -65,6 +81,7 @@ export function validateFactoryConfig(config) {
   }
   return {
     version: 1,
+    ...(config.validation !== undefined && { validation: validateValidationPolicy(config.validation) }),
     ...(config.limits !== undefined ? { limits: { correctionCycles: config.limits.correctionCycles } } : {}),
     ...(config.process !== undefined ? { process: {
       planCritiqueSignals: [...config.process.planCritiqueSignals].sort(),
@@ -128,7 +145,7 @@ export function resolveFactoryProfile(config, capabilities) {
   return { ...normalized, configFingerprint: fingerprint(normalized), capabilitiesChecked: true };
 }
 
-function parseRouting(bytes) {
+export function parseFactoryRouting(bytes) {
   assert(Buffer.isBuffer(bytes) && bytes.length <= profileByteLimit);
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   const routing = JSON.parse(text);
@@ -144,10 +161,11 @@ function parseRouting(bytes) {
     else if (match[0] === '[') containers.push(null);
     else if (match[0] === '}' || match[0] === ']') containers.pop();
   }
-  keys(routing, ['version', 'phases'], 'Factory routing');
+  keys(routing, ['version', 'phases', 'validation'], 'Factory routing');
   assert.equal(routing.version, 1);
   keys(routing.phases, phases, 'Factory routing phases');
-  return routing.phases;
+  if (routing.validation !== undefined) routing.validation = validateValidationPolicy(routing.validation);
+  return routing;
 }
 
 export function resolveTargetFactoryProfile(scope, capabilities, { readGit, homeDirectory } = {}) {
@@ -160,10 +178,16 @@ export function resolveTargetFactoryProfile(scope, capabilities, { readGit, home
     const selected = repository ?? personal ?? bundled;
     const config = validateFactoryConfig(JSON.parse(bundled.toString('utf8')));
     if (source !== 'bundled') {
-      const overrides = parseRouting(selected);
+      const overrides = parseFactoryRouting(selected);
+      assert(source !== 'personal' || overrides.validation === undefined,
+        'Native validation overrides require a trusted repository source');
       for (const phase of phases) {
-        if (Object.hasOwn(overrides, phase)) config.phases[phase] = overrides[phase];
+        if (Object.hasOwn(overrides.phases, phase)) config.phases[phase] = overrides.phases[phase];
       }
+      if (overrides.validation) config.validation = {
+        ...config.validation, ...overrides.validation,
+        commandTimeouts: { ...config.validation?.commandTimeouts, ...overrides.validation.commandTimeouts },
+      };
     }
     const resolved = resolveFactoryProfile(config, capabilities);
     return { ...resolved, profileSource: {

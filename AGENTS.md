@@ -2,7 +2,7 @@
 
 For every new feature in this repository, use Workloom end to end:
 
-1. Use `new-issue` to create or reuse one detailed work issue. Record the
+1. Use `/workloom:issue` to create or reuse one detailed work issue. Record the
    outcome, scope, acceptance criteria, and how to verify them.
 2. Hand that issue to Factory for implementation and delivery. Do not implement
    the feature in the parent session or create a second plan, branch, or PR.

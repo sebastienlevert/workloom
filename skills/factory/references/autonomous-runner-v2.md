@@ -44,8 +44,10 @@ the same batch, even if the member was already delivered, is pending, or is
 still linked after release. For a standalone issue it resumes that issue.
 Use `owner/repo#227` or an issue URL if the repository is not clear. An exact
 `/workloom:factory <batch-id> --continue` also works.
-If a reload lost the original native confirmation, the runner can ask once
-to continue the original repository, actor, issue set, and merge endpoint.
+New native batch confirmation is recorded against the exact roster and session
+history, so a reload can verify it without asking again. If an older batch lacks
+that receipt, explicit recovery can ask once to continue the original repository,
+actor, issue set, and merge endpoint.
 It resumes an interrupted attempt when possible, otherwise admits one
 successor for an eligible settled hold using the same checkout, work, and
 budgets. A separately verified merge and issue closure may settle an item
@@ -149,6 +151,23 @@ and optional `guidance`):
    the target base and evidence are freshly checked, not atomically pinned
    by that head guard.
 
+### Controller-owned validation
+
+Fresh admissions pin validation protocol 1 and runner defaults. Bound Build and
+Address source workers run focused checks and commit; controller Test alone owns
+the required stable-candidate full gate. Standalone owner behavior is unchanged.
+Worker prose is not a passing receipt. Reuse requires the exact candidate/base,
+suite/deadline definitions and current runtime/environment inputs.
+
+Trusted-base `.workloom/factory.json` can supply bounded `validation.timeoutMs`
+and exact-label `commandTimeouts`; see the
+[configuration and fixture guide](../../../docs/factory-guide.md#native-test-ownership-and-deadlines).
+Runner defaults are pinned across continuation, while legacy admissions retain
+their original interpretation. Timeouts/launch/unknown execution hold without a
+source repair or correction charge; settled test failures still use Address.
+An unresolved Test intent prevents sync, source work or replay. A local
+in-flight guard is not a host/process-isolation guarantee.
+
 ## Delivery authority and recovery
 
 - Use an exact issue with the user-invoked Factory skill (a full issue URL
@@ -161,9 +180,9 @@ and optional `guidance`):
   callback supplies arguments, not necessarily verified human origin.
   The accepted confirmation supplies consent; generated flags, messages and
   saved references do not. An unavailable or rejected confirmation leaves
-  the run unstarted. Keep the owning extension loaded for a confirmed run:
-  if the live confirmation is lost on reload, the runner holds rather than
-  replaying it. Same-item continuations preserve the endpoint, owner, original
+  the run unstarted. After a restart, a current durable confirmation can be
+  reused. Missing or unverifiable confirmation holds rather than replaying the
+  original command. Same-item continuations preserve the endpoint, owner, original
   request, branch, checkout, and repair budget.
 - The runner pins supported regular root policy files and verified absences
   from the exact base tree. It evaluates supported sidecars with the bundled

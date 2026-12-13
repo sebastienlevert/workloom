@@ -614,6 +614,67 @@ export function defineAutonomousWorkflow({
       let productChoice;
       let chosenTradeoff;
       let planReview;
+      const controllerValidation = args.validationSettings?.version === 1;
+      const validationPrefix = item && `${item.key}:test-execution:v1:`;
+      const holdValidation = (result) => {
+        const detail = {
+          kind: result.kind ?? 'unknown',
+          failedCommand: sanitizeText(boundedText(result.failedCommand, 500)),
+          executionSettled: result.executionSettled === true,
+          ...(Number.isSafeInteger(result.timeoutMs) && { timeoutMs: result.timeoutMs }),
+        };
+        lastCandidate = { ...lastCandidate, validation: detail };
+        throw new CandidateHold(`Validation infrastructure hold (${detail.kind}): ${detail.failedCommand || 'required checks'} did not produce current passing evidence. ${
+          detail.executionSettled ? 'Resolve the validation prerequisite before retrying.'
+            : 'Execution settlement is unverified; reconcile the original command before any writer or replay.'}${
+          detail.kind === 'configuration' && result.outputTail ? ` ${sanitizeText(boundedText(result.outputTail, 2_500))}` : ''}`);
+      };
+      const verifiedTestExecution = (receipt) => {
+        if (!/^test-execution:v1:[a-f0-9]{64}:[1-9]\d*:result$/.test(receipt?.execution ?? '')) return false;
+        const result = journal.read(`${item.key}:${receipt.execution}`);
+        const intent = journal.read(`${item.key}:${receipt.execution.slice(0, -7)}:intent`);
+        return result?.ok === true && result.kind === 'passed' && result.executionSettled === true &&
+          intent?.binding && receipt.binding && intent.binding.item === item.key &&
+          digest(intent.binding) === digest(receipt.binding) && intent.runId === receipt.runId &&
+          intent.attempt === receipt.attempt && Array.isArray(result.passed) && Array.isArray(receipt.passed) &&
+          sameLenses(result.passed, receipt.passed);
+      };
+      const assertValidationSettled = () => {
+        if (!controllerValidation) return;
+        if (!validationPrefix || !journal) holdValidation({ kind: 'configuration', executionSettled: true });
+        const executions = journal.keysWithPrefix(validationPrefix);
+        for (const key of executions.filter((value) => value.endsWith(':result'))) {
+          if (!journal.read(`${key.slice(0, -7)}:intent`)) {
+            holdValidation({ kind: 'receipt', failedCommand: 'Test execution ownership', executionSettled: false });
+          }
+        }
+        for (const key of executions.filter((value) => value.endsWith(':intent'))) {
+          const intent = journal.read(key);
+          const result = journal.read(`${key.slice(0, -7)}:result`);
+          if (!result || result.executionSettled !== true) {
+            if (intent?.binding?.item === item.key) lastCandidate = {
+              ...intent.candidate, headSha: intent.binding.headSha, baseSha: intent.binding.baseSha,
+            };
+            holdValidation(result ?? { kind: 'unknown', failedCommand: 'interrupted Test', executionSettled: false });
+          }
+        }
+        for (const key of journal.keysWithPrefix(`${item.key}:test:v1:`)) {
+          if (!verifiedTestExecution(journal.read(key))) {
+            holdValidation({ kind: 'receipt', failedCommand: 'Retained Test execution evidence', executionSettled: false });
+          }
+        }
+      };
+      const verifyValidationPolicy = async (baseSha) => {
+        if (!controllerValidation) return;
+        try {
+          await reality.resolveValidationPolicy({ worktree: scope.worktree, signal: ctx.signal,
+            baseSha, validation: args.validationSettings });
+        } catch (error) {
+          if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+          holdValidation({ kind: 'configuration', failedCommand: 'validation deadline configuration', executionSettled: true,
+            outputTail: 'Verify the readable regular .workloom/factory.json at the trusted base and the admitted runner defaults: version 1, phases map, and validation.timeoutMs/commandTimeouts with positive integer deadlines up to one hour.' });
+        }
+      };
 
       const reality = realityFactory({
         host: scope.host,
@@ -627,7 +688,7 @@ export function defineAutonomousWorkflow({
       };
 
       const finish = (fields, mergeRepository) => {
-        const outcome = {
+        const outcome = JSON.parse(JSON.stringify({
           engine: 'v2',
           runId: ctx.runId,
           issue: scope.issue,
@@ -644,7 +705,7 @@ export function defineAutonomousWorkflow({
             ...(planReview.handoff.reviewGaps?.length && { reviewGaps: planReview.handoff.reviewGaps }),
           } }),
           ...(fields.blocker ? { blocker: sanitizeText(fields.blocker) } : {}),
-        };
+        }));
         outcome.report = reporter.formatFinishTable(outcome, mergeRepository);
         try { ctx.log(outcome.report); } catch { /* Best-effort logging. */ }
         return outcome;
@@ -661,6 +722,11 @@ export function defineAutonomousWorkflow({
       });
 
       async function execute() {
+      if (args.validationSettings !== undefined && !controllerValidation) {
+        holdValidation({ kind: 'configuration', failedCommand: 'Unsupported admitted validation protocol', executionSettled: true });
+      }
+      if (controllerValidation && item) refreshEvidence();
+      assertValidationSettled();
       const pending = readDecision(journal, ctx.runId);
       if (pending) {
         return finish({ status: 'blocked', blocker: 'A journaled developer decision must be continued from the original parent.',
@@ -1022,10 +1088,14 @@ export function defineAutonomousWorkflow({
         if (!isCleanCheckout(current) || current.headSha !== headSha || !exactTree(current.headTree) || !exactTree(current.baseTree)) {
           throw new CandidateHold('Test requires an owned clean checkout with exact candidate and base tree identities.');
         }
-        const options = { ...checkout, headSha, baseSha, commands: args.validationCommands };
+        const options = { ...checkout, headSha, baseSha, commands: args.validationCommands,
+          ...(controllerValidation && { validation: args.validationSettings }) };
         const suite = await observed('Could not resolve exact-base Test requirements or candidate inputs', () => reality.resolveValidation(options));
         if (suite.ok !== true) {
           ctx.phase('Test');
+          if (controllerValidation && suite.kind !== 'test-failed') {
+            holdValidation({ ...suite, kind: suite.kind ?? 'configuration', executionSettled: true });
+          }
           return suite;
         }
         const labels = suite.commands.map(({ label }) => label);
@@ -1049,7 +1119,41 @@ export function defineAutonomousWorkflow({
         ctx.phase('Test');
         const started = now();
         verifyNotReset();
-        const result = await reality.runValidation({ ...options, suite });
+        const executionPrefix = `test-execution:v1:${digest(binding)}:`;
+        const execution = `${executionPrefix}${candidateKeys(executionPrefix).filter((key) => key.endsWith(':intent')).length + 1}`;
+        if (controllerValidation) {
+          assertValidationSettled();
+          candidateClaim(`${execution}:intent`, { binding, runId: ctx.runId, attempt: item.attempt,
+            candidate: JSON.parse(JSON.stringify({ ...lastCandidate, headSha, baseSha })) });
+        }
+        let result;
+        try {
+          result = await reality.runValidation({ ...options, suite });
+        } catch (error) {
+          if (controllerValidation) {
+            const interrupted = isHardAbort(error) || ctx.signal?.aborted;
+            const failure = { ok: false, kind: interrupted ? 'cancelled' : 'unknown',
+              executionSettled: error?.executionSettled === true, passed: [],
+              failedCommand: 'interrupted Test', outputTail: boundedText(error?.message, 2_500) };
+            if (interrupted) {
+              try { candidateClaim(`${execution}:result`, failure); }
+              catch { /* An unresolved intent still prevents replay; preserve the original abort. */ }
+            } else {
+              candidateClaim(`${execution}:result`, failure);
+              holdValidation(failure);
+            }
+          }
+          throw error;
+        }
+        if (controllerValidation) {
+          const observed = { ok: result.ok === true, kind: result.kind ?? (result.ok ? 'passed' : 'unknown'),
+            executionSettled: result.executionSettled === true, passed: result.passed ?? [],
+            failedCommand: result.failedCommand ?? null, outputTail: boundedText(result.outputTail, 8_192),
+            ...(Number.isSafeInteger(result.timeoutMs) && { timeoutMs: result.timeoutMs }) };
+          candidateClaim(`${execution}:result`, observed);
+          if (!observed.executionSettled || observed.ok && observed.kind !== 'passed' ||
+              !observed.ok && observed.kind !== 'test-failed') holdValidation(observed);
+        }
         const after = await requireUnchangedCheckout(current, baseSha, 'sync or repair after Test');
         if (after.headTree !== current.headTree || after.baseTree !== current.baseTree) {
           throw new CandidateHold('Checkout tree changed during Test; reconcile before another write.');
@@ -1058,7 +1162,8 @@ export function defineAutonomousWorkflow({
         if (!Array.isArray(result.passed) || !sameLenses(result.passed, labels)) {
           throw new CandidateHold('Test did not account for every resolved check; no positive validation receipt was recorded.');
         }
-        const receipt = { status: 'passed', binding, runId: ctx.runId, ...(item && { attempt: item.attempt }), passed: labels };
+        const receipt = { status: 'passed', binding, runId: ctx.runId, ...(item && { attempt: item.attempt }), passed: labels,
+          ...(controllerValidation && { execution: `${execution}:result` }) };
         if (!journalRecordFits(`${sourceKey}:${key}`, receipt)) {
           throw new CandidateHold('Complete Test result exceeds the journal bound; no positive validation receipt was recorded.');
         }
@@ -1584,6 +1689,7 @@ export function defineAutonomousWorkflow({
           candidateClaim('batch-created-checkout', { worktree: scope.worktree, branch: scope.branch });
         }
       }
+      await verifyValidationPolicy(scope.baseSha);
       const policyKey = item && args.admission && endpoint !== 'draft' &&
         item.key + ':delivery-policy:' + args.admission.request.id;
       if (policyKey && !journal.read(policyKey)) {
@@ -1631,6 +1737,7 @@ export function defineAutonomousWorkflow({
           initialSync.status !== 'up-to-date' && !recoveredConflict)) throw new CandidateHold('Candidate changed while checking the decision boundary.');
       const initialWt = recoveryCheckout || recoveredConflict
         ? await observeSync(initialSync, recoveryCheckout) : await readCheckout(initialSync.baseSha);
+      if (initialSync.baseSha !== scope.baseSha) await verifyValidationPolicy(initialSync.baseSha);
       if (item && existingPr?.state === 'open' && existingPr.headSha !== initialWt.headSha &&
           !await observed('Could not verify existing published candidate ancestry', () =>
             reality.isAncestor({ worktree: scope.worktree, fromSha: existingPr.headSha, toSha: initialWt.headSha, signal: ctx.signal }))) {
@@ -2101,9 +2208,7 @@ export function defineAutonomousWorkflow({
           reviewUrl = reviewRef.url;
           repairInputs = { baseSha, inputs: await readInputs() };
         } else if (evidence.phase === 'Test') {
-          ctx.phase('Test');
-          verifyNotReset();
-          const validation = await reality.runValidation({ ...checkout, baseSha, commands: args.validationCommands });
+          const validation = await testCandidate(initialWt, headSha, baseSha);
           if (!validation.ok) {
             nextTask = 'fix-tests';
             const failure = localFailure(validation);
@@ -2281,6 +2386,7 @@ export function defineAutonomousWorkflow({
             ? ctx.agent(
               builderPrompt({
                 issue,
+                controllerValidation,
                 repository: scope.repository,
                 plan: acceptedPlan,
                 planHandoff: planReview.handoff,
@@ -2295,6 +2401,7 @@ export function defineAutonomousWorkflow({
             : ctx.agent(
               addressPrompt({
                 issue,
+                controllerValidation,
                 repository: scope.repository,
                 plan: acceptedPlan,
                 planHandoff: planReview.handoff,

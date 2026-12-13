@@ -70,18 +70,19 @@ test('the root glossary has unique connected concepts, resolvable relationships 
     assert.equal(`${owner}/${repository}`, 'sebastienlevert/workloom');
     if (kind !== 'blob') continue;
     assert.match(revision, /^[a-f0-9]{40}$/, 'source evidence must pin its observed revision');
-    const currentParts = parts[0] === 'skills' && parts[1] === 'init-toolkit'
-      ? ['skills', 'init', ...parts.slice(2)] : parts;
+    const renamed = new Map([['init-toolkit', 'init'], ['new-adr', 'adr'], ['new-spec', 'spec'], ['new-issue', 'issue']]);
+    const currentParts = parts[0] === 'skills' && renamed.has(parts[1])
+      ? ['skills', renamed.get(parts[1]), ...parts.slice(2)] : parts;
     assert(existsSync(join(root, ...currentParts)), `missing repository evidence: ${target}`);
   }
 });
 
 test('existing owners and workspace routing share glossary terms without inheriting write authority', () => {
   const owners = [
-    'address', 'approve', 'clarify', 'factory', 'implement', 'init', 'investigate',
-    'merge', 'new-adr', 'new-epic', 'new-issue', 'new-spec', 'paper', 'plan-issue',
+    'address', 'adr', 'approve', 'clarify', 'factory', 'implement', 'init', 'investigate',
+    'issue', 'merge', 'new-epic', 'paper', 'plan-issue',
     'post', 'pr', 'prototype', 'prove', 'research-brief', 'resolve', 'review',
-    'setup-repo', 'ship', 'skill-eval', 'test-plan', 'triage', 'watch',
+    'setup-repo', 'ship', 'skill-eval', 'spec', 'test-plan', 'triage', 'watch',
   ];
   for (const name of owners) {
     const text = readFileSync(join(root, 'skills', name, 'SKILL.md'), 'utf8');

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, normalize, win32 } from 'node:path';
 import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../../skills/setup-repo/scripts/github-target.mjs';
-import { readFactoryConfig, resolveCorrectionBudget } from '../../../../skills/factory/scripts/phase-config.mjs';
+import { readFactoryConfig, resolveCorrectionBudget, validateValidationPolicy } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { factoryStartOptions, normalizeFactoryStart, routeFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
 import { digest } from '../journal.mjs';
 import { elicitFactoryDecision, executionModeHold } from '../human-input.mjs';
@@ -273,7 +273,6 @@ export const factoryCommandName = 'workloom-factory';
 export function createV2RequestAuthority(journal, { now = Date.now, confirm = elicitFactoryDecision } = {}) {
   let nativeCommand;
   const supplemental = new Map();
-  const batchConfirmations = new Map();
   const recent = (time) => Number.isFinite(time) && now() >= time && now() - time <= 300_000;
   const matches = (request, scope, action, unified) => {
     const selection = requestSelection(request.invocation, scope, unified);
@@ -363,21 +362,20 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       const events = await requestEvents(session);
       const explicitIndex = events.findLastIndex(userFactoryEvent);
       const nativeIndex = nativeCommand ? events.findIndex(({ id }) => id === nativeCommand.anchor) : -1;
-      const batchConfirmation = batchConfirmations.get(original?.batchId);
-      if (batchConfirmation?.renewed) {
-        if (digest(batchConfirmation.request) !== digest(original) || original.sessionId !== session.sessionId) {
-          throw new BatchHold('Renewed authority does not match the original batch.');
-        }
-        checkRequestCurrent(events, anchorIndex(events, batchConfirmation.anchor), batch, original, (text) => batchRead(text, batch));
-        return original;
-      }
-      if (original?.source) {
-        if (!batchConfirmation || digest(batchConfirmation.request) !== digest(original) ||
-            original.sessionId !== session.sessionId ||
-            nativeCommand?.request.id !== batchConfirmation.nativeCommandId) {
+        if (original?.source) {
+          const receipt = journal.read(`${confirmationKey(original)}:batch`);
+          if (!receipt) {
           throw new BatchHold('Original Factory batch confirmation is no longer verifiable.');
         }
-        checkRequestCurrent(events, anchorIndex(events, batchConfirmation.anchor), batch, original,
+          if (receipt.version !== 1 || receipt.request !== digest(original) || receipt.batch !== digest(batch) ||
+              original.sessionId !== session.sessionId) {
+            throw new BatchHold('The retained confirmation does not match the exact original Factory batch.');
+          }
+          const index = anchorIndex(events, receipt.anchor);
+          if (nativeCommand && nativeCommand.request.id !== original.id && nativeIndex >= index) {
+            throw new BatchHold('A newer native Factory command replaced the batch request.');
+          }
+          checkRequestCurrent(events, index, batch, original,
           (text) => batchRead(text, batch));
         return original;
       }
@@ -422,7 +420,12 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
         throw new BatchHold('Factory batch merge was not confirmed. No native run was started.');
       }
       invocation.signal?.throwIfAborted();
-      batchConfirmations.set(batch.id, { request: batch.request, anchor: original.anchor, nativeCommandId });
+      const current = await requestEvents(session);
+      checkRequestCurrent(current, anchorIndex(current, original.anchor), batch, batch.request, (text) => batchRead(text, batch));
+      invocation.signal?.throwIfAborted();
+      if (!journal.claim(`${confirmationKey(batch.request)}:batch`, {
+        version: 1, request: digest(batch.request), batch: digest(batch), anchor: original.anchor,
+      })) throw new BatchHold('The exact batch confirmation is already reserved; inspect its status.');
     },
     async recoverBatch({ session, batch, action, issue, signal }) {
       if (batch.request.sessionId !== session.sessionId || session.capabilities?.ui?.elicitation !== true ||
@@ -436,6 +439,9 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
         if (events.slice(original + 1).some((row) => revokesRequest(row) ||
             rootEvent(row) && row.type === 'session.snapshot_rewind')) {
           throw new BatchHold('The original batch authority was revoked or rewound; no merge recovery was started.');
+        }
+        if (!journal.claim(`${confirmationKey(batch.request)}:batch-renewal`, { batch: digest(batch), anchor })) {
+          throw new BatchHold('Native confirmation was already requested for this batch; inspect its original recovery.');
         }
       }
       const target = `${githubRoot(batch)} as ${batch.actor.login} (batch ${batch.id})`;
@@ -451,7 +457,10 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       signal?.throwIfAborted();
       const current = await requestEvents(session);
       checkRequestCurrent(current, anchorIndex(current, anchor), batch, batch.request, (text) => batchRead(text, batch));
-      if (!release) batchConfirmations.set(batch.id, { request: batch.request, anchor, renewed: true });
+      signal?.throwIfAborted();
+      if (!release && !journal.claim(`${confirmationKey(batch.request)}:batch`, {
+        version: 1, request: digest(batch.request), batch: digest(batch), anchor,
+      })) throw new BatchHold('The exact batch recovery confirmation is already reserved; inspect its status.');
     },
     async observe(input) {
       const { session, scope, action, original, invocation, expectedInvocation } = input;
@@ -1009,8 +1018,22 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         batchPlanRecovery = { runId: prior.runId, rounds, outstanding };
       }
     }
+    const validationSettings = predecessor ? predecessor.validationSettings : {
+      version: 1, defaults: readFactoryConfig().validation ?? { timeoutMs: 1_800_000 },
+    };
+    if (validationSettings !== undefined) {
+      assert(validationSettings?.version === 1, 'Unsupported admitted validation protocol.');
+      validateValidationPolicy(validationSettings.defaults);
+      assert(Number.isSafeInteger(validationSettings.defaults.timeoutMs), 'Admitted validation defaults require a finite deadline.');
+    }
+    assert(!predecessor || matching.every(({ reservation, record }) =>
+      digest(reservation.validationSettings ?? null) === digest(validationSettings ?? null) &&
+      digest(record.validationSettings ?? null) === digest(validationSettings ?? null) &&
+      digest(record.workflowArgs?.validationSettings ?? null) === digest(validationSettings ?? null)),
+    'Retained validation settings disagree with the original admission.');
     const binding = {
       scope,
+      ...(validationSettings && { validationSettings }),
       ...(admission ? { admission } : {}),
       ...(batchAdmission && { batchPolicyPin }),
       ...(batchRecovery?.released && { releasedBatchMember: batchRecovery.released }),
@@ -1246,7 +1269,8 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     if (!latest.reservation || digest(current) !== digest(latest) || resetRunFence(journal, record.runId) ||
         ![latest.reservation, record].every((row) => digest(row.scope) === digest(scope) &&
           digest(row.admission ?? null) === digest(admission ?? null) &&
-          digest(row.repairItem ?? null) === digest(record.repairItem ?? null)) ||
+          digest(row.repairItem ?? null) === digest(record.repairItem ?? null) &&
+          digest(row.validationSettings ?? null) === digest(record.workflowArgs?.validationSettings ?? null)) ||
         original?.sessionId !== session.sessionId || !Number.isSafeInteger(admission.actor?.id)) {
       throw new RecoveryHold('Original Factory reservation, authority or current owner could not be verified.');
     }
@@ -1355,7 +1379,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       };
       if (!settledHold) {
         const outcome = await resumeNativeAttempt({ session, journal, native: current,
-          automatic, signal, verifyCurrent });
+          batchId: batch?.id, automatic, signal, verifyCurrent });
         if (outcome.reason) return rememberHold(outcome.reason, outcome.status);
         return { ...reportRun({ ...current, ...outcome.native }, record, journal), recovery: outcome.status };
       }

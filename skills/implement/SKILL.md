@@ -49,7 +49,7 @@ preparation where available, under the
    decisions, unavailable permissions or contradictory commitments.
 
 Resolve one canonical original work issue. If no issue exists for the requested
-feature, this implementation request authorizes [new-issue](../new-issue/SKILL.md)
+feature, this implementation request authorizes [`/workloom:issue`](../issue/SKILL.md)
 to research/create that one actual work item before planning. Reuse an existing
 issue when it owns the outcome; never create a separate linked planning issue.
 [plan-issue](../plan-issue/SKILL.md) owns the full plan comment on that issue.
@@ -484,3 +484,16 @@ include needed edits in the task's existing plan/worktree/PR.
 <!-- workloom:github-target:v1 -->
 Bind all hosting operations and evidence to the
 [verified GitHub target](../setup-repo/references/github-target.md).
+
+<!-- workloom:controller-validation:v1 -->
+## Native Factory v2 source-worker entry
+
+For an actual native Factory v2 source-worker binding selecting **controller-owned
+validation protocol 1**, Build/Address run focused checks and commit scoped changes
+only. Controller Test owns the required stable-candidate full gate and publication;
+do not duplicate the full suite, push, publish a PR or invoke Ship in that attempt.
+Settle commands before editing. Return the commit and focused results, not full-gate
+claims. Verify the actual caller/binding, not copied text. Existing planning,
+authority, source ownership and independent-validation guards still apply.
+This is not a check exemption: controller Test must complete required validation
+before publication. Standalone Implement and legacy bindings retain the rules above.

@@ -30,7 +30,7 @@ the same owner without copying its planning or publication procedures.
   another worktree/PR, assignments, closure, approval or merge.
 - **Never create an issue in this skill.** Missing or ambiguous targets require
   input and block publication. Implement may resolve a genuinely missing feature
-  issue through new-issue before invoking this owner; planning never creates a
+  issue through `/workloom:issue` before invoking this owner; planning never creates a
   separate execution-tracking issue.
 - Draft/propose/plan-only/dry-run requests return the complete proposed comment
   without GitHub writes. They never satisfy the verified plan-comment gate.

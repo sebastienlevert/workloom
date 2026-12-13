@@ -354,11 +354,15 @@ function handoffBlock(handoff) {
     ...(handoff.reviewGaps?.length ? ['## Incomplete Plan review coverage', ...handoff.reviewGaps.map((gap) => `- ${gap}`)] : [])];
 }
 
-export function builderPrompt({ issue, repository, plan, worktree, branch, base, details, guidance, planHandoff }) {
+export function builderPrompt({ issue, repository, plan, worktree, branch, base, details, guidance, planHandoff, controllerValidation }) {
   return [
     `You are the Builder (Build phase) for ${repository}#${issue.number} in worktree ${worktree} (branch ${branch}, base ${base}).`,
     `Implement the ${planHandoff ? 'handed-off' : 'accepted'} plan completely in the task worktree. Add focused tests, run targeted checks, and commit your changes with a Conventional Commit message (no push, no PR creation — the controller handles pushing and PRs).`,
     'Work ONLY inside the assigned worktree. Never push directly to the base branch, never force-push, never merge the PR, and never weaken tests or gates to appear green.',
+    ...(controllerValidation ? [
+      'Native Factory v2 controller-owned validation protocol 1: the controller Test phase owns required full-suite validation and publication. This is a source-worker attempt, not a standalone Implement delivery.',
+      'Run focused checks only during this source attempt; do not run the full suite or duplicate the controller gate when loading Implement. Run one command at a time and wait for its settlement before editing or committing. Return the commit and focused-check results; worker prose cannot satisfy the full gate.',
+    ] : []),
     'Preserve applicable existing checks. An unrelated improvement or optional new executor is not a prerequisite for Build. If an actual blocker applies, identify the source, impact and next action.',
     'Keep private plan text and review evidence out of committed files and worker summaries.',
     'Set blocked=true ONLY if an external permission, missing credential, or unresolvable contradiction prevents proceeding; explain concretely in reason.',
@@ -382,11 +386,17 @@ const addressInstructions = {
   'clean-dirty': 'Review, stage, and commit (or clean) the uncommitted working-tree changes so the worktree is clean before validation.',
 };
 
-export function addressPrompt({ issue, repository, plan, worktree, branch, base, taskKind, details, reviewHistory, guidance, planHandoff }) {
+export function addressPrompt({ issue, repository, plan, worktree, branch, base, taskKind, details, reviewHistory, guidance, planHandoff, controllerValidation }) {
   const historyBlock = formatReviewHistory(reviewHistory);
   return [
     `You are the Address engineer (Address phase: ${taskKind}) for ${repository}#${issue.number} in worktree ${worktree} (branch ${branch}, base ${base}).`,
-    addressInstructions[taskKind] ?? addressInstructions['fix-review'],
+    controllerValidation && taskKind === 'fix-tests'
+      ? 'Diagnose the named settled validation failure, correct an evidenced in-scope defect, and verify it with focused checks before committing. Controller Test performs the complete required gate.'
+      : addressInstructions[taskKind] ?? addressInstructions['fix-review'],
+    ...(controllerValidation ? [
+      'Native Factory v2 controller-owned validation protocol 1: this is a source-worker attempt. The controller Test phase owns required full-suite validation and publication; use the corresponding native-worker entry when loading Address or Implement.',
+      'Diagnose the named settled failure and change source only for an evidenced in-scope defect. Run focused checks only, not the full suite or a duplicate final gate. Settle each command before editing or committing; return the scoped commit and focused-check results without pushing or posting.',
+    ] : []),
     ...(taskKind === 'fix-review' ? ['Group symptoms with a common cause into one coherent repair; do not edit unrelated code.'] : []),
     'Work ONLY inside the assigned worktree. Never push directly to the base branch, never force-push, never merge the PR, and never weaken tests or gates to appear green.',
     'Fix the named in-scope defect or applicable requirement. Do not promote unrelated advice into another prerequisite.',
