@@ -199,7 +199,7 @@ test('repository policy gates actual text, tooling and lifecycle changes on curr
   const decide = (files, risk, signoff, extra) => evaluatePolicy(policy, input(files, risk, signoff, extra));
 
   await t.test('bounded ordinary text permits automation without inventing a native approval', () => {
-    const result = decide(['README.md', 'docs/guide.md', 'skills/new-spec/references/wording.md']);
+    const result = decide(['README.md', 'docs/guide.md', 'skills/spec/references/wording.md']);
     assert.equal(result.automationApprovalAllowed, true);
     assert.equal(result.policySatisfied, true);
     assert.equal(result.rules[0].seats[0].filled[0], author.login);

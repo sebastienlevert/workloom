@@ -9,6 +9,11 @@ Browse the [Workloom documentation site](https://sebastienlevert.github.io/workl
 for the full skill catalog and Factory walkthrough. You don't need to install
 Workloom to read the site.
 
+For repository work, start with the [specification index](specs/README.md) for
+observed capability contracts or the [ADR index](adr/README.md) for significant
+choices and their evidence. The guide and [glossary](GLOSSARY.md) still own
+workflow guidance and vocabulary, respectively.
+
 ## Which command should I use?
 
 | Starting point | Command and expected result |
@@ -16,6 +21,9 @@ Workloom to read the site.
 | One change to implement | [`/implement`](skills/implement/SKILL.md) delivers a draft PR. |
 | An ordered list of issues | [`/workloom:factory`](skills/factory/SKILL.md) selects a supported route and works through the list in order by default. Without delivery flags it stops at a draft PR per issue. |
 | An existing PR | [`/ship`](skills/ship/SKILL.md) targets merge by default, but only after the required gates pass. Use `--mode draft` to stop at draft delivery instead. |
+| A tracker for a piece of work | [`/workloom:issue`](skills/issue/SKILL.md) researches, drafts, or creates a scoped issue. |
+| A capability contract | [`/workloom:spec`](skills/spec/SKILL.md) authors a spec or recovers observed behavior. |
+| A significant architectural choice | [`/workloom:adr`](skills/adr/SKILL.md) records the decision and its tradeoffs or recovers existing decision evidence. |
 
 The optional [shared Markdown store](docs/second-brain.md) gives local callers
 one user-configured collection without requiring a Factory or Copilot session.
@@ -28,11 +36,11 @@ one user-configured collection without requiring a Factory or Copilot session.
 | [setup-repo](skills/setup-repo/SKILL.md) | Set up a repository and sibling worktrees. |
 | [glossary](skills/glossary/SKILL.md) | Create, consult, maintain, or reverse-engineer connected project vocabulary in root GLOSSARY.md. |
 | [clarify](skills/clarify/SKILL.md) | Interview for missing ADR, epic, or issue context and confirm an artifact-ready brief. |
-| [new-issue](skills/new-issue/SKILL.md) | Research, draft, or create an issue with automatic impact triage and project-native priority. |
+| [issue](skills/issue/SKILL.md) | Research, draft, or create an issue with automatic impact triage and project-native priority. |
 | [plan-issue](skills/plan-issue/SKILL.md) | Post and maintain the full implementation plan in a comment on the original issue. |
 | [new-epic](skills/new-epic/SKILL.md) | Break an outcome into a scoped epic. |
-| [new-spec](skills/new-spec/SKILL.md) | Write a project-native specification. |
-| [new-adr](skills/new-adr/SKILL.md) | Record an architectural decision and its tradeoffs. |
+| [spec](skills/spec/SKILL.md) | Author or reverse-engineer project-native behavioral specs. |
+| [adr](skills/adr/SKILL.md) | Author or reverse-engineer significant architectural decisions. |
 | [investigate](skills/investigate/SKILL.md) | Trace a failure and establish its root cause. |
 | [test-plan](skills/test-plan/SKILL.md) | Plan focused, risk-based verification. |
 | [implement](skills/implement/SKILL.md) | Verify a full-plan comment on the work issue first, then deliver validated code and a draft PR. |
@@ -42,7 +50,7 @@ one user-configured collection without requiring a Factory or Copilot session.
 | [review](skills/review/SKILL.md) | Review code, contracts, and follow-up fixes. |
 | [prove](skills/prove/SKILL.md) | Demonstrate acceptance with real experience evidence and PR-hosted proof. |
 | [skill-eval](skills/skill-eval/SKILL.md) | Compare an explicitly selected workflow with a baseline using outcomes and effort. |
-| [triage](skills/triage/SKILL.md) | Assess new-issue impact/priority, rank or publish a backlog, recommend next X work, and assess review feedback. |
+| [triage](skills/triage/SKILL.md) | Assess a new issue's impact/priority, rank or publish a backlog, recommend next X work, and assess review feedback. |
 | [post](skills/post/SKILL.md) | Publish reviewed findings at their PR diff lines. |
 | [address](skills/address/SKILL.md) | Fix feedback and conflicts on one PR or your own open PRs in one repository. |
 | [resolve](skills/resolve/SKILL.md) | Merge target advances into the PR branch, reconcile conflicts, and reply with evidence. |
@@ -71,13 +79,22 @@ Keep identifiers, source text, facts, uncertainty and authority unchanged.
 The guide references ASD-STE100 Issue 9 and RFC 2119/8174; it does not bundle the
 standard or claim formal compliance.
 
-`new-issue` automatically invokes creation triage: assess impact against the
+`/workloom:issue` automatically invokes creation triage: assess impact against the
 authorized board/backlog, then apply the project's existing priority field/options
 or labels only to the verified new issue. Missing or inaccessible priority policy
 is reported as **priority pending**, not invented metadata or a reason to create
 the issue again. Drafts and duplicates cause no priority writes. Approved epic
 parents/children use the same creation owner; ordinary backlog/review triage stays
 advisory unless its own publication was explicitly authorized.
+
+Use `/workloom:spec --reverse-engineer` or `/workloom:adr --reverse-engineer`
+to recover contracts or decisions from the authorized repository and revision.
+Both default to a read-only, repository-wide draft. Add `--scope <capability>`
+to focus the recovery or `--draft` to explicitly prohibit writes. Use `--write`
+to request persistence. In-task writes reuse the assigned issue, worktree and
+PR; standalone writes use one fresh-base draft PR and a qualifying closing
+issue. A spec describes behavior; an ADR separates what shipped from why it
+was chosen and whether it was approved.
 
 `/glossary` creates or maintains the authorized repository's root `GLOSSARY.md`;
 `/glossary reverse-engineer <scope>` derives terms, aliases, relationships and
@@ -112,7 +129,7 @@ Standalone `/clarify` stops at the brief and publishes nothing.
 issue owns the outcome; one owned comment holds its complete current plan.
 `/plan-issue` never creates an issue or overwrites the issue body. Updates and
 resume verify/edit that same comment by exact ID, not the last comment or a new
-linked tracker. If implementation has no work issue, `/new-issue` creates one
+linked tracker. If implementation has no work issue, `/workloom:issue` creates one
 real feature issue before planning; no additional planning issue is created.
 Read-only planning publishes nothing. Historical issue-body plans are preserved,
 not silently deleted or treated as the new comment receipt.
@@ -130,7 +147,7 @@ Reports add no worker, timer, telemetry setup, spending limit or delivery gate.
 PR publication always uses Conventional Commit subjects/titles and at least one
 real `Closes #ID` line in the body. Reuse the qualifying original work issue first;
 when none exists, explicit publication creates one scoped delivery-tracking issue
-through `new-issue`. Partial issues and epics remain non-closing references.
+through `/workloom:issue`. Partial issues and epics remain non-closing references.
 Assessment/ready-only modes create no issues or edit metadata, and publication
 does not rewrite existing history. Closing linkage is verified, not assumed.
 

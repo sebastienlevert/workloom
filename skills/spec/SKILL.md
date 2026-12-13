@@ -1,25 +1,66 @@
 ---
-name: new-spec
+name: spec
 description: >
   Research and author or update a focused specification in any project, following
   its contracts, document conventions, and acceptance criteria. Use for "new spec",
-  "write a spec", "specify this feature", or "update this specification". Persisted
-  repository changes use a dedicated worktree from a refreshed base and finish
-  with validation and a draft PR. Draft-only requests remain in chat.
+  "write a spec", "specify this feature", or "update this specification". Use
+  --reverse-engineer to recover observed contracts across a repository or for
+  one capability. Draft-only work stays in chat. Authorized standalone writes
+  use a fresh-base worktree and one draft PR.
 ---
 
-# New spec
+# Specification
 
 Write an implementable behavioral contract, not an implementation diary.
 Use project-native formats and preserve established requirements. Do not require
 a specific framework, document generator, diagramming tool, or spec per issue.
 
+## Reverse-engineer existing behavior
+
+Use `/workloom:spec --reverse-engineer [--scope <capability>] [--draft | --write]`.
+Without `--scope`, inventory the entire authorized repository. With a scope,
+cover that capability and only the dependencies needed to explain its boundaries.
+Use the [shared recovery workflow](references/reverse-engineering.md) to bind the
+source revision, trace evidence, reuse governing documents, and report coverage.
+
+- Keep the repository's governing specs, IDs, status, templates and navigation.
+  Update the owning spec for the same contract. If no convention applies, use
+  one `specs/` Markdown location with `specs/README.md` as its coverage index.
+  Split distinct capabilities into focused contracts rather than one file per
+  source file or issue.
+- For each capability, describe **observed behavior at the source revision**:
+  entry points, inputs/defaults, outputs, state/lifecycle, boundaries, permissions
+  and material failure behavior. Cite the implementation and verification
+  evidence and include actionable positive and negative checks. Label checks
+  actually run separately from checks a future implementer can run.
+- Keep **approved requirements** separate. Cite the governing record and keep
+  its force and status. Label interpretation, conflicting evidence, unknowns
+  and proposed or future work separately. If the implementation differs from
+  the governing contract, show both with evidence; do not rewrite the requirement
+  to fit the code. Issue intent is not proof of shipped behavior.
+- Report intended document updates and coverage gaps in a read-only draft.
+  An explicit `--draft` or chat-only request takes precedence; reverse
+  engineering defaults to a read-only draft without explicit write authority.
+  Discovery is not publication authority.
+
+For authorized in-task writes, reuse the bound issue, worktree and PR and
+return the document changes to the caller; do not create or publish a separate
+delivery. For authorized standalone writes (`--write` or an explicit request
+to persist), use sections 1, 2 and 4 below, rechecking evidence at the refreshed
+base as described in the shared workflow. Deliver the entire scoped set in one
+draft PR against one qualifying closing issue. Do not create an issue or PR per
+spec or change application code.
+
+See [Workloom's recovered specification index](../../specs/README.md) for an
+example of a repository-wide coverage map.
+
 ## 1. Establish scope and the existing contract
 
 1. Resolve the original request, intended repository, related issue/epic, audience
    and requested deliverable. A chat-only draft does not authorize file changes,
-   commits, or publication. `/new-spec <request>` or an explicit request to persist
-   a spec in the resolved repo authorizes the scoped branch and draft PR,
+   commits, or publication. In ordinary authoring, `/workloom:spec <request>` or
+   an explicit request to persist a spec in the resolved repo authorizes the
+   scoped branch and draft PR,
    including one missing scoped delivery issue under
    [pr's closing contract](../pr/SKILL.md#issue-closure). Reuse a qualifying
    existing issue first; a chat-only draft creates none.
@@ -106,7 +147,7 @@ invent ADRs for routine local design choices.
    No application build is needed for prose alone unless the project requires
    it. Distinguish document validation from implementation verification.
 3. Resolve the closing issue before committing/publishing: reuse a qualifying
-   issue, or obtain the one missing document-delivery issue through new-issue
+   issue, or obtain the one missing document-delivery issue through [`/workloom:issue`](../issue/SKILL.md)
    under [pr's closing contract](../pr/SKILL.md#issue-closure).
    Stage only owned files, inspect the exact diff, and commit using project
    types/scopes within the [Conventional Commit contract](../pr/SKILL.md#conventional-publication)

@@ -25,11 +25,11 @@ Do not create a policy file or rewrite existing instructions to apply this guide
 | Clone or change checkout layout | `setup-repo`: only when requested; preserve existing work and use the registered layout. |
 | Align project vocabulary | `glossary`: consult root GLOSSARY.md read-only, reuse canonical terms/revision and keep missing terms proposed unless scoped document writes are authorized. |
 | Clarify artifact context | `clarify`: resolve material ADR/epic/issue gaps, retain settled decisions and confirm the brief without expanding publication authority. |
-| Create planning records | `new-issue`, `new-epic`: create only authorized records and apply creation triage using existing native priority; missing mapping stays pending. |
+| Create planning records | `/workloom:issue`, `new-epic`: create only authorized records and apply creation triage using existing native priority; missing mapping stays pending. |
 | Select executable work | `triage`: honor priorities, acceptance, dependencies and active ownership; explain blocked alternatives. |
 | Understand an unclear failure | `investigate`: establish evidence and root cause before proposing a fix. |
 | Plan an implementation | `plan-issue`: publish and verify the complete plan comment on the original issue before implementation edits; never create a separate planning issue or overwrite its body. |
-| Settle a necessary contract or decision | `new-spec`, `new-adr`: use only when the change needs them; unresolved decisions remain blockers. |
+| Settle a necessary contract or decision | `/workloom:spec`, `/workloom:adr`: use only when the change needs them; unresolved decisions remain blockers. |
 | Implement the requested change | `implement`: refresh the actual base, isolate work, validate the outcome, push and open a draft PR. |
 | Plan verification | `test-plan`: reuse implementation's risk-based plan and existing commands, not a second planning session. |
 | Review and address feedback | `review`, `triage`, `address`: bind findings to the actual revision, assess the concern and fix only authorized scope. |

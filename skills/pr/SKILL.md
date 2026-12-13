@@ -159,12 +159,12 @@ ready-only requests and plan/dry-run modes never grant issue-creation authority.
   work issue before planning: do not create a second tracking issue for the same work.
   Search/reconcile existing task ownership; failed or incomplete reads are
   unknown, not proof that a new issue is needed.
-- Invoke the actual [new-issue](../new-issue/SKILL.md) owner with the exact
+- Invoke the actual [`/workloom:issue`](../issue/SKILL.md) owner with the exact
   repository, original publication request/actor, authorized finished scope and
   explicit single-issue creation authority. Its body records the real outcome,
   acceptance, related source links and observed/proposed verification. A generic
   dummy issue or invented customer requirement is not a substitute.
-- New-issue owns deduplication, creation and full readback. Recover the same
+- `/workloom:issue` owns deduplication, creation and full readback. Recover the same
   task-bound issue after interruption or uncertain creation; never create a
   second copy because the first response was missing. Verify its canonical
   identity, open state, full scoped body and receipt before using the closing link.
@@ -212,7 +212,7 @@ another skill invocation or second pipeline.
   revalidate affected work. Do not force-push or rewrite published history.
 - Resolve the Conventional Commit and closing-issue prerequisites before
   committing or pushing. Reuse the caller's issue or obtain one verified missing
-  issue through new-issue. For a reused PR under publication authority, correct
+  issue through `/workloom:issue`. For a reused PR under publication authority, correct
   only its task-owned title and closing metadata.
 - Stage only owned paths, inspect the staged diff/whitespace, and create
   Conventional Commit subjects with applicable attribution. Never amend by default.
