@@ -3693,6 +3693,222 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
   const reportFinding = (row) => cleanReview({
     verdict: 'changes_requested', findings: [row.finding], observations: [row],
   });
+  const correctionRow = (disposition, extra = {}) => ({
+    ...checkpoint, finding: 'The retirement precondition is unverified.',
+    correction: {
+      key: 'retirement-precondition', severity: 'P1', disposition, location: 'watch.mjs:10',
+      rationale: 'Missing acceptance on the owned checkpoint lifecycle.', untested: 'Other lifecycle paths.',
+      ...(disposition === 'source'
+        ? { fix: 'Check the owned checkpoint before retiring.', check: {
+          negative: 'invalid checkpoint is rejected', positive: 'verified checkpoint is retired',
+          failure: 'Checkpoint removed without verification',
+        } }
+        : { missing: 'Provider evidence for effective worker restrictions', owner: 'worker provider',
+          reopen: 'Supply an exact-head checked receipt', provider: { kind: 'check-run', name: 'worker restriction', appId: 29 } }),
+      ...extra,
+    },
+  });
+
+  test('#140 runner holds unchanged external evidence and reopens once from its live provider', async () => {
+    const row = correctionRow('external');
+    const fx = beginRepairScenario({ maximum: 3, gitRuntime(io, state) {
+      return { ...io, async readCorrectionPrerequisite({ provider, headSha }) {
+        assert.deepEqual(provider, row.correction.provider);
+        return state.liveReceipt ? { evidence: digest('live exact receipt'), headSha } : null;
+      } };
+    } });
+    let address = 0, panels = 0;
+    const handler = async (prompt, { label }) => {
+      if (label.includes(':build:')) return buildHead(fx.state);
+      if (label.includes(':address:')) { address++; assert.fail('No source writes for an external prerequisite'); }
+      if (!label.includes(':architecture:')) return cleanReview();
+      panels++;
+      if (panels === 1) return { ...reportFinding(row), verdict: 'blocked' };
+      assert.match(prompt, /exact-head prerequisite receipts/);
+      return cleanReview({ dispositions: resolvePrior(prompt) });
+    };
+    const first = await fx.run(await fx.start(), handler);
+    assert.equal(first.status, 'blocked', first.blocker);
+    assert.match(first.blocker, /external prerequisite remains unverified/);
+    const same = await fx.run(await fx.start(), handler);
+    assert.equal(same.status, 'blocked', same.blocker);
+    assert.equal(same.repairs.remaining, 3);
+    assert.deepEqual([address, panels, fx.state.reviews.length, fx.state.comments.length], [0, 1, 1, 0]);
+    fx.state.liveReceipt = true;
+    fx.state.policy = 'changed after first review';
+    const changedPolicy = await fx.run(await fx.start(), handler);
+    assert.equal(changedPolicy.status, 'blocked', changedPolicy.blocker);
+    assert.deepEqual([address, panels, fx.state.reviews.length, fx.state.comments.length], [0, 1, 1, 0]);
+    delete fx.state.policy;
+    const reopened = await fx.run(await fx.start(), handler);
+    assert.equal(reopened.status, 'verified-draft', reopened.blocker);
+    assert.deepEqual([address, panels, fx.state.reviews.length, fx.state.comments.length], [0, 2, 2, 1]);
+  });
+
+  test('#140 runner groups blockers, observes both paths before the fresh panel and tracks P2 once', async () => {
+    const one = correctionRow('source', { severity: 'P0' });
+    const two = { ...correctionRow('source', { key: 'missing-retirement-disposition' }), finding: 'Retirement lacks a retained disposition.' };
+    const p2 = { ...correctionRow('source', { key: 'retirement-log-clarity', severity: 'P2',
+      verification: 'Inspect the log after successful retirement.' }), finding: 'Retirement logging could be clearer.' };
+    const events = [];
+    const fx = beginRepairScenario({ maximum: 1, scope: makeScope({ issue: 140, endpoint: 'ready' }), readDiff: (_, params) => ({
+      files: ['watch.mjs'], patch: params.baseSha === BASE_SHA ? fullPatch : repairPatch, truncated: false,
+    }), gitRuntime(io, state) {
+      return {
+        ...io,
+        async resolveCorrectionValidation({ selectors }) {
+          return { ok: true, validation: { version: 1 },
+            commands: selectors.map((label) => ({ label, file: 'node', args: [label] })) };
+        },
+        async readBatchIssue(number) { return state.followups?.get(number) ?? io.readIssue(number); },
+      };
+    }, runValidation(state, { suite }) {
+      const [check] = suite.commands;
+      if (check.file !== 'node') return { ok: true, passed: suite.commands.map(({ label }) => label) };
+      events.push(`${state.headSha === HEAD_SHA_1 ? 'original' : 'fixed'}:${check.label}`);
+      return state.headSha === HEAD_SHA_1
+        ? { ok: false, outputTail: one.correction.check.failure }
+        : { ok: true, passed: [check.label] };
+    } });
+    fx.state.followups = new Map();
+    const handler = async (prompt, { label }) => {
+      if (label.includes(':build:')) return buildHead(fx.state);
+      if (label.includes(':address:')) {
+        events.push('repair');
+        assert.match(prompt, /Repair only invariant verified-checkpoint-retirement/);
+        assert.ok(prompt.indexOf('[P0/source]') < prompt.indexOf('[P1/source]'));
+        assert.doesNotMatch(prompt.split('Repair only invariant').at(-1), /\[P2\/source\]/);
+        return buildHead(fx.state, HEAD_SHA_2);
+      }
+      if (label.startsWith('v2:p2:')) {
+        events.push('issue-owner');
+        const marker = prompt.match(/<!-- workloom:p2:[a-f0-9]{64} -->/)[0];
+        fx.state.followups.set(43, { number: 43, state: 'open', url: `${PUBLIC_ROOT}/issues/43`, body: marker });
+        return { number: 43 };
+      }
+      if (!label.includes(':architecture:')) return cleanReview();
+      events.push('panel');
+      if (label.includes('panel-1:')) {
+        const rows = [two, p2, one, { ...p2, finding: 'Same logging improvement described differently.' }];
+        return cleanReview({ verdict: 'changes_requested', findings: rows.map(({ finding }) => finding), observations: rows });
+      }
+      return cleanReview({ dispositions: resolvePrior(prompt)
+        .filter(({ id }) => [one, two].some(({ finding }) => architectureFindingId(finding) === id)) });
+    };
+    const result = await fx.run(await fx.start(), handler);
+    assert.equal(result.status, 'verified-ready', result.blocker);
+    assert.equal(result.repairs.consumed, 1);
+    assert.deepEqual(events, ['panel', 'original:invalid checkpoint is rejected', 'repair',
+      'fixed:invalid checkpoint is rejected', 'fixed:verified checkpoint is retired', 'panel', 'issue-owner']);
+    assert.equal(fx.state.reviews.length, 2);
+    assert.equal(fx.state.comments.length, 1);
+    assert.equal(fx.state.readyCalls, 1);
+    assert.equal(fx.state.mergeCalls, 0);
+    assert.equal(result.followups[0].url, `${PUBLIC_ROOT}/issues/43`);
+    assert.match(fx.state.reviews[0].body, /P0\/source[\s\S]*P1\/source|P1\/source[\s\S]*P0\/source/);
+  });
+
+  test('#140 P2 tracking reconciles an uncertain create without touching candidate or publication', async () => {
+    const row = correctionRow('source', { severity: 'P2', verification: 'Inspect the independent log event.' });
+    let recorded, creations = 0, reconciliations = 0;
+    const fx = beginRepairScenario({ maximum: 1, readDiff: () => ({ files: ['watch.mjs'], patch: fullPatch, truncated: false }),
+      gitRuntime(io) { return { ...io, async readBatchIssue() { return recorded; } }; } });
+    const handler = async (prompt, { label }) => {
+      if (label.includes(':build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:p2:track:')) {
+        creations++;
+        recorded = { number: 43, state: 'open', url: `${PUBLIC_ROOT}/issues/43`,
+          body: prompt.match(/<!-- workloom:p2:[a-f0-9]{64} -->/)[0] };
+        throw new Error('Issue response lost after creation');
+      }
+      if (label.startsWith('v2:p2:reconcile:')) {
+        reconciliations++;
+        assert.match(prompt, /never create or update/);
+        return { number: 43 };
+      }
+      assert.doesNotMatch(label, /address/);
+      return label.includes(':architecture:') ? reportFinding(row) : cleanReview();
+    };
+    const first = await fx.run(await fx.start(), handler);
+    assert.equal(first.status, 'verified-draft', first.blocker);
+    assert.equal(first.followups[0].status, 'tracking-gap');
+    const second = await fx.run(await fx.start(), handler);
+    assert.equal(second.status, 'verified-draft', second.blocker);
+    assert.equal(second.followups[0].url, recorded.url);
+    assert.deepEqual([creations, reconciliations, fx.state.reviews.length, fx.state.comments.length, second.repairs.consumed],
+      [1, 1, 1, 1, 0]);
+  });
+
+  test('#140 unchanged evidence ends the runner loop without another source correction or panel', async () => {
+    const row = correctionRow('external', { provider: undefined });
+    const fx = beginRepairScenario({ maximum: 2, readDiff: (_, params) => ({
+      files: ['watch.mjs'], patch: params.baseSha === BASE_SHA ? fullPatch : repairPatch, truncated: false,
+    }) });
+    const onWorker = async (_prompt, { label }) => {
+      if (label.includes(':build:')) return buildHead(fx.state);
+      if (label.includes(':address:')) return buildHead(fx.state, fx.state.headSha === HEAD_SHA_1 ? HEAD_SHA_2 : INPUT_SHA);
+      return label.includes(':architecture:') ? reportFinding(row) : cleanReview();
+    };
+    const result = await fx.run(await fx.start(), onWorker);
+    assert.equal(result.status, 'blocked', result.blocker);
+    assert.equal(fx.state.comments.length, 0);
+    const measured = [result.repairs.consumed, result.reviewPanels.full, result.reviewPanels.delta, fx.state.reviews.length];
+    assert.deepEqual(measured, [0, 1, 0, 1], `synthetic correction/full/delta/published counts: ${measured.join('/')}`);
+  });
+
+  test('#140 the fixable fixture keeps its required panel and adds decisive behavior checks', async () => {
+    const row = correctionRow('source');
+    const checks = [];
+    const fx = beginRepairScenario({ maximum: 2, readDiff: (_, params) => ({
+      files: ['watch.mjs'], patch: params.baseSha === BASE_SHA ? fullPatch : repairPatch, truncated: false,
+    }), gitRuntime(io) {
+      return { ...io, async resolveCorrectionValidation({ selectors }) {
+        return { ok: true, validation: { version: 1 },
+          commands: selectors.map((label) => ({ label, file: 'node', args: [label] })) };
+      } };
+    }, runValidation(state, { suite }) {
+      const [check] = suite.commands;
+      if (check.file !== 'node') return { ok: true, passed: suite.commands.map(({ label }) => label) };
+      checks.push(check.label);
+      return state.headSha === HEAD_SHA_1 ? { ok: false, outputTail: row.correction.check.failure }
+        : { ok: true, passed: [check.label] };
+    } });
+    const result = await fx.run(await fx.start(), async (prompt, { label }) => {
+      if (label.includes(':build:')) return buildHead(fx.state);
+      if (label.includes(':address:')) return buildHead(fx.state, HEAD_SHA_2);
+      if (!label.includes(':architecture:')) return cleanReview();
+      return label.includes('panel-1:') ? reportFinding(row) : cleanReview({ dispositions: resolvePrior(prompt) });
+    });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    const measured = [result.repairs.consumed, result.reviewPanels.full, result.reviewPanels.delta, checks.length, fx.state.comments.length];
+    assert.deepEqual(measured, [1, 1, 1, 3, 1], `synthetic correction/full/delta/focused/proof counts: ${measured.join('/')}`);
+  });
+
+  test('#140 an unsettled decisive check never authorizes a writer or another panel', async () => {
+    const row = correctionRow('source');
+    let starts = 0;
+    const fx = beginRepairScenario({ maximum: 2, gitRuntime(io) {
+      return { ...io, async resolveCorrectionValidation({ selectors }) {
+        return { ok: true, validation: { version: 1 },
+          commands: selectors.map((label) => ({ label, file: 'node', args: [label] })) };
+      } };
+    }, runValidation(_state, { suite }) {
+      if (suite.commands[0].file !== 'node') return { ok: true, passed: suite.commands.map(({ label }) => label) };
+      starts++;
+      return { ok: false, kind: 'unknown', executionSettled: false };
+    } });
+    const handler = async (_prompt, { label }) => {
+      if (label.includes(':build:')) return buildHead(fx.state);
+      assert.doesNotMatch(label, /address/);
+      return label.includes(':architecture:') ? reportFinding(row) : cleanReview();
+    };
+    const first = await fx.run(await fx.start(), handler);
+    assert.equal(first.status, 'blocked', first.blocker);
+    const second = await fx.run(await fx.start(), handler);
+    assert.equal(second.status, 'blocked', second.blocker);
+    assert.match(second.blocker, /execution is unverified/);
+    assert.deepEqual([starts, fx.state.reviews.length, second.repairs.consumed], [1, 1, 0]);
+  });
   const openCandidate = (headSha = HEAD_SHA_1) => ({
     number: 101, url: `${PUBLIC_ROOT}/pull/101`, nodeId: 'PR_101', state: 'open',
     isDraft: true, headSha, baseRef: 'main', baseSha: BASE_SHA,

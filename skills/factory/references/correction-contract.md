@@ -64,6 +64,49 @@ do not relabel retries as investigation to avoid the cap.
    making verified progress. Do not declare progress from another commit,
    renamed finding or a green unrelated check. Stop immediately on the endpoint.
 
+### Admit a Council finding before spending a cycle
+
+Record the exact candidate (including base and applicable policy inputs) and,
+for each distinct finding, its stable finding key and invariant, location,
+trigger, expected and observed behavior, credible evidence, impact/severity
+rationale and untested assumptions. Preserve distinct findings and conflicting
+observations when grouping. Classify P0 (critical), P1 (material) and P2
+(verified but not required for delivery). Unsupported advisory text is not
+a source defect. A failed required gate cannot be classified P2.
+
+Use the existing owner for each disposition. Refresh a stale or missing
+receipt read-only. Hold an outside prerequisite with the missing evidence,
+the responsible owner (or the ownership gap), and the condition that reopens
+it. A supported path, fixture, worker's declaration, or green unrelated check
+is not live verification. Do not dispatch another repair or panel on unchanged
+missing evidence. A new eligible live receipt can reopen the Council once;
+preserve the original owner, authority, and budgets.
+
+For source defects, select a coherent group in P0/P1 order. Give one Address
+worker all related findings, the invariant and the decisive invalid and valid
+entry-point cases. Verify the negative reproduction before dispatch and verify
+rejection of the invalid case and acceptance of the valid case on the changed
+candidate before a fresh independent panel. Keep unrelated unresolved findings
+visible. Reuse only exact input-matched evidence. A new commit, reformatted
+finding, different model or structurally accepted replan never substitutes for
+a new causal observation or materially changed input. Unknown write effects
+require read-only reconciliation, never a retry or a refunded cycle.
+
+The native runner executes bounded tracked `node:test` selectors under the
+admitted Test policy. An unavailable decisive selector or prerequisite provider
+is a read-only evidence gap, not authorization to execute model-provided shell
+commands. These checks never replace full Test, independent review, Prove,
+or the exact-head endpoint gates.
+
+After blocking work, hand deferred verified P2 findings to the existing
+[issue owner](../../issue/SKILL.md) through repository policy. Reuse or file one
+same-repository issue per distinct underlying finding, with publishable evidence,
+impact, verification and canonical review/PR link. Record the link in the
+delivery handoff; reconcile uncertain creation read-only before a retry. If
+the owner cannot file or independently verify publishable evidence, record the
+tracking gap separately. P2 cannot authorize a correction, another panel,
+implementation of the follow-up, or a change to approval/proof/merge eligibility.
+
 ## Separate productive work from a stalled cause
 
 The [process contract](process-contract.md) adds a separate related-invariant
@@ -90,6 +133,8 @@ already-working candidate and eligible closure under existing gates; it does
 not authorize another fix. One evidenced transient CI rerun retains the
 existing separate allowance, never an endless test-until-green loop.
 
-Report actual cycles, outcomes, elapsed/native AIC and validation reuse through
-existing progress. This is a convergence strategy, not measured proof that
-future agents will complete every feature in fewer cycles.
+Report correction rounds, full and delta panel rounds, disposition/dispatch
+counts, outcomes, and validation reuse via existing progress. Keep counts from
+identical offline fixtures separate from measured elapsed time and native AI
+Credits; mark unavailable metrics rather than estimating them. Lower counts
+alone do not establish correctness or a general speedup.

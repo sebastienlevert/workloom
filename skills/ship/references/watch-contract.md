@@ -336,12 +336,22 @@ broader authority to resolve.
 Watching makes one scoped batch per tick, never a nested polling loop.
 For Factory-bound repairs, first follow the correction preflight in
 [quality-first corrections](../../factory/references/correction-contract.md).
+Supply the current Council finding groups, exact head/base/policy inputs and
+verified causal receipts to the existing process helper's `correctionEvidence`
+packet before selecting Address or repeating a panel. On `hold` or `refresh`,
+route only to the named prerequisite or read-only receipt owner; on `stalled`,
+retain the same open group without another source or panel dispatch. Unknown
+effects require reconciliation. A P2-only assessment follows the existing
+issue owner without consuming a correction or changing delivery eligibility.
 For pinned process policy, evaluate
 [convergence](../../factory/references/process-contract.md) across related
 unresolved groups, not just consecutive failures of the same test. A replan
 returns to the existing coordinator/planning/critic route before source edits;
 it neither starts a second Ship run nor replenishes the budget.
 Then dispatch only a causally justified coherent fix and reuse unchanged checks.
+Require the reproduced invalid behavior and the corrected negative and positive
+entry-point results before the fresh independent panel; do not carry proof or
+required review to a changed candidate.
 The configured total maximum does not replace the independent stalled-cause guard.
 After the caller's remaining correction budget is exhausted, pause repair even when
 this component would otherwise permit more attempts; never reset that shared

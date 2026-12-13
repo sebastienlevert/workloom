@@ -27,6 +27,13 @@ const statKeys = ['dev', 'ino', 'mode', 'size', 'birthtimeNs', 'mtimeNs', 'ctime
 const statIdentity = (stat) => statKeys.map((key) => String(stat[key]));
 const sameStat = (a, b, opening = false) => a && b && statKeys.every((key) =>
   a[key] === b[key] || opening && process.platform === 'win32' && key === 'ctimeNs');
+const focusedTestReported = (output, name, passed) => {
+  const lines = output?.split(/\r?\n/) ?? [];
+  const status = passed ? /^ok \d+ - / : /^not ok \d+ - /;
+  const tapName = name.replace(/[\\#]/g, '\\$&');
+  return lines.includes(passed ? '# pass 1' : '# fail 1') && lines.includes('# tests 1') &&
+    lines.some((line) => status.test(line) && line.replace(status, '') === tapName);
+};
 
 export class PlanDiscoveryError extends Error {}
 export class PlanSourceError extends Error {}
@@ -1391,6 +1398,30 @@ export function createReality({
       ...(validationInputs && { validation: validationInputs }) };
   }
 
+  async function resolveCorrectionValidation({ selectors, ...options }) {
+    const suite = await resolveValidation(options);
+    if (!suite.ok || options.validation?.version !== 1 || selectors.length > 12) return null;
+    const timeoutMs = suite.validation?.policy?.timeoutMs;
+    const commands = [];
+    for (const label of selectors) {
+      const match = /^(tests?\/[a-zA-Z0-9_/.-]+\.test\.[cm]?js)::([^\r\n\0]{1,100})$/.exec(label);
+      if (!match || !validSourceSelector({ path: match[1], start: 1, end: 1 })) return null;
+      const [, path, name] = match;
+      let source;
+      try {
+        source = await readReviewContext({ worktree: options.worktree, revision: options.headSha,
+          path, start: 1, end: 1, signal: options.signal, evidenceVersion: 1 });
+      } catch (error) {
+        if (options.signal?.aborted || error?.name === 'AbortError') throw error;
+        return null;
+      }
+      const pattern = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      commands.push({ label, file: process.execPath, args: ['--test', '--test-reporter', 'tap',
+        '--test-name-pattern', `^${pattern}$`, `./${path}`], timeoutMs, testName: name, testSource: source.blobHash });
+    }
+    return { ...suite, commands };
+  }
+
   async function runValidation({ worktree, suite, signal }) {
     assert(suite.validation === undefined || suite.validation?.version === 1, 'Unsupported resolved validation protocol');
     const modern = suite.validation?.version === 1;
@@ -1415,7 +1446,11 @@ export function createReality({
     try {
       for (const cmd of suite.commands) {
         try {
-          await exec(cmd.file, cmd.args, { cwd: worktree, timeout: modern ? cmd.timeoutMs : 600_000, signal });
+          const result = await exec(cmd.file, cmd.args, { cwd: worktree, timeout: modern ? cmd.timeoutMs : 600_000, signal });
+          if (cmd.testName && !focusedTestReported(result.stdout, cmd.testName, true)) {
+            return { ok: false, kind: 'unverified-selection', executionSettled: true, incomplete: true,
+              passed, failedCommand: cmd.label, outputTail: 'The focused selector did not execute exactly one passing test.' };
+          }
           passed.push(cmd.label);
         } catch (error) {
           if (signal?.aborted || error?.name === 'AbortError' ||
@@ -1429,6 +1464,10 @@ export function createReality({
               : error.exited === true ? 'test-failed' : 'unknown';
           executionSettled = kind === 'test-failed' || kind === 'launch-failed' &&
             (error.executionStarted === false || error.exited === true);
+          if (cmd.testName && kind === 'test-failed' && !focusedTestReported(error.stdout, cmd.testName, false)) {
+            return { ok: false, kind: 'unverified-selection', executionSettled: true, incomplete: true,
+              passed, failedCommand: cmd.label, outputTail: 'The focused selector did not observe exactly one failing test.' };
+          }
           return {
             ok: false, passed, failedCommand: cmd.label, outputTail: clipTail(combined, 8192),
             ...(modern && { kind, incomplete: kind !== 'test-failed', executionSettled, timeoutMs: cmd.timeoutMs }),
@@ -1586,6 +1625,18 @@ export function createReality({
       failedChecks: [],
       logTail: '',
     };
+  }
+
+  async function readCorrectionPrerequisite({ provider, headSha, signal }) {
+    if (provider?.kind !== 'check-run' || !isSha(headSha)) return null;
+    const response = await ghApi(`${repoRoot}/commits/${headSha}/check-runs?per_page=100`, { signal });
+    if (!Array.isArray(response?.check_runs) || response.check_runs.length !== response.total_count) return null;
+    const matches = response.check_runs.filter((run) =>
+      run.head_sha === headSha && run.name === provider.name && run.app?.id === provider.appId);
+    const [run] = matches;
+    if (matches.length !== 1 || !Number.isSafeInteger(run.id) || run.id < 1 ||
+        run.status !== 'completed' || run.conclusion !== 'success') return null;
+    return { headSha, evidence: digest([run.id, run.app.id, run.name, run.completed_at ?? null]) };
   }
 
   async function collaborator(login, signal) {
@@ -2295,6 +2346,8 @@ export function createReality({
     readPrFeedback,
     resolveValidationPolicy, resolveValidation,
     runValidation,
+    resolveCorrectionValidation,
+    readCorrectionPrerequisite,
     pushBranch,
     ensureDraftPr,
     postCommentIdempotent,

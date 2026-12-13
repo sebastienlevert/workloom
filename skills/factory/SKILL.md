@@ -313,6 +313,11 @@ Legacy no-profile runs retain direct execution; resume does not silently migrate
 Pin the configured `process` policy with the phase profile. Follow the
 [process contract](references/process-contract.md) and use its
 [read-only decision helper](scripts/process-gates.mjs) before source work.
+Before model-coordinated or Ship repair, include the exact Council and
+check/provider evidence in `correctionEvidence`. Retain the selected group,
+prior attempts and disposition in the same item ledger; only a current
+admitted source group can route to Address. Do not spend a repair or a panel
+on a missing prerequisite or unchanged cause.
 For configured risk signals, planning maps accepted invariants to all affected
 producers/consumers, critical event-order counterexamples and existing checks;
 a distinct reviewer critiques that exact full plan before implementation.

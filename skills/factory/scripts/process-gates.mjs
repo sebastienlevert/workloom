@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { lstatSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { evaluateCorrectionEvidence } from './correction-evidence.mjs';
 import {
   processSignals, readFactoryConfig, resolveCorrectionBudget, validateFactoryConfig,
 } from './phase-config.mjs';
@@ -37,7 +38,7 @@ export function evaluateFactoryProcess(config, facts) {
   assert(object(facts) && ['plan', 'correction'].includes(facts.stage), 'Unknown process stage');
   keys(facts, [
     'stage', 'planFingerprint', 'plannerId', 'riskSignals', 'critique',
-    ...(facts.stage === 'correction' ? ['budget', 'invariants'] : []),
+    ...(facts.stage === 'correction' ? ['budget', 'invariants', 'correctionEvidence'] : []),
   ], 'Process facts');
   assert(digest(facts.planFingerprint) && text(facts.plannerId), 'Current plan fingerprint and planner are required');
   assert(Array.isArray(facts.riskSignals) &&
@@ -45,12 +46,18 @@ export function evaluateFactoryProcess(config, facts) {
     new Set(facts.riskSignals).size === facts.riskSignals.length, 'Risk signals must be explicit, known and unique');
   const critique = critiqueEvidence(facts);
   const required = facts.riskSignals.some((signal) => normalized.process.planCritiqueSignals.includes(signal));
-  let budget;
+  let budget, evidence;
   if (facts.stage === 'correction') {
     assert(object(facts.budget) && Object.hasOwn(facts.budget, 'maximum') &&
       Object.hasOwn(facts.budget, 'consumed'), 'Corrections require the recorded paired budget');
     budget = resolveCorrectionBudget(normalized, facts.budget);
-    if (budget.exhausted) return decision('stop', 'Correction budget exhausted', { budget });
+    if (facts.correctionEvidence) {
+      evidence = evaluateCorrectionEvidence({ ...facts.correctionEvidence, remaining: budget.remaining });
+      if (!['repair', 'reproduce', 'exhausted'].includes(evidence.action)) return decision(
+        evidence.action === 'proceed' ? 'stop' : evidence.action,
+        'Evidence admission did not authorize a source repair; follow the recorded disposition.', { budget, evidence });
+    }
+    if (budget.exhausted) return decision('stop', 'Correction budget exhausted', { budget, ...(evidence && { evidence }) });
   }
   if (facts.critique && !critique && facts.critique.outcome !== 'accepted') {
     return decision('critique', 'A previously negative critique needs current resolution', { budget });
@@ -89,6 +96,14 @@ export function evaluateFactoryProcess(config, facts) {
   }
   if (required && critique?.outcome !== 'accepted') {
     return decision('critique', 'Risky work requires current accepted plan critique', { budget });
+  }
+  if (evidence) {
+    if (evidence.action !== 'repair') return decision(evidence.action,
+      'Evidence admission did not authorize a source repair; follow the recorded disposition.', { budget, evidence });
+    assert(facts.invariants.some(({ id, unresolved }) => id === evidence.group.invariant && unresolved),
+      'Evidence repair must match an unresolved pinned process group');
+    return decision('proceed', 'Current causal evidence and configured process gates admit the selected group; verify owner and checkout separately.',
+      { budget, evidence });
   }
   return decision('proceed', 'Process metadata satisfies the configured gate; native authority/evidence remain separate', { budget });
 }

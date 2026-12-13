@@ -211,6 +211,10 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
       ...(outcome.planUrl ? [`Plan comment: ${mdLink('Plan', outcome.planUrl)}`] : []),
       ...(outcome.reviewUrl ? [`Latest review: ${mdLink('Review', outcome.reviewUrl)}`] : []),
       ...(outcome.proofUrl ? [`Delivery proof: ${mdLink('Proof', outcome.proofUrl)}`] : []),
+      ...(outcome.correctionRoutes ? [`This attempt's correction routes: ${Object.entries(outcome.correctionRoutes)
+        .map(([route, count]) => `${route} ${count}`).join(', ')}.`] : []),
+      ...(outcome.followups ?? []).map(({ id, url, reason }) => url ?
+        `Deferred P2: ${mdLink(id.slice(0, 12), url)}` : `Deferred P2 tracking gap (${id.slice(0, 12)}): ${reason}`),
     ];
 
     const table = [

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
+import { evaluateCorrectionEvidence } from '../../../../skills/factory/scripts/correction-evidence.mjs';
 import {
   addressPrompt,
   addressSchema,
@@ -19,6 +20,7 @@ import { assertIntegrationWitness, assertLiveIntegration, integrationScope, read
   verifyOwnedIntegration } from './base-integration.mjs';
 import { resetBatchFence, resetRunFence } from './reset-fence.mjs';
 import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.mjs';
+import { correctionExplanation, createCorrectionChecks, isBlockingFinding } from './correction.mjs';
 import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
 import { createReality, PlanDiscoveryError } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
@@ -597,6 +599,8 @@ export function defineAutonomousWorkflow({
       const baseCommit = (sha) => reporter.formatCommit(sha, scope.repository);
       const prCommit = (pr, sha) => reporter.formatCommit(sha, headRepository(pr, sha));
       let itemEvidence;
+      const repairDispatches = new Set();
+      const tracking = new Map();
       const refreshEvidence = () => {
         itemEvidence = readItemEvidence(journal, item.key);
         const blocker = itemEvidence.assessments.at(-1)?.blocker;
@@ -695,7 +699,11 @@ export function defineAutonomousWorkflow({
           iterations: 0,
           ...fields,
           ...(!item ? { iterationMaximum: maxIterations } : {}),
-                ...(itemEvidence ? itemProgress(itemEvidence, item.maximum) : {}),
+          ...(itemEvidence ? itemProgress(itemEvidence, item.maximum) : {}),
+          ...(repairDispatches.size && { correctionRoutes: Object.fromEntries(
+            [...new Set([...repairDispatches].map((value) => value.split(':')[0]))].map((route) =>
+              [route, [...repairDispatches].filter((value) => value.startsWith(`${route}:`)).length])) }),
+          ...(tracking.size && { followups: [...tracking.values()] }),
           ...(latestPanelScope ? { reviewScope: latestPanelScope } : {}),
           ...(planReview?.progress ? { planProgress: planReview.progress } : {}),
           ...(planReview?.handoff && { planHandoff: {
@@ -809,6 +817,9 @@ export function defineAutonomousWorkflow({
           (!native || native.planSettings?.contextProtocol === contextProtocol), 'Plan context protocol differs from its admission.');
         assert(admission.planSettings?.handoffProtocol === handoffProtocol && current.planSettings?.handoffProtocol === handoffProtocol &&
           (!native || native.planSettings?.handoffProtocol === handoffProtocol), 'Plan handoff protocol differs from its admission.');
+        assert((args.correctionThreshold === undefined || Number.isSafeInteger(args.correctionThreshold) && args.correctionThreshold > 0) &&
+          [admission, current, ...(native ? [native] : [])].every((record) => record.correctionThreshold === args.correctionThreshold),
+        'Correction threshold differs from its original admission.');
         assert(digest(current.batchPlanRecovery ?? null) === digest(planRecovery ?? null) &&
           (!native || digest(native.batchPlanRecovery ?? null) === digest(planRecovery ?? null)),
         'Plan recovery does not match the verified successor admission.');
@@ -1170,6 +1181,20 @@ export function defineAutonomousWorkflow({
         reporter.logPhase('Test', 'passed', `Passed: ${labels.join(', ')}.`, { elapsedMs: now() - started });
         return { ok: true, passed: labels, receipt: digest(receipt) };
       };
+      const correctionChecks = createCorrectionChecks({
+        reality, checkout, signal: ctx.signal, journal, read: candidateRead, keys: candidateKeys, prefix: sourceKey,
+        claim: candidateClaim, hold: (reason) => { throw new CandidateHold(reason); },
+        testOptions: { commands: args.validationCommands, validation: args.validationSettings },
+        canExecute: () => { verifyNotReset(); assertValidationSettled(); },
+        verify: async (wt, candidate) => {
+          const current = await requireUnchangedCheckout(wt, candidate.baseSha, 'decisive repair check');
+          if (!isCleanCheckout(current) || current.headSha !== candidate.headSha || current.headTree !== wt.headTree ||
+              await reality.readRemoteRef(scope.base, ctx.signal) !== candidate.baseSha || await readInputs() !== candidate.inputs) {
+            candidateHold('Candidate, target base or policy changed during the decisive check; refresh affected evidence.');
+          }
+        },
+      });
+      correctionChecks.verifySettled();
       let legacyWrite;
       let authored = false;
       const exactTree = (value) => /^[a-f0-9]{40}$/.test(value ?? '');
@@ -1443,8 +1468,8 @@ export function defineAutonomousWorkflow({
               panel.headSha !== receipt.headSha || panel.baseSha !== receipt.baseSha || panel.inputs !== receipt.inputs ||
               review.inputs !== receipt.inputs || digest(review.publication) !== digest(receipt.review) ||
               journal.read(item.key + ':acceptance')?.hash !== receipt.acceptance ||
-              retained.assessments.at(-1)?.sequence !== review.sequence || retained.assessments.at(-1)?.outstanding?.length ||
-              review.outstanding.length || review.round.lenses.some(({ verdict }) => verdict !== 'clean')) {
+              retained.assessments.at(-1)?.sequence !== review.sequence || retained.assessments.at(-1)?.outstanding?.some(isBlockingFinding) ||
+              review.outstanding.some(isBlockingFinding) || review.round.lenses.some(({ verdict }) => verdict !== 'clean')) {
             throw new CandidateHold('Substantive independent review or dispositions cannot be verified for this candidate.');
           }
           const worktree = await readCheckout(receipt.baseSha);
@@ -1967,6 +1992,83 @@ export function defineAutonomousWorkflow({
       let baseline = itemEvidence?.reviews.at(-1);
       let legacyOutstanding = legacyReviews.at(-1)?.outstanding ?? [];
       let repairInputs;
+      let reviewRepair;
+      const repairAssessment = (candidate, open, observations, remaining) => {
+        const attempts = (item ? itemEvidence.writes : legacyWrites).filter(({ repair }) => repair)
+          .map((write) => ({ ...write.repair,
+            effect: item && !itemEvidence.outcomes.has(write.ordinal) ? 'unknown' : 'recorded' }));
+        const assessment = evaluateCorrectionEvidence({ candidate, findings: open, observations, remaining, attempts });
+        if (assessment.action === 'repair' && args.correctionThreshold !== undefined &&
+            attempts.filter(({ invariant }) => invariant === assessment.group.invariant).length >= args.correctionThreshold) {
+          return { ...assessment, action: 'replan' };
+        }
+        return assessment;
+      };
+      const trackDeferred = async (deferred, candidate, files) => {
+        for (const { id, finding } of deferred) {
+          const marker = `<!-- workloom:p2:${id} -->`;
+          const key = `deferred-p2:${id}`;
+          const current = candidateRead(`${key}:verified`);
+          const previous = candidateRead(`${key}:intent`);
+          const gap = (reason) => tracking.set(id, { id, status: 'tracking-gap', reason });
+          const verifyIssue = async (number) => {
+            if (!Number.isSafeInteger(number) || number < 1 || number === scope.issue) return null;
+            const tracked = await (reality.readBatchIssue ?? reality.readIssue)(number, ctx.signal);
+            const url = `${githubRoot(scope)}/issues/${number}`;
+            return tracked?.number === number && tracked.url === url && ['open', 'closed'].includes(tracked.state?.toLowerCase()) &&
+              (tracked.body?.includes(marker) || tracked.body?.includes(previous?.reviewUrl ?? reviewUrl)) ? url : null;
+          };
+          try {
+            if (current) {
+              const url = await verifyIssue(current.number);
+              if (url === current.url) tracking.set(id, { id, url, status: 'linked' });
+              else gap('Recorded follow-up no longer verifies; issue owner must reconcile it read-only.');
+              continue;
+            }
+            if (!journal || !reviewUrl || !item || typeof ctx.agent !== 'function') {
+              gap('Same-repository issue owner or durable creation ledger unavailable.');
+              continue;
+            }
+            const location = files?.find((file) => finding.correction.location === file ||
+              finding.correction.location.startsWith(`${file}:`));
+            if (!location) {
+              gap('No independently verified public candidate file for the issue owner.');
+              continue;
+            }
+            if (previous && candidateRead(`${key}:reconcile`)) {
+              gap('Previous issue creation is unverified; no duplicate create was attempted.');
+              continue;
+            }
+            await verifyPublication('review', reviewRef);
+            if (batchMember && !previous) await authorize('execute');
+            verifyNotReset();
+            if (!previous) candidateClaim(`${key}:intent`, { candidate, reviewUrl });
+            else candidateClaim(`${key}:reconcile`, { runId: ctx.runId });
+            repairDispatches.add(`${previous ? 'issue-reconcile' : 'issue-owner'}:${id}`);
+            const result = await ctx.agent([
+              'Use the existing /workloom:issue owner and its repository policy for one deferred verified P2 finding.',
+              previous ? 'Reconcile read-only: never create or update an issue in this attempt.' :
+                'Search for and reuse matching underlying work before creating at most one same-repository issue; if creation is uncertain, do not retry.',
+              `Repository: ${scope.repository} (${scope.host}). Original issue: ${issue.url}. Candidate: ${headSha}.`,
+              `Canonical source review: ${previous?.reviewUrl ?? reviewUrl}. Stable deduplication marker: ${marker}.`,
+              `Public candidate file to verify: ${JSON.stringify(location)}. Independently read public evidence; omit any private plan/review content and report unavailable if the finding cannot be verified publicly.`,
+              'A new issue must include the evidence, impact, how to verify a fix, source review permalink and deduplication marker. For reuse, verify that the existing issue describes this same finding and already links the source review or marker; do not edit it. Do not implement it, change the candidate, or change review, proof or merge eligibility.',
+            ].join('\n'), { label: `v2:p2:${previous ? 'reconcile' : 'track'}:${id}`, schema: {
+              type: 'object', required: ['number'], properties: { number: { type: 'integer' } },
+            } });
+            const url = await verifyIssue(result?.number);
+            if (!url) {
+              gap('Issue owner did not return a verified matching issue; reconcile before retrying any creation.');
+              continue;
+            }
+            candidateClaim(`${key}:verified`, { url, number: result.number });
+            tracking.set(id, { id, url, status: 'linked' });
+          } catch (error) {
+            if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+            gap('Issue owner or readback unavailable; reconcile any attempted creation before retrying.');
+          }
+        }
+      };
       let currentFeedback;
       const candidateHold = (blocker) => {
         throw new CandidateHold(blocker);
@@ -2154,6 +2256,35 @@ export function defineAutonomousWorkflow({
             kind: 'review', number: pr.number, headSha: receipt.headSha, ref: receipt.publication, signal: ctx.signal,
           })) === true;
       };
+      const prerequisiteReason = (missing) => boundedText(missing.map((finding) => {
+        const { missing, owner, reopen } = finding.correction;
+        if (acceptedPlan) return `[${finding.id}] ${finding.correction.disposition === 'receipt' ? 'Required receipt must be refreshed read-only' :
+          'Required external prerequisite remains unverified'}; ${finding.correction.provider ? 'await its exact-head provider receipt' :
+          'request current evidence from the owner identified in the private Council write-up'}.`;
+        return `[${finding.id}] Missing: ${missing}; owner: ${owner}; reopen: ${reopen}`;
+      }).join(' | '), 2_500);
+      const rereadPrerequisites = async (open, candidate, retained) => {
+        // A check-run provider attests a head, not arbitrary target or review-policy movement.
+        if (candidate.baseSha !== retained.baseSha || candidate.inputs !== retained.inputs) return [];
+        const observations = [];
+        for (const { correction } of open) {
+          if (!correction.provider || !correction.owner || typeof reality.readCorrectionPrerequisite !== 'function') continue;
+          try {
+            repairDispatches.add(`receipt-read:${digest([candidate, correction.provider])}`);
+            const receipt = await reality.readCorrectionPrerequisite({ provider: correction.provider,
+              headSha: candidate.headSha, signal: ctx.signal });
+            if (receipt?.headSha === candidate.headSha && exactDigest(receipt.evidence)) {
+              observations.push({ kind: 'live-prerequisite', finding: correction.key, owner: correction.owner,
+                evidence: receipt.evidence, candidate });
+            }
+          } catch (error) {
+            if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+          }
+        }
+        return observations;
+      };
+      const pendingPrerequisites = () => baseline?.outstanding?.filter(({ correction }) =>
+        ['external', 'receipt'].includes(correction?.disposition)) ?? [];
       const matchesIndexedPatch = async (dispatch) => {
         const measured = await reality.readDiff({
           worktree: scope.worktree, baseSha: dispatch.fromSha, headSha: dispatch.headSha,
@@ -2263,6 +2394,19 @@ export function defineAutonomousWorkflow({
 
         // Inspect the published head before local sync or a retained repair can advance it.
         const observedFeedback = await readFreshFeedback(pr);
+        if (pendingPrerequisites().length && pr) {
+          if (!await validateRetainedReview(baseline)) candidateHold('Original Council publication is unavailable; reconcile it read-only before another write.');
+          const active = { headSha: pr.headSha, baseSha: await reality.readRemoteRef(scope.base, ctx.signal), inputs: await readInputs() };
+          const open = pendingPrerequisites();
+          const receipts = await rereadPrerequisites(open, active, baseline);
+          const check = repairAssessment(active, open, receipts, budgetAt(iter).remaining);
+          if (check.missing?.length) {
+            reviewUrl = baseline.publication.url;
+            lastCandidate = { ...lastCandidate, reviewUrl };
+            repairDispatches.add(`${check.action}:${digest(open.map(({ id }) => id))}`);
+            candidateHold(prerequisiteReason(check.missing));
+          }
+        }
 
         // 3b. Sync with latest target branch (skip if MERGE_HEAD conflicts are already pending resolution)
         if (item || !existingPr) await requireUnchangedCheckout(observedCheckout, baseSha, 'sync or repair');
@@ -2299,6 +2443,7 @@ export function defineAutonomousWorkflow({
           reporter.logPhase('Review', 'pending', 'Base changed before repair; reassessing without a source dispatch.', { statusLabel: 'Base changed; reassessing' });
           nextTask = null;
           taskDetails = '';
+          reviewRepair = null;
         }
         if (!nextTask) {
           if (wt.conflictFiles.length || wt.mergeHead) {
@@ -2397,6 +2542,7 @@ export function defineAutonomousWorkflow({
             );
           const dispatch = async () => {
             verifyNotReset();
+            if (!isBuild) repairDispatches.add(`${nextTask === 'fix-review' ? 'source' : nextTask}:${label}`);
             reporter.logDiagnostic(phaseName, isBuild ? 'Implementing plan' : 'Applying repairs', { ...cfg.modelOpts, usage: 'pending' });
             const workStart = now();
             try {
@@ -2414,10 +2560,15 @@ export function defineAutonomousWorkflow({
             const { repairs } = itemProgress(itemEvidence, item.maximum);
             await ensureCandidateIntentClear();
             const dispatchInputs = needsPlan ? null : await observed('Could not verify authority before source dispatch', readInputs);
+            if (nextTask === 'fix-review' && reviewRepair && (reviewRepair.candidate.headSha !== wt.headSha ||
+                reviewRepair.candidate.baseSha !== baseSha || reviewRepair.candidate.inputs !== dispatchInputs)) {
+              candidateHold('The admitted repair no longer matches the exact candidate; refresh affected evidence without dispatching Address.');
+            }
             if (nextTask === 'fix-review' && repairInputs && dispatchInputs !== repairInputs.inputs) {
-              reporter.logPhase('Review', 'pending', 'Policy changed before repair; reassessing without a source dispatch.', { statusLabel: 'Policy changed; reassessing' });
+                reporter.logPhase('Review', 'pending', 'Policy changed before repair; reassessing without a source dispatch.', { statusLabel: 'Policy changed; reassessing' });
               nextTask = null;
               taskDetails = '';
+              reviewRepair = null;
               continue;
             }
             if (!isBuild && repairs.remaining === 0) {
@@ -2455,6 +2606,7 @@ export function defineAutonomousWorkflow({
             ctx.signal?.throwIfAborted();
             const sourceClaim = { ordinal, label, runId: ctx.runId, claimedAt: now(), headSha: wt.headSha, baseSha,
               checkout: checkoutFingerprint(wt), headTree: wt.headTree, baseTree: wt.baseTree, authored,
+              ...(nextTask === 'fix-review' && reviewRepair && { repair: reviewRepair }),
               ...(needsPlan && { planRevision: planReview.verifiedRevision }),
               ...(resolvingIntegration && { integration: digest(resolvingIntegration.intent) }),
               prHead: pr?.headSha ?? null };
@@ -2523,6 +2675,7 @@ export function defineAutonomousWorkflow({
               ctx.signal?.throwIfAborted();
               legacyWrite = { ordinal: (legacyWrite?.ordinal ?? -1) + 1, label, headSha: wt.headSha,
                 headTree: wt.headTree, baseTree: wt.baseTree, authored, checkout: checkoutFingerprint(wt),
+                ...(nextTask === 'fix-review' && reviewRepair && { repair: reviewRepair }),
                 ...(needsPlan && { baseSha, planRevision: planReview.verifiedRevision }) };
               candidateClaim(`write:${legacyWrite.ordinal}`, legacyWrite);
               releaseDecisionBoundary();
@@ -2536,6 +2689,7 @@ export function defineAutonomousWorkflow({
                 candidateHold('Checkout changed without an attributable source outcome; reconcile the claimed source batch.');
               }
               recordSource(legacyWrite, wt, status);
+              legacyWrites.push(legacyWrite);
             } else {
               const beforeCheckout = checkoutFingerprint(wt);
               const key = `v2:run:${ctx.runId}:write:${iter}`;
@@ -2580,6 +2734,9 @@ export function defineAutonomousWorkflow({
             continue;
           }
           if (workerResult.conflict) {
+            if (nextTask === 'fix-review' && reviewRepair) {
+              candidateHold('The admitted correction encountered conflicting requirements; reconcile the Council finding without retrying the source write.');
+            }
             const conflictReason = sanitizeText(workerResult.reason || workerResult.summary || 'Address worker flagged contradictory review constraints.');
             const assessment = await reassess(iter, `${taskDetails}\nAddress report: ${conflictReason}`);
             if (!assessment) candidateHold(`Address conflict could not be substantiated; no product choice inferred: ${
@@ -2626,6 +2783,7 @@ export function defineAutonomousWorkflow({
           );
 
           if (wt.conflictFiles.length || wt.mergeHead) {
+            if (nextTask === 'fix-review' && reviewRepair) candidateHold('The admitted repair left an unsettled merge; reconcile the original worker before another source dispatch.');
             nextTask = 'resolve-conflicts';
             taskDetails = `Unresolved merge conflicts remain:\n${wt.conflictFiles.join('\n')}`;
             lastBlocker = taskDetails;
@@ -2633,6 +2791,7 @@ export function defineAutonomousWorkflow({
             continue;
           }
           if (wt.dirtyFiles.length) {
+            if (nextTask === 'fix-review' && reviewRepair) candidateHold('The admitted repair left uncommitted changes; reconcile the original worker before another source dispatch.');
             nextTask = 'clean-dirty';
             taskDetails = `Uncommitted working-tree changes remain; stage and commit (or clean) all changes before validation:\n${wt.dirtyFiles.join('\n')}`;
             lastBlocker = `Uncommitted working-tree changes remain (${wt.dirtyFiles.length} file(s)).`;
@@ -2661,6 +2820,12 @@ export function defineAutonomousWorkflow({
         }
 
         // 3c. Dedicated Test phase (deterministic local validation)
+        const repairWrite = (item ? itemEvidence.writes : legacyWrites).findLast(({ repair }) => repair);
+        if (repairWrite?.repair) {
+          const candidate = { headSha, baseSha, inputs: await readInputs() };
+          if (headSha === repairWrite.headSha) candidateHold('The admitted invariant repair did not produce a changed candidate; no new panel dispatched.');
+          await correctionChecks.verifyChecks({ checks: repairWrite.repair.checks, candidate, wt, stage: 'after' });
+        }
         if (!pr && !hasAuthoredCandidate(wt)) {
           throw new PlanHold('checkout', 'No attributable authored candidate exists to validate or publish.');
         }
@@ -2702,6 +2867,9 @@ export function defineAutonomousWorkflow({
         }
         if (prePushSync.status === 'merged' || headSha !== validatedHead || baseSha !== validatedBase) {
           if (prePushSync.status === 'merged') logIntegratedBase();
+          if (repairWrite?.repair) await correctionChecks.verifyChecks({ checks: repairWrite.repair.checks,
+            candidate: { headSha, baseSha, inputs: await readInputs() },
+            wt: item || !existingPr ? observedCheckout : await readCheckout(baseSha), stage: 'after' });
           const postMergeVal = await testCandidate(item || !existingPr ? observedCheckout : await readCheckout(baseSha), headSha, baseSha);
           if (!postMergeVal.ok) {
             nextTask = 'fix-tests';
@@ -2817,6 +2985,27 @@ export function defineAutonomousWorkflow({
           continue;
         }
         const { inputs } = beforePanel;
+        const currentReviewCandidate = { headSha, baseSha, inputs };
+        let prerequisiteObservations = [];
+        let prerequisiteReopenKey;
+        const retainedPrerequisites = pendingPrerequisites();
+        if (retainedPrerequisites.length) {
+          if (!await validateRetainedReview(baseline)) candidateHold('Original Council publication is unavailable; reconcile it read-only before another panel.');
+          reviewUrl = baseline.publication.url;
+          lastCandidate = { ...lastCandidate, reviewUrl };
+          prerequisiteObservations = await rereadPrerequisites(retainedPrerequisites, currentReviewCandidate, baseline);
+          const check = repairAssessment(currentReviewCandidate, retainedPrerequisites, prerequisiteObservations, budgetAt(iter).remaining);
+          if (check.missing?.length) {
+            const reason = prerequisiteReason(check.missing);
+            repairDispatches.add(`${check.action}:${digest(retainedPrerequisites.map(({ id }) => id))}`);
+            candidateHold(reason);
+          }
+          const input = prerequisiteObservations.map(({ finding, owner, evidence }) => [finding, owner, evidence]).sort();
+          prerequisiteReopenKey = `prerequisite-review:${digest(input)}`;
+          if (candidateRead(prerequisiteReopenKey)) {
+            candidateHold('The current prerequisite evidence already reopened the Council once; reconcile its retained disposition before another panel.');
+          }
+        }
         if (decisionBoundary && pr?.headSha !== decisionBoundary.headSha) candidateHold('Published head changed before reassessing the decision.');
         const reviewIntentPrefix = item && `review-intent:${digest([pr.number, headSha, baseSha, inputs])}:`;
         if (item) {
@@ -2876,14 +3065,15 @@ export function defineAutonomousWorkflow({
           refreshEvidence();
           verifiedBaseline = false;
         }
-        if (verifiedBaseline && baseline.headSha === headSha && !needsFullRisk) {
+        if (verifiedBaseline && baseline.headSha === headSha && !needsFullRisk && !prerequisiteReopenKey) {
           reused = true;
           panel = { ok: true, results: baseline.round.lenses };
           reviewUrl = baseline.publication.url;
           reviewRef = baseline.publication;
           latestPanelScope = { mode: baseline.mode, reason: baseline.reason, reused: true };
         } else if (item) {
-          if (savedPanel && savedPanel.baseSha !== baseSha) wideningReason = 'target base changed';
+          if (prerequisiteReopenKey) wideningReason = 'new verified prerequisite receipt';
+          else if (savedPanel && savedPanel.baseSha !== baseSha) wideningReason = 'target base changed';
           else if (!baseline) wideningReason = savedPanel ? 'prior panel evidence missing or incomplete' : 'initial authored candidate';
           else if (baseline.baseSha !== baseSha) wideningReason = 'target base changed';
           else if (baseline.inputs !== inputs) wideningReason = 'review inputs or applicable policy changed';
@@ -2954,7 +3144,8 @@ export function defineAutonomousWorkflow({
           }
           const problem = reviewDiffProblem(diff);
           if (problem) candidateHold(`Full authored patch ${problem} (${wideningReason}); complete evidence is required for independent review.`);
-          panelScope = { mode, wideningReason, previousHead: baseline?.headSha, outstanding: outstandingFindings() };
+          panelScope = { mode, wideningReason, previousHead: baseline?.headSha, outstanding: outstandingFindings(),
+            ...(prerequisiteReopenKey && { prerequisites: prerequisiteObservations }) };
           const readyForPanel = await liveInputs(inputs, 'Could not verify live inputs immediately before candidate panel');
           if (readyForPanel.baseMoved) {
             lastBlocker = 'Target base changed before candidate panel dispatch.';
@@ -2976,6 +3167,10 @@ export function defineAutonomousWorkflow({
           if (item) {
             claim(`panel:${sequence}`, currentPanel);
             refreshEvidence();
+          }
+          if (prerequisiteReopenKey) {
+            candidateClaim(prerequisiteReopenKey, { candidate: currentReviewCandidate, sequence });
+            prerequisiteReopenKey = null;
           }
           reporter.logPhase('Review', 'started', mode === 'full'
             ? `Full candidate panel: ${wideningReason}.` : `Delta candidate panel from ${prCommit(pr.number, baseline.headSha)}.`,
@@ -3080,10 +3275,11 @@ export function defineAutonomousWorkflow({
           '',
           ...panel.results.map((r) => `- **${reviewUnitLabel(r.lens)}**${r.lensCoverage ? ` (${r.lensCoverage.join(', ')})` : ''}: ${r.verdict}${privateReview ? '' : ` — ${r.summary}`}`),
         ];
-        const blockingSections = findings
-          ? [...new Set(findings.outstanding.map(({ lens }) => lens))].map((lens) => ({
+        const blockers = findings?.outstanding.filter(isBlockingFinding);
+        const blockingSections = blockers
+          ? [...new Set(blockers.map(({ lens }) => lens))].map((lens) => ({
             lens,
-            blockingFindings: findings.outstanding.filter((finding) => finding.lens === lens)
+            blockingFindings: blockers.filter((finding) => finding.lens === lens)
               .map(formatFinding).join('\n'),
           }))
           : panel.results.filter((r) => r.verdict === 'changes_requested');
@@ -3094,10 +3290,15 @@ export function defineAutonomousWorkflow({
         if (blockingSections.length) {
           reviewLines.push('', '### Blocking Findings (P0/P1)');
           for (const r of blockingSections) {
-            const open = findings?.outstanding.filter(({ lens }) => lens === r.lens);
+            const open = blockers?.filter(({ lens }) => lens === r.lens);
             reviewLines.push('', `#### ${reviewUnitLabel(r.lens)}`, privateReview && open?.length
               ? open.map((finding) => formatFinding({ ...finding, text: 'Open' })).join('\n') : detail(r.blockingFindings || r.summary));
           }
+          const classified = findings?.outstanding.filter(({ correction }) => correction) ?? [];
+          if (classified.length) reviewLines.push('', '### Finding dispositions',
+            ...classified.map((finding) => `- [${finding.id}] ${privateReview
+              ? `${finding.correction.severity}/${finding.correction.disposition} (rationale retained privately)`
+              : correctionExplanation(finding)}`));
         }
         if (conflictSections.length) {
           reviewLines.push('', '### Cross-Lens Conflicts');
@@ -3147,11 +3348,12 @@ export function defineAutonomousWorkflow({
             ...(broaderImpact && { broadImpact: true }),
             blockingFindings: boundedText(result.blockingFindings, 600),
           })) : panel.results;
-          const effectiveLenses = lenses.map((result) => item && result.verdict === 'clean' &&
-            blockingSections.some(({ lens }) => lens === result.lens) ? { ...result, verdict: 'changes_requested' } : result);
+          const effectiveLenses = lenses.map((result) => !item || isReviewHold(result) ? result : {
+            ...result, verdict: blockingSections.some(({ lens }) => lens === result.lens) ? 'changes_requested' : 'clean',
+          });
           const currentRound = { iter, headSha, candidate: reviewedCandidate, files: diff.files,
-            ...(!sameLenses(deltaFiles, diff.files) && { deltaFiles }), lenses,
-            ...(consolidated && { blockingDimensions: [...new Set(findings.outstanding.flatMap(({ lenses }) => lenses))] }) };
+            ...(!sameLenses(deltaFiles, diff.files) && { deltaFiles }), lenses: effectiveLenses,
+            ...(consolidated && { blockingDimensions: [...new Set(blockers.flatMap(({ lenses }) => lenses))] }) };
           const sequence = currentPanel.sequence;
           const retained = { sequence, pr: pr.number, baseSha, headSha, inputs, mode: panelScope.mode,
             reason: panelScope.wideningReason, ...findings, round: currentRound,
@@ -3242,6 +3444,33 @@ export function defineAutonomousWorkflow({
             ...(!reused && { ...phaseCfg('review').modelOpts, usage: 'complete', elapsedMs: panel.elapsedMs }),
             links: [{ label: 'Review', url: reviewUrl }] });
 
+        let admission;
+        if (findings?.outstanding.some((finding) => Object.hasOwn(finding, 'correction'))) {
+          const candidate = { headSha, baseSha, inputs };
+          const remaining = budgetAt(iter).remaining;
+          admission = repairAssessment(candidate, findings.outstanding, [], remaining);
+          if (admission.action === 'reproduce' && !conflictSections.length && !blockedSections.length) {
+            const observations = await correctionChecks.verifyChecks({ checks: admission.checks, candidate,
+              wt: item || !existingPr ? observedCheckout : await readCheckout(baseSha), stage: 'before' });
+            admission = repairAssessment(candidate, findings.outstanding, observations, remaining);
+          }
+          if (admission.deferred.length && admission.action !== 'repair') {
+            await trackDeferred(admission.deferred, candidate, diff?.files ?? baseline?.round?.files);
+          }
+          if (['hold', 'refresh', 'inspect', 'reassess', 'reconcile', 'stalled', 'replan'].includes(admission.action)) {
+            const reason = admission.missing?.length ? prerequisiteReason(admission.missing) : ({
+              inspect: 'A finding lacks complete classification and causal evidence; ask the Council to reconcile it read-only.',
+              stalled: `Unchanged causal evidence${acceptedPlan ? '' : ` for ${admission.group?.invariant}`}; supply a materially new verified observation before another repair or panel.`,
+              refresh: 'Required finding evidence is stale; refresh it through its read-only owner.',
+              reassess: 'Required prerequisite is now verified; reconcile the current Council assessment.',
+              reconcile: 'Prior corrective effects are unknown; reconcile read-only before another write.',
+              replan: 'The pinned related-invariant threshold requires a verified whole-path replan before another source correction.',
+            }[admission.action]);
+            repairDispatches.add(`${admission.action}:${digest([candidate, reason])}`);
+            candidateHold(boundedText(reason, 2_500));
+          }
+        }
+
         if (blockedSections.length) {
           return finish({
             status: 'blocked',
@@ -3262,6 +3491,13 @@ export function defineAutonomousWorkflow({
           taskDetails = blockingSections
             .map((r) => `### ${r.lens} blocking findings\n${r.blockingFindings || r.summary}`)
             .join('\n\n');
+          if (admission?.action === 'repair') {
+            if (!item && existingPr) candidateHold('A classified review repair requires a durable candidate source ledger; reconcile ownership before Address.');
+            reviewRepair = admission.attempt;
+            taskDetails = `Repair only invariant ${admission.group.invariant}:\n${admission.group.findings.map(correctionExplanation).join('\n')}`;
+          } else if (admission && !conflictSections.length && admission.action !== 'exhausted') {
+            candidateHold('Classified review evidence does not authorize a source correction.');
+          }
           if (decisiveChecks.length) taskDetails += `\n\nDecisive checks for reopened invariants:\n${decisiveChecks.join('\n')}`;
           lastBlocker = `Independent review found unresolved P0/P1 issues (${blockingSections.map((r) => r.lens).join(', ')}).`;
           consumeIteration('review-blocking-findings');

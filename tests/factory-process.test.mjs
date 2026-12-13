@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { evaluateFactoryProcess } from '../skills/factory/scripts/process-gates.mjs';
+import { correctionDigest } from '../skills/factory/scripts/correction-evidence.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -125,6 +126,59 @@ test('editing only process config changes risk and related-correction decisions'
   assert.equal(evaluateFactoryProcess(profile, correction()).action, 'replan');
   profile.process.replanAfterRelatedCorrections = 3;
   assert.equal(evaluateFactoryProcess(profile, correction()).action, 'proceed');
+});
+
+test('#140 model/Ship process gate retains budget and requires new causal evidence after replan', () => {
+  const facts = replanned();
+  const check = { negative: 'invalid resume is rejected', positive: 'valid resume proceeds', failure: 'Unexpected writer' };
+  const candidate = { headSha: 'a'.repeat(40), baseSha: 'b'.repeat(40), inputs: 'c'.repeat(64) };
+  const finding = { id: 'finding-1', candidate, behavioral: { invariant: 'foreground-wait' },
+    correction: { key: 'unexpected-writer', severity: 'P1', disposition: 'source', location: 'subject.mjs:42',
+      rationale: 'Valid operation can resume without satisfying the invariant.', untested: 'Other owners.',
+      fix: 'Verify the owner first.', check } };
+  const first = { kind: 'reproduced', candidate, check: correctionDigest(check), evidence: 'd'.repeat(64) };
+  const packet = { candidate, findings: [finding], observations: [first], attempts: [] };
+  facts.correctionEvidence = packet;
+  assert.equal(evaluateFactoryProcess(config(), facts).action, 'proceed');
+  packet.attempts.push({ ...evaluateFactoryProcess(config(), facts).evidence.attempt, effect: 'recorded' });
+  const next = { ...candidate, headSha: 'e'.repeat(40) };
+  packet.candidate = next;
+  finding.candidate = next;
+  finding.id = 'reworded-finding';
+  packet.observations = [{ ...first, candidate: next }];
+  assert.equal(evaluateFactoryProcess(config(), facts).action, 'stalled');
+  packet.observations[0].evidence = 'f'.repeat(64);
+  assert.equal(evaluateFactoryProcess(config(), facts).action, 'proceed');
+  packet.candidate = { ...next, baseSha: 'f'.repeat(40), inputs: '0'.repeat(64) };
+  assert.equal(evaluateFactoryProcess(config(), facts).action, 'refresh');
+  finding.candidate = packet.candidate;
+  assert.equal(evaluateFactoryProcess(config(), facts).action, 'reproduce');
+  packet.attempts[0].effect = 'unknown';
+  const held = evaluateFactoryProcess(config(), facts);
+  assert.equal(held.action, 'reconcile');
+  assert.deepEqual(held.budget, { maximum: 10, consumed: 2, remaining: 8, exhausted: false });
+  packet.attempts[0].effect = 'recorded';
+  facts.budget.maximum = 2;
+  assert.equal(evaluateFactoryProcess(config(), facts).action, 'stop');
+});
+
+test('#140 model/Ship process gate distinguishes missing owner evidence from synthetic support', () => {
+  const facts = replanned();
+  const candidate = { headSha: 'a'.repeat(40), baseSha: 'b'.repeat(40), inputs: 'c'.repeat(64) };
+  const correction = { key: 'effective-restrictions', severity: 'P0', disposition: 'external',
+    location: 'launch.mjs:42', rationale: 'A write could escape its authority.', untested: 'Live host policy.',
+    missing: 'Effective scope on this native phase start', owner: 'host provider',
+    reopen: 'Independently read back the effective scope on the exact worker.' };
+  const receipt = { candidate, evidence: 'd'.repeat(64), finding: correction.key, owner: correction.owner };
+  facts.correctionEvidence = { candidate, findings: [{ id: 'host-restrictions', candidate,
+    behavioral: { invariant: 'foreground-wait' }, correction }],
+    observations: [{ ...receipt, kind: 'fixture' }, { ...receipt, kind: 'supported-path' },
+      { ...receipt, kind: 'live-prerequisite', owner: 'foreign provider' }] };
+  const result = evaluateFactoryProcess(config(), facts);
+  assert.equal(result.action, 'hold');
+  assert.deepEqual(result.evidence.missing.map(({ correction }) => correction.missing), [correction.missing]);
+  facts.correctionEvidence.observations.push({ ...receipt, kind: 'live-prerequisite' });
+  assert.equal(evaluateFactoryProcess(config(), facts).action, 'reassess');
 });
 
 test('the real read-only CLI emits required actions and refuses malformed metadata', (t) => {

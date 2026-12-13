@@ -94,6 +94,18 @@ retain history without forcing unnecessary source work.
 node <toolkit>\skills\factory\scripts\process-gates.mjs <config.json> <facts.json>
 ```
 
+For current Council-backed repairs, set `correctionEvidence` to the exact
+`candidate` (`headSha`, `baseSha`, `inputs` policy/acceptance digest), `findings`
+(distinct IDs with `behavioral.invariant`, observed behavior, and `correction`
+classification), `observations` issued by the current check/provider owner, and
+durable `attempts` keyed by invariant with their causal evidence digests and
+effect state. The helper uses the paired budget's remaining count and existing
+critique/replan logic. `reproduce`, `refresh`, `hold`, `stalled`, `inspect`,
+`reassess` and `reconcile` are not permission for a source write. `proceed`
+in this packet requires a selected unresolved group and a new reproduction;
+verify native evidence and authority separately. The [correction contract]
+(correction-contract.md) owns dispatch, decisive checks and P2 follow-up behavior.
+
 Facts contain `stage` (`plan` or `correction`), current `planFingerprint`,
 `plannerId`, explicit `riskSignals` and optional `critique`:
 `{planFingerprint, reviewerId, source, outcome}`. For corrections, additionally

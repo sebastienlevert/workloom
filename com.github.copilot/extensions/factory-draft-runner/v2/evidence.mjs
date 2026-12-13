@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { correctionFinding } from '../../../../skills/factory/scripts/correction-evidence.mjs';
 import { digest } from '../journal.mjs';
 import { candidateEvidenceVersion, readCandidateOutcome, readCandidatePanel } from './candidate-store.mjs';
 import { sanitizeText } from './sanitize.mjs';
@@ -367,8 +368,10 @@ function addFindings(open, result, text, lenses, candidate) {
     ? Object.fromEntries(fields.map((key) => [key, boundedText(row[key], 400).trim()])) : null;
   const retained = open.get(id);
   const bound = candidate && (behavioral || retained?.behavioral && digest(candidate) === digest(retained.candidate));
+  const correction = behavioral ? correctionFinding(row?.correction) : null;
   mergeCandidateFinding(open, { id, lens, text: clean, ...(lenses && { identity, lenses: [...lenses].sort() }),
-    ...(bound && { candidate }), ...(behavioral && { behavioral }) });
+    ...(bound && { candidate }), ...(behavioral && { behavioral }),
+    ...(row && Object.hasOwn(row, 'correction') && { correction }) });
 }
 
 export function mergeCandidateFinding(open, finding) {
@@ -379,6 +382,16 @@ export function mergeCandidateFinding(open, finding) {
   }
   if (!finding.behavioral && prior?.behavioral && finding.candidate && digest(finding.candidate) === digest(prior.candidate)) {
     finding = { ...finding, behavioral: prior.behavioral };
+  }
+  if (!Object.hasOwn(finding, 'correction') && prior && Object.hasOwn(prior, 'correction')) {
+    finding = { ...finding, correction: finding.candidate && prior.candidate &&
+      digest(finding.candidate) === digest(prior.candidate) ? prior.correction : null };
+  } else if (finding.correction && prior?.correction && finding.candidate && prior.candidate &&
+      digest(finding.candidate) === digest(prior.candidate) &&
+      ['key', 'severity', 'disposition'].some((field) => finding.correction[field] !== prior.correction[field])) {
+    finding = { ...finding, correction: null, disagreements: [prior.correction, finding.correction] };
+  } else if (prior?.disagreements && finding.candidate && digest(finding.candidate) === digest(prior.candidate)) {
+    finding = { ...finding, correction: null, disagreements: prior.disagreements };
   }
   open.set(finding.id, finding);
   return finding;
@@ -399,7 +412,8 @@ export function assessFindings(results, previous, { legacy = true, candidate } =
           ...(finding.behavioral && candidate && { behavioral: finding.behavioral, candidate, failedOn: finding.candidate }) });
       }
     }
-    if (['changes_requested', 'conflict'].includes(result.verdict) || result.lens === consolidatedUnit && result.findings?.length) {
+    if (['changes_requested', 'conflict'].includes(result.verdict) ||
+        (result.verdict === 'blocked' || result.lens === consolidatedUnit) && result.findings?.length) {
       const individual = Array.isArray(result.findings) ? result.findings : [];
       const findings = individual.length ? individual : result.verdict === 'conflict' || result.lens === consolidatedUnit
         ? [] : [result.blockingFindings || result.summary];

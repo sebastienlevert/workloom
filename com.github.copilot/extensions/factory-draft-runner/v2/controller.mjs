@@ -902,9 +902,16 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       digest(record.validationSettings ?? null) === digest(validationSettings ?? null) &&
       digest(record.workflowArgs?.validationSettings ?? null) === digest(validationSettings ?? null)),
     'Retained validation settings disagree with the original admission.');
+    const correctionThreshold = predecessor ? predecessor.correctionThreshold
+      : readFactoryConfig().process?.replanAfterRelatedCorrections;
+    assert(!predecessor || matching.every(({ reservation, record }) =>
+      reservation.correctionThreshold === correctionThreshold && record.correctionThreshold === correctionThreshold &&
+      record.workflowArgs?.correctionThreshold === correctionThreshold),
+    'Retained correction threshold disagrees with the original admission.');
     const binding = {
       scope,
       ...(validationSettings && { validationSettings }),
+      ...(correctionThreshold !== undefined && { correctionThreshold }),
       ...(admission ? { admission } : {}),
       ...(batchAdmission && { batchPolicyPin }),
       ...(batchRecovery?.released && { releasedBatchMember: batchRecovery.released }),
