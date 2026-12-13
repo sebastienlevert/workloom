@@ -1,9 +1,23 @@
 import { digest } from '../journal.mjs';
-import { ownsPr } from './decision.mjs';
+import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { issueAcceptance } from './evidence.mjs';
 
 const sha = /^[a-f0-9]{40}$/;
 const hash = /^[a-f0-9]{64}$/;
+export const integrationRefreshLimit = 3;
+export class IntegrationTargetChanged extends Error {}
+export const unlaunchedIntegration = (effect) =>
+  effect?.intent?.launchProtocol === 1 && !Object.hasOwn(effect, 'launched') && !Object.hasOwn(effect, 'result');
+export function settleUnlaunchedIntegration(journal, itemKey, effect) {
+  const pending = readBaseIntegrations(journal, itemKey).pending;
+  const result = { status: 'not-started', intent: digest(effect.intent) };
+  if (digest(journal.read(`${effect.key}:result`) ?? null) === digest(result)) return;
+  if (pending?.key !== effect.key || !unlaunchedIntegration(pending) || digest(pending.intent) !== result.intent ||
+      !(journal.claim(`${effect.key}:result`, result) ||
+        digest(journal.read(`${effect.key}:result`) ?? null) === digest(result))) {
+    throw new Error('Base integration pre-launch outcome is uncertain or competing; do not replay.');
+  }
+}
 export const integrationScope = (scope) => digest([
   scope.host, scope.repository, scope.issue, scope.actor, scope.authorityRef, scope.backend,
   scope.endpoint, scope.mergeConsent, scope.worktree, scope.branch, scope.base,
@@ -14,7 +28,7 @@ export function readBaseIntegrations(journal, itemKey) {
   try {
     const records = new Map();
     for (const key of journal.keysWithPrefix(prefix)) {
-      const [, sequence, name] = /^([1-9]\d*):(intent|result|unstable|resolved)$/.exec(key.slice(prefix.length)) ?? [];
+      const [, sequence, name] = /^([1-9]\d*):(intent|launched|result|unstable|resolved)$/.exec(key.slice(prefix.length)) ?? [];
       if (!sequence || !Number.isSafeInteger(Number(sequence))) throw new Error();
       const effect = records.get(Number(sequence)) ?? { key: `${prefix}${sequence}` };
       effect[name] = journal.read(key);
@@ -29,10 +43,16 @@ export function readBaseIntegrations(journal, itemKey) {
           !Number.isSafeInteger(intent.pr) || !intent.nodeId || !intent.runId || !Number.isSafeInteger(intent.attempt) ||
           !(intent.after === 'admission' || Number.isSafeInteger(intent.after))) throw new Error();
       const binding = digest(intent);
-      const { result, unstable, resolved } = row;
+      const { launched, result, unstable, resolved } = row;
+      if (intent.launchProtocol !== undefined && intent.launchProtocol !== 1 ||
+          Object.hasOwn(row, 'launched') && (intent.launchProtocol !== 1 || launched?.intent !== binding) ||
+          Object.hasOwn(row, 'result') && !result) throw new Error();
       if (result) {
         if (result.intent !== binding) throw new Error();
-        if (result.status === 'conflicts') {
+        if (result.status === 'not-started') {
+          if (intent.launchProtocol !== 1 || launched) throw new Error();
+        } else if (intent.launchProtocol === 1 && !launched) throw new Error();
+        else if (result.status === 'conflicts') {
           if (!hash.test(result.witness)) throw new Error();
         } else {
           if (result.status !== 'merged' || !sha.test(result.headSha) || !result.receiptKey?.startsWith(`sync:${intent.after}:`)) throw new Error();
@@ -52,20 +72,36 @@ export function readBaseIntegrations(journal, itemKey) {
       }
       if (!result || result.status === 'conflicts' && !resolved) pending = row;
     }
-    return { pending, nextKey: `${prefix}${records.size + 1}` };
+    return { pending, last: records.get(records.size), nextKey: `${prefix}${records.size + 1}` };
   } catch {
     throw new Error('Base integration write is uncertain: incomplete or competing integration records; do not replay.');
   }
 }
 
-export async function assertLiveIntegration({ io, scope, intent, live, signal }) {
-  if (!ownsPr(scope, live) || live.state !== 'open' || live.number !== intent.pr ||
-      live.nodeId !== intent.nodeId || live.headSha !== intent.prHead) {
-    throw new Error('Unattributable checkout: the original published PR or its exact head changed.');
+export async function assertLiveIntegration({ io, scope, intent, live, signal, allowAdvance }) {
+  for (let i = 0; i < integrationRefreshLimit; i++) {
+    if (!ownsPr(scope, live) || live.state !== 'open' || live.number !== intent.pr ||
+        live.nodeId !== intent.nodeId || live.headSha !== intent.prHead) {
+      throw new Error('Unattributable checkout: the original published PR or its exact head changed.');
+    }
+    const target = await io.readRemoteRef(scope.base, signal);
+    if (target === intent.baseSha && live.baseSha === target) return live;
+    if (allowAdvance && sha.test(target) && target !== intent.baseSha && live.baseSha === target) {
+      await io.fetchIntegrationTarget?.({ worktree: scope.worktree, branch: scope.branch, base: scope.base, signal });
+      if (await io.isAncestor({ worktree: scope.worktree,
+        fromSha: intent.baseSha, toSha: target, signal }) &&
+        await io.readRemoteRef(scope.base, signal) === target) return live;
+    }
+    if (!intent.launchProtocol && !allowAdvance) break;
+    if (!allowAdvance && target !== intent.baseSha) {
+      throw new IntegrationTargetChanged('Target moved before the Git integration launch.');
+    }
+    if (i + 1 < integrationRefreshLimit) live = await io.readPr(intent.pr, signal);
   }
-  if (live.baseSha !== intent.baseSha || await io.readRemoteRef(scope.base, signal) !== intent.baseSha) {
-    throw new Error('Unattributable checkout: the live target no longer matches the owned base integration.');
+  if (!allowAdvance && intent.launchProtocol === 1) {
+    throw new IntegrationTargetChanged('The PR base projection has not caught up to the verified target.');
   }
+  throw new Error('Unattributable checkout: the live target no longer matches the owned base integration.');
 }
 
 export async function assertIntegrationWitness({ effect, io, scope, signal }) {
@@ -90,7 +126,8 @@ export async function assertIntegrationWitness({ effect, io, scope, signal }) {
 export async function verifyOwnedIntegration({ effect, journal, item, predecessor, session,
   io, scope, live, expected, after, signal }) {
   const { intent, result } = effect;
-  if (result?.status !== 'conflicts') {
+  const unsent = unlaunchedIntegration(effect);
+  if (result?.status !== 'conflicts' && !unsent) {
     throw new Error('Base integration write is uncertain: the intent has no verified terminal Git outcome; do not replay.');
   }
   const attemptPrefix = item.key.replace(/:item-\d+$/, ':attempt-');
@@ -120,7 +157,9 @@ export async function verifyOwnedIntegration({ effect, journal, item, predecesso
     throw new Error('Unattributable checkout: the integration owner is not in the original item and attempt chain.');
   }
   const detail = await session?.workflow?.getRunDetail(intent.runId);
-  if (detail?.runId !== intent.runId || detail.liveAgentCount !== 0 || !['completed', 'cancelled'].includes(detail.status)) {
+  if (detail?.runId !== intent.runId || detail.liveAgentCount !== 0 ||
+      (!['completed', 'cancelled'].includes(detail.status) && !(unsent && detail.status === 'halted' &&
+        detail.terminal?.failure?.type === 'workflow_provider_disconnected' && detail.terminal.failure.runId === intent.runId))) {
     throw new Error('Base integration owner is not verifiably settled; no new writer is allowed.');
   }
   if (intent.after !== after || expected?.checkout !== intent.checkout || expected?.headSha !== intent.headSha ||
@@ -132,6 +171,18 @@ export async function verifyOwnedIntegration({ effect, journal, item, predecesso
       journal.read(`${item.key}:acceptance`)?.hash !== intent.acceptance) {
     throw new Error('Original issue acceptance changed; no owned conflict resolution is allowed.');
   }
-  await assertLiveIntegration({ io, scope, intent, live, signal });
+  if (unsent) {
+    if (!ownsPr(scope, live) || live.state !== 'open' || live.number !== intent.pr ||
+        live.nodeId !== intent.nodeId || live.headSha !== intent.prHead ||
+        await io.readPublishedBranch({ worktree: scope.worktree, branch: scope.branch, signal }) !== intent.prHead) {
+      throw new Error('Unattributable checkout: the original published PR or its exact head changed.');
+    }
+    const state = await io.verifyIntegrationStart({ worktree: scope.worktree, branch: scope.branch, intent, signal });
+    if (checkoutFingerprint(state) !== intent.checkout) {
+      throw new Error('Unattributable checkout: the start state changed before reconciling unsent integration.');
+    }
+    return null;
+  }
+  await assertLiveIntegration({ io, scope, intent, live, signal, allowAdvance: true });
   return assertIntegrationWitness({ effect, io, scope, signal });
 }

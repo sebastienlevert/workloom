@@ -16,7 +16,8 @@ import {
   sectionReviewerSchema,
 } from './prompts.mjs';
 import { createV2Reporter } from './progress.mjs';
-import { assertIntegrationWitness, assertLiveIntegration, integrationScope, readBaseIntegrations,
+import { assertIntegrationWitness, assertLiveIntegration, IntegrationTargetChanged, integrationRefreshLimit,
+  integrationScope, readBaseIntegrations, settleUnlaunchedIntegration, unlaunchedIntegration,
   verifyOwnedIntegration } from './base-integration.mjs';
 import { resetBatchFence, resetRunFence } from './reset-fence.mjs';
 import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.mjs';
@@ -850,6 +851,7 @@ export function defineAutonomousWorkflow({
       lastCandidate = { issueUrl: issue.url };
       const acceptance = issueAcceptance(issue, scope.issue);
       let acceptedPlan = '';
+      let currentPlanEvaluation;
       let planUrl = null;
       let planRef;
       const ensureAcceptance = async () => {
@@ -867,6 +869,7 @@ export function defineAutonomousWorkflow({
           ...(consolidated && { reviewTopology }),
           review: phaseCfg('review'),
           implementationPlan: item ? acceptedPlan : '',
+          ...(currentPlanEvaluation && { targetPlanInputs: currentPlanEvaluation.inputs }),
           ...(planReview?.handoff && { planHandoff: planReview.handoff.assessment }),
           policy,
           ...(productChoice && { productChoice, chosenTradeoff }),
@@ -950,21 +953,38 @@ export function defineAutonomousWorkflow({
       };
       let ownedConflict;
       const readIntegrations = () => item ? readBaseIntegrations(journal, item.key) : {};
-      const verifyIntegrationPr = async (intent) => {
+      const verifyIntegrationPr = async (intent, allowAdvance = false) => {
         const live = await reality.readPr(intent.pr, ctx.signal);
-        await ensureNoIntent(live);
-        await assertLiveIntegration({ io: reality, scope, intent, live, signal: ctx.signal });
+        const current = await assertLiveIntegration({ io: reality, scope, intent, live, signal: ctx.signal, allowAdvance });
+        await ensureNoIntent(current);
         await reality.verifyWorktree(checkout);
         if (await reality.readPublishedBranch(checkout) !== intent.prHead) {
           throw new CandidateHold('Unattributable checkout: the published branch no longer matches the original PR head.');
         }
       };
-      const syncCheckout = async (expected, published) => {
+      let targetRefreshes = 0;
+      const recordUnsent = (effect) => {
+        settleUnlaunchedIntegration(journal, item.key, effect);
+        effect.result = { status: 'not-started' };
+        reporter.logDiagnostic('Discover', `Retired an unlaunched integration of ${baseCommit(effect.intent.baseSha)}.`);
+      };
+      const syncOnce = async (expected, published, previousBase) => {
         await ensureCandidateIntentClear();
         if (readIntegrations().pending) throw new CandidateHold('Base integration write is uncertain or awaiting Address; do not replay.');
         let effect;
         const integration = item && published?.state === 'open' && {
-          beforeMerge: async ({ headSha, baseSha, identity }) => {
+          beforeTarget: async (target) => {
+            const floor = readIntegrations().last?.intent.baseSha ?? previousBase;
+            if (target === floor) return;
+            const forward = await reality.isAncestor({ ...checkout, fromSha: floor, toSha: target }).catch((error) => {
+              if (error.code !== 1 || isHardAbort(error) || ctx.signal?.aborted) throw error;
+              return false;
+            });
+            if (!forward) {
+              throw new CandidateHold('Target did not fast-forward from the last verified base; reconcile before integration.');
+            }
+          },
+          beforeMerge: async ({ headSha, baseSha, identity, launchProtocol }) => {
             const after = itemEvidence.writes.at(-1)?.ordinal ?? 'admission';
             const retained = retainedPublishedCheckout();
             if (!expected || !isCleanCheckout(expected) || expected.headSha !== headSha ||
@@ -978,7 +998,8 @@ export function defineAutonomousWorkflow({
             const intent = { item: item.key, admission: item.admission, attempt: item.attempt,
               predecessor: item.predecessor ?? null, runId: ctx.runId, scope: integrationScope(scope), acceptance,
               after, identity, headSha, headTree: expected.headTree, checkout: retained.checkout, baseSha,
-              pr: published.number, nodeId: published.nodeId, prHead: published.headSha };
+              pr: published.number, nodeId: published.nodeId, prHead: published.headSha,
+              ...(launchProtocol === 1 && { launchProtocol }) };
             lastCandidate = { ...lastCandidate, pr: intent.pr, prUrl: published.url, headSha, baseSha };
             const { nextKey, pending } = readIntegrations();
             if (pending) throw new CandidateHold('A competing base integration already owns this item; do not replay.');
@@ -987,6 +1008,17 @@ export function defineAutonomousWorkflow({
             }
             effect = { key: nextKey, intent };
             return intent;
+          },
+          recordNotStarted: () => {
+            if (effect?.intent.launchProtocol === 1) recordUnsent(effect);
+          },
+          recordLaunch: (intent) => {
+            const pending = readIntegrations().pending;
+            if (pending?.key !== effect?.key || !unlaunchedIntegration(pending) || digest(pending.intent) !== digest(intent) ||
+                resetFenced() ||
+                !journal.claim(`${effect.key}:launched`, { intent: digest(intent) })) {
+              throw new CandidateHold('Base integration launch is uncertain or competing; do not replay.');
+            }
           },
           beforeWrite: async (intent) => {
             await ensureAcceptance();
@@ -1023,6 +1055,17 @@ export function defineAutonomousWorkflow({
             throw new CandidateHold(`Base integration write is uncertain; do not replay. ${boundedText(error.message, 350)}`);
           }
           throw error;
+        }
+      };
+      const syncCheckout = async (expected, published, previousBase = published?.baseSha ?? scope.baseSha) => {
+        for (;;) {
+          try { return await syncOnce(expected, published, previousBase); }
+          catch (error) {
+            if (!(error instanceof IntegrationTargetChanged)) throw error;
+            if (++targetRefreshes >= integrationRefreshLimit) {
+              throw new CandidateHold('Target or PR base projection did not settle within the integration refresh limit; no write was replayed.');
+            }
+          }
         }
       };
       const requireUnchangedCheckout = async (expected, baseSha, action) => {
@@ -1280,7 +1323,7 @@ export function defineAutonomousWorkflow({
         lastCandidate = { ...lastCandidate, pr: existingPr.number, prUrl: existingPr.url,
           headSha: existingPr.headSha, baseSha: existingPr.baseSha };
       }
-      const pendingIntegration = readIntegrations().pending;
+      let pendingIntegration = readIntegrations().pending;
       if (pendingIntegration && (args.promotion || outstandingDelivery(ledger.read()))) {
         throw new CandidateHold('Unresolved base integration and competing delivery effects; no candidate mutations are allowed.');
       }
@@ -1676,9 +1719,14 @@ export function defineAutonomousWorkflow({
           predecessor: item.predecessor, session: ctx.session, io: reality, scope,
           live: existingPr && await reality.readPr(existingPr.number, ctx.signal),
           expected: retainedPublishedCheckout(), after: itemEvidence.writes.at(-1)?.ordinal ?? 'admission', signal: ctx.signal });
-        await verifyIntegrationPr(pendingIntegration.intent);
-        recoveredConflict = { status: 'conflicts', baseSha: pendingIntegration.intent.baseSha,
-          headSha: pendingIntegration.intent.headSha, conflictFiles, integration: pendingIntegration };
+        if (conflictFiles === null) {
+          recordUnsent(pendingIntegration);
+          pendingIntegration = undefined;
+        } else {
+          await verifyIntegrationPr(pendingIntegration.intent, true);
+          recoveredConflict = { status: 'conflicts', baseSha: pendingIntegration.intent.baseSha,
+            headSha: pendingIntegration.intent.headSha, conflictFiles, integration: pendingIntegration };
+        }
       } else if (itemEvidence?.writes.length || priorDecision || item?.predecessor && existingPr || batchMember && candidateRead('batch-created-checkout')) {
         await reality.verifyWorktree(checkout);
       } else {
@@ -1732,7 +1780,8 @@ export function defineAutonomousWorkflow({
         if (allowedStart) candidateClaim('starting-checkout', { headSha: current.headSha, checkout: fingerprint,
           headTree: current.headTree, authored: false });
       }
-      const initialSync = recoveredConflict ?? await syncCheckout(recoveryCheckout, existingPr);
+      const initialSync = recoveredConflict ?? await syncCheckout(recoveryCheckout, existingPr, syncReceipts().latest?.baseSha ??
+        existingPr?.baseSha ?? scope.baseSha);
       if (decisionBoundary && (initialSync.headSha !== decisionBoundary.headSha || initialSync.baseSha !== decisionBoundary.baseSha ||
           initialSync.status !== 'up-to-date' && !recoveredConflict)) throw new CandidateHold('Candidate changed while checking the decision boundary.');
       const initialWt = recoveryCheckout || recoveredConflict
@@ -1972,6 +2021,22 @@ export function defineAutonomousWorkflow({
       let legacyOutstanding = legacyReviews.at(-1)?.outstanding ?? [];
       let repairInputs;
       let currentFeedback;
+      const reevaluateIntegratedPlan = async (target, published) => {
+        if (!item || !published || target === (sourcePlan?.baseSha ?? scope.baseSha) || currentPlanEvaluation?.baseSha === target) return;
+        ctx.phase('Discover');
+        await ensureAcceptance();
+        if (batchMember) await authorize('execute');
+        await verifyValidationPolicy(target);
+        ctx.phase('Plan');
+        const inputs = await planInputs(target);
+        if (inputs.discovery?.complete !== true || inputs.discovery.revision !== target) {
+          throw new PlanHold('discovery', 'Could not verify the current target Plan inputs after integration.');
+        }
+        currentPlanEvaluation = { baseSha: target, inputs: digest(inputs) };
+        reporter.logPhase('Plan', 'passed',
+          `Reevaluated issue and Plan inputs on ${baseCommit(target)}; the existing candidate will be reviewed against those inputs.`,
+          { statusLabel: 'Moved base reevaluated' });
+      };
       const candidateHold = (blocker) => {
         throw new CandidateHold(blocker);
       };
@@ -2271,12 +2336,14 @@ export function defineAutonomousWorkflow({
         // 3b. Sync with latest target branch (skip if MERGE_HEAD conflicts are already pending resolution)
         if (item || !existingPr) await requireUnchangedCheckout(observedCheckout, baseSha, 'sync or repair');
         if (nextTask !== 'resolve-conflicts') {
-          const sync = await syncCheckout(item || !existingPr ? observedCheckout : undefined, pr);
+          const beforeBase = baseSha;
+          const sync = await syncCheckout(item || !existingPr ? observedCheckout : undefined, pr, beforeBase);
           baseSha = sync.baseSha;
           headSha = sync.headSha;
           if (item || !existingPr) observedCheckout = await observeSync(sync, observedCheckout);
           if (sync.status === 'merged') {
             logIntegratedBase();
+            if (nextTask === 'fix-tests') { nextTask = null; taskDetails = ''; }
           } else if (sync.status === 'conflicts') {
             nextTask = 'resolve-conflicts';
             taskDetails = `Conflicted files after merging ${scope.base} (${baseSha.slice(0, 12)}):\n${sync.conflictFiles.join('\n')}`;
@@ -2286,6 +2353,7 @@ export function defineAutonomousWorkflow({
 
         // 3c. Determine whether Build (initial implementation) or Address (repairs/comments/conflicts) is due
         let wt = item || !existingPr ? observedCheckout : await readCheckout(baseSha);
+        if (isCleanCheckout(wt)) await reevaluateIntegratedPlan(baseSha, pr);
         const feedback = await assessCurrentFeedback(observedFeedback, wt);
         if (nextTask === 'fix-comments') {
           nextTask = null; // Recompute after sync; checkout cleanup must precede hosted feedback repair.
@@ -2450,7 +2518,8 @@ export function defineAutonomousWorkflow({
                 candidateHold('Published candidate changed before corrective source dispatch.');
               }
             }
-            if (await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha) {
+            if (await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha &&
+                !(nextTask === 'resolve-conflicts' && ownedConflict)) {
               if (nextTask === 'resolve-conflicts') candidateHold('Target base changed during conflict resolution; reconcile the pending merge before a repair.');
               lastBlocker = 'Target base changed before source dispatch; syncing before deciding on corrections.';
               continue;
@@ -2462,7 +2531,7 @@ export function defineAutonomousWorkflow({
             const resolvingIntegration = ownedConflict;
             if (resolvingIntegration) {
               if (nextTask !== 'resolve-conflicts') candidateHold('Owned base integration is awaiting Address; no other writer is allowed.');
-              await verifyIntegrationPr(resolvingIntegration.intent);
+              await verifyIntegrationPr(resolvingIntegration.intent, true);
               if (batchMember) await authorize('execute');
               await assertIntegrationWitness({ effect: resolvingIntegration, io: reality, scope, signal: ctx.signal });
               const retained = readIntegrations().pending;
@@ -2684,6 +2753,11 @@ export function defineAutonomousWorkflow({
         if (!pr && !hasAuthoredCandidate(wt)) {
           throw new PlanHold('checkout', 'No attributable authored candidate exists to validate or publish.');
         }
+        if (item && pr && await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha) {
+          if (++targetRefreshes >= integrationRefreshLimit) candidateHold('Target kept moving after integration; reconcile before another write.');
+          continue;
+        }
+        await reevaluateIntegratedPlan(baseSha, pr);
         let validation = await testCandidate(wt, headSha, baseSha);
         if (!validation.ok) {
           reporter.logPhase('Test', 'failed', `${pr ? `PR #${pr.number} (${prCommit(pr.number, headSha)}). ` : ''}${validation.incomplete ? validation.outputTail :
@@ -2702,7 +2776,7 @@ export function defineAutonomousWorkflow({
         const validatedHead = headSha;
         const validatedBase = baseSha;
         if (item || !existingPr) await requireUnchangedCheckout(wt, baseSha, 'pre-push sync');
-        const prePushSync = await syncCheckout(item || !existingPr ? wt : undefined, pr);
+        const prePushSync = await syncCheckout(item || !existingPr ? wt : undefined, pr, baseSha);
         baseSha = prePushSync.baseSha;
         headSha = prePushSync.headSha;
         if (item || !existingPr) observedCheckout = await observeSync(prePushSync, wt);
@@ -2722,6 +2796,7 @@ export function defineAutonomousWorkflow({
         }
         if (prePushSync.status === 'merged' || headSha !== validatedHead || baseSha !== validatedBase) {
           if (prePushSync.status === 'merged') logIntegratedBase();
+          await reevaluateIntegratedPlan(baseSha, pr);
           const postMergeVal = await testCandidate(item || !existingPr ? observedCheckout : await readCheckout(baseSha), headSha, baseSha);
           if (!postMergeVal.ok) {
             nextTask = 'fix-tests';

@@ -8023,7 +8023,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
   const handoffTestKeys = (fx, admission) =>
     fx.journal.keysWithPrefix(`${fx.runs.get(admission.runId).args.repairItem.key}:test:v1:`);
 
-  async function ownedIntegrationFixture(t, { maximum = 1, fault = 'unstable', clean = false, crlf = false } = {}) {
+  async function ownedIntegrationFixture(t, { maximum = 1, fault = 'unstable', clean = false, crlf = false, beforeWrite } = {}) {
     const checkout = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
     const directory = mkdtempSync(join(dirname(checkout), '.factory-owned-sync-'));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -8052,7 +8052,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     const published = await git('rev-parse', 'HEAD');
     await upstream('update-ref', 'refs/remotes/origin/main', baseSha);
     let merges = 0, fetches = 0, ciReady = false, failRead = false, failValidation = fault === 'exhausted';
-    let firstEffect, journal, liveTarget = baseSha;
+    let firstEffect, journal, projection, interrupted = false, liveTarget = baseSha;
     const runtime = createReality({ ...scope, repoDir: source, exec: async (file, args, options) => {
       if (args.includes('fetch')) {
         fetches++;
@@ -8076,20 +8076,46 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       gitRuntime: (io, state) => ({
         ...io,
         verifyWorktree: (options) => preparing ? io.verifyWorktree(options) : runtime.verifyWorktree(options),
+        verifyIntegrationStart: runtime.verifyIntegrationStart,
+        fetchIntegrationTarget: runtime.fetchIntegrationTarget,
         conflictWitness: runtime.conflictWitness,
         verifyIntegrationCommit: runtime.verifyIntegrationCommit,
         isAncestor: (options) => preparing ? io.isAncestor(options) : runtime.isAncestor(options),
         readRemoteRef: async () => liveTarget,
         async syncBase(options) {
           if (preparing) return io.syncBase(options);
-          if (['intent alone', 'competing intent'].includes(fault) && options.integration && liveTarget !== baseSha) {
-            return runtime.syncBase({ ...options, integration: { ...options.integration, beforeWrite(intent) {
-              if (fault === 'intent alone') throw new Error('Stopped before launch');
-              journal.claim(`${item.key}:base-integration:2:intent`, intent);
-              return options.integration.beforeWrite(intent);
-            } } });
+          if ((['intent alone', 'competing intent', 'unlaunched restart'].includes(fault) || beforeWrite) &&
+              options.integration && liveTarget !== baseSha) {
+            return runtime.syncBase({ ...options, integration: { ...options.integration,
+              ...(fault === 'intent alone' && { beforeMerge: ({ launchProtocol, ...legacy }) => options.integration.beforeMerge(legacy) }),
+              recordNotStarted(intent) {
+                if (fault !== 'unlaunched restart' || !interrupted || journal.read(`${firstEffect}:result`)) {
+                  options.integration.recordNotStarted(intent);
+                }
+              },
+              async beforeWrite(intent) {
+                if (fault === 'intent alone') throw new Error('Stopped before launch');
+                if (fault === 'unlaunched restart' && !interrupted) {
+                  interrupted = true;
+                  throw new Error('Provider stopped after the reservation but before the launch fence');
+                }
+                if (fault === 'competing intent') journal.claim(`${item.key}:base-integration:2:intent`, intent);
+                if (beforeWrite) await beforeWrite({
+                  intent, setProjection(sha, count) { projection = { sha, count }; }, advance, baseSha,
+                });
+                return options.integration.beforeWrite(intent);
+              },
+            } });
           }
           return runtime.syncBase(options);
+        },
+        async readPr(number) {
+          const result = await io.readPr(number);
+          if (projection?.count > 0) {
+            projection.count--;
+            return { ...result, baseSha: projection.sha };
+          }
+          return result;
         },
         async worktreeState(options) {
           if (preparing) return structuredClone(preparedState);
@@ -8135,6 +8161,11 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     const continuation = await fx.start();
     failRead = fault === 'unstable';
     ciReady = true;
+    async function advance() {
+      await upstream('commit', '--allow-empty', '-m', 'Advance target during recovery');
+      liveTarget = fx.state.baseSha = await upstream('rev-parse', 'HEAD');
+      return liveTarget;
+    }
     const fingerprint = async () => {
       const state = await runtime.worktreeState({ worktree, includeDirtyContent: true });
       return [state, await git('show-ref'), Buffer.from(readFileSync(await git('rev-parse', '--path-format=absolute', '--git-path', 'index')))];
@@ -8151,7 +8182,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       return cleanReview();
     };
     return { fx, continuation, item, worktree, published, target: liveTarget, firstEffect, git, fingerprint, initialPush,
-      resolve, counts: () => ({ merges, fetches }), changeTarget() { liveTarget = BASE_SHA_2; } };
+      resolve, advance, counts: () => ({ merges, fetches }), changeTarget() { liveTarget = BASE_SHA_2; } };
   }
 
   async function ownedEvidenceFixture(_t, { fault = 'unstable' } = {}) {
@@ -8167,14 +8198,23 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       gitRuntime(io, state) {
         observe = () => io.worktreeState();
         return { ...io, readRemoteRef: async () => liveTarget,
+          async readPr(number) {
+            const pr = await io.readPr(number);
+            return fault === 'persistent stale base' && liveTarget !== BASE_SHA ? { ...pr, baseSha: BASE_SHA } : pr;
+          },
           async syncBase(options) {
             if (liveTarget === BASE_SHA) return io.syncBase(options);
             counts.fetches++;
             const intent = await options.integration.beforeMerge({
               headSha: HEAD_SHA_1, baseSha: liveTarget, identity: digest('synthetic worktree identity'),
+              ...(fault === 'persistent stale base' && { launchProtocol: 1 }),
             });
             if (fault === 'competing intent') fx.journal.claim(`${item.key}:base-integration:2:intent`, intent);
-            await options.integration.beforeWrite(intent);
+            try { await options.integration.beforeWrite(intent); }
+            catch (error) {
+              if (fault === 'persistent stale base') options.integration.recordNotStarted(intent);
+              throw error;
+            }
             counts.merges++;
             state.mergeHead = liveTarget;
             state.conflictFiles = ['left.txt', 'right.txt'];
@@ -8210,6 +8250,20 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
   }
 
 describe('Isolated owned base integration', { concurrency: 2 }, () => {
+  test('#286 bounded stale metadata stops without a merge or a pending write', async (t) => {
+    const x = await ownedEvidenceFixture(t, { fault: 'persistent stale base' });
+    const result = await x.fx.run(x.continuation, () => assert.fail('Stale metadata must not dispatch a worker'));
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /did not settle within the integration refresh limit/);
+    assert.deepEqual(x.counts(), { merges: 0, fetches: 3 });
+    assert.equal(x.fx.state.pushCalls, x.initialPush);
+    assert.equal(result.repairs.consumed, 0);
+    for (let i = 1; i <= 3; i++) {
+      assert.equal(x.fx.journal.read(`${x.item.key}:base-integration:${i}:result`).status, 'not-started');
+      assert.equal(x.fx.journal.read(`${x.item.key}:base-integration:${i}:launched`), undefined);
+    }
+  });
+
   test('#206 a settled continuation adopts the exact owned merge without another fetch or merge before Address', async (t) => {
     const x = await ownedIntegrationFixture(t, { crlf: true });
     const { fx } = x;
@@ -8245,7 +8299,8 @@ describe('Isolated owned base integration', { concurrency: 2 }, () => {
     assert.equal(x.counts().merges, 1);
     assert.equal(fx.state.pushCalls, x.initialPush + 1);
     assert.equal(await x.git('show', '-s', '--format=%P'), `${x.published} ${x.target}`);
-    assert.deepEqual(fx.runs.get(successor.runId).phases.map(({ name }) => name), ['Discover', 'Address', 'Test', 'Review', 'Prove', 'Deliver']);
+    assert.deepEqual(fx.runs.get(successor.runId).phases.map(({ name }) => name),
+      ['Discover', 'Address', 'Discover', 'Plan', 'Test', 'Review', 'Prove', 'Deliver']);
     assert.equal(fx.journal.read(`${x.firstEffect}:resolved`).headSha, result.headSha);
   });
 
@@ -8259,7 +8314,71 @@ describe('Isolated owned base integration', { concurrency: 2 }, () => {
       assert.equal(x.fx.journal.read(`${x.firstEffect}:result`).status, clean ? 'merged' : 'conflicts');
       assert.equal(await x.git('show', '-s', '--format=%P'), `${x.published} ${x.target}`);
     });
-  });
+    });
+
+    test('#286 fences a moving target and refreshes a stale PR projection before one owned merge', async (t) => {
+      let current, fences = 0;
+      const x = await ownedIntegrationFixture(t, { clean: true, fault: null, async beforeWrite({ advance, setProjection, intent, baseSha }) {
+        if (++fences === 1) current = await advance();
+        else {
+          assert.equal(intent.baseSha, current);
+          setProjection(baseSha, 1);
+        }
+      } });
+      const result = await x.fx.run(x.continuation, (_prompt, { label }) => {
+        assert.match(label, /^v2:review:/, 'No source worker is due for a clean integration');
+        return cleanReview();
+      });
+      assert.equal(result.status, 'verified-ready', result.blocker);
+      assert.equal(result.pr, 306);
+      assert.equal(result.baseSha, current);
+      assert.equal(result.repairs.consumed, 0);
+      assert.equal(x.counts().merges, 1);
+      assert.equal(x.fx.journal.read(`${x.firstEffect}:result`).status, 'not-started');
+      assert.equal(x.fx.journal.read(`${x.firstEffect}:launched`), undefined);
+      assert.equal(x.fx.journal.read(`${x.item.key}:base-integration:2:result`).status, 'merged');
+      assert.deepEqual(x.fx.runs.get(x.continuation.runId).phases.map(({ name }) => name),
+        ['Discover', 'Discover', 'Plan', 'Test', 'Review', 'Prove', 'Deliver']);
+    });
+
+    test('#286 finishes a witnessed older conflict before integrating a newer target', async (t) => {
+      const x = await ownedIntegrationFixture(t);
+      const held = await x.fx.run(x.continuation, () => assert.fail('Unstable conflict observation must not dispatch Address'));
+      assert.match(held.blocker, /Unstable base integration observation/);
+      const latest = await x.advance();
+      const resumed = await x.fx.start();
+      const result = await x.fx.run(resumed, x.resolve);
+      assert.equal(result.status, 'verified-ready', result.blocker);
+      assert.equal(result.baseSha, latest);
+      assert.equal(result.pr, 306);
+      assert.equal(result.repairs.consumed, 1);
+      assert.equal(x.counts().merges, 2);
+      const phases = x.fx.runs.get(resumed.runId).phases.map(({ name }) => name);
+      assert.ok(phases.includes('Address') && phases.includes('Plan') && phases.includes('Test') &&
+        phases.indexOf('Address') < phases.indexOf('Plan') && phases.indexOf('Plan') < phases.indexOf('Test'), phases.join(', '));
+    });
+
+    test('#286 a settled unlaunched reservation survives restart and a second target advance', async (t) => {
+      const x = await ownedIntegrationFixture(t, { clean: true, fault: 'unlaunched restart' });
+      const held = await x.fx.run(x.continuation, () => assert.fail('No worker before the launch fence'));
+      assert.equal(held.status, 'blocked', held.blocker);
+      assert.equal(x.fx.journal.read(`${x.firstEffect}:intent`).launchProtocol, 1);
+      assert.equal(x.fx.journal.read(`${x.firstEffect}:launched`), undefined);
+      assert.equal(x.fx.journal.read(`${x.firstEffect}:result`), undefined);
+      assert.equal(x.counts().merges, 0);
+      const latest = await x.advance();
+      const resumed = await x.fx.start();
+      const result = await x.fx.run(resumed, (_prompt, { label }) => {
+        assert.match(label, /^v2:review:/);
+        return cleanReview();
+      });
+      assert.equal(result.status, 'verified-ready', result.blocker);
+      assert.equal(result.baseSha, latest);
+      assert.equal(result.pr, 306);
+      assert.equal(result.repairs.consumed, 0);
+      assert.equal(x.counts().merges, 1);
+      assert.equal(x.fx.journal.read(`${x.firstEffect}:result`).status, 'not-started');
+    });
 
   test('#206 changing only conflict line endings invalidates the retained witness', async (t) => {
     const x = await ownedIntegrationFixture(t, { crlf: true });

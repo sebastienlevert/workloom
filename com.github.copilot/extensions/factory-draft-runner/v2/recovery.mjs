@@ -1,6 +1,6 @@
 import { digest } from '../journal.mjs';
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
-import { readBaseIntegrations } from './base-integration.mjs';
+import { readBaseIntegrations, settleUnlaunchedIntegration, unlaunchedIntegration, verifyOwnedIntegration } from './base-integration.mjs';
 import { deliveryLedger, issueAcceptance, outstandingDelivery, readItemEvidence } from './evidence.mjs';
 
 export class RecoveryHold extends Error {
@@ -191,7 +191,8 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
         (outcome.status === 'done' || outcome.checkout === write.checkout);
     }), 'A corrective source write has an uncertain checkout outcome. Do not replay.', 'unresolved-effect');
     if (automatic) {
-      requireEvidence(!readBaseIntegrations(journal, item.key).pending,
+      const effect = readBaseIntegrations(journal, item.key).pending;
+      requireEvidence(!effect || unlaunchedIntegration(effect),
         'A base integration has an unresolved write; explicitly reconcile it.', 'unresolved-effect');
       const comments = journal.keysWithPrefix(`${item.key}:`).filter((key) =>
         /:(?:proof-intent:|review-intent:|plan-publication:)/.test(key) && !key.endsWith(':published'));
@@ -209,6 +210,12 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
       const count = journal.keysWithPrefix(prefix).length;
       const retained = count ? journal.read(`${prefix}${count}`) : last ? evidence.outcomes.get(last.ordinal) : starting;
       const pendingSync = readBaseIntegrations(journal, item.key).pending;
+      if (unlaunchedIntegration(pendingSync)) {
+        await verifyOwnedIntegration({ effect: pendingSync, journal, item, predecessor: record.runId,
+          session: { workflow: { getRunDetail: async (id) => id === native.runId ? native : null } }, io, scope, live: pr,
+          expected: retained, after: last?.ordinal ?? 'admission', signal });
+        settleUnlaunchedIntegration(journal, item.key, pendingSync);
+      }
       requireEvidence(local.branch === scope.branch && (pendingSync && !automatic ||
         !local.mergeHead && !local.conflictFiles.length && !local.dirtyFiles.length &&
         (!retained || retained.checkout === checkoutFingerprint(local))),

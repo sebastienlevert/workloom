@@ -407,13 +407,21 @@ checkout and repository write preflights still apply where required.
   base sync; ancestry alone is insufficient. Uncommitted changes and pending
   merges normally hold on recovery. The narrow exception is a controller-owned
   integration on the existing open PR: before merging, Factory claims the exact
-  clean revision, target, checkout and owning attempt. A normal Git conflict
+  clean revision, target, checkout and owning attempt. A separate durable
+  launch fence distinguishes an unsent reservation from an uncertain Git write.
+  If the target moves or the PR base projection lags, Factory can retire a
+  proven unsent reservation and refresh within a finite bound. Older intents
+  without launch evidence are not assumed unsent. A normal Git conflict
   exit can retain an independent witness of the merge state, index and conflict
   tree. If a later checkout read is unstable, no worker starts; reobserve
-  read-only after settlement. Only a settled owner with matching live PR and
-  target, original authority, and an unchanged witness can resume directly in
+  read-only after settlement. Only a settled owner with matching live PR,
+  original authority, and an unchanged witness can resume directly in
   `Address(resolve-conflicts)`. Observation is free; the Address dispatch
-  consumes one repair. An uncertain merge or Address write is not replayed,
+  consumes one repair. If the target fast-forwarded, Address settles only the
+  witnessed merge, then Factory integrates the current tip before validation
+  or publication. A moved candidate returns to Discover and exact-base Plan
+  evaluation before current Test, Review, Proof and delivery; it does not
+  get a new Build, Plan allowance, branch or PR. An uncertain merge or Address write is not replayed,
   and aborting the merge is not a recorded resolution. Batch release and
   historical delivery cannot adopt an unresolved integration. Fetch and push
   destinations must match the admitted repository.
