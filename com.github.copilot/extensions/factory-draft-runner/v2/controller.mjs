@@ -617,7 +617,9 @@ export function formatV2Status(native, record, journal) {
       ...(evidence.assessments.at(-1)?.blocker ? ['Retained candidate evidence is incomplete or unverifiable; it cannot authorize delivery.'] : []),
     ] : []),
     ...(res.planProgress ? [planProgressText(res.planProgress)] : []),
-    ...(res.planHandoff ? [`Plan handed to Build at its iteration limit (${res.planHandoff.iterations}); not independently accepted. Open: ${res.planHandoff.open.join(', ') || 'none'}.`] : []),
+    ...(res.planHandoff ? [`Plan handed to Build ${res.planHandoff.reason === 'consolidation' ? 'after one final consolidation' :
+      `at its iteration limit (${res.planHandoff.iterations})`}; not independently accepted. Open: ${res.planHandoff.open.join(', ') || 'none'}.`] : []),
+    ...(res.planHandoff?.reviewGaps ?? []),
     ...(res.planHold ? [`Plan hold: ${res.planHold.kind}${res.planHold.finding ? ` (${res.planHold.lens}: ${res.planHold.finding})` : ''}.`] : []),
     ...(ownerAction ? [`Private next action: ${sanitizeText(ownerAction).replace(/\s+/g, ' ')}`] : []),
     ...(res.planHold && canContinuePlanHold(res.planHold.kind, res.planHold.round, record.planSettings?.maximum)
@@ -650,7 +652,7 @@ function reportRun(native, record, journal) {
   };
 }
 
-export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality, boundedPlan = true,
+export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality, boundedPlan = 2,
   observeRequest = observeV2Request,
   verifyActor = (scope, signal) => createReality(scope).readDeliveryActor({ signal }),
   batchAdmission, batchPolicyPin, batchRecovery, resumeAlias, foreignOwner = () => false,
@@ -905,14 +907,16 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         maximum: prior.args?.maxPlanRounds ?? 3,
         lenses: prior.args?.planReviewLenses ?? prior.args?.reviewLenses ?? defaultReviewLenses,
     } : undefined);
+    const planVersion = predecessor ? inheritedPlan?.handoffProtocol : boundedPlan === 2 ? 2 : boundedPlan ? 1 : undefined;
     const planSettings = {
-        maximum: args.maxPlanRounds ?? inheritedPlan?.maximum ?? (boundedPlan ? 5 : 3),
+        maximum: args.maxPlanRounds ?? inheritedPlan?.maximum ?? (planVersion === 2 ? 2 : planVersion === 1 ? 5 : 3),
         lenses: args.planReviewLenses ?? inheritedPlan?.lenses ?? reviewLenses ?? defaultReviewLenses,
         ...(!predecessor || inheritedPlan?.contextProtocol === 1 ? { contextProtocol: 1 } : {}),
-        ...((predecessor ? inheritedPlan?.handoffProtocol === 1 : boundedPlan) && { handoffProtocol: 1 }),
+        ...(planVersion && { handoffProtocol: planVersion }),
     };
-    assert(Number.isSafeInteger(planSettings.maximum) && planSettings.maximum >= 1 && planSettings.maximum <= 5,
-        'Plan rounds must be between 1 and 5.');
+    const roundLimit = planVersion === 2 ? 2 : 5;
+    assert(Number.isSafeInteger(planSettings.maximum) && planSettings.maximum >= 1 && planSettings.maximum <= roundLimit,
+        `Plan rounds must be between 1 and ${roundLimit}.`);
     assert(Array.isArray(planSettings.lenses) && planSettings.lenses.length > 0 && planSettings.lenses.length <= 8 &&
         planSettings.lenses.every((lens) => typeof lens === 'string' && /^[\w-]{1,40}$/.test(lens)) &&
         new Set(planSettings.lenses).size === planSettings.lenses.length, 'Plan lenses must be distinct nonempty identifiers.');

@@ -220,15 +220,25 @@ checkout and repository write preflights still apply where required.
   Stop only for a concrete barrier to Build, such as mutually exclusive sourced
   requirements or an unavailable required dependency. Same-item recovery retains
   the original iteration allowance and its evidence.
-  Status shows the review mode and new, open, and closed IDs without exposing
-  private evidence.
+  New native v2 admissions use a short outcome, scope, approach, risk, and
+  verification brief; Build owns implementation details. One item-wide launch
+  budget covers both Plan reviews: 8 launches by default, or the greater of 8
+  and the number of admitted review passes times the number of independent
+  reviewer assignments plus 2 (at most 18). Every host launch attempt is
+  charged before dispatch, including evidence pages and retries. Retained
+  charges are not reset on recovery. Unknown calls are not replayed. Repeated
+  requests that add no pinned evidence end the review as incomplete.
+  Status separates logical reviews from actual launches, and shows the review
+  mode and new, open, and closed IDs without exposing private evidence.
 - **Plan-to-Build handoff:** Before opt-in Plan publication and initial Build or
   `Address (implement)`, Factory rechecks live acceptance, exact base, policy
-  inputs, snapshot, and panel receipts. New v2 items default to five Plan
-  iterations, counting the first draft. Start Build on early independent
-  acceptance or at the limit with the latest usable plan on the exact current
-  inputs. The latter is recorded separately, is not Plan approval, and carries
-  open findings privately into Build, targeted tests, and candidate review.
+  inputs, snapshot, and panel receipts. New native v2 items admit at most two
+  draft-and-review passes: full first, delta-first on the revision. A clean
+  first review can hand off early. Otherwise consolidate once from the usable
+  draft and retained assessments before Build, with no third review or
+  separate widened panel. This is not Plan approval. Carry open findings and
+  any missing coverage privately into Build, targeted tests, and candidate
+  review. A missing usable current plan or a real prerequisite still holds.
   It does not replace or waive any candidate or delivery gate. Existing items
   retain their admitted planning rules. A clean `--no-ff` base sync can add commits
   without adding any authored source. Ahead count and a worker's `done` message

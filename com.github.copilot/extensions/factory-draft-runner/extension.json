@@ -107,7 +107,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 5,
-            "description": "Factory v2 only: maximum private Plan iterations for a new item (default 5). An existing item retains its admitted limit."
+            "description": "Factory v2 only: maximum private Plan drafts for a new item (default and maximum 2). An existing item retains its admitted limit."
           },
           "reviewLenses": {
             "type": "array",

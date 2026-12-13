@@ -152,9 +152,9 @@ function isHardAbort(error) {
     ['workflow_limit_reached', 'workflow_cancelled'].includes(error?.data?.code ?? error?.code);
 }
 
-async function callReadOnlyAgent(ctx, labelBase, prompt, options, { beforeAttempt, capacityError, onFailure, now }) {
+async function callReadOnlyAgent(ctx, labelBase, prompt, options, { beforeAttempt, capacityError, onFailure, now,
+  maxAttempts = 3, retryErrors = true }) {
   let lastError;
-  const maxAttempts = 3;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     ctx.signal?.throwIfAborted();
     beforeAttempt?.();
@@ -165,6 +165,7 @@ async function callReadOnlyAgent(ctx, labelBase, prompt, options, { beforeAttemp
       if (result !== null && result !== undefined) return result;
     } catch (error) {
       if (isHardAbort(error) || capacityError?.(error)) throw error;
+      if (!retryErrors) throw error;
       lastError = error;
       status = 'Attempt failed';
     }
@@ -518,7 +519,7 @@ export function defineAutonomousWorkflow({
       const contextProtocol = args.planContextProtocol;
       assert(contextProtocol === undefined || contextProtocol === 1, 'Unsupported Plan context protocol.');
       const handoffProtocol = args.planHandoffProtocol;
-      assert(handoffProtocol === undefined || handoffProtocol === 1, 'Unsupported Plan handoff protocol.');
+      assert(handoffProtocol === undefined || handoffProtocol === 1 || handoffProtocol === 2, 'Unsupported Plan handoff protocol.');
       const planRecovery = args.batchPlanRecovery;
       const ownsPr = (live) => live?.baseRef === scope.base && live.headRef === scope.branch &&
         live.headRepoFullName?.toLowerCase() === scope.repository.toLowerCase() &&
@@ -629,6 +630,7 @@ export function defineAutonomousWorkflow({
           ...(planReview?.handoff && { planHandoff: {
             reason: planReview.handoff.reason, iterations: planReview.handoff.iterations, round: planReview.handoff.round,
             open: planReview.handoff.open.map(({ id }) => id),
+            ...(planReview.handoff.reviewGaps?.length && { reviewGaps: planReview.handoff.reviewGaps }),
           } }),
           ...(fields.blocker ? { blocker: sanitizeText(fields.blocker) } : {}),
         };

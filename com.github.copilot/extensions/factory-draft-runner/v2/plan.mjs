@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { capacityError, splitContext } from './paging.mjs';
 import { digest, journalRecordFits } from '../journal.mjs';
-import { boundedPlannerSchema, consolidatedPlanReviewerSchema, planContextReviewerSchema, plannerPrompt, plannerSchema,
+import { boundedPlannerSchema, consolidatedPlanReviewerSchema, finalPlanPrompt, finalPlanSchema, planContextReviewerSchema, plannerPrompt, plannerSchema,
   planReviewPrompt, planReviewerSchema } from './prompts.mjs';
 import { exactLensCoverage, findingLensLabel, mergeLensLabels, reviewUnitLabel, reviewUnits, validContextPath, validFindingLenses } from './evidence.mjs';
 import { PlanSourceError } from './reality.mjs';
@@ -10,7 +10,7 @@ import { sanitizeText } from './sanitize.mjs';
 const bytes = (value) => Buffer.byteLength(JSON.stringify(value));
 const equal = (a, b) => digest(a) === digest(b);
 const planAbort = (ctx, error) => ctx.signal?.aborted || ['AbortError', 'WorkflowLimitError'].includes(error?.name) ||
-  ['workflow_limit_reached', 'workflow_cancelled'].includes(error?.data?.code);
+  ['workflow_limit_reached', 'workflow_cancelled'].includes(error?.data?.code ?? error?.code);
 const exactHash = /^[a-f0-9]{64}$/;
 const exactTree = /^[a-f0-9]{40}$/;
 const contextLimit = 8;
@@ -27,8 +27,10 @@ export class PlanHold extends Error {
   }
 }
 
-export const planProgressText = ({ round, mode, new: added, open, closed }) =>
-  `Plan round ${round} (${mode}): new ${added.join(', ') || 'none'}; open ${open.join(', ') || 'none'}; closed ${closed.join(', ') || 'none'}.`;
+export const planProgressText = ({ round, mode, new: added, open, closed, logicalReviews, reviewLaunches, reviewLaunchMaximum, reviewStop }) =>
+  `Plan round ${round} (${mode}): new ${added.join(', ') || 'none'}; open ${open.join(', ') || 'none'}; closed ${closed.join(', ') || 'none'}.` +
+  (reviewLaunchMaximum ? ` Independent reviews: ${logicalReviews}; reviewer launches: ${reviewLaunches}/${reviewLaunchMaximum}.` : '') +
+  (reviewStop ? ` Incomplete review: ${reviewStop}` : '');
 
 const planText = (value, limit = 2_000) => {
   assert(typeof value === 'string' && value.trim() && bytes(value) <= limit, 'Missing or oversized Plan evidence.');
@@ -343,6 +345,9 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
   carriedFindings = [], priorRounds = 0, now }) {
   const dimensions = reviewTopology === 'consolidated' ? lenses : undefined;
   const units = reviewUnits(lenses, reviewTopology);
+  const compact = handoffProtocol === 2;
+  const reviewLaunchMaximum = Math.max(8, maximum * units.length + 2);
+  if (compact && !journal) throw new PlanHold('evidence', 'Compact Plan requires a durable reviewer launch ledger.');
   const mem = new Map();
   const read = (suffix) => journal ? journal.read(`${key}:${suffix}`) : mem.get(suffix);
   const store = (suffix, value) => {
@@ -353,9 +358,34 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       throw new PlanHold('evidence', 'Immutable Plan receipts disagree. Reconcile the private snapshot and panel receipts before any source dispatch.');
     }
   };
+  let launches;
+  const launchCount = () => {
+    if (launches !== undefined) return launches;
+    const prefix = `${key}:review-launch:`;
+    const keys = journal.keysWithPrefix(prefix).map((name) => name.slice(key.length + 1));
+    assert(keys.length <= reviewLaunchMaximum && Array.from({ length: keys.length }, (_, index) => index + 1).every((ordinal) => {
+      const suffix = `review-launch:${ordinal}`;
+      const row = read(suffix);
+      return keys.includes(suffix) && row?.ordinal === ordinal && exactHash.test(row.dispatch) &&
+        units.includes(row.lens) && typeof row.label === 'string' && typeof row.runId === 'string';
+    }),
+    'The retained Plan reviewer launch ledger is incomplete.');
+    return launches = keys.length;
+  };
+  const chargeLaunch = (dispatch, lens, label) => {
+    const ordinal = launchCount() + 1;
+    if (ordinal > reviewLaunchMaximum) throw new PlanSourceError('The item-wide Plan reviewer launch budget is exhausted.');
+    const suffix = `review-launch:${ordinal}`;
+    const row = { ordinal, dispatch, lens, label, runId: ctx.runId };
+    if (!journal.claim(`${key}:${suffix}`, row)) {
+      throw new PlanHold('evidence', 'A competing claim already charged this Plan reviewer launch; do not replay it.');
+    }
+    launches = ordinal;
+  };
   const settings = { lenses, maximum, planner: digest(planner), reviewer: digest(reviewer),
     ...(dimensions && { reviewTopology }), ...(contextProtocol && { contextProtocol }), ...(handoffProtocol && { handoffProtocol }),
-    ...(priorRounds && { priorRounds, carriedFindings: digest(carriedFindings) }) };
+    ...(priorRounds && { priorRounds, carriedFindings: digest(carriedFindings) }),
+    ...(compact && { reviewLaunchMaximum }) };
   const targetFor = (endpoint) => digest([scope.host, scope.repository, scope.issue, scope.base, endpoint, scope.actor, scope.authorityRef]);
   const bind = ({ baseSha, discovery, policy }) => {
     if (discovery?.complete !== true || discovery.revision !== baseSha || discovery.endpoint !== (scope.endpoint ?? 'draft') ||
@@ -433,8 +463,12 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     const diagnostic = units.map((lens) => read(`context-diagnostic:${round}:${stage}:${lens}`)?.message).find(Boolean);
     return { results, assessment: assess(snapshot, open, results, complete, review.mode), diagnostic };
   };
-  const progressOf = (round, assessment) => ({ round: round + priorRounds, mode: assessment.mode,
-    new: assessment.added, open: assessment.outstanding.map(({ id }) => id), closed: assessment.closed });
+  const progressOf = (round, assessment, diagnostic) => ({ round: round + priorRounds, mode: assessment.mode,
+    new: assessment.added, open: assessment.outstanding.map(({ id }) => id), closed: assessment.closed,
+    ...(compact && { logicalReviews: Array.from({ length: maximum }, (_, i) => read(`panel:${i + 1}:initial`)).filter(Boolean).length,
+      reviewLaunches: launchCount(), reviewLaunchMaximum,
+      ...(!assessment.complete && { reviewStop: diagnostic ?? 'Independent coverage could not be verified.' }) }) });
+  const boundedDelta = (assessment) => ({ ...assessment, complete: false, accepted: false });
 
   function recover(wantedRevision) {
     let prior;
@@ -457,7 +491,8 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         binding.target === targetFor(binding.discovery?.endpoint) && binding.baseSha === binding.discovery?.revision &&
         equal(binding.settings.lenses, lenses) && binding.settings.maximum === maximum &&
         binding.settings.reviewTopology === (dimensions && reviewTopology) && binding.settings.contextProtocol === contextProtocol &&
-        binding.settings.handoffProtocol === handoffProtocol && binding.settings.carriedFindings === settings.carriedFindings &&
+        binding.settings.handoffProtocol === handoffProtocol && binding.settings.reviewLaunchMaximum === settings.reviewLaunchMaximum &&
+        binding.settings.carriedFindings === settings.carriedFindings &&
         binding.settings.priorRounds === settings.priorRounds,
       'Exact Plan input binding is missing or differs from the admission.');
       if (!snapshot) {
@@ -490,18 +525,22 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       let assessment = stage.assessment;
       if (review.mode === 'delta' && assessment.complete && assessment.broader) {
         const widened = reviewScope(snapshot, prior, assessment.outstanding, handoffProtocol, 'an independent lens could not bound the delta');
-        if (read(`panel:${round}:wide`)) {
+        if (!compact && read(`panel:${round}:wide`)) {
           const full = readStage(round, 'wide', snapshot, widened, assessment.outstanding, binding).assessment;
           assessment = widenedAssessment(assessment, full);
-        } else assessment = { ...assessment, complete: false, accepted: false };
+        } else assessment = boundedDelta(assessment);
       }
-      progress = progressOf(round, assessment);
+      progress = progressOf(round, assessment, stage.diagnostic);
       const settled = read(`assessment:${round}`);
       if (settled) assert(equal(settled, assessment), 'Plan assessment no longer matches independent lens receipts.');
       else store(`assessment:${round}`, assessment);
       prior = { snapshot, assessment };
       open = assessment.outstanding;
-      const hold = read(`hold:${round}`) ?? (!handoffProtocol && !assessment.complete && {
+      const prerequisite = compact && buildBarrier(assessment);
+      const hold = read(`hold:${round}`) ?? (prerequisite ? {
+        kind: prerequisite.kind, next: 'Resolve the named requirement in the independent Plan findings before dispatching Build.',
+        finding: prerequisite,
+      } : !handoffProtocol && !assessment.complete && {
         kind: 'incomplete', next: 'Restore the missing or invalid independent Plan receipts. Returned blockers remain open.',
       });
       feedback = handoffProtocol && !assessment.complete ? stage.diagnostic ?? 'Return complete coverage and keep unresolved concerns visible.' : undefined;
@@ -521,7 +560,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
   };
 
   function boundedHandoff(binding, { prior, stopped, consumed }, create = false) {
-    if (!handoffProtocol || stopped || consumed !== maximum || !prior || prior.snapshot.binding !== binding ||
+    if (!handoffProtocol || compact || stopped || consumed !== maximum || !prior || prior.snapshot.binding !== binding ||
         prior.assessment.accepted || buildBarrier(prior.assessment)) return;
     const suffix = `handoff:${binding}`;
     const receipt = { reason: 'iteration-limit', iterations: consumed + priorRounds, round: prior.snapshot.round + priorRounds,
@@ -530,6 +569,66 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     if (retained && !equal(retained, receipt)) stop('evidence', 'The bounded Plan handoff does not match its retained evidence.');
     if (create && !retained) store(suffix, receipt);
     if (retained || create) return { ...receipt, open: prior.assessment.outstanding };
+  }
+
+  function compactInputs(binding, { prior, stopped, consumed }) {
+    if (!compact || stopped || consumed !== maximum || !prior || prior.snapshot.binding !== binding ||
+        (prior.snapshot.round === 1 && maximum === 1 && prior.assessment.accepted) || buildBarrier(prior.assessment)) return;
+    const assessments = Array.from({ length: consumed }, (_, i) => {
+      const round = i + 1;
+      const draft = read(`snapshot:${round}`);
+      const review = read(`assessment:${round}`);
+      const reasons = units.map((lens) => read(`context-diagnostic:${round}:initial:${lens}`)?.message).filter(Boolean);
+      if (review?.broader && !review.complete && !reasons.length) reasons.push('The delta could not be bounded within the independent review.');
+      if (!review?.complete && !reasons.length) reasons.push('Independent coverage could not be verified for this pass.');
+      return { round, currentInputs: draft?.binding === binding, ...(review && { review }), ...(reasons.length && { reasons }) };
+    });
+    return { binding, draft: prior.snapshot.revision, review: digest(assessments), assessments };
+  }
+
+  function compactReceipt(inputs, prior) {
+    const retained = inputs && read('consolidation:result');
+    if (!retained) return;
+    const { revision, ...record } = retained;
+    if (record.input !== digest(inputs) || read('consolidation:intent')?.input !== record.input ||
+        revision !== digest(record) || typeof record.plan !== 'string' || !record.plan) {
+      stop('evidence', 'The consolidated Plan no longer matches its exact inputs and review receipts.');
+    }
+    return { plan: record.plan, handoff: { reason: 'consolidation', iterations: maximum, round: prior.snapshot.round,
+      revision, assessment: inputs.review, open: prior.assessment.outstanding,
+      reviewGaps: inputs.assessments.flatMap(({ round, reasons }) => (reasons ?? []).map((reason) => `Review ${round}: ${reason}`)) } };
+  }
+
+  async function consolidate(inputs, prior) {
+    const retained = compactReceipt(inputs, prior);
+    if (retained) return retained;
+    if (read('consolidation:intent')) stop('incomplete', 'Final Plan consolidation has no verified result; do not replay its uncertain dispatch.');
+    const prompt = checkPrompt(finalPlanPrompt({ issue, repository: scope.repository, baseSha: read(`inputs:${inputs.binding}`).baseSha,
+      plan: prior.snapshot.plan, assessments: inputs.assessments }));
+    if (!journal.claim(`${key}:consolidation:intent`, { input: digest(inputs), runId: ctx.runId, prompt: digest(prompt) })) {
+      stop('evidence', 'Another worker already claimed final Plan consolidation; do not replay it.');
+    }
+    ctx.phase('Plan');
+    reporter.logPhase('Plan', 'started', '', { ...planner.modelOpts, statusLabel: 'Consolidating final Plan', usage: 'pending', record: false });
+    const result = await readAgent('Plan', 'v2:plan:consolidate', prompt, { schema: finalPlanSchema, ...planner.modelOpts },
+      { maxAttempts: 1, retryErrors: false }).catch((error) => {
+      if (planAbort(ctx, error)) throw error;
+      return null;
+    });
+    if (result?.blocked) {
+      stop('prerequisite', `Final Plan cannot safely reach Build: ${typeof result.reason === 'string' ?
+        sanitizeText(result.reason).trim().slice(0, 450) || 'a required prerequisite is missing.' : 'a required prerequisite is missing.'}`);
+    }
+    let plan;
+    try {
+      assert(result?.blocked === false);
+      plan = planText(result.plan, 32_000);
+    }
+    catch { stop('invalid', 'No usable final consolidated Plan was returned; do not start Build.'); }
+    const record = { input: digest(inputs), plan };
+    store('consolidation:result', { ...record, revision: digest(record) });
+    reporter.logPhase('Plan', 'observed', 'Final Plan consolidated without another independent review.', { statusLabel: 'Plan consolidated' });
+    return compactReceipt(inputs, prior);
   }
 
   async function runStage({ round, stage, snapshot, review, open, binding }) {
@@ -553,7 +652,10 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       const started = now();
       let called = false;
       const send = (prompt, suffix, capacityError) => readAgent(phase, `${label}${suffix}`, prompt, opts, {
-        beforeAttempt: () => { called = true; }, capacityError,
+        beforeAttempt: () => {
+          if (compact) chargeLaunch(dispatchHash, lens, `${label}${suffix}`);
+          called = true;
+        }, capacityError, ...(compact && { retryErrors: false }),
       });
       const logResult = (status, detail, statusLabel) => reporter.logPhase(phase, status, `Round ${round}: ${detail}`, {
         ...(called && { ...reviewer.modelOpts, usage: 'complete' }), elapsedMs: now() - started, statusLabel,
@@ -568,6 +670,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         if (contextProtocol) {
           const prefix = `context-turn:${round}:${stage}:${lens}`;
           const findings = new Map();
+          const requested = new Map();
           let index = 0, note = '';
           const recordTurn = (prompt, result, page) => {
             let pieces = null;
@@ -604,8 +707,14 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
           while (request(raw)) {
             ctx.signal?.throwIfAborted();
             retain(raw, prompt, delivered);
+            if (compact && launchCount() >= reviewLaunchMaximum) {
+              throw new PlanSourceError('The item-wide Plan reviewer launch budget is exhausted.');
+            }
             const blocks = new Map();
-            if (raw.fullPlan) blocks.set('full-plan', { header: 'Full current plan', text: snapshot.plan, offset: 0 });
+            if (raw.fullPlan && (!compact || !requested.has('full-plan'))) {
+              blocks.set('full-plan', { header: 'Full current plan', text: snapshot.plan, offset: 0 });
+              requested.set('full-plan', []);
+            }
             for (const range of raw.contextRanges) {
               const { path, start = 1, end } = range ?? {};
               if (!validContextPath(path) || !Number.isSafeInteger(start) || start < 1 ||
@@ -622,9 +731,21 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
                 throw new PlanSourceError('Requested source evidence does not match its exact-base binding or extent.');
               }
               const id = digest([path, got.blobHash, start, got.end]);
+              if (compact) {
+                const source = digest([path, got.blobHash]);
+                const ranges = requested.get(source) ?? [];
+                let endCovered = start - 1;
+                for (const [from, to] of ranges) {
+                  if (from > endCovered + 1 || endCovered >= got.end) break;
+                  endCovered = Math.max(endCovered, to);
+                }
+                if (ranges.length && endCovered >= got.end) continue;
+                requested.set(source, [...ranges, [start, got.end]].sort(([a], [b]) => a - b));
+              }
               blocks.set(id, { header: `${JSON.stringify(path)}:${start}-${got.end} (file lines: ${got.totalLines}; blob ${got.blobHash})`,
                 text: sanitizeText(got.text), offset: 0 });
             }
+            if (compact && !blocks.size) throw new PlanSourceError('The Plan reviewer repeated pinned evidence requests without adding coverage.');
             const pending = [[...blocks.values()]];
             let split = false;
             while (pending.length) {
@@ -709,8 +830,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         logResult(result.valid ? result.verdict : 'blocked', `${result.valid ? result.verdict : 'invalid coverage or disposition'}.`,
           result.valid && result.verdict === 'clean' ? 'Plan lens passed' : undefined);
       } catch (error) {
-        if (ctx.signal?.aborted || ['AbortError', 'WorkflowLimitError'].includes(error?.name) ||
-            ['workflow_limit_reached', 'workflow_cancelled'].includes(error?.data?.code)) throw error;
+        if (planAbort(ctx, error)) throw error;
         if (contextProtocol) {
           const message = error instanceof PlanSourceError || error instanceof PlanHold ? error.message
             : capacityError(error) ? 'The host cannot fit the Plan review prompt.'
@@ -730,12 +850,21 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     get verifiedRevision() { return verifiedRevision; },
     get handoff() { return handoff; },
     restore(revision, baseSha, legacyBaseTree) {
+      if (compact) {
+        const recovered = recoverVerified();
+        const binding = recovered.prior && read(`inputs:${recovered.prior.snapshot.binding}`);
+        const final = binding && compactReceipt(compactInputs(digest(binding), recovered), recovered.prior);
+        if (final?.handoff.revision === revision && binding.baseSha === baseSha) {
+          handoff = final.handoff;
+          return final.plan;
+        }
+      }
       const { prior, stopped, baseSha: reviewedBase, baseTree: reviewedTree } = recoverVerified(revision);
       const matchesBase = baseSha !== undefined ? baseSha === reviewedBase
         : exactTree.test(legacyBaseTree ?? '') && legacyBaseTree === reviewedTree;
       handoff = !stopped && prior && !prior.assessment.accepted ? boundedHandoff(prior.snapshot.binding, recoverVerified()) : undefined;
       if (stopped || prior?.snapshot.revision !== revision || !matchesBase ||
-          !(prior.assessment.accepted || handoff?.revision === revision)) {
+          !(prior.assessment.accepted && (!compact || prior.snapshot.round === 1) || handoff?.revision === revision)) {
         stop('evidence', 'Restore the exact Plan revision and verified acceptance or bounded handoff referenced by the source claim.');
       }
       return prior.snapshot.plan;
@@ -745,8 +874,15 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       const recovered = recoverVerified();
       const { prior, stopped } = recovered;
       const bindingHash = digest(binding);
+      const final = compactReceipt(compactInputs(bindingHash, recovered), prior);
+      if (final) {
+        handoff = final.handoff;
+        verifiedRevision = handoff.revision;
+        return final.plan;
+      }
       handoff = boundedHandoff(bindingHash, recovered);
-      if (stopped || prior?.snapshot.binding !== bindingHash || !(prior.assessment.accepted || handoff)) {
+      if (stopped || prior?.snapshot.binding !== bindingHash ||
+          !(prior.assessment.accepted && (!compact || prior.snapshot.round === 1 && recovered.consumed === 1) || handoff)) {
         stop('stale', 'Verify the exact current Plan acceptance or bounded handoff, base, and prerequisite inputs before source dispatch.');
       }
       verifiedRevision = prior.snapshot.revision;
@@ -757,6 +893,12 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       const bindingHash = digest(binding);
       const recovered = recoverVerified();
       let { prior, open, consumed, stopped, lastBinding, lastRunId, preflightCorrection, feedback } = recovered;
+      const retainedFinal = compactInputs(bindingHash, recovered);
+      if (retainedFinal) {
+        const final = await consolidate(retainedFinal, prior);
+        handoff = final.handoff;
+        return final.plan;
+      }
       handoff = boundedHandoff(bindingHash, recovered);
       if (handoff) return prior.snapshot.plan;
       if (!stopped && !preflightCorrection && prior?.assessment.accepted && prior.snapshot.binding === bindingHash) return prior.snapshot.plan;
@@ -776,7 +918,11 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       };
       for (let round = consumed + 1; round <= maximum; round++) {
         store(`inputs:${bindingHash}`, binding);
-        store(`round:${round}`, { binding: bindingHash, runId: ctx.runId });
+        const roundIntent = { binding: bindingHash, runId: ctx.runId };
+        if (!compact) store(`round:${round}`, roundIntent);
+        else if (!journal.claim(`${key}:round:${round}`, roundIntent)) {
+          stop('evidence', 'Another worker already claimed this Plan draft; do not replay it.');
+        }
         ctx.phase('Plan');
         reporter.logPhase('Plan', 'started', '', {
           ...planner.modelOpts, statusLabel: `Drafting plan (${round + priorRounds}/${maximum + priorRounds})`, usage: 'pending', record: false,
@@ -791,6 +937,9 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         const started = now();
         const draft = await readAgent('Plan', `v2:plan:r${round}`, prompt, {
           schema: handoffProtocol ? boundedPlannerSchema : plannerSchema, ...planner.modelOpts,
+        }, compact ? { maxAttempts: 1, retryErrors: false } : undefined).catch((error) => {
+          if (!compact || planAbort(ctx, error)) throw error;
+          return null;
         });
         reporter.logDiagnostic('Plan', !draft || draft.__failed ? 'No usable plan' : draft.blocked ? 'Planner reported a blocker' : 'Plan drafted', {
           ...planner.modelOpts, usage: 'complete', elapsedMs: now() - started,
@@ -861,13 +1010,18 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         const review = reviewScope(snapshot, prior, open, handoffProtocol);
         let { assessment, diagnostic } = await runStage({ round, stage: 'initial', snapshot, review, open, binding });
         if (review.mode === 'delta' && assessment.complete && assessment.broader) {
-          const widened = reviewScope(snapshot, prior, assessment.outstanding, handoffProtocol, 'an independent lens could not bound the delta');
-          const full = await runStage({ round, stage: 'wide', snapshot, review: widened, open: assessment.outstanding, binding });
-          assessment = widenedAssessment(assessment, full.assessment);
-          diagnostic = full.diagnostic;
+          if (compact) {
+            assessment = boundedDelta(assessment);
+            diagnostic = 'The delta could not be bounded within the independent review.';
+          } else {
+            const widened = reviewScope(snapshot, prior, assessment.outstanding, handoffProtocol, 'an independent lens could not bound the delta');
+            const full = await runStage({ round, stage: 'wide', snapshot, review: widened, open: assessment.outstanding, binding });
+            assessment = widenedAssessment(assessment, full.assessment);
+            diagnostic = full.diagnostic;
+          }
         }
         store(`assessment:${round}`, assessment);
-        progress = progressOf(round, assessment);
+        progress = progressOf(round, assessment, diagnostic);
         reporter.logPhase('Plan', 'observed', planProgressText(progress), { statusLabel: `Round ${round + priorRounds} assessed` });
         const terminal = buildBarrier(assessment);
         if (terminal) stop(terminal.kind, terminal.kind === 'decision'
@@ -875,7 +1029,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
           : 'Supply the named external prerequisite through its owner before continuing.', terminal, round);
         if (!handoffProtocol && !assessment.complete) stop('incomplete', diagnostic ??
           'Restore the missing or invalid independent Plan receipts. Returned blockers remain open.', null, round);
-        if (assessment.accepted) {
+        if (assessment.accepted && (!compact || round === 1)) {
           reporter.logPhase('Plan', 'passed', 'Every configured lens is accounted for on the exact accepted revision.', { statusLabel: 'Plan accepted' });
           return snapshot.plan;
         }
@@ -884,6 +1038,12 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         open = assessment.outstanding;
         feedback = !assessment.complete ? diagnostic ?? 'Return complete coverage and keep unresolved concerns visible.' : undefined;
         if (round < maximum) reporter.logPhase('Plan', 'pending', 'Revise the open findings or verify the missing facts.');
+      }
+      const finalInputs = compactInputs(bindingHash, { prior, consumed: maximum });
+      if (finalInputs) {
+        const final = await consolidate(finalInputs, prior);
+        handoff = final.handoff;
+        return final.plan;
       }
       handoff = boundedHandoff(bindingHash, { prior, consumed: maximum }, true);
       if (handoff) {
