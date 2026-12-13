@@ -16,6 +16,8 @@ import { issueAcceptance } from '../com.github.copilot/extensions/factory-draft-
 import { createFeedbackLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/feedback.mjs';
 import { integrationScope } from '../com.github.copilot/extensions/factory-draft-runner/v2/base-integration.mjs';
 import { batchForMember, issueIdentity } from '../com.github.copilot/extensions/factory-draft-runner/v2/batch.mjs';
+import { checkoutFingerprint } from '../com.github.copilot/extensions/factory-draft-runner/v2/decision.mjs';
+import { resetRunFence, resetRunRetired } from '../com.github.copilot/extensions/factory-draft-runner/v2/reset-fence.mjs';
 import { deliveryLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
 import { byteHash, readItemEvidence, reviewLimits } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
@@ -323,6 +325,170 @@ test('#235 legacy native command uses shared intake and exactly one scoped confi
   assert.equal(fixture.forms.length, 1);
   assert.equal((await fixture.dispatch(selected)).status, 'existing');
   assert.equal(fixture.env.starts.length, 1);
+});
+
+function restartFixture({ force = true, full = true, withPr = true, decline = false, lost = false, uncertain = false,
+  lostAdmission = false } = {}) {
+  const h = consentFixture({ includeSkill: true, full });
+  const literal = `42 ${force ? '--force' : '--restart'} --ship`;
+  if (full) h.events[1].data.arguments = literal;
+  h.events[2].data.content = `/workloom:factory ${literal}`;
+  const target = { host: 'github.com', repository: 'octo/demo', issue: 42 };
+  const scope = makeScope({ ...target, actor: 'alice', authorityRef: 'a'.repeat(64), endpoint: 'draft',
+    branch: `feat/factory-v2-${'a'.repeat(20)}-42`, worktree: 'E:\\octo\\factory-v2-aaaaaaaaaaaaaaaaaaaa-42' });
+  const actor = { id: 17, login: 'alice', writeAccess: true, role: 'admin' };
+  const baseKey = v2IssueKey(scope);
+  const item = { key: `${baseKey}:item-1`, maximum: 2, admission: 1, attempt: 1 };
+  const admission = { actor: { id: 17 }, request: { sessionId: h.session.sessionId, id: 'old-event' } };
+  const pin = { version: 2, scope, repairItem: item, admission, attempt: 1 };
+  const old = { runId: 'old-run', workflowName: workflowV2Name, status: 'completed', liveAgentCount: 0, attempt: 1, revision: 3,
+    result: { status: 'blocked', ...(withPr && { pr: 42, headSha: HEAD_SHA_1 }) } };
+  const state = { branch: scope.branch, headSha: HEAD_SHA_1, headTree: HEAD_SHA_2,
+    mergeHead: null, dirtyFiles: [], conflictFiles: [] };
+  const fixture = { checkout: { worktree: scope.worktree, local: HEAD_SHA_1, identity: 'fixture', state },
+    remote: withPr ? HEAD_SHA_1 : null, pr: withPr ? { number: 42, nodeId: 'old-pr', headSha: HEAD_SHA_1,
+      state: 'open', url: `${PUBLIC_ROOT}/pull/42`, author: 'alice', headRef: scope.branch, baseRef: 'main',
+      headRepoFullName: target.repository, baseRepoFullName: target.repository, baseSha: BASE_SHA } : null };
+  const removed = [], starts = [];
+  h.journal.claim(`${baseKey}:attempt-1:reserve`, pin);
+  h.journal.claim(`${baseKey}:attempt-1:native`, { ...pin, runId: old.runId });
+  h.journal.claim(`${item.key}:write:0`, { ordinal: 0, runId: old.runId, label: 'v2:build:0' });
+  h.journal.claim(`${item.key}:outcome:0`, { ordinal: 0, status: 'done', headSha: state.headSha,
+    headTree: state.headTree, checkout: checkoutFingerprint(state) });
+  h.session.workflow.getRun = async (id) => id === old.runId ? old : null;
+  h.session.workflow.getRunDetail = h.session.workflow.getRun;
+  h.session.workflow.start = async (_workflow, { args }) => {
+    starts.push(args);
+    assert.equal(fixture.checkout.worktree, null);
+    assert.equal(fixture.checkout.local, null);
+    assert.equal(fixture.remote, null);
+    assert.ok(resetRunRetired(h.journal, old.runId));
+    if (lostAdmission) throw new Error('Native admission lost');
+    return { runId: 'replacement-run', status: 'running' };
+  };
+  const makeController = () => createController({
+    session: h.session, journal: h.journal, workflowV2: { name: workflowV2Name },
+    confirmRestart: async (_session, prompt) => {
+      h.forms.push(prompt);
+      return { state: 'answered', selection: decline ? 'hold' : 'restart' };
+    },
+    resolveCheckout: async () => ({ target, repoDir: 'E:\\octo\\demo' }),
+    v2PrepareBatch: async () => ({ ...target, repoDir: 'E:\\octo\\demo', base: 'main', actor,
+      destination: (id, issue) => ({ base: 'main', branch: `feat/factory-v2-${id.slice(0, 20)}-${issue}`,
+        worktree: `E:\\octo\\factory-v2-${id.slice(0, 20)}-${issue}`, issue }),
+    }),
+    v2VerifyActor: async () => actor,
+    v2RealityFactory: () => ({
+      readIssue: async (number) => ({ number, state: 'open', title: 'Original issue', body: 'Updated acceptance' }),
+      readBatchActor: async () => actor, readRemoteRef: async () => BASE_SHA_2,
+      readHistoricalBatchDelivery: async () => null, verifyBatchDestination: async () => {}, verifyRestartIssuePulls: async () => {},
+      readRestartCheckout: async () => structuredClone(fixture.checkout), readResetPublishedBranch: async () => fixture.remote,
+      findPrByBranch: async () => fixture.pr, readPr: async () => fixture.pr,
+      readDeliveryIntent: async () => ({ autoMerge: false, entry: fixture.queued }),
+      closeRestartPr: async () => { removed.push('close'); fixture.pr.state = 'closed'; if (lost) throw new Error('Lost response'); },
+      deleteRestartRemote: async () => { removed.push('remote'); if (!uncertain) fixture.remote = null; },
+      removeRestartWorktree: async () => { removed.push('worktree'); fixture.checkout = { worktree: null, local: HEAD_SHA_1 }; },
+      deleteRestartLocal: async () => { removed.push('local'); fixture.checkout.local = null; },
+    }),
+  });
+  let control = makeController();
+  return { ...h, fixture, old, item, removed, starts, literal, reopen() { control = makeController(); },
+    preview: (request = literal) => control({ action: 'preflight', request }, h.owner),
+    dispatch: (preview, request = literal) => control({ action: 'dispatch', request, intakeFingerprint: preview.intakeFingerprint }, h.owner),
+  };
+}
+
+test('#267 #271 start-over uses one fresh admission after exact artifact retirement', async (t) => {
+  for (const options of [{}, { force: false, withPr: false }, { lost: true }]) await t.test(JSON.stringify(options), async () => {
+    const h = restartFixture(options);
+    const readOnly = await h.preview(`${h.literal} --dry-run`);
+    assert.equal(readOnly.dryRun, true);
+    assert.deepEqual(h.removed, []);
+    assert.deepEqual(h.forms, []);
+    assert.equal(resetRunFence(h.journal, h.old.runId), undefined);
+    const preview = await h.preview();
+    const started = await h.dispatch(preview);
+    assert.equal(started.runId, 'replacement-run', started.reason);
+    h.reopen();
+    assert.equal((await h.dispatch(preview)).runId, 'replacement-run');
+    assert.deepEqual(h.removed, options.withPr === false ? ['worktree', 'local'] : ['close', 'remote', 'worktree', 'local']);
+    assert.equal(h.starts.length, 1);
+    assert.equal(h.forms.length, options.force === false ? 1 : 0);
+    const [fresh] = h.starts;
+    assert.equal(fresh.admission.request.invocation, h.literal);
+    assert.equal(fresh.scope.baseSha, BASE_SHA_2);
+    assert.equal(fresh.scope.endpoint, 'merge');
+    assert.notEqual(fresh.scope.worktree, preview.artifacts.worktree);
+    assert.notEqual(fresh.repairItem.key, h.item.key);
+    assert.equal(fresh.repairItem.predecessor, undefined);
+    if (options.withPr !== false) assert.equal(fresh.supersededPr.number, 42);
+  });
+});
+
+test('#267 #271 start-over holds without exact authority, quiescence, effects or cleanup', async (t) => {
+  const h = restartFixture({ full: false });
+  await assert.rejects(h.dispatch(await h.preview()), /host-verified/);
+  assert.deepEqual(h.forms, []);
+  assert.deepEqual(h.removed, []);
+  const decline = restartFixture({ force: false, decline: true });
+  await assert.rejects(decline.dispatch(await decline.preview()), /not confirmed/);
+  assert.deepEqual(decline.removed, []);
+  for (const [name, change, reason] of [
+    ['worker', (f) => { f.old.liveAgentCount = 1; }, /not verifiably settled/],
+    ['foreign checkout', (f) => { f.fixture.checkout.state.headSha = HEAD_SHA_2; }, /differs from its recorded/],
+    ['queue', (f) => { f.fixture.queued = { id: 'unknown' }; }, /queue effect/],
+    ['batch', (f) => { f.journal.claim(`v2:batch-member:${digest(issueIdentity({ host: 'github.com', repository: 'octo/demo', issue: 42 }))}`, { batchId: 'b'.repeat(64) }); }, /existing Factory batch/],
+  ]) await t.test(name, async () => {
+    const f = restartFixture();
+    change(f);
+    await assert.rejects(f.preview(), reason);
+    assert.deepEqual(f.removed, []);
+  });
+  const interruption = restartFixture({ uncertain: true });
+  const preview = await interruption.preview();
+  await assert.rejects(interruption.dispatch(preview), /remote branch outcome could not be verified/);
+  interruption.reopen();
+  await assert.rejects(interruption.dispatch(preview), /remote branch outcome is uncertain/);
+  assert.deepEqual(interruption.removed, ['close', 'remote']);
+  assert.deepEqual(interruption.starts, []);
+  const admission = restartFixture({ lostAdmission: true });
+  const saved = await admission.preview();
+  await assert.rejects(admission.dispatch(saved), /Native admission lost/);
+  admission.reopen();
+  assert.equal((await admission.dispatch(saved)).status, 'admission-uncertain');
+  assert.equal(admission.starts.length, 1);
+  assert.deepEqual(admission.removed, ['close', 'remote', 'worktree', 'local']);
+});
+
+test('#267 local cleanup protects outside refs and untracked or ignored work in a real Git checkout', async (t) => {
+  const root = mkdtempSync(join(dirname(realpathSync(fileURLToPath(new URL('../', import.meta.url)))), '.factory-restart-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo'), worktree = join(root, 'task');
+  mkdirSync(repo);
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  git('init', '--quiet', '--initial-branch=main');
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'fixture@example.test');
+  git('remote', 'add', 'origin', 'https://github.com/octo/demo.git');
+  writeFileSync(join(repo, '.gitignore'), 'local-note.txt\n');
+  git('add', '.gitignore');
+  git('commit', '--quiet', '-m', 'Initial commit');
+  const branch = `feat/factory-v2-${'a'.repeat(20)}-42`, scope = { worktree, branch };
+  const base = git('rev-parse', 'HEAD');
+  git('worktree', 'add', '--quiet', '-b', branch, worktree);
+  const io = createReality({ host: 'github.com', repository: 'octo/demo', actor: 'alice', repoDir: repo });
+  const initial = await io.readRestartCheckout(scope);
+  assert.equal(initial.local, base);
+  const localNote = join(worktree, 'local-note.txt');
+  writeFileSync(localNote, 'Keep this unowned file');
+  await assert.rejects(io.removeRestartWorktree(scope, initial), /uncommitted, untracked or ignored/);
+  assert.equal(readFileSync(localNote, 'utf8'), 'Keep this unowned file');
+  rmSync(localNote);
+  await io.removeRestartWorktree(scope, initial);
+  await assert.rejects(io.deleteRestartLocal(scope, HEAD_SHA_1), /changed before deletion/);
+  await io.deleteRestartLocal(scope, base);
+  assert.deepEqual(await io.readRestartCheckout(scope), { worktree: null, local: null });
+  assert.equal(git('rev-parse', 'refs/heads/main'), base);
 });
 
 function resetFixture({ cancelSettles = true } = {}) {

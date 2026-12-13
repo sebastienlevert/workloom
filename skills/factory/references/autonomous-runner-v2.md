@@ -151,6 +151,22 @@ and optional `guidance`):
    the target base and evidence are freshly checked, not atomically pinned
    by that head guard.
 
+### Start over
+
+`/workloom:factory <issue> --restart` previews a settled standalone attempt
+and requests one confirmation for the exact retirement and selected endpoint.
+`--force` instead requires a current, exact host-verified user invocation and
+never prompts. Use `--dry-run` to inspect without retiring anything. This is a
+new admission with current acceptance and target, not `--continue` with a
+different endpoint. An existing batch reservation remains held and unchanged.
+
+Only provably owned clean worktrees and exact branch tips may be removed, and
+only the exact unmerged PR may be closed. Unknown ownership, ignored local
+files, uncertain effects and live writers hold. The old discussion and workflow
+journal remain; the replacement links from the closed PR when published.
+Interrupted effects are read back, not blindly retried. Host permissions and all
+new candidate delivery gates still apply.
+
 ### Controller-owned validation
 
 Fresh admissions pin validation protocol 1 and runner defaults. Bound Build and

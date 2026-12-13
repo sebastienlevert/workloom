@@ -29,10 +29,11 @@ import { observeHoldCheckout } from './hold-checkout.mjs';
 import { boundedReportRead } from './reporting-budget.mjs';
 import { currentBlockerInstructions, currentBlockerSchema } from './reported-hold.mjs';
 import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema } from './capability-holds.mjs';
-import { bindV2Scope, createV2ProviderRecovery, FactoryAuthorityHold, findV2Record, findV2Run, handleV2Action, hasV2Admission, observeV2BatchRequest,
+import { bindV2Scope, createV2ProviderRecovery, FactoryAuthorityHold, findV2Record, findV2Run, handleV2Action, hasV2Admission, observeV2BatchRequest, observeV2RestartRequest, readV2Attempts,
   observeV2Request, readV2BatchAdmission } from './v2/controller.mjs';
 import { BatchHold, batchForMember, createBatchController, issueSelector } from './v2/batch.mjs';
 import { createFactoryReset } from './v2/reset.mjs';
+import { createFactoryRestart } from './v2/restart.mjs';
 import { resetRunRetired } from './v2/reset-fence.mjs';
 import { createReality, defaultExec } from './v2/reality.mjs';
 import { workflowV2Name } from './v2/workflow.mjs';
@@ -2355,7 +2356,7 @@ export function createController({ session, journal, workflow, workflowV2,
   v2RealityFactory = createReality, v2PrepareBatch = prepareV2Batch, v2BatchObserver = observeV2BatchRequest,
   resolveCheckout = resolveFactoryCheckout,
   v2ConfirmBatch = async () => {}, v2RecoverBatch, v2BoundedPlan, v2BatchSleep, v2BatchSignal,
-  confirmReset = elicitFactoryDecision, now = Date.now }) {
+  confirmReset = elicitFactoryDecision, confirmRestart = elicitFactoryDecision, now = Date.now }) {
   assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
   assert([0, 1, privateCritiqueVersion, critiqueRoundsVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
   assert(workerRecoveryProtocol === 0 || workerRecoveryProtocol === workerRecoveryVersion, 'Unknown worker recovery protocol');
@@ -2391,6 +2392,14 @@ export function createController({ session, journal, workflow, workflowV2,
     }),
   });
   const reset = createFactoryReset({ session, journal, realityFactory: v2RealityFactory, confirm: confirmReset });
+  const restart = createFactoryRestart({ session, journal, realityFactory: v2RealityFactory,
+    confirm: confirmRestart, readAttempts: readV2Attempts, observeRequest: observeV2RestartRequest,
+    start: ({ scope, repoDir, authority, literal, invocation, operationKey, priorPr }) =>
+      handleV2Action({ session, journal, workflowV2, args: { action: 'start', scope, repoDir }, invocation,
+        realityFactory: v2RealityFactory, boundedPlan: v2BoundedPlan, verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
+        restartAdmission: { operationKey, priorPr },
+        observeRequest: (input) => observeV2RestartRequest({ ...input, original: authority, expectedInvocation: literal }) }),
+  });
   let controlCalls = 0, resetting = false;
   const recoverProvider = createV2ProviderRecovery({ session, journal, workflowV2, realityFactory: v2RealityFactory,
     observeRequest: v2RequestObserver, verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
@@ -2433,6 +2442,28 @@ export function createController({ session, journal, workflow, workflowV2,
       try { request = normalizeFactoryStart(args.request, checkout); }
       catch (error) { throw new BatchHold(error.message); }
       const { target, issues, endpoint, selection, mode, maxAgents } = request;
+      if (request.restart) {
+        if (legacyOwner(issues[0]) || !workflowV2 || typeof session.workflow?.start !== 'function' ||
+            checkout?.host !== target.host || checkout.repository !== target.repository) {
+          throw new BatchHold('Start over requires one exact native v2 owner and its verified repository checkout.');
+        }
+        if (dispatch) {
+          const hold = await executionModeHold(session);
+          if (hold) return hold;
+          if (controlCalls !== 1) throw new BatchHold('Factory control is in flight; start over cannot run concurrently.');
+          resetting = true;
+        }
+        try {
+          const prepared = await v2PrepareBatch(v2RealityFactory, invocation.signal, cwd);
+          if (prepared.host !== target.host || prepared.repository !== target.repository) {
+            throw new BatchHold('The verified repository changed before restart.');
+          }
+          return await restart({ target: issues[0], prepared, request, literal: args.request.trim(), invocation,
+            ...(dispatch && { fingerprint: args.intakeFingerprint }) });
+        } finally {
+          if (dispatch) resetting = false;
+        }
+      }
       const owners = new Set(issues.flatMap((issue) => [
         ...(batchForMember(journal, issue) || hasV2Admission(journal, issue) ? ['native-v2'] : []),
         ...(legacyOwner(issue) ? ['native-v1'] : []),

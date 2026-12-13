@@ -41,6 +41,8 @@ the [executor contract](references/executor-contract.md), not another batch.
 /workloom:factory #227 --continue
 /workloom:factory #227 --resume
 /workloom:factory <run-id> --resume
+/workloom:factory owner/repo#123 --restart --ship
+/workloom:factory owner/repo#123 --force --ship --dry-run
 /workloom:factory status <batch-id>
 /workloom:factory resume <batch-id>
 ```
@@ -77,6 +79,13 @@ or ambiguous target without launching work. Explicit checkpoint adoption
 their existing routes.
 
 ### Shared start intake
+
+For one exact issue with `--restart` or `--force`, use the shared native
+preflight/dispatch with unchanged arguments. Report the preview's discard
+and preserve list; dry runs stop there. `--restart` uses a native
+confirmation. `--force` skips only that confirmation and requires an exact
+host-verified user invocation. Neither may replace an active batch member,
+reuse old merge consent, or continue a previous attempt.
 
 For a fresh start, preserve the exact arguments as written, without the slash
 command. Discover `workloom_factory_runner` and call

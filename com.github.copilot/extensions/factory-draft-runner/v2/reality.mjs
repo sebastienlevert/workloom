@@ -448,6 +448,88 @@ export function createReality({
     await verifyOrigin(worktree, signal);
   }
 
+  async function readRestartCheckout({ worktree, branch }, signal) {
+    assertWorktreeEnvironment();
+    await verifyOrigin(repoDir, signal);
+    const ref = `refs/heads/${branch}`;
+    const rows = (await git(repoDir, ['worktree', 'list', '--porcelain', '-z'], { signal }))
+      .split('\0\0').filter(Boolean).map((row) => row.split('\0'));
+    const pathKey = (value) => {
+      const path = resolve(value);
+      return process.platform === 'win32' ? path.toLowerCase() : path;
+    };
+    const registered = rows.filter((row) => row.includes(`branch ${ref}`) ||
+      row[0].startsWith('worktree ') && pathKey(row[0].slice(9)) === pathKey(worktree));
+    const listing = await git(repoDir, ['for-each-ref', '--format=%(refname) %(objectname)', '--', ref], { signal });
+    const local = listing ? listing.split('\n').find((line) => line.startsWith(`${ref} `))?.slice(ref.length + 1) : null;
+    assert(!local || isSha(local), 'Old local branch tip is unreadable.');
+    const entry = await lstat(worktree).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (!entry) {
+      assert(!registered.length, 'A registered checkout is missing or still occupies the old branch.');
+      return { worktree: null, local: local ?? null };
+    }
+    assert(local && entry.isDirectory() && pathKey(await realpath(worktree)) === pathKey(worktree) &&
+      registered.length === 1 && registered[0].includes(`branch ${ref}`) &&
+      pathKey(registered[0][0].slice(9)) === pathKey(worktree) &&
+      registered[0].includes(`HEAD ${local}`) && !registered[0].some((line) => /^(?:locked|prunable)\b/.test(line)),
+    'Old checkout is not an unlocked, uniquely registered worktree on the exact branch.');
+    const { gitDir, id } = await worktreeIdentity({ worktree, branch, signal });
+    await assertIdleIndex(worktree, gitDir, signal);
+    assert(!await git(worktree, ['status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching'], { signal }),
+      'The old checkout contains uncommitted, untracked or ignored files. No files were removed.');
+    const state = await worktreeState({ worktree, includeDirtyContent: true, signal });
+    assert(state.headSha === local && !state.dirtyFiles.length && !state.conflictFiles.length && !state.mergeHead,
+      'Old checkout changed during verification.');
+    return { worktree, local, identity: id, state };
+  }
+
+  async function verifyRestartIssuePulls({ issue, prior, signal }) {
+    const data = await ghGraphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){' +
+      'issue(number:$number){number closedByPullRequestsReferences(first:100){totalCount ' +
+      'nodes{number state repository{nameWithOwner}} pageInfo{hasNextPage}}}}}',
+    { owner, name: repository.split('/')[1], number: issue }, signal);
+    const observed = data.repository?.issue;
+    const links = observed?.closedByPullRequestsReferences;
+    assert(observed?.number === issue && Array.isArray(links?.nodes) && links.pageInfo?.hasNextPage === false &&
+      links.totalCount === links.nodes.length && links.nodes.every((pr) => pr.state === 'CLOSED' ||
+        pr.state === 'OPEN' && pr.number === prior && pr.repository?.nameWithOwner?.toLowerCase() === repository.toLowerCase()),
+    'Issue-linked PR evidence is incomplete or another candidate owns this issue.');
+  }
+
+  async function closeRestartPr(pr, signal) {
+    const before = await readPr(pr.number, signal);
+    assert(before.nodeId === pr.nodeId && before.headSha === pr.headSha && before.state === 'open',
+      'The old PR changed immediately before closing.');
+    const intent = await readDeliveryIntent({ pr: before.number, nodeId: before.nodeId, headSha: before.headSha,
+      baseSha: before.baseSha, signal });
+    assert(!intent.autoMerge && !intent.entry, 'The old PR gained a delivery effect.');
+    await ghApi(`${repoRoot}/pulls/${pr.number}`, { method: 'PATCH', body: { state: 'closed' }, signal });
+  }
+
+  async function deleteRestartRemote(scope, expected, signal) {
+    await verifyOrigin(repoDir, signal);
+    const ref = `refs/heads/${scope.branch}`;
+    const live = await findPrByBranch(scope.branch, signal);
+    assert(live?.state === 'closed' && live.headSha === expected, 'Remote retirement requires the original closed PR.');
+    await git(repoDir, ['push', `--force-with-lease=${ref}:${expected}`, '--', 'origin', `:${ref}`], { signal });
+  }
+
+  async function removeRestartWorktree(scope, original, signal) {
+    const current = await readRestartCheckout(scope, signal);
+    assert(current.worktree === original.worktree && current.local === original.local && current.identity === original.identity,
+      'Old worktree changed before removal.');
+    await git(repoDir, ['worktree', 'remove', '--', current.worktree], { signal });
+  }
+
+  async function deleteRestartLocal(scope, expected, signal) {
+    const current = await readRestartCheckout(scope, signal);
+    assert(!current.worktree && current.local === expected, 'Old local branch changed before deletion.');
+    await git(repoDir, ['update-ref', '-d', `refs/heads/${scope.branch}`, expected], { signal });
+  }
+
   async function ensureWorktree({ worktree, branch, base, signal, createOnly = false }) {
     if (existsSync(join(worktree, '.git'))) {
       if (createOnly) throw new Error('The batch destination is already occupied; no owned creation was recorded.');
@@ -2296,7 +2378,8 @@ export function createReality({
     findPrByBranch,
     readPr,
     ensureWorktree,
-    verifyWorktree,
+    verifyWorktree, readRestartCheckout, verifyRestartIssuePulls, closeRestartPr,
+    deleteRestartRemote, removeRestartWorktree, deleteRestartLocal,
     fetchIntegrationTarget, verifyIntegrationStart,
     syncBase,
     conflictWitness,
