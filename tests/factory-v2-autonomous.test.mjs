@@ -5,7 +5,7 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
@@ -5231,6 +5231,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     return { journal, real, baseSha, moveBase, liveBase, worktree, git, scope: makeScope({ baseSha, worktree, branch, issue: 164 }) };
   }
 
+describe('Factory v2 isolated Plan fixtures', { concurrency: 3 }, () => {
   test('#220 consolidated Plan reads broad exact-base context and iterates without another Plan round', async (t) => {
     const text = Array.from({ length: 3800 }, (_, i) => `source-line-${i + 1}\n`).join('');
     const sources = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`src/small-${i}.mjs`, `SOURCE_${i}\n`]));
@@ -5496,6 +5497,8 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     }
   });
 
+});
+
   const measured = (text, limit) => {
     const buffer = Buffer.isBuffer(text) ? text : Buffer.from(text);
     return { bytes: buffer.length, hash: byteHash(buffer), buffer: buffer.length <= limit ? buffer : null };
@@ -5513,10 +5516,11 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     : { verdict: 'clean', lensCoverage: dimensionsFor224 };
 
   function candidateGit224(t, { inventory = false } = {}) {
-    const root = join(process.cwd(), `.factory-224-${randomUUID()}`);
+    const checkout = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
+    const root = mkdtempSync(join(dirname(checkout), '.factory-224-'));
     const worktree = join(root, 'repo');
-    mkdirSync(worktree, { recursive: true });
     t.after(() => rmSync(root, { force: true, recursive: true }));
+    mkdirSync(worktree);
     const git = (...args) => execFileSync('git', ['-C', worktree, ...args], { maxBuffer: 64 * 1024 * 1024 });
     git('init', '--quiet', '--initial-branch=main');
     git('config', 'user.name', 'Fixture');
@@ -5568,6 +5572,10 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
   }));
   const contextFollowup224 = [{ revision: 'head', path: 'src/empty.mjs' },
     { revision: 'head', path: 'src/source-0.mjs', start: 390, end: 600 }];
+
+// These cases own their Git repositories and journals, so they can overlap subprocess startup.
+describe('Factory v2 isolated candidate and integration fixtures', { concurrency: 3 }, () => {
+  describe('Owned base integration', { concurrency: 3 }, registerOwnedIntegrationTests);
 
   test('#208 small on-demand handoff does not accept a verdict or lose complete candidate evidence', async (t) => {
     for (const mode of ['inline', 'sectioned', 'early verdict', 'inventory unavailable']) await t.test(mode, async (t) => {
@@ -6052,6 +6060,8 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     assert.equal((await overview()).status, 'complete');
     assert.equal((await handle({ action: 'status', repository: other.repository, issue: other.issue })).runId, started.runId);
   });
+
+});
 
   const measuredReality = (patchFor, { files = ['runtime.mjs'], execPatch } = {}) => createReality({
     host: 'github.com', repository: 'octo/demo', actor: 'alice',
@@ -7700,6 +7710,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       resolve, counts: () => ({ merges, fetches }), changeTarget() { liveTarget = BASE_SHA_2; } };
   }
 
+function registerOwnedIntegrationTests() {
   test('#206 a settled continuation adopts the exact owned merge without another fetch or merge before Address', async (t) => {
     const x = await ownedIntegrationFixture(t, { crlf: true });
     const { fx } = x;
@@ -7739,8 +7750,8 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     assert.equal(fx.journal.read(`${x.firstEffect}:resolved`).headSha, result.headSha);
   });
 
-  test('#206 immediate conflicts and clean sync keep their existing delivery and budget behavior', async (t) => {
-    for (const clean of [false, true]) await t.test(clean ? 'clean merge' : 'immediate resolution', async (fixture) => {
+  test('#206 immediate conflicts and clean sync keep their existing delivery and budget behavior', { concurrency: 2 }, async (t) => {
+    await Promise.all([false, true].map((clean) => t.test(clean ? 'clean merge' : 'immediate resolution', async (fixture) => {
       const x = await ownedIntegrationFixture(fixture, { clean, fault: null });
       const result = await x.fx.run(x.continuation, x.resolve);
       assert.equal(result.status, 'verified-ready', result.blocker);
@@ -7748,7 +7759,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       assert.equal(result.repairs.consumed, Number(!clean));
       assert.equal(x.fx.journal.read(`${x.firstEffect}:result`).status, clean ? 'merged' : 'conflicts');
       assert.equal(await x.git('show', '-s', '--format=%P'), `${x.published} ${x.target}`);
-    });
+    })));
   });
 
   test('#206 changing only conflict line endings invalidates the retained witness', async (t) => {
@@ -7770,7 +7781,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     assert.deepEqual(x.counts(), counts);
   });
 
-  test('#206 unproved or replaced integration effects cannot dispatch a writer', { concurrency: 3 }, async (t) => {
+  test('#206 unproved or replaced integration effects cannot dispatch a writer', { concurrency: 6 }, async (t) => {
     const cases = [
       ['intent alone', null, /intent has no verified terminal Git outcome/],
       ['abnormal', null, /intent has no verified terminal Git outcome/],
@@ -7847,6 +7858,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     assert.equal(x.fx.state.pushCalls, x.initialPush);
     assert.equal(x.counts().merges, 1);
   });
+}
 
   test('#212 unchanged handoffs reuse the current Test, Review and Prove on a settled continuation', async () => {
     let ciReady = false;
