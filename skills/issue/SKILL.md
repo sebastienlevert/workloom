@@ -1,5 +1,5 @@
 ---
-name: new-issue
+name: issue
 description: >
   Research, deduplicate, draft, or create an actionable GitHub issue in any
   project using its own conventions and the gh CLI. Use for "new issue",
@@ -10,7 +10,7 @@ description: >
   or open a PR. Drafts stay read-only; missing board policy is reported as pending.
 ---
 
-# New issue
+# Issue
 
 Turn a problem or feature request into a focused work item that a contributor can
 pick up without guessing. Use the project's own terminology and issue templates;
@@ -25,7 +25,7 @@ do not import another project's labels, priorities, architecture, or tooling.
   checkout. If several repositories are plausible, ask rather than choosing an
   unrelated current directory. Missing substantive content also requires input.
 - "Draft" or "propose" means return the body without publishing. An explicit
-  request to file/create, including `/new-issue <request>`, authorizes the scoped
+  request to file/create, including `/workloom:issue <request>`, authorizes the scoped
   issue creation. A bare problem report or an empty invocation does not.
 - Creation also authorizes its bounded impact assessment and the new issue's
   necessary membership/priority in the resolved project board, or existing

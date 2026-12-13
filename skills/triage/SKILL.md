@@ -2,7 +2,7 @@
 name: triage
 description: >
   Automatically assess newly created issues and apply project-native board
-  priority from impact under new-issue's scoped creation authority. Rank a
+  priority from impact under Workloom issue creation's scoped authority. Rank a
   repository's issue backlog, recommend the next X eligible issues,
   or publish an explicitly authorized periodic reprioritization to a configured
   GitHub Project or maintained triage issue. Optional --setup supports vanilla
@@ -16,7 +16,7 @@ description: >
 
 ## Select the mode
 
-- **Creation:** new-issue's explicit creation handoff. Prepare an evidence-based
+- **Creation:** the explicit creation handoff from `/workloom:issue`. Prepare an evidence-based
   impact/priority assessment, then apply only to its verified new issue.
   Draft preparation is read-only; this is not authority to reprioritize a backlog.
 - **Backlog ranking:** prioritize/order a repository's backlog. Return the
@@ -34,7 +34,7 @@ description: >
 
 ## Creation triage and board priority
 
-The [new-issue](../new-issue/SKILL.md) owner automatically invokes this mode for
+The [`/workloom:issue`](../issue/SKILL.md) owner automatically invokes this mode for
 each approved new record, including epic parents and children. It owns creation;
 triage never creates another issue or starts implementation.
 
@@ -73,7 +73,8 @@ triage never creates another issue or starts implementation.
 
 ### Apply: only the verified newly created issue
 
-Apply requires new-issue's exact creation receipt and original authority, not an
+Apply requires the exact creation receipt and original authority from
+`/workloom:issue`, not an
 arbitrary issue URL or an advisory backlog result. Verify the current repository,
 issue identity, actor, prepared policy, board target and current values before
 writing. Draft/proposal and duplicate/reused issues cause no writes.
@@ -103,7 +104,7 @@ report the precise missing step and reconcile current native values before
 continuing. Never blindly retry unknown writes, recreate the issue, roll back
 publication, change permissions or add a watcher to finish triage.
 Return the assessment, actual priority, exact board/item/field or label evidence,
-application state and blockers to new-issue. Standalone backlog/review permissions
+application state and blockers to `/workloom:issue`. Standalone backlog/review permissions
 remain unchanged.
 
 ## Backlog input and authority
@@ -241,7 +242,7 @@ do not retry blindly or claim an atomic reorder.
 
 - Only when no Project is configured, explicit publish may create one dedicated
   issue after searching/reconciling the repository-bound source. Use
-  [new-issue](../new-issue/SKILL.md) for the initial authorized creation and
+  [`/workloom:issue`](../issue/SKILL.md) for the initial authorized creation and
   verified receipt, not a parallel publisher. Recover it on subsequent runs;
   never create a weekly issue or append a replacement comment each week.
 - Maintain an owned body region delimited by

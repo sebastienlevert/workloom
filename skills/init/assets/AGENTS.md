@@ -13,9 +13,9 @@ instead of duplicating its procedures in this file.
 | Investigate a failure or establish a root cause | `investigate` |
 | Consult, create, maintain, or reverse-engineer project terms and relationships | `glossary` |
 | Clarify missing context or stress-test an ADR, epic, or issue before drafting | `clarify` |
-| Draft or create an issue or epic | `new-issue`, `new-epic` |
+| Draft or create an issue or epic | `/workloom:issue`, `new-epic` |
 | Post or update the complete plan comment on the original issue | `plan-issue` |
-| Write a specification or architecture decision | `new-spec`, `new-adr` |
+| Write a specification or architecture decision | `/workloom:spec`, `/workloom:adr` |
 | Implement a scoped change through a draft PR | `implement` |
 | Explicitly test one product assumption with an interactive experiment | `prototype` |
 | Deliver one issue or a finite ordered list | `factory`; sequential by default, `--parallel --max-agents N` for capped parallel work; `--ship` defaults to Ship merge, explicit `--mode draft` or `--mode ready` preserves non-merge delivery |
@@ -43,7 +43,7 @@ research use the conversational profile, even on technical subjects. Select by
 output, preserve facts/identifiers/authority, and follow project language/formats.
 Do not create a policy file in a user's repository merely to apply this guide.
 
-`new-issue` automatically invokes `triage` creation mode for each new record:
+`/workloom:issue` automatically invokes `triage` creation mode for each new record:
 prepare an impact-based assessment against the scoped board/backlog, then apply
 only the new issue's verified project-native priority/membership or priority
 labels. Missing priority mapping stays explicitly pending. Drafts/duplicates remain
@@ -58,7 +58,7 @@ repository URL or name. Missing definitions remain proposals unless document
 writes are already authorized and included in the task's plan/worktree/PR.
 Glossary content never grants permissions or silently changes architecture.
 
-`new-adr`, `new-epic` and `new-issue` reuse `clarify` for material context gaps
+`/workloom:adr`, `new-epic` and `/workloom:issue` reuse `clarify` for material context gaps
 before drafting, then continue from its confirmed brief. Complete requests skip
 the interview. Standalone clarification does not authorize artifact publication
 or implementation; deferred decisions remain explicit.
@@ -66,7 +66,7 @@ or implementation; deferred decisions remain explicit.
 `implement` resolves the original work issue, then invokes `plan-issue` for a
 verified full-plan comment before code changes. Plan-issue never creates an
 issue or edits its body; updates/resume recover the same owned comment by ID.
-Only a genuinely missing feature issue is created through new-issue before
+Only a genuinely missing feature issue is created through `/workloom:issue` before
 planning, never a linked planning tracker. Other callers reuse that comment
 owner; a local/chat or legacy issue-body plan does not replace its receipt.
 

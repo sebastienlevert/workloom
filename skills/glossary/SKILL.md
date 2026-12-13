@@ -155,7 +155,7 @@ For standalone explicit persistence:
    Run applicable document/link checks, not unrelated application builds.
 4. Apply [PR publication](../pr/SKILL.md#conventional-publication) and
    [issue closure](../pr/SKILL.md#issue-closure): use a qualifying document-delivery
-   issue, obtaining one through [new-issue](../new-issue/SKILL.md) only under that
+   issue, obtaining one through [`/workloom:issue`](../issue/SKILL.md) only under that
    publication contract when none exists. Do not close a broader implementation
    issue merely because its terminology is documented.
 5. Commit only owned files with required attribution, push, open a draft PR,
