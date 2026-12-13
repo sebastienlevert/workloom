@@ -15,3 +15,10 @@ Factory still follows the current `APPROVALS.md`, `APPROVALS.yml`, and GitHub
 rules. Do not bypass failed or missing required checks, proof, independent
 reviews, permissions, or an uncertain prior write. This file is not merge
 authorization for unrelated work. Read-only work does not need a delivery run.
+
+## Disposable Git fixtures
+
+Never initialize or clone a temporary Git repository or create a fixture
+worktree inside a source or Factory candidate checkout, even in an ignored
+or hidden directory. Use a unique, fixture-owned scratch directory outside
+the checkout tree and remove only that directory during cleanup.

@@ -4,6 +4,7 @@ import { githubHost, githubRoot } from '../../../../skills/setup-repo/scripts/gi
 import { issueSelector, normalizeFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidence.mjs';
+import { readBaseIntegrations, verifyOwnedIntegration } from './base-integration.mjs';
 
 export class BatchHold extends Error {}
 const requireEvidence = (ok, reason) => { if (!ok) throw new BatchHold(reason); };
@@ -344,9 +345,11 @@ export function createBatchController({ session, journal, realityFactory, prepar
     requireEvidence(journal.claim(key, value) || digest(journal.read(key)) === digest(value),
       'A competing transition owns this attempt; reconcile it before recovery.');
   };
-  const verifyEffects = async (batch, active, record, signal, historical) => {
+  const verifyEffects = async (batch, active, record, signal, { historical, recovery = false } = {}) => {
     const key = record.repairItem?.key;
     requireEvidence(key, 'Same-item recovery requires the original repair journal.');
+    const effect = readBaseIntegrations(journal, key).pending;
+    requireEvidence(!effect || recovery, 'Unresolved base integration must be reconciled before release or historical delivery.');
     const evidence = readItemEvidence(journal, key);
     requireEvidence(evidence.writes.every((write) => {
       const outcome = evidence.outcomes.get(write.ordinal);
@@ -368,6 +371,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
     }
     if (historical) return;
     const checkout = journal.read(`${key}:batch-created-checkout`);
+    requireEvidence(!effect || checkout, 'Owned base integration has no original batch checkout receipt.');
     if (checkout) {
       requireEvidence(checkout.worktree === active.scope.worktree && checkout.branch === active.scope.branch,
         'Retained checkout does not match the original batch.');
@@ -377,6 +381,13 @@ export function createBatchController({ session, journal, realityFactory, prepar
       const syncKeys = journal.keysWithPrefix(syncPrefix);
       const expected = syncKeys.length ? journal.read(`${syncPrefix}${syncKeys.length}`)
         : last ? evidence.outcomes.get(last.ordinal) : journal.read(`${key}:starting-checkout`);
+      if (effect) {
+        requireEvidence(!outstandingDelivery(deliveryLedger(journal, active.scope).read()),
+          'Competing delivery effects block base integration recovery.');
+        return verifyOwnedIntegration({ effect, journal, item: record.repairItem, predecessor: record.runId,
+          session, io, scope: active.scope, live: live && await io.readPr(live.number, signal),
+          expected, after: last?.ordinal ?? 'admission', signal });
+      }
       const current = await io.worktreeState({ ...active.scope, includeDirtyContent: true, signal });
       requireEvidence(expected && current.branch === active.scope.branch &&
         checkoutFingerprint(current) === expected.checkout && !current.dirtyFiles.length &&
@@ -391,7 +402,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
     requireEvidence(native.result?.status !== 'pending-ci' ||
       journal.read(`${record.repairItem.key}:batch-published-pr`)?.pr === native.result.pr,
     'Pending CI has no exact verified PR receipt.');
-    await verifyEffects(batch, active, record, signal);
+    await verifyEffects(batch, active, record, signal, { recovery: true });
     await checkBatchPrerequisites(batch, active.scope, completed, realityFactory, signal);
     const currentBase = await realityFactory(batch).readRemoteRef(batch.base, signal);
     const policy = await realityFactory(batch).readBatchPolicy({ base: batch.base, baseSha: currentBase }, signal);
@@ -471,7 +482,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
         if (resume && terminal(native) && native.result?.status !== 'queued') {
           const proof = await realityFactory(batch).readHistoricalBatchDelivery({ issue: active.issue, base: batch.base, signal });
           if (proof) {
-            await verifyEffects(batch, active, record, signal, proof);
+            await verifyEffects(batch, active, record, signal, { historical: proof });
             claimTransition(batch, active, record, 'adopt');
             journal.claim(`${key}:settled:${slot}`, { reservation: digest(active), delivery: proof });
             continue;

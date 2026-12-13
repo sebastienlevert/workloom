@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
@@ -13,6 +14,7 @@ import { createV2RequestAuthority, factoryCommandName, guardV2Delivery, handleV2
   from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
 import { issueAcceptance } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { createFeedbackLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/feedback.mjs';
+import { integrationScope } from '../com.github.copilot/extensions/factory-draft-runner/v2/base-integration.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
 import { byteHash, readItemEvidence, reviewLimits } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageWriter, writeCandidateIndex, writeCandidateOutcome }
@@ -2084,7 +2086,7 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
 });
 
   function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), fixtureJournal, workspace, modern = false,
-    boundedPlan = false, ...realityOverrides } = {}) {
+    boundedPlan = false, gitRuntime, ...realityOverrides } = {}) {
     const receipts = new Map();
     let journal = fixtureJournal ?? (workspace ? openJournal(workspace) : {
       read: (key) => receipts.get(key),
@@ -2095,12 +2097,16 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
         return true;
       },
     });
-    const { state, realityFactory } = makeFakeReality({
+    const { state, realityFactory: fakeRealityFactory } = makeFakeReality({
       ...realityOverrides,
       initial: { ...realityOverrides.initial, issue: { number: scope.issue, title: 'Bound Address watch cadence',
         body: 'Original acceptance: keep dispatch and coverage guards and observe bounded cadence.', state: 'open',
         url: `https://github.com/octo/demo/issues/${scope.issue}` } },
     });
+    const realityFactory = (...args) => {
+      const io = fakeRealityFactory(...args);
+      return gitRuntime ? gitRuntime(io, state) : io;
+    };
     const workflow = defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {}, legacyCandidateProtocol: !modern });
     const nextWorkflow = currentWorkflow({ journal, realityFactory, sleep: async () => {} });
     const runs = new Map();
@@ -2654,6 +2660,47 @@ test('#245 competing release and resume keep one live writer', async (t) => {
   assert.deepEqual(released.removed, []);
   assert.match(released.reason, /not verifiably settled/);
   assert.deepEqual(h.launches.map(([issue]) => issue), [227, 227]);
+});
+
+test('#206 batch recovery accepts an owned conflict but release never adopts it', async (t) => {
+  const h = dependencyBatchFixture(t, '227 228', { issues: [227, 228], recovery: true });
+  const { batchId, runId } = await h.start();
+  const row = h.runs.get(runId);
+  const { scope, repairItem: item } = row.args;
+  const { issue, state, io } = h.byIssue.get(scope.issue);
+  const intent = { item: item.key, admission: item.admission, attempt: item.attempt, predecessor: null,
+    runId, scope: integrationScope(scope), acceptance: issueAcceptance(issue, scope.issue), after: 'admission',
+    identity: digest('original worktree'), headSha: HEAD_SHA_1, headTree: HEAD_SHA_1, checkout: digest('clean start'),
+    baseSha: BASE_SHA, pr: 306, nodeId: 'PR_306', prHead: HEAD_SHA_1 };
+  const witness = digest('original conflict');
+  Object.assign(state, { headSha: HEAD_SHA_1, mergeHead: BASE_SHA, dirtyFiles: ['UU file'], conflictFiles: ['file'],
+    pr: { number: 306, nodeId: 'PR_306', headRef: scope.branch, headSha: HEAD_SHA_1, baseSha: BASE_SHA, state: 'open' } });
+  const observations = [];
+  io.conflictWitness = async (input) => {
+    observations.push(input);
+    return { hash: witness, conflictFiles: ['file'] };
+  };
+  for (const [key, record] of Object.entries({
+    acceptance: { hash: intent.acceptance },
+    'batch-published-pr': { pr: 306, nodeId: 'PR_306' },
+    'batch-created-checkout': { branch: scope.branch, worktree: scope.worktree },
+    'starting-checkout': { headSha: intent.headSha, headTree: intent.headTree, checkout: intent.checkout },
+    'base-integration:1:intent': intent,
+    'base-integration:1:result': { status: 'conflicts', intent: digest(intent), witness },
+  })) assert.ok(h.journal.claim(`${item.key}:${key}`, record));
+  Object.assign(row, { status: 'completed', revision: 2,
+    result: { status: 'blocked', issue: scope.issue, runId, endpoint: 'merge' } });
+  const released = await h.invoke({ action: 'release', batchId, issue: scope.issue });
+  assert.match(released.reason, /Unresolved base integration/);
+  assert.deepEqual(released.removed, []);
+  assert.equal(observations.length, 0);
+  const resumed = await h.invoke({ action: 'resume', batchId });
+  assert.notEqual(resumed.runId, runId, resumed.reason);
+  assert.equal(observations.length, 1);
+  assert.deepEqual(h.runs.get(resumed.runId).args.scope, scope);
+  assert.equal(h.runs.get(resumed.runId).args.repairItem.maximum, item.maximum);
+  assert.deepEqual(h.effects, []);
+  assert.deepEqual(h.worktrees, []);
 });
 
 test('#232 a dependency journal failure does not strand an undelivered slot reservation', async (t) => {
@@ -6909,6 +6956,275 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
   const passedCi = () => ({ status: 'passed', checks: [], failedChecks: [] });
   const handoffTestKeys = (fx, admission) =>
     fx.journal.keysWithPrefix(`${fx.runs.get(admission.runId).args.repairItem.key}:test:v1:`);
+
+  async function ownedIntegrationFixture(t, { maximum = 1, fault = 'unstable', clean = false, crlf = false } = {}) {
+    const checkout = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
+    const directory = mkdtempSync(join(dirname(checkout), '.factory-owned-sync-'));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const source = join(directory, 'source');
+    const worktree = join(directory, 'candidate');
+    for (const path of [source, worktree]) {
+      assert.ok(relative(checkout, path).startsWith(`..${sep}`), `Git fixture must be outside the checkout: ${path}`);
+    }
+    mkdirSync(source);
+    const run = async (cwd, ...args) => (await defaultExec('git', args, { cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } })).stdout.trim();
+    const git = (...args) => run(worktree, ...args);
+    const upstream = (...args) => run(source, ...args);
+    await upstream('init', '-b', 'main');
+    await upstream('config', 'user.name', 'Factory fixture');
+    await upstream('config', 'user.email', 'factory@example.invalid');
+    await upstream('config', 'core.autocrlf', String(crlf));
+    for (const name of ['left.txt', 'right.txt', 'auto.txt', 'deleted.txt']) writeFileSync(join(source, name), 'starting line\n');
+    await upstream('add', '.');
+    await upstream('commit', '-m', 'Initial commit');
+    const baseSha = await upstream('rev-parse', 'HEAD');
+    const scope = makeScope({ issue: 206, worktree, baseSha, endpoint: 'ready' });
+    await upstream('remote', 'add', 'origin', 'https://github.com/octo/demo.git');
+    await upstream('worktree', 'add', '-b', scope.branch, worktree);
+    for (const name of ['left.txt', 'right.txt']) writeFileSync(join(worktree, name), 'candidate line\n');
+    await git('commit', '-am', 'Published candidate');
+    const published = await git('rev-parse', 'HEAD');
+    let merges = 0, fetches = 0, ciReady = false, failRead = false, failValidation = fault === 'exhausted';
+    let firstEffect, journal, liveTarget = baseSha;
+    const runtime = createReality({ ...scope, repoDir: source, exec: async (file, args, options) => {
+      if (args.includes('fetch')) {
+        fetches++;
+        return defaultExec(file, args.map((arg) => arg === 'origin' ? source : arg), options);
+      }
+      if (args.includes('merge')) {
+        merges++;
+        if (fault === 'abnormal') {
+          try { await defaultExec(file, args, options); }
+          catch { throw Object.assign(new Error('Native result lost'), { code: 1 }); }
+        }
+      }
+      return defaultExec(file, args, options);
+    } });
+    const fx = beginRepairScenario({ maximum, scope, workspace: directory, inspectCi: () => ciReady ? passedCi() : pendingCi(),
+      initial: { pr: { number: 306, nodeId: 'PR_306', url: `${PUBLIC_ROOT}/pull/306`, state: 'open', isDraft: true,
+        headSha: published, headRepoFullName: 'octo/demo' }, baseSha },
+      gitRuntime: (io, state) => ({
+        ...io,
+        verifyWorktree: runtime.verifyWorktree,
+        conflictWitness: runtime.conflictWitness,
+        verifyIntegrationCommit: runtime.verifyIntegrationCommit,
+        isAncestor: runtime.isAncestor,
+        readRemoteRef: async () => liveTarget,
+        async syncBase(options) {
+          if (['intent alone', 'competing intent'].includes(fault) && options.integration && liveTarget !== baseSha) {
+            return runtime.syncBase({ ...options, integration: { ...options.integration, beforeWrite(intent) {
+              if (fault === 'intent alone') throw new Error('Stopped before launch');
+              journal.claim(`${item.key}:base-integration:2:intent`, intent);
+              return options.integration.beforeWrite(intent);
+            } } });
+          }
+          return runtime.syncBase(options);
+        },
+        async worktreeState(options) {
+          if (failRead && journal.read(`${firstEffect}:result`)?.status === 'conflicts') {
+            failRead = false;
+            throw new Error('Dirty checkout changed while reading its contents.');
+          }
+          return runtime.worktreeState(options);
+        },
+        async pushBranch(options) {
+          state.headSha = await git('rev-parse', 'HEAD');
+          return io.pushBranch(options);
+        },
+        async runValidation(options) {
+          assert.equal(await git('rev-parse', 'HEAD'), options.headSha);
+          await git('diff', '--check', options.baseSha, options.headSha);
+          if (failValidation) {
+            failValidation = false;
+            return { ok: false, failedCommand: 'npm test', outputTail: 'Fixture failure consumes the repair allowance.' };
+          }
+          return io.runValidation(options);
+        },
+      }),
+    });
+    journal = fx.journal;
+    const first = await fx.start();
+    const item = fx.runs.get(first.runId).args.repairItem;
+    const initial = await fx.run(first, (_prompt, { label }) => label.endsWith(':fix-tests') ? { done: true } : cleanReview(),
+      { ciMaxPolls: 1 });
+    assert.equal(initial.status, 'pending-ci', initial.blocker);
+    assert.equal(initial.repairs.consumed, Number(fault === 'exhausted'));
+    const initialPush = fx.state.pushCalls;
+    firstEffect = `${item.key}:base-integration:1`;
+    if (!clean) for (const name of ['left.txt', 'right.txt']) writeFileSync(join(source, name), 'target line\n');
+    writeFileSync(join(source, 'auto.txt'), 'auto-merged target change\n');
+    rmSync(join(source, 'deleted.txt'));
+    await upstream('commit', '-am', 'Target advances independently');
+    liveTarget = fx.state.baseSha = await upstream('rev-parse', 'HEAD');
+    const continuation = await fx.start();
+    failRead = fault === 'unstable';
+    ciReady = true;
+    const fingerprint = async () => {
+      const state = await runtime.worktreeState({ worktree, includeDirtyContent: true });
+      return [state, await git('show-ref'), Buffer.from(readFileSync(await git('rev-parse', '--path-format=absolute', '--git-path', 'index')))];
+    };
+    const resolve = async (prompt, { label }) => {
+      if (label.includes(':resolve-conflicts')) {
+        assert.match(prompt, /left\.txt/);
+        assert.match(prompt, /right\.txt/);
+        for (const name of ['left.txt', 'right.txt']) writeFileSync(join(worktree, name), 'resolved line\n');
+        await git('add', '--', 'left.txt', 'right.txt');
+        await git('commit', '-m', 'Resolve owned base integration');
+        return { done: true, summary: 'Resolved' };
+      }
+      return cleanReview();
+    };
+    return { fx, continuation, item, worktree, published, target: liveTarget, firstEffect, git, fingerprint, initialPush,
+      resolve, counts: () => ({ merges, fetches }), changeTarget() { liveTarget = BASE_SHA_2; } };
+  }
+
+  test('#206 a settled continuation adopts the exact owned merge without another fetch or merge before Address', async (t) => {
+    const x = await ownedIntegrationFixture(t, { crlf: true });
+    const { fx } = x;
+    const held = await fx.run(x.continuation, () => assert.fail('No worker may start after an unstable observation'));
+    assert.match(held.blocker, /Unstable base integration observation/);
+    assert.equal(held.pr, 306);
+    assert.deepEqual(held.repairs, { maximum: 1, consumed: 0, remaining: 1 });
+    assert.equal(fx.state.pushCalls, x.initialPush);
+    assert.equal(x.counts().merges, 1);
+    assert.ok(fx.journal.read(`${x.firstEffect}:unstable`));
+    assert.match(readFileSync(join(x.worktree, 'left.txt'), 'utf8'), /\r\n/);
+    const checkout = await x.fingerprint();
+    const successor = await fx.start({ maxIterations: 8 });
+    const latest = fx.runs.get(successor.runId).args;
+    assert.deepEqual(latest.scope, fx.runs.get(x.continuation.runId).args.scope);
+    assert.equal(latest.repairItem.key, x.item.key);
+    const counts = x.counts();
+    const addresses = [];
+    const result = await fx.run(successor, async (prompt, opts) => {
+      if (opts.label.startsWith('v2:address:')) {
+        addresses.push(opts.label);
+        assert.deepEqual(x.counts(), counts);
+        assert.deepEqual(await x.fingerprint(), checkout);
+      }
+      return x.resolve(prompt, opts);
+    });
+    assert.equal(result.status, 'verified-ready', result.blocker);
+    assert.equal(result.pr, 306);
+    assert.equal(result.endpoint, 'ready');
+    assert.equal(result.baseSha, x.target);
+    assert.deepEqual(result.repairs, { maximum: 1, consumed: 1, remaining: 0 });
+    assert.deepEqual(addresses, ['v2:address:batch-1:resolve-conflicts']);
+    assert.equal(x.counts().merges, 1);
+    assert.equal(fx.state.pushCalls, x.initialPush + 1);
+    assert.equal(await x.git('show', '-s', '--format=%P'), `${x.published} ${x.target}`);
+    assert.deepEqual(fx.runs.get(successor.runId).phases.map(({ name }) => name), ['Discover', 'Address', 'Test', 'Review', 'Prove', 'Deliver']);
+    assert.equal(fx.journal.read(`${x.firstEffect}:resolved`).headSha, result.headSha);
+  });
+
+  test('#206 immediate conflicts and clean sync keep their existing delivery and budget behavior', async (t) => {
+    for (const clean of [false, true]) await t.test(clean ? 'clean merge' : 'immediate resolution', async (fixture) => {
+      const x = await ownedIntegrationFixture(fixture, { clean, fault: null });
+      const result = await x.fx.run(x.continuation, x.resolve);
+      assert.equal(result.status, 'verified-ready', result.blocker);
+      assert.equal(x.counts().merges, 1);
+      assert.equal(result.repairs.consumed, Number(!clean));
+      assert.equal(x.fx.journal.read(`${x.firstEffect}:result`).status, clean ? 'merged' : 'conflicts');
+      assert.equal(await x.git('show', '-s', '--format=%P'), `${x.published} ${x.target}`);
+    });
+  });
+
+  test('#206 changing only conflict line endings invalidates the retained witness', async (t) => {
+    const x = await ownedIntegrationFixture(t, { crlf: true });
+    const held = await x.fx.run(x.continuation, () => assert.fail('Unexpected writer'));
+    assert.match(held.blocker, /Unstable base integration observation/);
+    const path = join(x.worktree, 'left.txt');
+    const raw = readFileSync(path, 'utf8');
+    assert.match(raw, /\r\n/);
+    writeFileSync(path, raw.replaceAll('\r\n', '\n'));
+    const before = await x.fingerprint();
+    const counts = x.counts();
+    const successor = await x.fx.start();
+    const result = await x.fx.run(successor, () => assert.fail('Changed conflict bytes must not dispatch a writer'));
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /differs from the original conflict witness/);
+    assert.equal(x.fx.state.pushCalls, x.initialPush);
+    assert.deepEqual(await x.fingerprint(), before);
+    assert.deepEqual(x.counts(), counts);
+  });
+
+  test('#206 unproved or replaced integration effects cannot dispatch a writer', { concurrency: 3 }, async (t) => {
+    const cases = [
+      ['intent alone', null, /intent has no verified terminal Git outcome/],
+      ['abnormal', null, /intent has no verified terminal Git outcome/],
+      ['competing intent', null, /incomplete or competing integration records/],
+      ['same status, different bytes', (x) => writeFileSync(join(x.worktree, 'left.txt'), 'external edit\n'), /Unattributable checkout/],
+      ['auto-merged path changed', (x) => writeFileSync(join(x.worktree, 'auto.txt'), 'external edit\n'), /Unattributable checkout/],
+      ['deleted path returns', (x) => writeFileSync(join(x.worktree, 'deleted.txt'), 'unexpected file\n'), /unexpected worktree files/],
+      ['index only', async (x) => {
+        const blob = await x.git('rev-parse', `${x.published}:auto.txt`);
+        await x.git('update-index', '--cacheinfo', `100644,${blob},auto.txt`);
+      }, /Unattributable checkout/],
+      ['replaced merge', async (x) => {
+        await x.git('merge', '--abort');
+        await assert.rejects(x.git('merge', '-s', 'ort', '--no-ff', '--no-edit', x.target), { code: 1 });
+      }, /differs from the original conflict witness/],
+      ['clean abort', (x) => x.git('merge', '--abort'), /Unattributable checkout/],
+      ['competing Git operation', (x) => x.git('update-ref', 'CHERRY_PICK_HEAD', x.published), /competing operation/],
+      ['foreign origin', (x) => x.git('remote', 'set-url', '--push', 'origin', 'https://github.com/other/demo.git'), /worktree, branch, origin/],
+      ['wrong branch', async (x) => {
+        await x.git('update-ref', 'refs/heads/foreign', x.published);
+        await x.git('symbolic-ref', 'HEAD', 'refs/heads/foreign');
+      }, /worktree, branch, origin/],
+      ['stale target', (x) => x.changeTarget(), /live target/],
+      ['stale PR head', (x) => { x.fx.state.pr.headSha = HEAD_SHA_2; }, /published PR or its exact head/],
+      ['live predecessor', (x) => { x.fx.runs.get(x.continuation.runId).liveAgentCount = 1; }, /not verifiably settled/],
+      ['partial resolution claim', (x) => x.fx.journal.claim(`${x.firstEffect}:resolved`, { ordinal: 1 }),
+        /incomplete or competing integration records/],
+    ];
+    await Promise.all(cases.map(([name, alter, message]) => t.test(name, async (fixture) => {
+      const x = await ownedIntegrationFixture(fixture, { fault: alter ? 'unstable' : name });
+      const { fx } = x;
+      const held = await fx.run(x.continuation, () => assert.fail('Unexpected writer'));
+      assert.equal(held.status, 'blocked', held.blocker);
+      assert.match(held.blocker, alter ? /Unstable base integration observation/ : /write is uncertain/);
+      await alter?.(x);
+      const before = await x.fingerprint();
+      const counts = x.counts();
+      const successor = await fx.start({ maxIterations: 8 });
+      const result = await fx.run(successor, () => assert.fail('Unexpected writer after recovery hold'));
+      assert.equal(result.status, 'blocked');
+      assert.match(result.blocker, message);
+      assert.deepEqual(result.repairs, { maximum: 1, consumed: 0, remaining: 1 });
+      assert.equal(fx.state.pr.number, 306);
+      assert.equal(fx.state.pushCalls, x.initialPush);
+      assert.deepEqual(await x.fingerprint(), before);
+      assert.deepEqual(x.counts(), counts);
+    })));
+  });
+
+  test('#206 an owned conflict with an exhausted budget remains untouched', async (t) => {
+    const x = await ownedIntegrationFixture(t, { fault: 'exhausted' });
+    const result = await x.fx.run(x.continuation, () => assert.fail('Exhausted conflict must not dispatch another writer'));
+    assert.match(result.blocker, /Repair budget exhausted.*Owned base integration awaiting Address/);
+    assert.equal(result.pr, 306);
+    assert.deepEqual(result.repairs, { maximum: 1, consumed: 1, remaining: 0 });
+    assert.equal(x.fx.state.pushCalls, x.initialPush);
+    assert.equal(x.fx.journal.read(`${x.firstEffect}:result`).status, 'conflicts');
+    assert.deepEqual((await x.fingerprint())[0].conflictFiles, ['left.txt', 'right.txt']);
+  });
+
+  test('#206 aborting instead of resolving does not retire or refund the claimed repair', async (t) => {
+    const x = await ownedIntegrationFixture(t, { fault: null });
+    const result = await x.fx.run(x.continuation, async (_prompt, { label }) => {
+      assert.match(label, /resolve-conflicts/);
+      await x.git('merge', '--abort');
+      return { done: true };
+    });
+    assert.match(result.blocker, /did not produce an attributable clean resolution/);
+    assert.deepEqual(result.repairs, { maximum: 1, consumed: 1, remaining: 0 });
+    assert.equal(x.fx.journal.read(`${x.firstEffect}:resolved`), undefined);
+    const following = await x.fx.start();
+    const hold = await x.fx.run(following, () => assert.fail('No replay of uncertain Address'));
+    assert.match(hold.blocker, /Uncertain corrective effects/);
+    assert.equal(x.fx.state.pushCalls, x.initialPush);
+    assert.equal(x.counts().merges, 1);
+  });
 
   test('#212 unchanged handoffs reuse the current Test, Review and Prove on a settled continuation', async () => {
     let ciReady = false;
