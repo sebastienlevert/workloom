@@ -5049,6 +5049,18 @@ test('the rename projection holds on unrelated owner drift and repeated discover
   }
 });
 
+test('prior authoring handoffs match the exact owner pin while resumed prompts keep the canonical route', () => {
+  const prior = { triage: 'Use [new-issue](../new-issue/SKILL.md) only for one authorized issue.',
+    'plan-issue': 'Recover the existing issue through new-issue.' };
+  const live = { triage: 'Use [`/workloom:issue`](../issue/SKILL.md) only for one authorized issue.',
+    'plan-issue': 'Recover the existing issue through `/workloom:issue`.' };
+  assert.deepEqual(pinnedOwnerInstructions(live, digest(prior), false), live);
+  assert.throws(() => pinnedOwnerInstructions({ ...live, triage: live.triage.replace('one authorized', 'every') },
+    digest(prior), false), /Pinned owning skills changed/);
+  assert.throws(() => pinnedOwnerInstructions({ review: live.triage }, digest({ review: prior.triage }), false),
+    /Pinned owning skills changed/);
+});
+
 test('an explicit-public batch reuses the historical public reservation and derived run ID', async (t) => {
   const h = await harness(t);
   const scopes = [scope, { ...scope, issue: 8, branch: 'feat/8-example', worktree: 'E:\\project\\8-example' }];

@@ -2,7 +2,7 @@
 name: triage
 description: >
   Automatically assess newly created issues and apply project-native board
-  priority from impact under Workloom issue creation's scoped authority. Rank a
+  priority from impact under `/workloom:issue`'s scoped creation authority. Rank a
   repository's issue backlog, recommend the next X eligible issues,
   or publish an explicitly authorized periodic reprioritization to a configured
   GitHub Project or maintained triage issue. Optional --setup supports vanilla
@@ -16,7 +16,7 @@ description: >
 
 ## Select the mode
 
-- **Creation:** the explicit creation handoff from `/workloom:issue`. Prepare an evidence-based
+- **Creation:** `/workloom:issue`'s explicit creation handoff. Prepare an evidence-based
   impact/priority assessment, then apply only to its verified new issue.
   Draft preparation is read-only; this is not authority to reprioritize a backlog.
 - **Backlog ranking:** prioritize/order a repository's backlog. Return the
@@ -73,8 +73,7 @@ triage never creates another issue or starts implementation.
 
 ### Apply: only the verified newly created issue
 
-Apply requires the exact creation receipt and original authority from
-`/workloom:issue`, not an
+Apply requires `/workloom:issue`'s exact creation receipt and original authority, not an
 arbitrary issue URL or an advisory backlog result. Verify the current repository,
 issue identity, actor, prepared policy, board target and current values before
 writing. Draft/proposal and duplicate/reused issues cause no writes.

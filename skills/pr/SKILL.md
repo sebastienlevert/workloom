@@ -164,8 +164,7 @@ ready-only requests and plan/dry-run modes never grant issue-creation authority.
   explicit single-issue creation authority. Its body records the real outcome,
   acceptance, related source links and observed/proposed verification. A generic
   dummy issue or invented customer requirement is not a substitute.
-- The `/workloom:issue` owner handles deduplication, creation and full readback.
-  Recover the same
+- `/workloom:issue` owns deduplication, creation and full readback. Recover the same
   task-bound issue after interruption or uncertain creation; never create a
   second copy because the first response was missing. Verify its canonical
   identity, open state, full scoped body and receipt before using the closing link.
@@ -213,8 +212,7 @@ another skill invocation or second pipeline.
   revalidate affected work. Do not force-push or rewrite published history.
 - Resolve the Conventional Commit and closing-issue prerequisites before
   committing or pushing. Reuse the caller's issue or obtain one verified missing
-  issue through [`/workloom:issue`](../issue/SKILL.md). For a reused PR under
-  publication authority, correct
+  issue through `/workloom:issue`. For a reused PR under publication authority, correct
   only its task-owned title and closing metadata.
 - Stage only owned paths, inspect the staged diff/whitespace, and create
   Conventional Commit subjects with applicable attribution. Never amend by default.

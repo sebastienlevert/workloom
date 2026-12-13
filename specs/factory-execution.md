@@ -56,3 +56,10 @@ freshness. Use the [Factory guide](../docs/factory-guide.md) for offline scenari
 commands. Harness results do not certify live Flight Deck or GitHub execution.
 Unsupported native rules, uncertain ownership, stale policy and inaccessible
 host capabilities are holds, not a promise that every route can continue.
+
+After the source snapshot, the authoring rename kept existing v1 owner pins
+usable. The [adapter](../com.github.copilot/extensions/factory-draft-runner/adapter.mjs)
+reconstructs only the previous issue-owner references for full-digest comparison,
+then uses the canonical route in resumed prompts. Unrelated owner drift still
+holds. Exercise the legacy resume and pinning cases in
+`tests/factory-draft-runner.test.mjs` before changing those handoffs.
