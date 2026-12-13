@@ -129,6 +129,23 @@ and optional `guidance`):
    the target base and evidence are freshly checked, not atomically pinned
    by that head guard.
 
+### Controller-owned validation
+
+Fresh admissions pin validation protocol 1 and runner defaults. Bound Build and
+Address source workers run focused checks and commit; controller Test alone owns
+the required stable-candidate full gate. Standalone owner behavior is unchanged.
+Worker prose is not a passing receipt. Reuse requires the exact candidate/base,
+suite/deadline definitions and current runtime/environment inputs.
+
+Trusted-base `.workloom/factory.json` can supply bounded `validation.timeoutMs`
+and exact-label `commandTimeouts`; see the
+[configuration and fixture guide](../../../docs/factory-guide.md#native-test-ownership-and-deadlines).
+Runner defaults are pinned across continuation, while legacy admissions retain
+their original interpretation. Timeouts/launch/unknown execution hold without a
+source repair or correction charge; settled test failures still use Address.
+An unresolved Test intent prevents sync, source work or replay. A local
+in-flight guard is not a host/process-isolation guarantee.
+
 ## Delivery authority and recovery
 
 - Use an exact issue with the user-invoked Factory skill (a full issue URL

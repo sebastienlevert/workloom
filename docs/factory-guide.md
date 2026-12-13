@@ -84,8 +84,9 @@ The [phase-worker contract](../skills/factory/references/phase-contract.md#phase
 maps operations to roles for regular subagents and Flight Deck; the
 [runner mapping](../skills/factory/references/draft-runner.md#repository-phase-routing)
 covers its extra validation, review publication and delivery operations. These
-are not additional configuration keys. The file configures routing only, not
-permissions, delivery, process policies or budgets. Factory pins the chosen
+are not additional configuration keys. The file configures routing and the
+optional native Test deadlines below, never permissions, delivery, process
+policy or correction budgets. Factory pins the chosen
 profile before launch. Edits affect new runs, not a resumed run's selections.
 
 If the deterministic runner cannot launch a worker with its pinned model and
@@ -108,6 +109,67 @@ historical packet-hash checks without running the captured commands; other
 shell activity is not eligible. The new worker receives a checked reply token,
 then verifies the original plan and live gates before writing. No Triage or
 Plan publication repeats, and the selected delivery endpoint does not change.
+
+## Native Test ownership and deadlines
+
+New native v2 admissions pin controller-owned validation protocol 1. Build and
+Address workers perform focused checks and commit scoped source changes; controller
+Test owns the required stable-candidate full gate and publication. Loading a source
+owner skill does not add another full-suite owner. Standalone Implement/Address and
+repositories requiring independent validation retain their own gates.
+
+The admitted runner defaults allow 30 minutes per command, with one minute for
+`git diff --check` and five minutes for `npm run validate`. Set exact-label
+overrides in `.workloom/factory.json` on the trusted target base:
+
+```json
+{
+  "version": 1,
+  "phases": {},
+  "validation": {
+    "timeoutMs": 1800000,
+    "commandTimeouts": { "npm test": 1200000 }
+  }
+}
+```
+
+Deadlines are positive integer milliseconds, at most one hour. Unknown fields,
+malformed/denied inputs and invalid deadlines hold rather than falling back.
+This changes deadlines, not required executables/arguments or check coverage.
+Native Test reads repository overrides from the exact base being validated;
+admitted runner defaults survive continuation. Older admissions without the
+protocol retain their earlier deadline/receipt interpretation.
+Deadline overrides are repository policy, not personal routing settings:
+personal routing files containing `validation` are rejected rather than
+silently suggesting that native Test used them. Unsafe/mis-cased parent or
+leaf paths hold; they are not treated as verified absence.
+
+Current receipts bind candidate/base trees, check definitions, deadline source,
+Node/platform and an opaque environment fingerprint; no raw environment is stored.
+Only current controller-bound positive evidence is reused. A timeout, launch
+failure or unknown execution holds without speculative Address work or a
+source-correction charge. A settled nonzero test failure still routes to scoped
+repair. Missing validation never permits publication.
+
+An interrupted intent or unverified process settlement blocks another writer or
+Test across continuation. Do not delete the intent or assume that killing a shell
+proves its descendants stopped. In-process coordination is not a cross-process
+lock; original native ownership and durable receipts still apply.
+
+For focused iteration on this path:
+
+```text
+node --test "--test-name-pattern=#277|#206" tests/factory-v2-autonomous.test.mjs
+```
+
+The owned-sync negative matrix retains all 16 cases. `competing intent`, `stale
+target`, `stale PR head`, `live predecessor`, and `partial resolution claim` use
+the offline workflow harness and fail before Git witness inspection. The other
+11 retain real Git coverage for terminal outcomes, bytes, index, line endings,
+merge state, origin and branch ownership. Real fixtures observe the immutable
+clean published prelude once during setup, then use live Git after target
+movement. Each writing case owns an out-of-checkout repository/journal; top-level
+group concurrency is two and the negative matrix concurrency is three.
 
 ## Choose the endpoint and execution mode separately
 

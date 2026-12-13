@@ -5,7 +5,7 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
@@ -658,15 +658,23 @@ function makeFakeReality(overrides = {}) {
       const observed = overrides.readPrFeedback ? await overrides.readPrFeedback(state, params) : state.prFeedback;
       return Array.isArray(observed) ? { entries: observed, complete: true } : observed;
     },
+    async resolveValidationPolicy(params) {
+      if (overrides.resolveValidationPolicy) return overrides.resolveValidationPolicy(state, params);
+      return { version: 1, policy: params.validation.defaults, source: null };
+    },
     async resolveValidation(params) {
       if (overrides.resolveValidation) return overrides.resolveValidation(state, params);
       return { ok: true, commands: params.commands ?? [{ label: 'git diff --check', file: 'git', args: ['diff', '--check', params.baseSha] },
-        { label: 'npm test', file: 'npm', args: ['test'] }], requirements: [] };
+        { label: 'npm test', file: 'npm', args: ['test'] }], requirements: [],
+        ...(params.validation && { validation: { version: 1, environment: state.validationEnvironment ?? 'fixture-runtime' } }) };
     },
     async runValidation(params) {
       state.validateCalls++;
-      if (overrides.runValidation) return overrides.runValidation(state, params);
-      return { ok: true, passed: params.suite.commands.map(({ label }) => label) };
+      const result = overrides.runValidation ? await overrides.runValidation(state, params)
+        : { ok: true, passed: params.suite.commands.map(({ label }) => label) };
+      // Process-free fixture checks are settled unless a scenario explicitly models uncertainty.
+      return params.validation && result && !Object.hasOwn(result, 'executionSettled')
+        ? { ...result, executionSettled: true, ...(!result.ok && { kind: 'test-failed', incomplete: false }) } : result;
     },
     async pushBranch() {
       state.pushCalls++;
@@ -2444,6 +2452,320 @@ test('#266 cancellation and host limits still reject instead of returning a bloc
     assert.equal(fx.runs.get(admission.runId).result, undefined);
     assert.equal(fx.state.pushCalls, 0);
   });
+});
+
+test('#277 validation preserves typed execution failures and finite command deadlines', async (t) => {
+  const failures = [
+    ['test-failed', { code: 1, exited: true }, true],
+    ['timeout', { code: 'ETIMEDOUT', killed: true }, false],
+    ['launch-failed', { code: 'ENOENT', executionStarted: false }, true],
+    ['unknown', {}, false],
+  ];
+  for (const [kind, properties, settled] of failures) await t.test(kind, async () => {
+    let deadline;
+    const reality = createReality({ repository: 'octo/demo', actor: 'alice',
+      async exec(_file, _args, options) {
+        deadline = options.timeout;
+        throw Object.assign(new Error(`Synthetic ${kind}`), properties);
+      },
+    });
+    const result = await reality.runValidation({
+      worktree: join(tmpdir(), `workloom-277-${randomUUID()}`),
+      suite: { validation: { version: 1 }, commands: [{ label: 'npm test', file: 'fixture-only', args: [], timeoutMs: 42 }] },
+    });
+    assert.equal(deadline, 42);
+    assert.equal(result.ok, false);
+    assert.equal(result.kind, kind);
+    assert.equal(result.incomplete, kind !== 'test-failed');
+    assert.equal(result.executionSettled, settled);
+    assert.equal(result.failedCommand, 'npm test');
+  });
+  await t.test('bounded passing suite and cancellation', async () => {
+    const worktree = join(tmpdir(), `workloom-277-${randomUUID()}`);
+    const deadlines = [];
+    const reality = createReality({ repository: 'octo/demo', actor: 'alice',
+      async exec(_file, _args, options) { deadlines.push(options.timeout); return { stdout: '', stderr: '' }; },
+    });
+    const suite = { validation: { version: 1 }, commands: [
+      { label: 'fixture validation', file: 'fixture-only', args: [], timeoutMs: 1_200_000 },
+    ] };
+    const result = await reality.runValidation({ worktree, suite });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.passed, ['fixture validation']);
+    assert.deepEqual(deadlines, [1_200_000]);
+    const cancelled = Object.assign(new Error('Cancelled'), { name: 'AbortError' });
+    const interrupted = createReality({ repository: 'octo/demo', actor: 'alice', async exec() { throw cancelled; } });
+    await assert.rejects(interrupted.runValidation({ worktree, suite }), (error) => error === cancelled);
+  });
+});
+
+test('#277 infrastructure holds retain execution uncertainty without spending source repairs', async (t) => {
+  for (const kind of ['timeout', 'launch-failed', 'unknown', 'in-flight', 'configuration']) await t.test(kind, async () => {
+    const settled = ['launch-failed', 'configuration'].includes(kind);
+    const failure = { ok: false, incomplete: true, kind, executionSettled: settled,
+      passed: [], failedCommand: 'npm test', timeoutMs: 42, outputTail: `Fixture ${kind}` };
+    const fx = beginRepairScenario({
+      scope: makeScope({ issue: 277 }),
+      ...(kind === 'configuration' && { resolveValidation: () => failure }),
+      runValidation: () => failure,
+    });
+    const admission = await fx.start();
+    const pin = structuredClone(fx.runs.get(admission.runId).args.validationSettings);
+    let builds = 0;
+    const result = await fx.run(admission, (prompt, { label }) => {
+      assert.match(label, /^v2:build:/);
+      assert.match(prompt, /controller-owned validation protocol 1/);
+      assert.match(prompt, /Run focused checks only/);
+      builds++;
+      return buildHead(fx.state);
+    }, { resultBoundary: nativeResultBoundary });
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.validation.kind, kind);
+    assert.equal(result.validation.executionSettled, settled);
+    assert.equal(result.repairs.consumed, 0);
+    assert.equal(builds, 1);
+    assert.equal(fx.state.validateCalls, kind === 'configuration' ? 0 : 1);
+    assert.equal(fx.state.pushCalls, 0);
+    if (!settled) {
+      const successor = await fx.start();
+      assert.deepEqual(fx.runs.get(successor.runId).args.validationSettings, pin);
+      const held = await fx.run(successor, () => assert.fail('Unsettled Test must precede every writer'), {
+        resultBoundary: nativeResultBoundary,
+      });
+      assert.equal(held.validation.kind, kind);
+      assert.equal(held.repairs.consumed, 0);
+      assert.equal(fx.state.validateCalls, 1);
+    }
+  });
+});
+
+test('#277 an invalid winning deadline policy holds before any source worker', async () => {
+  const fx = beginRepairScenario({ scope: makeScope({ issue: 277 }),
+    resolveValidationPolicy() { throw new Error('PRIVATE_CONFIGURATION_CONTENT'); },
+  });
+  const admission = await fx.start();
+  const result = await fx.run(admission, () => assert.fail('Invalid deadline policy must hold before source work'));
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.validation.kind, 'configuration');
+  assert.match(result.blocker, /\.workloom\/factory\.json.*validation\.timeoutMs/);
+  assert.doesNotMatch(result.report, /PRIVATE_CONFIGURATION_CONTENT/);
+  assert.equal(result.repairs.consumed, 0);
+  assert.equal(fx.state.validateCalls, 0);
+  assert.equal(fx.state.pushCalls, 0);
+});
+
+test('#277 settled failures still repair once and unchanged passing inputs reuse controller Test', async () => {
+  let ciReady = false;
+  const fx = beginRepairScenario({
+    scope: makeScope({ issue: 277, endpoint: 'ready' }),
+    inspectCi: () => ciReady ? passedCi() : pendingCi(),
+    runValidation(state, params) {
+      return state.validateCalls === 1
+        ? { ok: false, kind: 'test-failed', executionSettled: true, failedCommand: 'npm test', outputTail: 'Assertion failed.' }
+        : { ok: true, executionSettled: true, passed: params.suite.commands.map(({ label }) => label) };
+    },
+  });
+  const first = await fx.start();
+  const writes = [];
+  const pending = await fx.run(first, (prompt, { label }) => {
+    if (label.startsWith('v2:build:') || label.startsWith('v2:address:')) {
+      writes.push(label);
+      assert.match(prompt, /controller-owned validation protocol 1/);
+      assert.match(prompt, /focused checks only/);
+      return buildHead(fx.state, label.startsWith('v2:build:') ? HEAD_SHA_1 : HEAD_SHA_2);
+    }
+    return cleanReview();
+  }, { ciMaxPolls: 1 });
+  assert.equal(pending.status, 'pending-ci', pending.blocker);
+  assert.equal(pending.repairs.consumed, 1);
+  assert.deepEqual(writes, ['v2:build:batch-0:implement', 'v2:address:batch-1:fix-tests']);
+  assert.equal(fx.state.validateCalls, 2);
+  ciReady = true;
+  const next = await fx.start();
+  const done = await fx.run(next, () => assert.fail('Unchanged inputs must not repeat owner work'));
+  assert.equal(done.status, 'verified-ready', done.blocker);
+  assert.equal(fx.state.validateCalls, 2);
+});
+
+test('#277 concurrent or unknown validation cannot launch another command for the same worktree', async () => {
+  const worktree = join(tmpdir(), `workloom-277-${randomUUID()}`);
+  const suite = { validation: { version: 1 }, commands: [{ label: 'fixture', file: 'not-executed', args: [], timeoutMs: 100 }] };
+  let release, started, launches = 0;
+  const pending = new Promise((resolve) => { release = resolve; });
+  const dispatched = new Promise((resolve) => { started = resolve; });
+  const io = createReality({ repository: 'octo/demo', actor: 'alice',
+    async exec() { launches++; started(); await pending; return { stdout: '', stderr: '' }; },
+  });
+  const first = io.runValidation({ worktree, suite });
+  await dispatched;
+  const second = await io.runValidation({ worktree, suite });
+  assert.equal(second.kind, 'in-flight');
+  assert.equal(launches, 1);
+  release();
+  assert.equal((await first).ok, true);
+  const lost = createReality({ repository: 'octo/demo', actor: 'alice', async exec() { launches++; throw new Error('Result lost'); } });
+  assert.equal((await lost.runValidation({ worktree, suite })).kind, 'unknown');
+  assert.equal((await io.runValidation({ worktree, suite })).kind, 'in-flight');
+  assert.equal(launches, 2);
+});
+
+test('#277 trusted validation inputs bind deadline source and current environment', async () => {
+  const manifest = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+  let routing = JSON.stringify({ version: 1, phases: {}, validation: { commandTimeouts: { 'npm test': 1_200_000 } } });
+  let directoryName = '.workloom', directoryMode = '040000', fileName = 'factory.json';
+  const blobs = new Map();
+  const exec = async (file, args) => {
+    assert.equal(file, 'git');
+    if (args.includes('ls-tree')) {
+      if (!args.includes('--')) {
+        const source = Buffer.from(routing);
+        const oid = createHash('sha1').update(`blob ${source.length}\0`).update(source).digest('hex');
+        const text = args.at(-1) === BASE_SHA
+          ? `${directoryMode} ${directoryMode === '040000' ? 'tree' : 'blob'} ${INPUT_SHA}\t${directoryName}\0`
+          : `100644 blob ${oid}\t${fileName}\0`;
+        const buffer = Buffer.from(text);
+        return { stdout: text, buffer, bytes: buffer.length, hash: byteHash(buffer) };
+      }
+      const path = args.at(-1).slice(':(literal)'.length);
+      const text = path === 'package.json' ? manifest : path === '.workloom/factory.json' ? routing : null;
+      if (text === null) return { stdout: '' };
+      const buffer = Buffer.from(text);
+      const oid = createHash('sha1').update(`blob ${buffer.length}\0`).update(buffer).digest('hex');
+      blobs.set(oid, buffer);
+      return { stdout: `100644 blob ${oid}\t${path}\0` };
+    }
+    assert.ok(args.includes('cat-file'));
+    const buffer = blobs.get(args.at(-1));
+    assert.ok(buffer);
+    return { stdout: buffer.toString(), buffer, bytes: buffer.length, hash: byteHash(buffer) };
+  };
+  const io = createReality({ repository: 'octo/demo', actor: 'alice', exec });
+  const options = { worktree: fileURLToPath(new URL('../', import.meta.url)), headSha: HEAD_SHA_1, baseSha: BASE_SHA,
+    validation: { version: 1, defaults: { timeoutMs: 1_800_000 } } };
+  const first = await io.resolveValidation(options);
+  assert.equal(first.ok, true);
+  assert.equal(first.commands.find(({ label }) => label === 'npm test').timeoutMs, 1_200_000);
+  const key = 'WORKLOOM_TEST_VALIDATION_INPUT';
+  const old = process.env[key];
+  try {
+    process.env[key] = 'changed-fixture-environment';
+    const changed = await io.resolveValidation(options);
+    assert.notEqual(changed.validation.runtime.environment, first.validation.runtime.environment);
+    routing = '{"version":1,"phases":{},"validation":{"timeoutMs":0}}';
+    const invalid = await io.resolveValidation(options);
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.kind, 'configuration');
+    assert.equal(invalid.executionSettled, true);
+    routing = '{"version":1,"phases":{}}';
+    directoryMode = '120000';
+    assert.equal((await io.resolveValidation(options)).kind, 'configuration');
+    directoryMode = '040000';
+    directoryName = '.Workloom';
+    assert.equal((await io.resolveValidation(options)).kind, 'configuration');
+    directoryName = '.workloom';
+    fileName = 'Factory.json';
+    assert.equal((await io.resolveValidation(options)).kind, 'configuration');
+  } finally {
+    if (old === undefined) delete process.env[key]; else process.env[key] = old;
+  }
+});
+
+test('#277 interrupted validation stays held across continuation and legacy pins remain legacy', async () => {
+  const failure = new Error('Executor result was lost');
+  const fx = beginRepairScenario({ scope: makeScope({ issue: 277 }), runValidation() { throw failure; } });
+  const first = await fx.start();
+  const result = await fx.run(first, () => buildHead(fx.state));
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.validation.kind, 'unknown');
+  assert.equal(result.repairs.consumed, 0);
+  const next = await fx.start();
+  const held = await fx.run(next, () => assert.fail('No writer after unresolved validation'));
+  assert.equal(held.validation.kind, 'unknown');
+  assert.equal(fx.state.validateCalls, 1);
+  const legacy = beginRepairScenario({ scope: makeScope({ issue: 278 }) });
+  legacy.seedLegacy(1);
+  const continued = await legacy.start();
+  assert.equal(legacy.runs.get(continued.runId).args.validationSettings, undefined);
+  const worktree = join(tmpdir(), `workloom-277-legacy-${randomUUID()}`);
+  let deadline;
+  const io = createReality({ repository: 'octo/demo', actor: 'alice',
+    async exec(_file, _args, options) { deadline = options.timeout; return { stdout: '', stderr: '' }; },
+  });
+  await io.runValidation({ worktree, suite: { commands: [{ label: 'legacy check', file: 'fixture-only', args: [] }] } });
+  assert.equal(deadline, 600_000);
+});
+
+test('#277 continuation rejects a validation pin that differs from its admission', async () => {
+  const entries = new Map();
+  const fx = beginRepairScenario({ scope: makeScope({ issue: 277, endpoint: 'ready' }),
+    fixtureJournal: memoryJournal(entries), inspectCi: pendingCi,
+  });
+  const first = await fx.start();
+  const pending = await fx.run(first, (_prompt, { label }) =>
+    label.startsWith('v2:build:') ? buildHead(fx.state) : cleanReview(), { ciMaxPolls: 1 });
+  assert.equal(pending.status, 'pending-ci', pending.blocker);
+  const key = fx.journal.keysWithPrefix(`${v2IssueKey(makeScope({ issue: 277 }))}:attempt-`)
+    .find((value) => value.endsWith(':native'));
+  const record = entries.get(key);
+  assert.ok(record.validationSettings);
+  record.validationSettings = { version: 1, defaults: { timeoutMs: 1 } };
+  await assert.rejects(fx.start(), /Retained validation settings disagree/);
+  assert.equal(fx.runs.size, 1);
+});
+
+test('#277 an unsupported validation protocol cannot downgrade to legacy execution', async () => {
+  const fx = beginRepairScenario({ scope: makeScope({ issue: 277 }) });
+  const first = await fx.start();
+  fx.runs.get(first.runId).args.validationSettings = { version: 99, defaults: { timeoutMs: 1_800_000 } };
+  const result = await fx.run(first, () => assert.fail('Unsupported protocol must not dispatch source work'));
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.validation.kind, 'configuration');
+  assert.match(result.blocker, /Unsupported admitted validation protocol/);
+  assert.equal(fx.state.validateCalls, 0);
+  const io = createReality({ repository: 'octo/demo', actor: 'alice', async exec() { assert.fail('Unsupported suite must not execute'); } });
+  await assert.rejects(io.runValidation({ worktree: join(tmpdir(), 'workloom-unsupported'),
+    suite: { validation: { version: 99 }, commands: [] } }), /Unsupported resolved validation protocol/);
+});
+
+test('#277 a passing cache entry cannot replace missing execution ownership evidence', async (t) => {
+  for (const removeAll of [false, true]) await t.test(removeAll ? 'missing execution pair' : 'missing intent', async () => {
+    const entries = new Map();
+    const fx = beginRepairScenario({ scope: makeScope({ issue: 277, endpoint: 'ready' }),
+      fixtureJournal: memoryJournal(entries), inspectCi: pendingCi,
+    });
+    const first = await fx.start();
+    const result = await fx.run(first, (_prompt, { label }) =>
+      label.startsWith('v2:build:') ? buildHead(fx.state) : cleanReview(), { ciMaxPolls: 1 });
+    assert.equal(result.status, 'pending-ci', result.blocker);
+    const item = fx.runs.get(first.runId).args.repairItem;
+    const key = fx.journal.keysWithPrefix(`${item.key}:test:v1:`)[0];
+    const receipt = fx.journal.read(key);
+    assert.equal(typeof receipt.execution, 'string');
+    entries.delete(`${item.key}:${receipt.execution.slice(0, -7)}:intent`);
+    if (removeAll) entries.delete(`${item.key}:${receipt.execution}`);
+    const next = await fx.start();
+    const held = await fx.run(next, () => assert.fail('Missing execution evidence must precede every writer'));
+    assert.equal(held.status, 'blocked');
+    assert.equal(held.validation.kind, 'receipt');
+    assert.equal(fx.state.validateCalls, 1);
+    assert.equal(fx.state.pushCalls, 1);
+  });
+});
+
+test('#277 the real finite executor reports a deadline without treating it as an assertion', async (t) => {
+  const worktree = mkdtempSync(join(tmpdir(), 'workloom-277-timeout-'));
+  t.after(async () => {
+    await delay(500);
+    rmSync(worktree, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+  const io = createReality({ repository: 'octo/demo', actor: 'alice' });
+  const result = await io.runValidation({ worktree, suite: { validation: { version: 1 }, commands: [
+    { label: 'finite child', file: process.execPath, args: ['-e', 'setTimeout(() => {}, 250)'], timeoutMs: 30 },
+  ] } });
+  assert.equal(result.kind, 'timeout');
+  assert.equal(result.incomplete, true);
+  assert.equal(result.executionSettled, false);
+  assert.equal(result.timeoutMs, 30);
 });
 
 function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, candidateRisk, ...overrides } = {}) {
@@ -4930,7 +5252,8 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
       } };
       const fx = beginRepairScenario({ fixtureJournal });
       const admission = await fx.start();
-      const legacy = { repairItem: undefined, reviewTopology: undefined, predecessorRunIds: [admission.runId] };
+      const legacy = { repairItem: undefined, reviewTopology: undefined, validationSettings: undefined,
+        predecessorRunIds: [admission.runId] };
       const halt = Object.assign(new Error('Interrupted before Test'), { name: 'AbortError' });
       const plan = 'Verify the exact Plan on the legacy candidate path.';
       await assert.rejects(() => fx.run(admission, (_prompt, { label }) => {
@@ -5355,10 +5678,11 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     : { verdict: 'clean', lensCoverage: dimensionsFor224 };
 
   function candidateGit224(t, { inventory = false } = {}) {
-    const root = join(process.cwd(), `.factory-224-${randomUUID()}`);
+    const checkout = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
+    const root = mkdtempSync(join(dirname(checkout), '.factory-224-'));
     const worktree = join(root, 'repo');
-    mkdirSync(worktree, { recursive: true });
     t.after(() => rmSync(root, { force: true, recursive: true }));
+    mkdirSync(worktree);
     const git = (...args) => execFileSync('git', ['-C', worktree, ...args], { maxBuffer: 64 * 1024 * 1024 });
     git('init', '--quiet', '--initial-branch=main');
     git('config', 'user.name', 'Fixture');
@@ -7448,6 +7772,7 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     for (const name of ['left.txt', 'right.txt']) writeFileSync(join(worktree, name), 'candidate line\n');
     await git('commit', '-am', 'Published candidate');
     const published = await git('rev-parse', 'HEAD');
+    await upstream('update-ref', 'refs/remotes/origin/main', baseSha);
     let merges = 0, fetches = 0, ciReady = false, failRead = false, failValidation = fault === 'exhausted';
     let firstEffect, journal, liveTarget = baseSha;
     const runtime = createReality({ ...scope, repoDir: source, exec: async (file, args, options) => {
@@ -7464,17 +7789,21 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
       }
       return defaultExec(file, args, options);
     } });
+    let preparing = true;
+    const preparedState = await runtime.worktreeState({ worktree, baseSha, includeDirtyContent: true });
     const fx = beginRepairScenario({ maximum, scope, workspace: directory, inspectCi: () => ciReady ? passedCi() : pendingCi(),
       initial: { pr: { number: 306, nodeId: 'PR_306', url: `${PUBLIC_ROOT}/pull/306`, state: 'open', isDraft: true,
-        headSha: published, headRepoFullName: 'octo/demo' }, baseSha },
+        headSha: published, headRepoFullName: 'octo/demo' }, baseSha, headSha: published, commitsAhead: 1,
+        headTree: preparedState.headTree, baseTree: preparedState.baseTree },
       gitRuntime: (io, state) => ({
         ...io,
-        verifyWorktree: runtime.verifyWorktree,
+        verifyWorktree: (options) => preparing ? io.verifyWorktree(options) : runtime.verifyWorktree(options),
         conflictWitness: runtime.conflictWitness,
         verifyIntegrationCommit: runtime.verifyIntegrationCommit,
-        isAncestor: runtime.isAncestor,
+        isAncestor: (options) => preparing ? io.isAncestor(options) : runtime.isAncestor(options),
         readRemoteRef: async () => liveTarget,
         async syncBase(options) {
+          if (preparing) return io.syncBase(options);
           if (['intent alone', 'competing intent'].includes(fault) && options.integration && liveTarget !== baseSha) {
             return runtime.syncBase({ ...options, integration: { ...options.integration, beforeWrite(intent) {
               if (fault === 'intent alone') throw new Error('Stopped before launch');
@@ -7485,6 +7814,7 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
           return runtime.syncBase(options);
         },
         async worktreeState(options) {
+          if (preparing) return structuredClone(preparedState);
           if (failRead && journal.read(`${firstEffect}:result`)?.status === 'conflicts') {
             failRead = false;
             throw new Error('Dirty checkout changed while reading its contents.');
@@ -7492,15 +7822,18 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
           return runtime.worktreeState(options);
         },
         async pushBranch(options) {
-          state.headSha = await git('rev-parse', 'HEAD');
+          state.headSha = preparing ? published : await git('rev-parse', 'HEAD');
           return io.pushBranch(options);
         },
         async runValidation(options) {
-          assert.equal(await git('rev-parse', 'HEAD'), options.headSha);
-          await git('diff', '--check', options.baseSha, options.headSha);
+          if (!preparing) {
+            assert.equal(await git('rev-parse', 'HEAD'), options.headSha);
+            await git('diff', '--check', options.baseSha, options.headSha);
+          }
           if (failValidation) {
             failValidation = false;
-            return { ok: false, failedCommand: 'npm test', outputTail: 'Fixture failure consumes the repair allowance.' };
+            return { ok: false, kind: 'test-failed', executionSettled: true,
+              failedCommand: 'npm test', outputTail: 'Fixture failure consumes the repair allowance.' };
           }
           return io.runValidation(options);
         },
@@ -7513,6 +7846,7 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
       { ciMaxPolls: 1 });
     assert.equal(initial.status, 'pending-ci', initial.blocker);
     assert.equal(initial.repairs.consumed, Number(fault === 'exhausted'));
+    preparing = false;
     const initialPush = fx.state.pushCalls;
     firstEffect = `${item.key}:base-integration:1`;
     if (!clean) for (const name of ['left.txt', 'right.txt']) writeFileSync(join(source, name), 'target line\n');
@@ -7542,6 +7876,62 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
       resolve, counts: () => ({ merges, fetches }), changeTarget() { liveTarget = BASE_SHA_2; } };
   }
 
+  async function ownedEvidenceFixture(_t, { fault = 'unstable' } = {}) {
+    let liveTarget = BASE_SHA, ciReady = false, failRead = false;
+    let firstEffect, item, fx, observe;
+    const counts = { merges: 0, fetches: 0 };
+    const witness = digest('synthetic native conflict witness');
+    const scope = makeScope({ issue: 206, endpoint: 'ready' });
+    fx = beginRepairScenario({ scope, inspectCi: () => ciReady ? passedCi() : pendingCi(),
+      initial: { headSha: HEAD_SHA_1, commitsAhead: 1,
+        pr: { number: 306, nodeId: 'PR_306', url: `${PUBLIC_ROOT}/pull/306`, state: 'open',
+          isDraft: true, headSha: HEAD_SHA_1, headRepoFullName: 'octo/demo' } },
+      gitRuntime(io, state) {
+        observe = () => io.worktreeState();
+        return { ...io, readRemoteRef: async () => liveTarget,
+          async syncBase(options) {
+            if (liveTarget === BASE_SHA) return io.syncBase(options);
+            counts.fetches++;
+            const intent = await options.integration.beforeMerge({
+              headSha: HEAD_SHA_1, baseSha: liveTarget, identity: digest('synthetic worktree identity'),
+            });
+            if (fault === 'competing intent') fx.journal.claim(`${item.key}:base-integration:2:intent`, intent);
+            await options.integration.beforeWrite(intent);
+            counts.merges++;
+            state.mergeHead = liveTarget;
+            state.conflictFiles = ['left.txt', 'right.txt'];
+            state.dirtyFiles = ['UU left.txt', 'UU right.txt'];
+            state.dirtyContent = 'synthetic exact conflict contents';
+            options.integration.recordConflict(witness);
+            return { status: 'conflicts', baseSha: liveTarget, headSha: HEAD_SHA_1, conflictFiles: state.conflictFiles };
+          },
+          async worktreeState(options) {
+            if (failRead && fx.journal.read(`${firstEffect}:result`)?.status === 'conflicts') {
+              failRead = false;
+              throw new Error('Dirty checkout changed while reading its contents.');
+            }
+            return io.worktreeState(options);
+          },
+          async conflictWitness() { assert.fail('Evidence-only holds must precede Git witness inspection.'); },
+        };
+      },
+    });
+    const first = await fx.start();
+    item = fx.runs.get(first.runId).args.repairItem;
+    const initial = await fx.run(first, () => cleanReview(), { ciMaxPolls: 1 });
+    assert.equal(initial.status, 'pending-ci', initial.blocker);
+    const initialPush = fx.state.pushCalls;
+    firstEffect = `${item.key}:base-integration:1`;
+    liveTarget = fx.state.baseSha = BASE_SHA_2;
+    const continuation = await fx.start();
+    failRead = fault === 'unstable';
+    ciReady = true;
+    return { fx, continuation, item, firstEffect, initialPush,
+      fingerprint: async () => structuredClone(await observe()),
+      counts: () => ({ ...counts }), changeTarget() { liveTarget = INPUT_SHA; } };
+  }
+
+describe('Isolated owned base integration', { concurrency: 2 }, () => {
   test('#206 a settled continuation adopts the exact owned merge without another fetch or merge before Address', async (t) => {
     const x = await ownedIntegrationFixture(t, { crlf: true });
     const { fx } = x;
@@ -7642,7 +8032,8 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
         /incomplete or competing integration records/],
     ];
     await Promise.all(cases.map(([name, alter, message]) => t.test(name, async (fixture) => {
-      const x = await ownedIntegrationFixture(fixture, { fault: alter ? 'unstable' : name });
+      const evidenceOnly = ['competing intent', 'stale target', 'stale PR head', 'live predecessor', 'partial resolution claim'].includes(name);
+      const x = await (evidenceOnly ? ownedEvidenceFixture : ownedIntegrationFixture)(fixture, { fault: alter ? 'unstable' : name });
       const { fx } = x;
       const held = await fx.run(x.continuation, () => assert.fail('Unexpected writer'));
       assert.equal(held.status, 'blocked', held.blocker);
@@ -7689,6 +8080,7 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     assert.equal(x.fx.state.pushCalls, x.initialPush);
     assert.equal(x.counts().merges, 1);
   });
+});
 
   test('#212 unchanged handoffs reuse the current Test, Review and Prove on a settled continuation', async () => {
     let ciReady = false;
@@ -7782,8 +8174,9 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
         const executions = [];
         const reality = createReality({ host: 'github.com', repository: 'octo/demo', actor: 'alice',
           async exec(file, args, options) {
-            if (options.timeout === 600_000) executions.push({ file, args });
-            assert.ok(file === 'git' || options.timeout === 600_000, 'No hosting tools in Test.');
+            const check = [60_000, 300_000, 1_800_000].includes(options.timeout);
+            if (check) executions.push({ file, args });
+            assert.ok(file === 'git' || check && args.includes('npm'), 'No hosting tools in Test.');
             if (file === 'git' && (args.includes('ls-tree') || args.includes('cat-file'))) {
               assert.ok(args.includes('--no-replace-objects'), 'Test input reads must use the exact Git objects.');
             }

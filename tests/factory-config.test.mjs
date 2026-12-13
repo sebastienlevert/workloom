@@ -27,6 +27,44 @@ const routingTarget = { host: 'github.example.test', repository: 'team/project',
 const planning = { model: 'gpt-6.2-sol', reasoningEffort: 'high' };
 const override = JSON.stringify({ version: 1, phases: { planning } });
 
+test('#277 validation deadlines use strict configuration and trusted repository overrides', () => {
+  const original = config();
+  original.validation = { timeoutMs: 1_800_000, commandTimeouts: { 'git diff --check': 60_000 } };
+  const normalized = validateFactoryConfig(original);
+  assert.deepEqual(normalized.validation, original.validation);
+  const selected = resolveTargetFactoryProfile(routingTarget, capabilities(original), {
+    ...routingGit(routingTarget, JSON.stringify({
+      version: 1, phases: {}, validation: { commandTimeouts: { 'npm test': 1_200_000 } },
+    })),
+    homeDirectory() { assert.fail('A repository override must not read personal settings.'); },
+  });
+  assert.equal(selected.validation.commandTimeouts['npm test'], 1_200_000);
+  const legacy = structuredClone(original);
+  delete legacy.validation;
+  assert.equal(validateFactoryConfig(legacy).validation, undefined);
+  for (const timeoutMs of [0, -1, 1.5, Number.POSITIVE_INFINITY, 3_600_001]) {
+    const invalid = structuredClone(original);
+    invalid.validation.timeoutMs = timeoutMs;
+    assert.throws(() => validateFactoryConfig(invalid), /validation|Validation/);
+  }
+  const unknown = structuredClone(original);
+  unknown.validation.unbounded = true;
+  assert.throws(() => validateFactoryConfig(unknown), /unknown fields/);
+});
+
+test('#277 personal routing cannot silently replace trusted native Test deadlines', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'workloom-277-routing-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const directory = join(home, '.workloom', routingTarget.host, 'team', 'project');
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, 'factory.json'), JSON.stringify({
+    version: 1, phases: {}, validation: { timeoutMs: 1_200_000 },
+  }));
+  assert.throws(() => resolveTargetFactoryProfile(routingTarget, capabilities(config()), {
+    ...routingGit(routingTarget), homeDirectory: () => home,
+  }), /Invalid or unsupported personal Factory routing/);
+});
+
 test('routing reads only the exact repository tree, then a canonical isolated personal path, then the bundle', (t) => {
   const target = { ...routingTarget, repository: 'owner_emu/project' };
   const home = mkdtempSync(join(tmpdir(), 'workloom-routing-home-'));
@@ -151,6 +189,7 @@ test('editing only the model profile changes selection and preserves canonical f
     continuation: { flightDeck: Object.fromEntries(
       Object.entries(edited.continuation.flightDeck).reverse()) },
     limits: edited.limits, process: edited.process, version: 1,
+    ...(edited.validation && { validation: edited.validation }),
   };
   assert.equal(resolveFactoryProfile(reordered, native).configFingerprint, after.configFingerprint);
 });
