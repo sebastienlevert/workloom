@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1287,6 +1287,58 @@ test('createReality pins exact trusted policy presence, type and blob and evalua
   const { evaluate } = deliveryReality({ policies: [['APPROVALS.yml', testPolicy]] });
   const changed = await evaluate({ policyPin: BASE_SHA });
   assert.match(changed.reason, /renewed explicit authority/);
+});
+
+const installedPolicyFixture = process.env.WORKLOOM_TEST_INSTALLED_POLICY;
+if (['bundled', 'missing'].includes(installedPolicyFixture)) {
+  test('installed policy gate fixture', async () => {
+    for (const dependency of ['picomatch', 'yaml']) {
+      assert.throws(() => import.meta.resolve(dependency), { code: 'ERR_MODULE_NOT_FOUND' });
+    }
+    const missing = /Packaged approval runtime could not be loaded/;
+    const sidecar = (body) => ({ policies: [['APPROVALS.yml', body]] });
+    const branches = { protection: { required_pull_request_reviews: { require_code_owner_reviews: true } },
+      owners: 'docs/old.md @bob\n',
+      explicitReviews: [{ user: { login: 'bob', type: 'User' }, state: 'APPROVED', id: 1,
+        commit_id: HEAD_SHA_1, submitted_at: '2026-01-02T00:00:00Z' }] };
+    const bundled = installedPolicyFixture === 'bundled';
+    for (const [options, expected] of [
+      [sidecar(testPolicy), bundled ? true : missing],
+      [sidecar(testPolicy.replace('comments, seats: 1', 'blocks')), bundled ? /blocked delivery/ : missing],
+      [sidecar('version: [invalid'), bundled ? /YAML|parse|flow sequence/i : missing],
+      [branches, bundled ? true : missing],
+      [{}, true],
+      [{ protection: { required_conversation_resolution: { enabled: true } }, threads: [true, false] }, /remains unresolved/],
+      [{ treeFailure: true }, /Cannot read the base tree/],
+    ]) {
+      const { evaluate, state } = deliveryReality(options);
+      const result = await evaluate();
+      assert.deepEqual(state.effects, []);
+      assert.equal(result.eligible, expected === true, result.reason);
+      if (expected !== true) assert.match(result.reason, expected);
+    }
+  });
+}
+
+test('#200 installed Factory policy gate works across package replacement', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'workloom-installed-policy-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const install = join(root, 'workloom');
+  mkdirSync(join(install, 'tests'), { recursive: true });
+  for (const path of ['plugin.json', 'com.github.copilot', 'skills', 'tests/factory-v2-autonomous.test.mjs']) {
+    cpSync(new URL(`../${path}`, import.meta.url), join(install, path), { recursive: true });
+  }
+  const { NODE_PATH: _path, NODE_OPTIONS: _options, NODE_TEST_CONTEXT: _context, ...env } = process.env;
+  const exercise = (mode) => execFileSync(process.execPath, ['--no-global-search-paths', '--test',
+    '--test-name-pattern=^installed policy gate fixture$', 'tests/factory-v2-autonomous.test.mjs'],
+    { cwd: install, env: { ...env, WORKLOOM_TEST_INSTALLED_POLICY: mode }, encoding: 'utf8', timeout: 30_000 });
+  const vendor = 'skills/approve/scripts/vendor';
+  const runtime = join(install, vendor, 'policy-runtime.cjs');
+  assert.match(exercise('bundled'), /installed policy gate fixture/);
+  rmSync(runtime);
+  assert.match(exercise('missing'), /installed policy gate fixture/);
+  cpSync(new URL(`../${vendor}/`, import.meta.url), join(install, vendor), { recursive: true });
+  assert.match(exercise('bundled'), /installed policy gate fixture/);
 });
 
 test('createReality reconciles complete required discussions and native source/actor evidence', async (t) => {

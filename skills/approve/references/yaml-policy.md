@@ -76,11 +76,22 @@ and a complete, verified, revision-bound session snapshot:
 node <toolkit>\skills\approve\scripts\approval-policy.mjs <session>\APPROVALS.yml <session>\pr-snapshot.json
 ```
 
-It requires Node.js 22+ and the toolkit's locked `yaml`/`picomatch` dependencies.
-If the required command fails for missing packages, restore with
-`npm ci --ignore-scripts` in the **toolkit package root**, subject to permissions;
-don't add dependencies to the target repo or silently use an LLM as the parser.
-The helper reads/evaluates only; it performs no GitHub writes or permission grants.
+It requires Node.js 22+. The public plugin ships the toolkit's locked `yaml`
+and `picomatch` runtime with its license notices. The evaluator and Factory's
+native path matching do not need a target checkout's dependencies, global
+packages, or a runtime install. If the packaged runtime cannot load, update
+or reinstall Workloom and retry the same delivery; don't add packages to the
+target repo or use a model as the parser. Only verified absence of applicable
+policy can use Simple approvals, still subject to all other delivery gates.
+The helper only reads and evaluates; it makes no GitHub writes or permission grants.
+
+To verify an updated install, reload the extension and run the evaluator
+above against a known policy and verified snapshot. For package development,
+run `npm ci --ignore-scripts` and `npm run build:policy-runtime` from the
+**toolkit checkout**, then commit both generated files together. Marketplace
+validation verifies they match the locked dependencies. The installed-package
+smoke test exercises the real delivery gate in fresh Node processes without
+`node_modules`.
 
 Snapshot fields: `headSha`, `baseSha`, `base`, `filesComplete`, `authorsComplete`,
 `approvalsComplete`, `isFork`, `files` (`path`, optional `previousPath`, `status`,

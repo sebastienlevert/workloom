@@ -17,6 +17,11 @@ const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
 export class PlanDiscoveryError extends Error {}
 export class PlanSourceError extends Error {}
 
+async function loadApprovalRuntime(path) {
+  try { return await import(path); }
+  catch { throw new Error('Packaged approval runtime could not be loaded. Update or reinstall Workloom before retrying delivery.'); }
+}
+
 function planInputKind(path) {
   if (/(?:^|\/)APPROVALS\.(?:md|ya?ml)$/i.test(path)) return 'merge-policy';
   if (/(?:^|\/)(?:AGENTS\.md|CLAUDE\.md|CODEOWNERS|POLICY\.md|copilot-instructions\.md|CONTRIBUTING(?:\.md)?|[^/]+\.instructions\.md)$/i.test(path)) return 'policy';
@@ -1653,7 +1658,7 @@ export function createReality({
       };
       const authoredPaths = files.flatMap((file) => [file.path, ...(file.previousPath ? [file.previousPath] : [])]);
       if (needsOwners || teamRules.length) {
-        const { default: picomatch } = await import('picomatch');
+        const { default: { picomatch } } = await loadApprovalRuntime('../../../../skills/approve/scripts/vendor/policy-runtime.cjs');
         const matchPath = (pattern, path, mode) => {
           if (typeof pattern !== 'string' || !pattern || /[!\[\]{}\\]/.test(pattern)) {
             throw new Error('Unsupported native path matcher: ' + pattern);
@@ -1803,7 +1808,7 @@ export function createReality({
       const policyEvidence = { files: policyFiles, authors, commits: commitsRaw.map(({ sha, author }) =>
         [sha, author.login, author.type]), pusher: pusher ?? null, risk, signoff };
       if (pins.sidecar) {
-        const { parsePolicy, evaluatePolicy } = await import('../../../../skills/approve/scripts/approval-policy.mjs');
+        const { parsePolicy, evaluatePolicy } = await loadApprovalRuntime('../../../../skills/approve/scripts/approval-policy.mjs');
         const parsed = parsePolicy(pins.yaml);
         const referencedTeams = new Set();
         const addTeams = (value) => {
