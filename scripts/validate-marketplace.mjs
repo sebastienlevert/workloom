@@ -3,6 +3,7 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
+import { buildPolicyRuntime } from './build-policy-runtime.mjs';
 import { readSkillInventory } from './skill-inventory.mjs';
 
 const schema = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
@@ -136,6 +137,7 @@ export function validateMarketplace(root = defaultRoot) {
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   try {
     const result = validateMarketplace();
+    buildPolicyRuntime({ check: true });
     console.log(`${result.name} ${result.version}: ${result.skills.length} skills; marketplace checks passed.`);
   } catch (error) {
     console.error(error.message);

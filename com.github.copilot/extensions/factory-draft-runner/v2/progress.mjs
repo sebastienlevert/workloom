@@ -1,6 +1,30 @@
+import { stripVTControlCharacters } from 'node:util';
 import { githubRoot, isCanonicalGitHubRepository } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { localTimestamp } from '../progress.mjs';
 import { sanitizeText } from './sanitize.mjs';
+import { decisionInvocation, describeDecision } from './decision.mjs';
+
+export function formatDecisionStatus(decision) {
+  const states = {
+    pending: 'No verified delivery yet.',
+    unconfirmed: 'Delivery could not be confirmed; no answer was accepted.',
+    unavailable: 'Trusted native developer input is unavailable; no answer was accepted.',
+    cancelled: 'Native input was cancelled; no answer was accepted.',
+    invalid: 'Native input did not contain a valid selection; no answer was accepted.',
+    stale: 'The exact candidate or its evidence could not be verified; no answer was accepted.',
+    answered: 'Verified native selection recorded; no successor implied.',
+    held: 'The developer chose to leave the work held.',
+  };
+  return sanitizeText([
+    describeDecision(decision),
+    `Developer input: ${states[decision.state]}`,
+    ...(decision.deliveryReason ? [decision.deliveryReason] : []),
+    `Status: workloom_factory_runner ${JSON.stringify(decisionInvocation(decision, 'status'))}`,
+    ...(decision.state === 'held' ? [] : [
+      `In the original parent session, to reopen or continue when native input is available: workloom_factory_runner ${JSON.stringify(decisionInvocation(decision, 'continue'))}`,
+    ]),
+  ].join('\n\n'));
+}
 
 const thinkingLabels = {
   none: 'None',
@@ -14,7 +38,7 @@ const thinkingLabels = {
 
 const mdLink = (label, url) => `[${label}](${url})`;
 const escapeCell = (value) => String(value ?? '').replace(/\r?\n/g, ' ').replace(/\|/g, '&#124;').trim();
-const capitalize = (value) => value ? value.charAt(0).toUpperCase() + value.slice(1) : '';
+const capitalize = (value) => typeof value === 'string' && value ? value.charAt(0).toUpperCase() + value.slice(1) : '';
 
 function clipSummary(value, limit = 260) {
   const cell = escapeCell(value);
@@ -44,29 +68,53 @@ function logStamp(nowMs = Date.now()) {
   return iso ? `[${iso.slice(0, 19)}]` : '[unavailable]';
 }
 
-function formatModelTag(model, reasoningEffort) {
-  if (!model && !reasoningEffort) return '';
-  const parts = [];
-  if (model) parts.push(`Model: ${model}`);
-  if (reasoningEffort) parts.push(`Thinking: ${thinkingLabels[reasoningEffort] ?? reasoningEffort}`);
-  return parts.length ? ` (${parts.join(', ')})` : '';
+function liveCell(value, fallback, limit = 64) {
+  if (typeof value !== 'string') return fallback;
+  const text = stripVTControlCharacters(value).replace(/[\p{Cc}\p{Cf}]/gu, (char) => /\s/.test(char) ? char : '');
+  const clean = sanitizeText(text).replace(/\s+/gu, ' ').replace(/\|/g, '¦').trim();
+  return [...clean].slice(0, limit).join('').trimEnd() || fallback;
 }
 
-function formatCreditsTag(aiCredits) {
-  if (typeof aiCredits !== 'number' || !Number.isFinite(aiCredits)) return '';
-  return ` Usage: ${Number(aiCredits.toFixed(4))} AI Credits.`;
+function modelLabel(id) {
+  if (typeof id !== 'string') return;
+  const gpt = /^gpt-(\d+(?:\.\d+)?)(?:-([a-z][a-z-]*))?$/.exec(id);
+  if (gpt) return ['GPT', gpt[1], ...(gpt[2]?.split('-').map(capitalize) ?? [])].join(' ');
+  const claude = /^claude-(haiku|sonnet|opus)-(\d+(?:\.\d+)?)$/.exec(id);
+  if (claude) return `Claude ${capitalize(claude[1])} ${claude[2]}`;
+  const other = /^(gemini|grok|mai)-(\w+(?:[.-][a-z0-9]+)*)$/.exec(id);
+  if (other) return [other[1] === 'mai' ? 'MAI' : capitalize(other[1]), ...other[2].split('-').map(capitalize)].join(' ');
+}
+
+function liveDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  const seconds = Math.floor(ms / 1000);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const pad = (number) => String(number).padStart(2, '0');
+  return `${hours ? `${hours}:${pad(minutes)}` : minutes}:${pad(seconds % 60)}`;
+}
+
+function liveCredits(credits, usage) {
+  if (Number.isFinite(credits) && credits >= 0) return `${credits} AIC`;
+  if (usage === 'pending') return 'Pending AIC';
+  return usage === 'none' ? 'No model call' : 'Unavailable AIC';
 }
 
 /**
  * Best-effort, secret-redacted host-session progress reporter for Factory v2.
  * Never throws or alters control flow when logging is unavailable.
  */
-export function createV2Reporter({ ctx, scope, headRepository, now = Date.now }) {
+export function createV2Reporter({ ctx, scope, headRepository, modelName, now = Date.now }) {
   const startedAt = now();
   const root = githubRoot(scope);
   const issueUrl = `${root}/issues/${scope.issue}`;
   const issueLink = mdLink(`Issue #${scope.issue}`, issueUrl);
   const records = [];
+  let verifiedPr;
+
+  function observeVerifiedPr(number) {
+    if (Number.isSafeInteger(number) && number > 0) verifiedPr ??= number;
+  }
 
   function formatCommit(sha, repository) {
     if (typeof sha !== 'string' || !sha) return '—';
@@ -84,60 +132,60 @@ export function createV2Reporter({ ctx, scope, headRepository, now = Date.now })
     return `${mdLink(`PR #${prNum}`, prUrl)}${shaPart}`;
   }
 
-  function emit(line) {
+  function emit(phase, status, { model, reasoningEffort, elapsedMs, aiCredits, usage }) {
     try {
-      ctx.log(sanitizeText(line));
+      const stamp = new Date(now()).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      const modelCall = usage !== 'none' || Number.isFinite(aiCredits) && aiCredits >= 0;
+      const effort = typeof reasoningEffort === 'string' && Object.hasOwn(thinkingLabels, reasoningEffort)
+        ? thinkingLabels[reasoningEffort] : 'Unknown';
+      ctx.log([
+        `[${stamp}] Issue #${liveCell(String(scope.issue), 'Unknown')}`,
+        verifiedPr ? `PR #${verifiedPr}` : 'none',
+        liveCell(phase, 'Unknown'),
+        liveCell(status, 'Unknown', 48),
+        modelCall ? liveCell(modelName?.(model) ?? modelLabel(model), 'Unknown') : '—',
+        modelCall ? effort : '—',
+        liveDuration(elapsedMs),
+        liveCredits(aiCredits, usage),
+        '',
+      ].join(' | ').trimEnd());
     } catch {
       /* Logging is strictly observational; never block workflow execution. */
     }
   }
 
-  function logEntry(action, detail = '', pr = null, headSha = null) {
-    const cleanDetail = sanitizeText(detail).trim();
-    const prPart = formatPrPart(pr, headSha);
-    emit(
-      `${logStamp(now())} ${issueLink} | ${prPart} | Factory v2: ${capitalize(action)}. ` +
-      `Endpoint: ${scope.endpoint}.${cleanDetail ? ` ${cleanDetail}` : ''}`
-    );
+  function logEntry(action) {
+    emit('Factory', action, { usage: 'none' });
   }
 
   function logPhase(phase, status, detail = '', opts = {}) {
     const {
-      pr = null,
-      headSha = null,
       model = null,
       reasoningEffort = null,
       elapsedMs = null,
       aiCredits = null,
       links = [],
       record = true,
+      statusLabel = capitalize(status).replaceAll('_', ' '),
+      usage = 'none',
     } = opts;
-    const cleanDetail = sanitizeText(detail).trim();
-    const prPart = formatPrPart(pr, headSha);
-    const modelTag = formatModelTag(model, reasoningEffort);
-    const elapsedTag = Number.isFinite(elapsedMs) ? ` Elapsed: ${formatDuration(elapsedMs)}.` : '';
-    const creditsTag = formatCreditsTag(aiCredits);
-    const linkPart = links.length
-      ? ` ${links.map(({ label, url }) => mdLink(label, url)).join(' | ')}`
-      : '';
-
-    emit(
-      `${logStamp(now())} ${issueLink} | ${prPart} | ${phase}: ${capitalize(status)}. ` +
-      `${cleanDetail}${modelTag}${elapsedTag}${creditsTag}${linkPart}`
-    );
-
     if (record) {
       records.push({
         phase,
         status: capitalize(status),
-        summary: cleanDetail,
+        summary: sanitizeText(detail).trim(),
         elapsedMs: Number.isFinite(elapsedMs) ? elapsedMs : null,
-        aiCredits: typeof aiCredits === 'number' && Number.isFinite(aiCredits) ? aiCredits : null,
+        aiCredits: Number.isFinite(aiCredits) && aiCredits >= 0 ? aiCredits : null,
         model: model ?? null,
         reasoningEffort: reasoningEffort ?? null,
         links,
       });
     }
+    emit(phase, statusLabel, { model, reasoningEffort, elapsedMs, aiCredits, usage });
+  }
+
+  function logDiagnostic(phase, status, opts = {}) {
+    emit(phase, status, { usage: 'none', ...opts });
   }
 
   function formatFinishTable(outcome, mergeRepository) {
@@ -149,6 +197,7 @@ export function createV2Reporter({ ctx, scope, headRepository, now = Date.now })
       '',
       issueLink,
       `Outcome: ${outcome.status} (endpoint: ${outcome.endpoint}${outcome.repairs ? '' : `, iterations: ${outcome.iterations ?? 0}`})`,
+      ...(outcome.planHandoff ? [`Plan handed to Build after ${outcome.planHandoff.iterations} iterations without independent approval. Open: ${outcome.planHandoff.open.join(', ') || 'none'}.`] : []),
       ...(outcome.repairs ? [
         `Repairs: ${outcome.repairs.consumed} consumed, ${outcome.repairs.remaining} remaining (maximum ${outcome.repairs.maximum}).`,
         `Candidate panels: ${outcome.reviewPanels.full} full, ${outcome.reviewPanels.delta} delta${outcome.reviewPanels.latest
@@ -182,6 +231,7 @@ export function createV2Reporter({ ctx, scope, headRepository, now = Date.now })
     if (outcome.blocker) {
       table.push('', `Blocker: ${sanitizeText(outcome.blocker)}`);
     }
+    if (outcome.decision) table.push('', formatDecisionStatus(outcome.decision));
     return sanitizeText([...header, ...table].join('\n'));
   }
 
@@ -190,6 +240,8 @@ export function createV2Reporter({ ctx, scope, headRepository, now = Date.now })
     records,
     logEntry,
     logPhase,
+    logDiagnostic,
+    observeVerifiedPr,
     formatCommit,
     formatFinishTable,
   };

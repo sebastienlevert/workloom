@@ -14,8 +14,11 @@ Workloom to read the site.
 | Starting point | Command and expected result |
 |---|---|
 | One change to implement | [`/implement`](skills/implement/SKILL.md) delivers a draft PR. |
-| An ordered list of issues | [`/factory`](skills/factory/SKILL.md) works through the list in order by default and delivers a draft PR per issue without Ship flags. |
+| An ordered list of issues | [`/workloom:factory`](skills/factory/SKILL.md) selects a supported route and works through the list in order by default. Without delivery flags it stops at a draft PR per issue. |
 | An existing PR | [`/ship`](skills/ship/SKILL.md) targets merge by default, but only after the required gates pass. Use `--mode draft` to stop at draft delivery instead. |
+
+The optional [shared Markdown store](docs/second-brain.md) gives local callers
+one user-configured collection without requiring a Factory or Copilot session.
 
 ## Skills
 
@@ -131,7 +134,7 @@ through `new-issue`. Partial issues and epics remain non-closing references.
 Assessment/ready-only modes create no issues or edit metadata, and publication
 does not rewrite existing history. Closing linkage is verified, not assumed.
 
-`/factory owner/repo#123 owner/repo#124 --merge` delivers those issues **one after
+`/workloom:factory owner/repo#123 owner/repo#124 --merge` delivers those issues **one after
 another**, refreshing the base between items. `--merge` implies `--ship --merge`;
 legacy `--mode merge` is equivalent. Actual `--ship` also defaults to Ship merge.
 Use `--ship --mode draft` or `--ship --mode ready` for an explicit non-merge
@@ -144,7 +147,7 @@ Sequential is the default; `--sequential` selects it explicitly. Each item reach
 its selected endpoint before the next starts. A pending/blocked child pauses that
 mode, preserving receipts for resume; queue admission is not a completed merge.
 
-Use `/factory owner/repo#123 owner/repo#124 --parallel --max-agents 2 --ship`
+Use `/workloom:factory owner/repo#123 owner/repo#124 --parallel --max-agents 2 --ship`
 to overlap independent features within a configurable positive cap. Parallel
 requires `--max-agents N`; it does not imply ready/merge authority. Starting,
 waiting and cleanup-unknown executors count, not just visibly running processes.
@@ -154,7 +157,7 @@ still apply. Real blockers pause new admissions while admitted work may settle.
 Shared-branch merge/queue submission uses one parent-granted exclusive turn,
 with refreshed target and normal Ship/policy/native gates.
 
-Factory stays the orchestrator; **one fresh feature coordinator per issue**
+On the skill-led route, Factory stays the orchestrator; **one feature coordinator per issue**
 retains the lifecycle while separate phase agents perform planning,
 implementation, review, proof and delivery. It uses one Flight Deck coordinator
 session per worktree when selected or verified in use, otherwise a host coordinator subagent;
@@ -181,16 +184,17 @@ Confirmation piggybacks on existing reads/replies, not another approval prompt,
 heartbeat loop or worker. An unavailable old-session adapter is reported, not
 silently fixed by reinstalling the plugin or restarting a session.
 
-**Opt-in:** `/factory owner/repo#123 --runner` starts the
-[deterministic draft runner](skills/factory/references/draft-runner.md). Code
-dispatches existing Workloom skill workers in order and persists the intent
-and receipt for each stage. A restart reconciles unknown work without
-replaying it. This route uses Copilot's native workflow workers for one
-issue; no Flight Deck child sessions. Choose `--mode draft` or `--mode ready`,
-or use the [trusted-base default](skills/factory/references/ready-runner.md).
-Without a declaration, it stops at a verified draft.
-Use [an ordered draft batch](skills/factory/references/batch-runner.md) for multiple
-issues, sequential by default or with an explicit `--parallel --max-agents N`.
+**One entry point:** `/workloom:factory` uses native delivery for supported
+explicit issue starts. Use `--dry-run` to see the chosen route and endpoint
+without launching work. Factory can select skill-led delivery for a known
+capability gap before admission, but never after a denial or uncertain start.
+An existing run keeps its original owner. Legacy `--runner` flags and the
+`/workloom-factory` shortcut remain compatibility inputs.
+
+For a [native sequential merge batch](skills/factory/references/autonomous-runner-v2.md#sequential-merge-batches),
+Factory checks prerequisites and waits for verified merge and issue closure
+before advancing. Use `status <batch-id>` or `--continue` with an original member
+in the owning session rather than entering the list again.
 Explicit [`--runner --merge`](skills/factory/references/merge-runner.md) adds
 an independent readiness check, existing guarded Ship gates, and final merge
 verification. It works in Autopilot without turning that mode into merge consent.

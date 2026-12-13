@@ -5,6 +5,7 @@
   "scripts": {
     "test": "node --test",
     "validate": "node scripts/validate-marketplace.mjs",
+    "build:policy-runtime": "node scripts/build-policy-runtime.mjs",
     "pages:build": "node scripts/pages.mjs build",
     "pages:validate": "node scripts/pages.mjs validate",
     "test:paper:browser": "node --test tests/paper-browser.test.mjs tests/paper-themes.test.mjs",
@@ -12,6 +13,7 @@
   },
   "engines": { "node": ">=22" },
   "devDependencies": {
+    "esbuild": "0.28.2",
     "github-slugger": "^2.0.0",
     "markdown-it": "^14.1.0",
     "parse5": "^7.3.0",

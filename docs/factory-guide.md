@@ -16,12 +16,17 @@ proposed workflow or unavailable backend is not supported execution.
 ## Start with one issue
 
 ```text
-/factory owner/repo#123
+/workloom:factory owner/repo#123
 ```
 
 Use an open issue in a repository you can access. Factory verifies the target
 and eligibility, then coordinates planning, implementation, review and proof.
-With no delivery flags, it stops at a verified **draft PR**. Check the returned
+With no delivery flags, it stops at a verified **draft PR**. The same command
+selects native v2 for supported explicit single-issue starts and sequential
+merge batches. `--dry-run` previews that selection without delivering. If a
+known preflight limitation requires skill-led delivery, Factory explains why
+and preserves the request. A policy denial, uncertain admission, or existing
+run never triggers a backend switch. Check the returned
 batch ID, issue, plan comment, draft PR and validation evidence. A running
 executor or a pushed branch alone is not a completed item.
 
@@ -247,12 +252,18 @@ credits use the exact native run total or measured direct-worker usage when
 the total is unavailable. Partial coverage and unmeasured values are labeled.
 The command never starts, resumes or watches work.
 
-Use `/factory owner/repo#123 --runner --status` for one issue's details.
-Pass `--v2` (`engine: "v2"`) on a fresh `--runner` start to use the thin,
-self-healing autonomous runner (`workloom-factory-v2`), which handles base
-sync, test/review/CI repair loops, and policy-gated delivery without rigid
-worker ceremony; see the
+Use the original owner to read one issue's details. The native route uses
+the self-healing autonomous runner (`workloom-factory-v2`), which handles base
+sync, test/review/CI repair loops, and policy-gated delivery; see the
 [autonomous runner v2 reference](../skills/factory/references/autonomous-runner-v2.md).
+With `/workloom:factory 227 228-231 --merge`, Factory verifies the
+explicit same-repository list and orders it by GitHub blockers and `Depends on`
+declarations. Cycles or unverifiable relationship reads stop preflight. An
+undelivered external prerequisite holds its dependent without adding another
+issue. Only a verified merge, issue closure, and settled native run release
+the active slot. Use `/workloom:factory status <batch-id>` or
+`/workloom:factory #227 --continue` in the original session; do not resubmit the list.
+See [sequential merge batches](../skills/factory/references/autonomous-runner-v2.md#sequential-merge-batches).
 The legacy batch controls below are unchanged.
 
 ```text

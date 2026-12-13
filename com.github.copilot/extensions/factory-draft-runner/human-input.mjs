@@ -84,6 +84,25 @@ export async function executionModeHold(session) {
     : 'Factory could not verify that the host is in Interactive or Autopilot mode.' };
 }
 
+export async function elicitFactoryDecision(session, message, options) {
+  if (options.length < 2 || session?.capabilities?.ui?.elicitation !== true ||
+      typeof session.ui?.elicitation !== 'function') return { state: 'unavailable' };
+  try {
+    const answer = await session.ui.elicitation({
+      message,
+      requestedSchema: { type: 'object', additionalProperties: false, required: ['decision'], properties: {
+        decision: { type: 'string', title: 'What would you like to do?', oneOf: options.map(({ id, title }) => ({
+          const: id, title,
+        })) },
+      } },
+    });
+    if (answer?.action !== 'accept') return { state: 'cancelled' };
+    if (Object.keys(answer.content ?? {}).length !== 1 ||
+        !options.some(({ id }) => id === answer.content.decision)) return { state: 'invalid' };
+    return { state: 'answered', selection: answer.content.decision };
+  } catch { return { state: 'unavailable' }; }
+}
+
 export async function escalateHold({ session, journal, runId, items, signal }) {
   signal?.throwIfAborted();
   if (!items.length || !items.every((item) => item.status === 'interrupted')) return 'hold';

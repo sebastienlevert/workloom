@@ -1,17 +1,39 @@
 {
   "schemaVersion": 1,
   "initialization": "module",
+  "commands": [
+    {
+      "name": "workloom-factory",
+      "description": "Compatibility shortcut for the shared /workloom:factory intake."
+    }
+  ],
   "tools": [
     {
       "name": "workloom_factory_runner",
-      "description": "List active Workloom workflows in this session, start, inspect or resume an exact run, retry an eligible settled Triage, Plan Critique, private base-drift or no-effect Implement preflight hold, export/adopt a proof checkpoint, or promote a verified single-issue draft under fresh explicit merge authority.",
+      "description": "Preview or dispatch the original Factory request; list, inspect or resume existing runs; recover, retry, checkpoint or promote exact supported Factory work.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
         "required": ["action"],
         "properties": {
-          "action": { "type": "string", "enum": ["overview", "start", "status", "resume", "retry", "checkpoint", "continue", "promote"] },
+          "action": { "type": "string", "enum": ["preflight", "dispatch", "overview", "start", "status", "resume", "release", "resume-member", "retry", "checkpoint", "continue", "promote"] },
+          "request": {
+            "type": "string", "minLength": 1, "maxLength": 4096,
+            "description": "Only with preflight or dispatch. Exact original Factory arguments without the slash command. Preflight performs no delivery effects; dispatch admits supported native work only after verifying the original request."
+          },
+          "intakeFingerprint": {
+            "type": "string", "pattern": "^[a-f0-9]{64}$",
+            "description": "Dispatch only: exact fingerprint returned by the preceding read-only preflight."
+          },
+          "batch": { "const": true, "description": "Only with action start and engine v2. Verify the original explicit sequential merge selection from the host; supply no other scope or options." },
+          "batchId": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Exact original Factory v2 merge batch. For release or resume-member, include only engine v2, this ID, and the exact member issue number." },
+          "continuationTarget": { "type": "string", "maxLength": 4096, "description": "Only with action resume and no other fields. For <target> --continue, pass the single original issue reference (any batch member is valid) or exact batch ID as written." },
           "checkpoint": { "type": "object" },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "Only for action continue with engine v2 and the exact host, repository and issue. Reopens the journaled decision through native developer input; never supply an answer."
+          },
           "retryEvidence": {
             "type": "object",
             "additionalProperties": false,
@@ -85,14 +107,14 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 5,
-            "description": "Factory v2 only: maximum private Planner/Critic rounds (default 3)."
+            "description": "Factory v2 only: maximum private Plan iterations for a new item (default 5). An existing item retains its admitted limit."
           },
           "reviewLenses": {
             "type": "array",
             "minItems": 1,
             "maxItems": 6,
             "items": { "type": "string" },
-            "description": "Factory v2 only: independent parallel review lenses reused across Plan and Build/Address reviews (default architecture, engineering, security)."
+            "description": "Factory v2 only: candidate review lenses (default architecture, engineering, security); shared with Plan unless overridden. They are dimensions for one reviewer in consolidated topology."
           },
           "planReviewLenses": {
             "type": "array",
@@ -100,6 +122,11 @@
             "maxItems": 6,
             "items": { "type": "string" },
             "description": "Factory v2 only: optional subset/override of reviewLenses for Plan review (defaults to reviewLenses)."
+          },
+          "reviewTopology": {
+            "type": "string",
+            "enum": ["consolidated", "separate"],
+            "description": "Factory v2 only: new items default to one independent reviewer covering all assigned lenses in each Plan or candidate panel. Select separate if repository requirements call for independent per-lens agents. A continuation cannot change its admitted topology."
           },
           "phases": {
             "type": "object",

@@ -18,6 +18,14 @@ It does not change merge authority or skip any merge gate.
 
 ## Promote a verified draft
 
+For Factory v2, use the same explicit promotion with `--v2`. The host must
+independently attest that exact fresh human invocation in the owning session.
+The successor retains the original checkout, PR and repair budget; it only
+revalidates the settled draft's plan, acceptance, validation, independent
+review and proof. It never repairs or republishes them to make a stale draft
+eligible. See [autonomous delivery and recovery](autonomous-runner-v2.md#delivery-authority-and-recovery)
+for the v2 write boundary and queue capability requirements.
+
 Use `/factory owner/repo#123 --runner --promote --merge` in the session that
 owns the completed single-issue `verified-draft` run. Require both flags and
 fresh explicit merge consent. Do not combine this route with batch, checkpoint,
