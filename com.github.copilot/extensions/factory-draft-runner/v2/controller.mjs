@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute, normalize, win32 } from 'node:path';
 import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readFactoryConfig, resolveCorrectionBudget } from '../../../../skills/factory/scripts/phase-config.mjs';
+import { factoryStartOptions, normalizeFactoryStart, routeFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
 import { digest } from '../journal.mjs';
 import { elicitFactoryDecision, executionModeHold } from '../human-input.mjs';
 import { workflowV2Name } from './workflow.mjs';
@@ -93,8 +94,19 @@ const isPausedQueue = (scope, journal) => {
       row.outcome?.status === 'withdrawn'));
 };
 
-function requestSelection(raw, scope) {
+function requestSelection(raw, scope, unified = false) {
   if (typeof raw !== 'string' || /[\r\n]/.test(raw)) return;
+  if (unified) {
+    const checkout = { host: githubHost(scope.host), repository: scope.repository };
+    try {
+      const request = normalizeFactoryStart(raw, checkout);
+      const [target] = request.issues;
+      if (!request.batch && !request.dryRun && target?.issue === scope.issue &&
+          routeFactoryStart(request, { availability: 'available', checkout }).route === 'native-v2') {
+        return { endpoint: request.endpoint, action: 'start' };
+      }
+    } catch { /* Recovery actions retain their original grammar and owner. */ }
+  }
   const [target, ...tokens] = raw.trim().split(/\s+/);
   const flags = [];
   for (let index = 0; index < tokens.length; index++) {
@@ -114,8 +126,7 @@ function requestSelection(raw, scope) {
   const endpoints = flags.filter((flag) => ['--draft', '--ready', '--merge'].includes(flag));
   const actions = flags.filter((flag) => ['--promote', '--resume', '--status'].includes(flag));
   if (endpoints.length > 1 || actions.length > 1) return;
-  const action = actions[0]?.slice(2) ?? 'start';
-  return { endpoint: endpoints[0]?.slice(2) ?? 'draft', action };
+  return { endpoint: endpoints[0]?.slice(2) ?? 'draft', action: actions[0]?.slice(2) ?? 'start' };
 }
 
 const rootEvent = (event) => !event.agentId && !event.checkpoint && !event.occurredAt;
@@ -144,8 +155,13 @@ async function requestEvents(session) {
 }
 
 function checkRequestCurrent(events, index, scope, request, readSelection) {
-  const isRead = readSelection ?? ((text) =>
-    continuesIssue(text, scope) || ['resume', 'status'].includes(requestSelection(text, scope)?.action));
+  const isRead = (text) => {
+    if (typeof text !== 'string') return false;
+    if (text.trim() === '--status') return true;
+    try { if (factoryStartOptions(text).dryRun) return true; } catch { /* Not a fresh start. */ }
+    return readSelection ? readSelection(text) :
+      continuesIssue(text, scope) || ['resume', 'status'].includes(requestSelection(text, scope)?.action);
+  };
   const subsequent = events.slice(index + 1);
   const superseded = subsequent.some((row, position) => {
     if (!rootEvent(row)) return false;
@@ -155,7 +171,7 @@ function checkRequestCurrent(events, index, scope, request, readSelection) {
       const next = subsequent.slice(position + 1).find((event) => rootEvent(event) &&
         (event.type === 'user.message' || userFactoryEvent(event)));
       const text = next?.type === 'user.message' && !next.data?.isAutopilotContinuation && factoryMessage(next)?.[1];
-      return !(readSelection ? isRead(text) : continuesIssue(text, scope));
+      return !isRead(text);
     }
     if (row.type !== 'user.message' || row.data?.isAutopilotContinuation) return false;
     const message = factoryMessage(row);
@@ -166,13 +182,15 @@ function checkRequestCurrent(events, index, scope, request, readSelection) {
   if (superseded) throw new FactoryAuthorityHold('Original Factory request was stopped, replaced, or is no longer verifiably current.');
 }
 
-function fullRequest(events, { session, scope, action, original }) {
+function fullRequest(events, { session, scope, action, original, expectedInvocation }) {
+  const unified = expectedInvocation !== undefined || Boolean(original);
   const index = events.findLastIndex((event) => userFactoryEvent(event) && (original ? event.id === original.id :
-    requestSelection(event.data.arguments, scope)?.action === action));
+    requestSelection(event.data.arguments, scope, unified)?.action === action));
   const event = events[index];
   const request = event && { id: event.id, invocation: event.data.arguments, sessionId: session.sessionId, action };
-  const selection = requestSelection(request?.invocation, scope);
-  if (!request?.id || selection?.endpoint !== scope.endpoint || selection.action !== action ||
+  const selection = requestSelection(request?.invocation, scope, unified);
+  if (!request?.id || (expectedInvocation !== undefined && request.invocation?.trim() !== expectedInvocation) ||
+      selection?.endpoint !== scope.endpoint || selection.action !== action ||
       original && digest(request) !== digest(original)) return;
   checkRequestCurrent(events, index, scope, request);
   return request;
@@ -223,23 +241,12 @@ export class FactoryAuthorityHold extends Error {}
 
 export const factoryCommandName = 'workloom-factory';
 
-function commandTarget(input) {
-  const [selector] = input.trim().split(/\s+/);
-  const publicIssue = /^([^/#]+\/[^/#]+)#([1-9]\d*)$/.exec(selector);
-  const urlIssue = /^https:\/\/([^/:?#]+)\/([^/#]+\/[^/#]+)\/issues\/([1-9]\d*)$/.exec(selector);
-  const repository = publicIssue?.[1] ?? urlIssue?.[2];
-  const issue = Number(publicIssue?.[2] ?? urlIssue?.[3]);
-  if (isCanonicalGitHubRepository(repository) && Number.isSafeInteger(issue) && issue > 0) {
-    return { host: githubHost(urlIssue?.[1]), repository, issue, endpoint: 'merge' };
-  }
-}
-
 export function createV2RequestAuthority(journal, { now = Date.now, confirm = elicitFactoryDecision } = {}) {
   let nativeCommand, supplemental;
   const batchConfirmations = new Map();
   const recent = (time) => Number.isFinite(time) && now() >= time && now() - time <= 300_000;
-  const matches = (request, scope, action) => {
-    const selection = requestSelection(request.invocation, scope);
+  const matches = (request, scope, action, unified) => {
+    const selection = requestSelection(request.invocation, scope, unified);
     return selection?.action === action && selection?.endpoint === scope.endpoint;
   };
   const anchorIndex = (events, anchor) => {
@@ -253,15 +260,14 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
   return {
     async command(session, context) {
       const input = typeof context.args === 'string' && context.args.trim();
-      if (!input || input.length > 4096 || /[\r\n]/.test(input)) throw new FactoryAuthorityHold('Expected one bounded Factory command line.');
-      const target = input && commandTarget(input);
-      const batch = Boolean(input && input.split(/\s+/).includes('--v2') &&
-        (input.split(/\s+/).filter((token) => !token.startsWith('-') && token !== 'merge').length > 1 ||
-          /^#?\d+-#?\d+\s/.test(input)));
+      let options;
+      try { options = factoryStartOptions(input); } catch (error) { throw new FactoryAuthorityHold(error.message); }
+      const batch = options.selectors.length > 1 || /^#?\d+-/.test(options.selectors[0]);
       if (context.sessionId !== session.sessionId || context.commandName !== factoryCommandName ||
           context.command?.trim() !== `/${factoryCommandName} ${input}` ||
-          (!batch && (!target || !matches({ invocation: input }, target, 'start')))) {
-        throw new FactoryAuthorityHold(`Use /${factoryCommandName} <qualified issue or explicit issue list> --runner --v2 --merge.`);
+          !['auto', 'native-v2'].includes(options.route) || options.auto ||
+          (batch && options.endpoint !== 'merge')) {
+        throw new FactoryAuthorityHold('Use /workloom:factory for the exact issue selection and endpoint.');
       }
       const hold = await executionModeHold(session);
       if (hold) throw new FactoryAuthorityHold(hold.reason);
@@ -272,12 +278,11 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       nativeCommand = offer;
       try {
         const sent = await session.send({ mode: 'enqueue', source: 'system',
-          prompt: batch ? 'The native Workloom Factory command requested a Factory v2 merge batch. ' +
-            'Use the Factory skill and call workloom_factory_runner with only action start, engine v2, batch true. ' +
-            'The runner reads the exact original arguments and verifies the entire batch. Do not create another invocation.' :
-            `The native Workloom Factory command requested Factory v2 merge for ${githubRoot(target)}/issues/${target.issue}. ` +
-            'Use the Factory skill to verify the target, GitHub account, current base, and isolated checkout, then call the native runner for that exact single issue. ' +
-            'The runner will obtain native confirmation if required. Do not create an artificial slash invocation, retry an uncertain start, or use another backend.' });
+          prompt: 'Continue the original Workloom Factory compatibility command through its shared intake. ' +
+            `Call workloom_factory_runner with action preflight and request ${JSON.stringify(input)}. ` +
+            (options.dryRun ? 'Report the preview without dispatch.' :
+              'If the preview selects native v2, call action dispatch once with the unchanged request and intakeFingerprint. ') +
+            'Do not create another invocation, retry uncertain admission, or switch backend.' });
         if (typeof sent !== 'string' || !sent) throw new Error('No native message receipt');
       } catch {
         if (nativeCommand === offer) nativeCommand = undefined;
@@ -322,7 +327,7 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       const command = events.findLast((row) => rootEvent(row) && row.type === 'user.message' && !row.data?.isAutopilotContinuation);
       const args = command && factoryMessage(command)?.[1];
       if (!event?.id || !command?.id || !args || events.indexOf(command) <= explicitIndex || !recent(Date.parse(command.timestamp))) {
-        throw new BatchHold('Factory could not verify the exact batch arguments; use the native Factory shortcut.');
+        throw new BatchHold('Factory could not verify the exact original batch arguments in this session.');
       }
       const request = { id: event.id, invocation: args, sessionId: session.sessionId, action: 'start',
         source: 'native-confirmation', anchor: command.id };
@@ -379,12 +384,13 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       if (!release) batchConfirmations.set(batch.id, { request: batch.request, anchor, renewed: true });
     },
     async observe(input) {
-      const { session, scope, action, original, invocation } = input;
+      const { session, scope, action, original, invocation, expectedInvocation } = input;
+      const unified = expectedInvocation !== undefined || Boolean(original);
       const events = await requestEvents(session);
       if (original?.source === 'native-confirmation') {
         if (!supplemental || digest(original) !== digest(supplemental.request) ||
             original.sessionId !== session.sessionId || scopeIdentity(scope) !== supplemental.scope ||
-            !matches(original, scope, action) ||
+            !matches(original, scope, action, unified) ||
             (nativeCommand && nativeCommand.request.id !== supplemental.nativeCommandId)) {
           throw new FactoryAuthorityHold('The original Factory confirmation is no longer available in this extension session.');
         }
@@ -403,14 +409,14 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
           return request;
         }
       }
-      if (original || action !== 'start' || scope.endpoint !== 'merge' ||
+      if (original || action !== 'start' ||
           invocation?.sessionId !== session.sessionId || invocation.agentId) {
         throw new FactoryAuthorityHold('No matching host-verified original Factory request for this endpoint and item.');
       }
       let request, anchor;
       const nativeCommandId = nativeCommand?.request.id;
       if (nativeCommand && nativeIndex >= explicitIndex && nativeIndex >= 0) {
-        if (!recent(nativeCommand.createdAt) || !matches(nativeCommand.request, scope, action)) {
+        if (!recent(nativeCommand.createdAt) || !matches(nativeCommand.request, scope, action, unified)) {
           throw new FactoryAuthorityHold('The pending native Factory command is stale or does not match this issue and endpoint.');
         }
         ({ request, anchor } = nativeCommand);
@@ -420,12 +426,15 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
         const args = command && factoryMessage(command)?.[1];
         if (!event?.id || event.data.arguments !== undefined || !command?.id ||
             events.indexOf(command) <= explicitIndex || !recent(Date.parse(command.timestamp)) ||
-            !matches({ invocation: args }, scope, action)) {
-          throw new FactoryAuthorityHold('Factory could not verify the exact command arguments. Use the qualified native Factory shortcut.');
+            !matches({ invocation: args }, scope, action, unified)) {
+          throw new FactoryAuthorityHold('Factory could not verify the exact original command arguments in this session.');
         }
         request = { id: event.id, invocation: args, sessionId: session.sessionId, action };
         anchor = command.id;
         checkRequestCurrent(events, explicitIndex, scope, request);
+      }
+      if (expectedInvocation !== undefined && request.invocation.trim() !== expectedInvocation) {
+        throw new FactoryAuthorityHold('Proposed arguments differ from the original Factory request.');
       }
       checkRequestCurrent(events, anchorIndex(events, anchor), scope, request);
       if (session.capabilities?.ui?.elicitation !== true || typeof session.ui?.elicitation !== 'function') {
@@ -436,13 +445,15 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       }
       await input.beforeConfirm?.();
       invocation.signal?.throwIfAborted();
-      const answer = await confirm(session, `Start Factory v2 in merge mode for ${githubRoot(scope)}/issues/${scope.issue} ` +
-        `as ${scope.actor}? Factory may implement this issue and merge its PR only after review, proof, validation, and repository gates pass.`, [
-        { id: 'merge', title: 'Start Factory in merge mode' },
+      const mode = scope.endpoint === 'merge' ? 'merge' : 'start';
+      const answer = await confirm(session, `Start Factory v2 in ${scope.endpoint} mode for ${githubRoot(scope)}/issues/${scope.issue} ` +
+        `as ${scope.actor}? Factory may implement this issue and ${mode === 'merge' ? 'merge its PR only after review, proof, validation, and repository gates pass' :
+          `deliver a ${scope.endpoint} PR after the applicable gates, without merging`}.`, [
+        { id: mode, title: `Start Factory in ${scope.endpoint} mode` },
         { id: 'hold', title: 'Do not start' },
       ]);
-      if (answer.state !== 'answered' || answer.selection !== 'merge') {
-        throw new FactoryAuthorityHold('Factory merge was not confirmed. No native run was started.');
+      if (answer.state !== 'answered' || answer.selection !== mode) {
+        throw new FactoryAuthorityHold('Factory delivery was not confirmed. No native run was started.');
       }
       const confirmed = { ...request, source: 'native-confirmation' };
       invocation.signal?.throwIfAborted();
@@ -642,7 +653,7 @@ function reportRun(native, record, journal) {
 export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality, boundedPlan = true,
   observeRequest = observeV2Request,
   verifyActor = (scope, signal) => createReality(scope).readDeliveryActor({ signal }),
-  batchAdmission, batchPolicyPin, batchRecovery, resumeAlias,
+  batchAdmission, batchPolicyPin, batchRecovery, resumeAlias, foreignOwner = () => false,
 }) {
   const action = args.action;
   assert(['start', 'status', 'resume', 'promote', 'continue'].includes(action), `Unsupported Factory v2 action "${action}"`);
@@ -650,6 +661,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
 
   if (action === 'start' || action === 'promote') {
     const scope = bindV2Scope(args.scope);
+    assert(!foreignOwner(scope), 'A legacy Factory admission already owns this issue.');
     assert(batchAdmission ? batchForMember(journal, scope) === batchAdmission.id : !batchForMember(journal, scope),
       'This issue belongs to a Factory v2 batch; use its status or resume.');
     const promoting = action === 'promote';
@@ -907,6 +919,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     assert(!inheritedPlan || digest(inheritedPlan) === digest(planSettings),
         'Same-item continuation must preserve the admitted Plan round allowance and lenses.');
     const reserveKey = attemptReservationKey(baseKey, nextAttempt);
+    assert(!foreignOwner(scope), 'A legacy Factory admission now owns this issue.');
     assert(batchAdmission ? verifyBatchMember(journal, scope, request, batchRecovery?.released) : !batchForMember(journal, scope),
       'Native issue ownership changed before admission.');
     const reserved = journal.claim(reserveKey, {

@@ -1,15 +1,15 @@
 # Autonomous Factory runner v2
 
 `workloom-factory-v2` is a thin, self-healing workflow engine registered beside
-the original runner under the same `workloom_factory_runner` tool. Select it on
-a fresh start with `engine: "v2"` (or `/factory owner/repo#123 --runner --v2`).
+the original runner under the same `workloom_factory_runner` tool. The shared
+[`/workloom:factory` intake](../SKILL.md#shared-start-intake) selects it on
+supported fresh starts. `--runner --v2` remains an advanced compatibility input.
 
 ## Sequential merge batches
 
 From a checkout or a bare worktree container whose fetch and push `origin`
 agree, submit one finite selection, for example
-`/workloom:factory 227 228-231 --runner --v2 --merge`.
-The `/workloom-factory` native shortcut also accepts that shape. Use short
+`/workloom:factory 227 228-231 --merge`. Use short
 numbers, `#N`, issue URLs or `owner/repo#N` selectors for that same repository.
 Ascending ranges are inclusive. Alias duplicates keep their first occurrence;
 the limit is 16 distinct issues. This route does not accept parallelism,
@@ -119,13 +119,13 @@ and optional `guidance`):
 
 ## Delivery authority and recovery
 
-- Use the exact qualified issue with the user-invoked Factory skill and
-  `--runner --v2` (use a full issue URL for GitHub Enterprise). A full
+- Use an exact issue with the user-invoked Factory skill (a full issue URL
+  identifies a GitHub Enterprise host explicitly). A full
   host-verified invocation needs no second confirmation. When the CLI omits
   the arguments on a directly user-invoked skill, a matching explicit merge
   command can route one native confirmation for the exact issue and actor.
-  Use `/workloom-factory owner/repo#123 --runner --v2 --merge` to route the
-  same confirmation directly through the native shortcut. A native command
+  The legacy native shortcut routes through that same intake and confirmation.
+  A native command
   callback supplies arguments, not necessarily verified human origin.
   The accepted confirmation supplies consent; generated flags, messages and
   saved references do not. An unavailable or rejected confirmation leaves

@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { digest, journalRecordFits } from '../journal.mjs';
-import { githubHost, githubRoot, isCanonicalGitHubRepository } from '../../../../skills/setup-repo/scripts/github-target.mjs';
+import { githubHost, githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
+import { issueSelector, normalizeFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidence.mjs';
 
@@ -8,7 +9,6 @@ export class BatchHold extends Error {}
 const requireEvidence = (ok, reason) => { if (!ok) throw new BatchHold(reason); };
 const idPattern = /^[a-f0-9]{64}$/;
 const sha = /^[a-f0-9]{40}$/;
-const number = (value) => /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 export const issueIdentity = ({ host, repository, issue }) => `${githubHost(host)}/${repository.toLowerCase()}#${issue}`;
 const label = ({ host, repository, issue }) => `${githubRoot({ host, repository })}/issues/${issue}`;
 const batchKey = (id) => `v2:batch:${id}`;
@@ -16,59 +16,20 @@ const memberKey = (target) => `v2:batch-member:${digest(issueIdentity(target))}`
 export const batchForMember = (journal, target) => target?.repository && Number.isSafeInteger(target.issue)
   ? journal.read(memberKey(target))?.batchId : undefined;
 
-export function issueSelector(token, target) {
-  const short = /^#?([1-9]\d*)$/.exec(token);
-  const qualified = /^([a-z\d_-]+\/[a-z\d_.-]+)#([1-9]\d*)$/i.exec(token);
-  const url = /^https:\/\/([^/]+)\/([a-z\d_-]+\/[a-z\d_.-]+)\/issues\/([1-9]\d*)\/?$/i.exec(token);
-  if (!short && !qualified && !url) return null;
-  const repository = (url?.[2] ?? qualified?.[1] ?? target?.repository)?.toLowerCase();
-  const issue = number(url?.[3] ?? qualified?.[2] ?? short?.[1]);
-  if (!isCanonicalGitHubRepository(repository) || !issue) return null;
-  let host;
-  try { host = githubHost(url?.[1] ?? target?.host); } catch { return null; }
-  return { host, repository, issue };
-}
+export { issueSelector };
 
 export function parseBatchInvocation(input, target) {
-  requireEvidence(typeof input === 'string' && input.length <= 4096 && !/[\r\n]/.test(input),
-    'Factory batch requires one bounded original command line.');
-  const tokens = input.trim().split(/\s+/);
-  requireEvidence(tokens.length <= 64, 'Factory batch has too many selectors or options.');
-  const flags = new Set(), selectors = [];
-  for (let index = 0; index < tokens.length; index++) {
-    const token = tokens[index];
-    if (!token.startsWith('-')) { selectors.push(token); continue; }
-    const flag = token === '--mode' && tokens[index + 1] === 'merge' ? (index++, '--merge') : token;
-    requireEvidence(['--runner', '--v2', '--merge', '--sequential'].includes(flag), `Unsupported Factory v2 batch option: ${token}.`);
-    requireEvidence(!flags.has(flag), `Repeated or conflicting Factory v2 batch option: ${token}.`);
-    flags.add(flag);
-  }
-  requireEvidence(['--runner', '--v2', '--merge'].every((flag) => flags.has(flag)),
-    'Factory v2 batches require explicit --runner --v2 --merge.');
   requireEvidence(target?.host && target?.repository, 'Factory batch has no unambiguous checkout repository.');
-  requireEvidence(selectors.length > 1 || /^#?\d+-/.test(selectors[0] ?? ''),
-    'Use the single-issue Factory v2 route for one issue selector.');
-  const issues = new Map();
-  let expanded = 0;
-  for (const token of selectors) {
-    let resolved;
-    const range = /^#?(\d+)-#?(\d+)$/.exec(token);
-    if (range) {
-      const start = number(range[1]), end = number(range[2]);
-      requireEvidence(start && end && start <= end && end - start < 16, `Invalid or over-limit issue range: ${token}.`);
-      resolved = Array.from({ length: end - start + 1 }, (_, offset) => issueSelector(String(start + offset), target));
-    } else resolved = [issueSelector(token, target)];
-    expanded += resolved.length;
-    requireEvidence(expanded <= 128, `Factory batch expansion exceeds its bound at ${token}.`);
-    for (const ref of resolved) {
-      requireEvidence(ref, `Invalid Factory batch selector: ${token}.`);
-      requireEvidence(ref.host === target.host && ref.repository === target.repository,
-        `Mixed or mismatched repository for selector ${token}; expected ${githubRoot(target)}.`);
-      if (!issues.has(ref.issue)) issues.set(ref.issue, ref);
-      requireEvidence(issues.size <= 16, `Factory batch exceeds 16 distinct issues at ${token}.`);
-    }
-  }
-  return [...issues.values()];
+  let request;
+  try { request = normalizeFactoryStart(input, target); } catch (error) { throw new BatchHold(error.message); }
+  requireEvidence(request.batch && request.selection === 'explicit', 'Use the single-issue Factory v2 route for one issue selector.');
+  requireEvidence(request.target.host === target.host && request.target.repository === target.repository,
+    'Factory batch repository does not match its verified checkout.');
+  requireEvidence(request.issues.length <= 16, 'Factory batch exceeds 16 distinct issues.');
+  requireEvidence(['auto', 'native-v2'].includes(request.route) && request.endpoint === 'merge' &&
+    request.mode === 'sequential' && !request.reviewLensConcurrency && !request.dryRun,
+  'Factory v2 batch admission requires a sequential merge request; dry runs, other routes and --parallel are not supported here.');
+  return request.issues;
 }
 
 export function declaredPrerequisites(body, target) {
@@ -672,13 +633,15 @@ export function createBatchController({ session, journal, realityFactory, prepar
     }).finally(() => observers.delete(batch.id));
     observers.set(batch.id, runner);
   }
-  return async (args, invocation) => {
+  return async (args, invocation, expectedInvocation) => {
     const signal = invocation.signal;
     if (args.action === 'start') {
       requireEvidence(args.engine === 'v2' && args.batch === true &&
         Object.keys(args).every((key) => ['engine', 'action', 'batch'].includes(key)),
       'Factory v2 batch kickoff accepts no generated scope, selector, endpoint or execution options.');
       const original = await observe({});
+      requireEvidence(expectedInvocation === undefined || original.invocation.trim() === expectedInvocation,
+        'Proposed batch arguments differ from the original Factory request.');
       const prepared = await observed('Could not verify a single checkout origin, GitHub actor and target branch.', () => prepare(signal), signal);
       const issues = parseBatchInvocation(original.invocation, prepared);
       const id = digest([session.sessionId, original.id]);
@@ -712,6 +675,9 @@ export function createBatchController({ session, journal, realityFactory, prepar
       await confirm({ original, batch, invocation });
       await observe({ batch, original: request });
       signal?.throwIfAborted();
+      requireEvidence(issues.every((issue) => !batchForMember(journal, issue) &&
+        (graph.delivered[issue.issue] || !foreignOwner(issue))),
+      'A Factory owner appeared during preflight; no new batch was admitted.');
       saveGraph(`${key}:original`, graph);
       requireEvidence(journal.claim(key, batch), 'This Factory batch admission is already reserved; use status.');
       for (const target of issues) requireEvidence(journal.claim(memberKey(target), { batchId: id }),
