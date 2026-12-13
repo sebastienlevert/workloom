@@ -3615,6 +3615,198 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     return { root, journal: openJournal(join(root, 'session')) };
   };
 
+  const compactLenses = ['architecture', 'engineering', 'security'];
+  const compactFeedback = (extra = {}) => planFinding({ lenses: ['engineering'], ...extra });
+  const compactCandidateReview = () => cleanReview({ lensCoverage: compactLenses, contextRanges: [] });
+  const compactStart = (fx, options = {}) => fx.start({ reviewTopology: 'consolidated', ...options });
+  const contextPageId = (prompt) => /Context page: ([a-f0-9]{64})/.exec(prompt)?.[1];
+
+  test('#265 two Plan reviews feed one durable consolidation before Build', async (t) => {
+    const { journal } = localJournal(t);
+    const fx = beginRepairScenario({ fixtureJournal: journal, boundedPlan: 2 });
+    const admission = await compactStart(fx);
+    const native = fx.runs.get(admission.runId);
+    assert.equal(native.args.maxPlanRounds, 2);
+    assert.equal(native.args.planHandoffProtocol, 2);
+    const trace = [];
+    const stopBeforeTest = Object.assign(new Error('Interrupted before Test'), { name: 'AbortError' });
+    await assert.rejects(fx.run(admission, (prompt, { label }) => {
+      assert.match(label, /^v2:build:/);
+      trace.push('Build');
+      assert.match(prompt, /Final brief: cover both empty and trailing input/);
+      assert.match(prompt, /Cover trailing input safely/);
+      assert.doesNotMatch(prompt, /## Accepted plan/);
+      return buildHead(fx.state);
+    }, { fixtureDelivery: true, afterContext(ctx) {
+      const phase = ctx.phase;
+      ctx.phase = (...args) => { if (args[0] === 'Test') throw stopBeforeTest; phase(...args); };
+    }, planHandler(prompt, { label }) {
+      if (label.startsWith('v2:plan:consolidate')) {
+        trace.push('Consolidate');
+        assert.match(prompt, /Validate empty input/);
+        assert.match(prompt, /Cover trailing input safely/);
+        return { plan: 'Final brief: cover both empty and trailing input.', blocked: false, reason: '' };
+      }
+      const round = Number(/:r(\d+)/.exec(label)[1]);
+      if (label.startsWith('v2:plan:')) {
+        trace.push(`Draft ${round}`);
+        assert.match(prompt, /Build owns file-by-file implementation details/);
+        return planDraft(round === 1 ? 'Test normal input.' : 'Test empty input.');
+      }
+      trace.push(`Review ${round}`);
+      assert.match(prompt, round === 1 ? /Review mode: full/ : /Review mode: delta/);
+      return { verdict: 'changes_requested', findings: [compactFeedback(round === 2 ? {
+        requirement: 'Cover trailing input safely', cause: 'Trailing input coverage',
+        evidence: 'A trailing-input check is missing.', action: 'Cover trailing input safely.',
+      } : {})] };
+    } }), stopBeforeTest);
+    assert.deepEqual(trace, ['Draft 1', 'Review 1', 'Draft 2', 'Review 2', 'Consolidate', 'Build']);
+    native.status = 'cancelled';
+    const restored = await fx.run(await compactStart(fx), (prompt, { label }) => {
+      assert.match(label, /^v2:review:/);
+      assert.match(prompt, /Cover trailing input safely/);
+      return compactCandidateReview();
+    }, { fixtureDelivery: true, planHandler() { assert.fail('Do not replay Plan or consolidation after Build'); } });
+    assert.equal(restored.status, 'verified-draft', restored.blocker);
+    assert.equal(restored.planHandoff.reason, 'consolidation');
+    assert.equal(restored.planProgress.logicalReviews, 2);
+    assert.equal(restored.planProgress.reviewLaunches, 2);
+  });
+
+  test('#265 first review can accept early, or hold for a verified prerequisite', async (t) => {
+    for (const blocked of [false, true]) await t.test(blocked ? 'prerequisite' : 'early acceptance', async () => {
+      const fx = beginRepairScenario({ boundedPlan: 2 });
+      let drafts = 0, reviews = 0, builds = 0;
+      const result = await fx.run(await compactStart(fx), (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state); }
+        return compactCandidateReview();
+      }, { fixtureDelivery: true, planHandler(_prompt, { label }) {
+        assert.doesNotMatch(label, /^v2:plan:consolidate|:r2:/);
+        if (label.startsWith('v2:plan:')) { drafts++; return planDraft(); }
+        reviews++;
+        return blocked ? { verdict: 'blocked', findings: [compactFeedback({
+          kind: 'external', owner: 'Dependency maintainer', requirement: 'Verify the required dependency is available',
+          evidence: 'The required upstream input is unavailable.', action: 'Make the required upstream input available.',
+        })] } : { verdict: 'clean' };
+      } });
+      assert.equal(result.status, blocked ? 'blocked' : 'verified-draft', result.blocker);
+      assert.equal(result.planHold?.kind, blocked ? 'external' : undefined);
+      assert.equal(result.planHandoff, undefined);
+      assert.deepEqual([drafts, reviews, builds], [1, 1, Number(!blocked)]);
+    });
+  });
+
+  test('#265 semantic repeats stop without another reviewer or fabricated coverage', async () => {
+    const fx = beginRepairScenario({ boundedPlan: 2,
+      readPlanContext(_state, { revision, path, start = 1, end = 3 }) {
+        return { revision, path, start, end: Math.min(end, 3), totalLines: 3, blobHash: digest(path), text: 'pinned evidence' };
+      },
+    });
+    let launches = 0;
+    const result = await fx.run(await compactStart(fx, { maxPlanRounds: 1 }), (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) {
+        assert.match(prompt, /repeated pinned evidence requests without adding coverage/);
+        return buildHead(fx.state);
+      }
+      return compactCandidateReview();
+    }, { fixtureDelivery: true, planHandler(prompt, { label }) {
+      if (label.startsWith('v2:plan:consolidate')) {
+        assert.match(prompt, /"complete":false/);
+        return { plan: 'Verify the open coverage gap in Build.', blocked: false, reason: '' };
+      }
+      if (label.startsWith('v2:plan:')) return planDraft();
+      launches++;
+      if (launches === 1) return null;
+      return { verdict: 'clean', contextRanges: [launches === 2 ? { path: 'scope.md' }
+        : { path: 'scope.md', start: 2, end: 5 }], contextPage: contextPageId(prompt), contextNote: 'Read the same pinned evidence.' };
+    } });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(launches, 3);
+    assert.equal(result.planProgress.reviewLaunches, 3, 'The returned-null retry is charged');
+    assert.equal(result.planHandoff.reason, 'consolidation');
+  });
+
+  test('#265 charges a rejected context launch and both split pages within one review', async () => {
+    const fx = beginRepairScenario({ boundedPlan: 2,
+      readPlanContext(_state, { revision, path }) {
+        return { revision, path, start: 1, end: 1, totalLines: 1, blobHash: digest(path), text: `Evidence for ${path}` };
+      },
+    });
+    let launches = 0;
+    const result = await fx.run(await compactStart(fx), (_prompt, { label }) => label.startsWith('v2:build:')
+      ? buildHead(fx.state) : compactCandidateReview(), { fixtureDelivery: true, planHandler(prompt, { label }) {
+      if (label.startsWith('v2:plan:')) {
+        assert.match(label, /^v2:plan:r1:/);
+        return planDraft();
+      }
+      launches++;
+      if (launches === 1) return { verdict: 'clean', contextRanges: [{ path: 'scope.md' }, { path: 'design.md' }] };
+      if (launches === 2) {
+        assert.match(prompt, /Evidence for scope\.md/);
+        assert.match(prompt, /Evidence for design\.md/);
+        throw Object.assign(new Error('Test transport capacity'), { code: 'context_length_exceeded' });
+      }
+      if (launches === 3) {
+        assert.match(prompt, /More requested evidence is pending/);
+        assert.match(prompt, /Evidence for scope\.md/);
+        return { verdict: 'clean', contextPage: contextPageId(prompt), contextNote: 'Compared the first page.' };
+      }
+      assert.match(prompt, /Evidence for design\.md/);
+      assert.match(prompt, /Compared the first page/);
+      return { verdict: 'clean', contextPage: contextPageId(prompt) };
+    } });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(launches, 4);
+    assert.equal(result.planProgress.logicalReviews, 1);
+    assert.equal(result.planProgress.reviewLaunches, 4);
+    assert.equal(result.planHandoff, undefined);
+  });
+
+  test('#265 one launch budget survives interrupted Plan review across passes', async (t) => {
+    const { journal } = localJournal(t);
+    const fx = beginRepairScenario({ fixtureJournal: journal, boundedPlan: 2,
+      readPlanContext(_state, { revision, path }) {
+        return { revision, path, start: 1, end: 1, totalLines: 1, blobHash: digest(path), text: 'verified line' };
+      },
+    });
+    const first = await compactStart(fx);
+    const native = fx.runs.get(first.runId);
+    const key = `${native.args.repairItem.key}:plan-v3`;
+    const interruption = Object.assign(new Error('Worker outcome unknown'), { name: 'AbortError' });
+    const calls = [];
+    const planHandler = (prompt, { label }) => {
+      if (label.startsWith('v2:plan:consolidate')) {
+        assert.match(prompt, /launch budget is exhausted/);
+        return { plan: 'Retain the incomplete coverage for Build.', blocked: false, reason: '' };
+      }
+      if (label.startsWith('v2:plan:')) return planDraft(label.includes(':r1:') ? 'Test input.' : 'Test edge input.');
+      calls.push(label);
+      assert.equal(journal.keysWithPrefix(`${key}:review-launch:`).length, calls.length);
+      if (calls.length === 7) throw interruption;
+      return { verdict: 'clean', contextRanges: [{ path: `source-${calls.length}.md` }],
+        contextPage: contextPageId(prompt), contextNote: 'Read the displayed evidence.' };
+    };
+    await assert.rejects(fx.run(first, () => assert.fail('Build is not due'), { fixtureDelivery: true, planHandler }), interruption);
+    native.status = 'cancelled';
+    const next = await compactStart(fx);
+    const result = await fx.run(next, (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) {
+        assert.match(prompt, /Incomplete Plan review coverage/);
+        assert.match(prompt, /launch budget is exhausted/);
+        return buildHead(fx.state);
+      }
+      return compactCandidateReview();
+    }, { fixtureDelivery: true, planHandler });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(calls.length, 8);
+    assert.equal(calls.filter((label) => label.includes(':r1:')).length, 7);
+    assert.equal(calls.filter((label) => label.includes(':r2:')).length, 1);
+    assert.equal(journal.keysWithPrefix(`${key}:review-launch:`).length, 8);
+    assert.equal(result.planProgress.logicalReviews, 2);
+    assert.equal(result.planProgress.reviewLaunches, 8);
+    assert.match(result.planProgress.reviewStop, /launch budget is exhausted/);
+  });
+
   test('#243 malformed follow-up dispositions keep usable Plan edits and recover to early acceptance', async (t) => {
     const { journal } = localJournal(t);
     const fx = beginRepairScenario({ fixtureJournal: journal, boundedPlan: true });
