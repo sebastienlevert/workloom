@@ -16,6 +16,11 @@ const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
 const otherGitOperations = ['CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'MERGE_AUTOSTASH',
   'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_START', 'index.lock'];
 const gitBlobHash = (bytes) => createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+function lfBlobFromCrlf(bytes) {
+  const raw = bytes.toString('latin1');
+  if (!raw.includes('\r\n') || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)|(?<!\r)\n/.test(raw)) return;
+  return gitBlobHash(Buffer.from(raw.replaceAll('\r\n', '\n'), 'latin1'));
+}
 const statKeys = ['dev', 'ino', 'mode', 'size', 'birthtimeNs', 'mtimeNs', 'ctimeNs'];
 const statIdentity = (stat) => statKeys.map((key) => String(stat[key]));
 const sameStat = (a, b, opening = false) => a && b && statKeys.every((key) =>
@@ -540,7 +545,7 @@ export function createReality({
     return { status: 'merged', baseSha, headSha, conflictFiles: [] };
   }
 
-  async function dirtyContent(worktree, entries, signal, gitBlobs = false) {
+  async function dirtyContent(worktree, entries, signal, gitBlobs = false, lfBlobs) {
     const paths = [...new Set(entries.map((entry) => entry.slice(3)))].sort();
     if (paths.length > 512) throw new Error('Dirty checkout exceeds the content evidence path bound.');
     let remaining = MAX_DIRTY_BYTES;
@@ -582,16 +587,22 @@ export function createReality({
           before = opened;
           const hash = createHash(gitBlobs ? 'sha1' : 'sha256');
           if (gitBlobs) hash.update(`blob ${before.size}\0`);
+          const raw = lfBlobs && before.size > 0n ? [] : null;
           let bytes = 0;
           for await (const chunk of handle.createReadStream({ autoClose: false, end: Number(before.size), signal })) {
             bytes += chunk.length;
             hash.update(chunk);
+            raw?.push(chunk);
           }
           if (BigInt(bytes) !== before.size || !sameStat(before, await handle.stat({ bigint: true }))) {
             throw new Error('Dirty checkout changed while reading its contents.');
           }
           remaining -= bytes;
           files.push([path, Number(before.mode), hash.digest('hex')]);
+          if (raw) {
+            const lf = lfBlobFromCrlf(Buffer.concat(raw, bytes));
+            if (lf) lfBlobs.set(path, lf);
+          }
         } finally {
           await handle.close();
         }
@@ -668,14 +679,33 @@ export function createReality({
     }
     mismatch(conflictFiles.length && !await git(worktree, ['ls-files', '--others', '-z'], options),
       'merge has no unmerged paths or has unexpected worktree files');
-    const files = await dirtyContent(worktree, [...output.keys()].map((path) => ` M ${path}`), signal, true);
+    const lfBlobs = new Map();
+    const files = await dirtyContent(worktree, [...output.keys()].map((path) => ` M ${path}`), signal, true, lfBlobs);
     const fileMode = await git(worktree, ['config', '--bool', 'core.filemode'], options);
+    const crlfPaths = [];
     for (const [path, mode, blob] of files) {
       const expected = output.get(path);
       const gitMode = mode === 'link' ? '120000' : mode && (fileMode === 'true'
         ? (mode & 0o100 ? '100755' : '100644') : expected.slice(0, 6));
-      mismatch(`${gitMode} ${blob}` === expected && (mode === 'link') === expected.startsWith('120000'),
+      if (typeof mode === 'number' && lfBlobs.has(path) && `${gitMode} ${lfBlobs.get(path)}` === expected &&
+          `${gitMode} ${blob}` !== expected && expected.startsWith('100')) {
+        crlfPaths.push(path);
+      } else mismatch(`${gitMode} ${blob}` === expected && (mode === 'link') === expected.startsWith('120000'),
         'worktree bytes, file type or mode differ from the Git conflict tree');
+    }
+    if (crlfPaths.length) {
+      const config = await git(worktree, ['config', '--get', 'core.autocrlf'], options)
+        .catch((error) => { if (error.code !== 1 || signal?.aborted) throw error; return ''; });
+      mismatch(config.toLowerCase() === 'true', 'CRLF worktree bytes are not explained by the Git checkout configuration');
+      const attrs = ['text', 'eol', 'crlf', 'filter', 'working-tree-encoding', 'ident'];
+      const observed = nulRecords(await git(worktree, ['check-attr', '-z', '--stdin', ...attrs],
+        { ...options, input: `${crlfPaths.join('\0')}\0` }), 'merge path attributes');
+      mismatch(observed.length === crlfPaths.length * attrs.length * 3 && crlfPaths.every((path, i) =>
+        attrs.every((name, j) => {
+          const [actualPath, attribute, value] = observed.slice((i * attrs.length + j) * 3, (i * attrs.length + j + 1) * 3);
+          return actualPath === path && attribute === name && (value === 'unspecified' ||
+            name === 'text' && (value === 'set' || value === 'auto') || name === 'eol' && value === 'crlf');
+        })), 'CRLF worktree bytes require plain Git text checkout attributes');
     }
     const after = await snapshot();
     if (digest(after) !== digest(before) || await git(worktree, ['ls-files', '--others', '-z'], options) ||

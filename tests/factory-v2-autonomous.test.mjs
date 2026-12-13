@@ -6957,7 +6957,7 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
   const handoffTestKeys = (fx, admission) =>
     fx.journal.keysWithPrefix(`${fx.runs.get(admission.runId).args.repairItem.key}:test:v1:`);
 
-  async function ownedIntegrationFixture(t, { maximum = 1, fault = 'unstable', clean = false } = {}) {
+  async function ownedIntegrationFixture(t, { maximum = 1, fault = 'unstable', clean = false, crlf = false } = {}) {
     const checkout = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
     const directory = mkdtempSync(join(dirname(checkout), '.factory-owned-sync-'));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -6973,7 +6973,7 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     await upstream('init', '-b', 'main');
     await upstream('config', 'user.name', 'Factory fixture');
     await upstream('config', 'user.email', 'factory@example.invalid');
-    await upstream('config', 'core.autocrlf', 'false');
+    await upstream('config', 'core.autocrlf', String(crlf));
     for (const name of ['left.txt', 'right.txt', 'auto.txt', 'deleted.txt']) writeFileSync(join(source, name), 'starting line\n');
     await upstream('add', '.');
     await upstream('commit', '-m', 'Initial commit');
@@ -7079,7 +7079,7 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
   }
 
   test('#206 a settled continuation adopts the exact owned merge without another fetch or merge before Address', async (t) => {
-    const x = await ownedIntegrationFixture(t);
+    const x = await ownedIntegrationFixture(t, { crlf: true });
     const { fx } = x;
     const held = await fx.run(x.continuation, () => assert.fail('No worker may start after an unstable observation'));
     assert.match(held.blocker, /Unstable base integration observation/);
@@ -7088,6 +7088,7 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     assert.equal(fx.state.pushCalls, x.initialPush);
     assert.equal(x.counts().merges, 1);
     assert.ok(fx.journal.read(`${x.firstEffect}:unstable`));
+    assert.match(readFileSync(join(x.worktree, 'left.txt'), 'utf8'), /\r\n/);
     const checkout = await x.fingerprint();
     const successor = await fx.start({ maxIterations: 8 });
     const latest = fx.runs.get(successor.runId).args;
@@ -7126,6 +7127,25 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
       assert.equal(x.fx.journal.read(`${x.firstEffect}:result`).status, clean ? 'merged' : 'conflicts');
       assert.equal(await x.git('show', '-s', '--format=%P'), `${x.published} ${x.target}`);
     });
+  });
+
+  test('#206 changing only conflict line endings invalidates the retained witness', async (t) => {
+    const x = await ownedIntegrationFixture(t, { crlf: true });
+    const held = await x.fx.run(x.continuation, () => assert.fail('Unexpected writer'));
+    assert.match(held.blocker, /Unstable base integration observation/);
+    const path = join(x.worktree, 'left.txt');
+    const raw = readFileSync(path, 'utf8');
+    assert.match(raw, /\r\n/);
+    writeFileSync(path, raw.replaceAll('\r\n', '\n'));
+    const before = await x.fingerprint();
+    const counts = x.counts();
+    const successor = await x.fx.start();
+    const result = await x.fx.run(successor, () => assert.fail('Changed conflict bytes must not dispatch a writer'));
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /differs from the original conflict witness/);
+    assert.equal(x.fx.state.pushCalls, x.initialPush);
+    assert.deepEqual(await x.fingerprint(), before);
+    assert.deepEqual(x.counts(), counts);
   });
 
   test('#206 unproved or replaced integration effects cannot dispatch a writer', { concurrency: 3 }, async (t) => {
