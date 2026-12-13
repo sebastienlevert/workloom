@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import picomatch from 'picomatch';
-import { isScalar, isSeq, parseAllDocuments, visit } from 'yaml';
+import runtime from './vendor/policy-runtime.cjs';
 
+const { picomatch, isScalar, isSeq, parseAllDocuments, visit } = runtime;
 const unknown = Symbol('unknown');
 const rank = { approves: 0, comments: 1, blocks: 2 };
 const topKeys = ['version', 'rules', 'mode', 'nested', 'run', 'locals'];
