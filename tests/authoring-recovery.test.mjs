@@ -51,12 +51,12 @@ test('recovery preserves conflicting contracts and does not infer ADR approval f
 const markdown = new MarkdownIt();
 const links = (text) => markdown.parse(text, {}).flatMap(({ children }) =>
   (children ?? []).filter(({ type }) => type === 'link_open').map((token) => token.attrGet('href')));
-const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const git = (args, input) => execFileSync('git', args, { cwd: root, encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'] });
 
 test('README discovers both complete indexes and each recovered document links to pinned evidence', () => {
   const rootLinks = links(read('README.md'));
-  const shallow = git('rev-parse', '--is-shallow-repository').trim() === 'true';
-  const checked = new Set();
+  const shallow = git(['rev-parse', '--is-shallow-repository']).trim() === 'true';
+  const references = new Map();
   for (const directory of ['specs', 'adr']) {
     assert(rootLinks.includes(`${directory}/README.md`));
     const indexLinks = links(read(`${directory}/README.md`));
@@ -73,13 +73,8 @@ test('README discovers both complete indexes and each recovered document links t
         assert(match, `${path}: evidence must pin a full revision: ${target}`);
         const [, revision, source] = match;
         const object = `${revision}:${decodeURIComponent(source)}`;
-        if (checked.has(object)) continue;
-        checked.add(object);
-        // Packaging CI fetches only the tip; check the object wherever the source commit is present.
-        if (shallow) {
-          try { git('cat-file', '-e', `${revision}^{commit}`); } catch { continue; }
-        }
-        assert.equal(git('cat-file', '-t', object).trim(), 'blob', target);
+        assert(!/[\r\n\0]/.test(object), `${path}: malformed evidence path: ${target}`);
+        references.set(object, { revision, target });
       }
     }
     for (const name of ['README.md', ...entries]) {
@@ -89,5 +84,17 @@ test('README discovers both complete indexes and each recovered document links t
         assert(readFileSync(resolve(dirname(file), target.split('#')[0]), 'utf8').trim(), `${name}: ${target}`);
       }
     }
+  }
+
+  // Check every distinct reference in one Git process. Packaging CI may lack the historical commits.
+  const commitQueries = shallow ? [...new Set([...references.values()].map(({ revision }) => `${revision}^{commit}`))] : [];
+  const queries = [...commitQueries, ...references.keys()];
+  const answers = git(['cat-file', '--batch-check=%(objecttype)'], `${queries.join('\n')}\n`).trimEnd().split(/\r?\n/);
+  assert.equal(answers.length, queries.length);
+  const types = new Map(queries.map((query, i) => [query, answers[i]]));
+  for (const [object, { revision, target }] of references) {
+    const commit = `${revision}^{commit}`;
+    if (shallow && types.get(commit) === `${commit} missing`) continue;
+    assert.equal(types.get(object), 'blob', target);
   }
 });
