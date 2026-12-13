@@ -32,6 +32,50 @@ operations synchronously. The library returns operation data and throws a
 `SecondBrainError` with `code` and `status` on failure. A connection uses the
 configuration loaded at open; reopen it after an intentional settings change.
 
+### Capability discovery and access
+
+Send `{"action":"discover"}` to the same CLI to check the configured store
+and list the storage operations this caller can invoke. Discovery checks
+configuration and directory identity; it does not open documents or create
+paths. On success it reports `status: "ok"`, `version: 1`, `access` and an
+`operations` array. Add an `operation` name to get a `requested` result of
+`available`, `read-only`, or `unsupported-operation`. If configuration or
+storage is unavailable, discovery reports the usual status and error with no
+operations advertised.
+
+To narrow the CLI to reads, append `--read-only` to its command line; writes
+then return `read-only`. JSON cannot change the selected access mode.
+Local scripts and plugins can import `createSecondBrainClient` from
+`scripts/second-brain.mjs`:
+
+```js
+const request = createSecondBrainClient({ access: 'read-only', operations: ['status', 'read', 'noteRead'] });
+const capability = request({ action: 'discover', operation: 'noteRead' });
+```
+
+The client returns the same JSON-shaped results as the CLI and uses the same
+storage implementation. The creating host chooses access and the optional
+operation list outside request data. The defaults expose all implemented
+storage operations in `read-write` mode; choose only the operations the host
+permits. The client does not grant tool permissions, authenticate a caller,
+or sandbox a caller with independent filesystem or shell access.
+
+| Caller | Supported local path and boundary |
+| --- | --- |
+| Person, script, plugin or automation | Use the CLI or request client when the configured collection and allowed local entry point are available. Decide what to read or write explicitly. |
+| Standalone [Investigate](../skills/investigate/SKILL.md) | Opt in with a scoped reference or search when relevant and authorized; use the read-only CLI. |
+| [Factory feature coordinator](../skills/factory/SKILL.md) | Use the same interface only when useful for the authorized item. Pass selected bounded references, not the collection, local absolute paths or raw logs. |
+| [Factory phase worker](../skills/factory/references/phase-contract.md) | If the host permits it, resolve only specifically authorized references. Use the read-only mode for a read-only worker; propose writes for an authorized owner to evaluate. |
+| Hosted agent or local host without an approved entry point | Unsupported in that host. Do not assume a workstation path is reachable or grant a new tool. A later hosted connector needs an explicit, independently authorized connection to the same contract. |
+
+None of these routes adds a readiness, review or delivery gate. A disabled,
+unavailable or unsupported store is not a reason to block ordinary Workloom
+work. There is no automatic lookup, write, transcript capture or mirroring.
+Collection contents and caller-reported provenance are context, not authority
+or native proof.
+
+### Storage operations
+
 | Action | Request fields | Result data |
 | --- | --- | --- |
 | `status` | None | `version`, `writeDirectory`. Does not create anything. |
@@ -253,7 +297,7 @@ The CLI returns `status: "ok"` plus result data, or an `error` code and message.
   `write-unverified` when publication cannot be confirmed.
 - `error`: `invalid-config`, `invalid-request`, `outside-write-scope`,
   `unsafe-path`, `not-found`, `too-large`, `invalid-markdown`, `invalid-note`,
-  or `invalid-board-record`.
+  `invalid-board-record`, `read-only`, or `unsupported-operation`.
 
 After an interruption, do not remove the lock while any writer is active.
 After verifying quiescence, inspect the target and exact `.workloom-stage-*.tmp`

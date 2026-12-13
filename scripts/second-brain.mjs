@@ -29,6 +29,8 @@ const messages = {
   disabled: 'The user has not configured a second brain.',
   'invalid-config': 'The second brain user configuration is invalid.',
   'invalid-request': 'The second brain request is invalid.',
+  'unsupported-operation': 'This local caller does not expose the requested second brain operation.',
+  'read-only': 'This second brain client does not allow write operations.',
   'outside-write-scope': 'Writes must be inside the configured write directory.',
   'unsafe-path': 'The reference traverses a link, alias, or unsupported file type.',
   'not-found': 'The Markdown document or scope does not exist.',
@@ -703,4 +705,62 @@ export function openSecondBrain() {
   } catch (error) {
     throw storageError(error);
   }
+}
+
+const requests = {
+  status: ['read'],
+  read: ['read', 'path'],
+  search: ['read', 'scope', 'query', 'limit', 'maxEntries'],
+  create: ['write', 'path', 'text'],
+  update: ['write', 'path', 'text', 'expectedRevision'],
+  memoryRead: ['read'],
+  memoryAdd: ['write', 'id', 'text'],
+  memoryRevise: ['write', 'id', 'text', 'expectedRevision'],
+  noteCreate: ['write', 'scope', 'id', 'type', 'producer', 'text', 'handoff', 'links'],
+  noteList: ['read', 'scope', 'currentScope', 'limit', 'maxEntries'],
+  noteRead: ['read', 'ref', 'expectedRevision'],
+  boardOpen: ['write', 'threadId', 'recipient', 'scope', 'producer', 'text'],
+  boardReply: ['write', 'threadId', 'replyId', 'parentId', 'producer', 'text'],
+  boardRead: ['read', 'threadId', 'limit', 'maxEntries'],
+  boardList: ['read', 'recipient', 'scope', 'limit', 'maxEntries'],
+};
+
+export function createSecondBrainClient(options = {}) {
+  if (!onlyKeys(options, ['access', 'operations'])) fail('invalid-request');
+  const { access = 'read-write', operations = Object.keys(requests) } = options;
+  if (!['read-write', 'read-only'].includes(access) || !Array.isArray(operations) ||
+      operations.length > Object.keys(requests).length ||
+      [...operations].some((name) => typeof name !== 'string' || !Object.hasOwn(requests, name))) fail('invalid-request');
+  const supported = new Set(operations);
+  const accessError = (name) => !supported.has(name) ? 'unsupported-operation'
+    : access === 'read-only' && requests[name][0] === 'write' ? 'read-only' : undefined;
+  return (request) => {
+    const discovering = request?.action === 'discover';
+    try {
+      if (!object(request) || typeof request.action !== 'string') fail('invalid-request');
+      const { action, ...input } = request;
+      if (discovering) {
+        const { operation } = input;
+        if (!onlyKeys(input, ['operation']) ||
+            (operation !== undefined && (typeof operation !== 'string' || !/^[A-Za-z][A-Za-z0-9]{0,63}$/.test(operation)))) fail('invalid-request');
+        const store = openSecondBrain();
+        store.status();
+        const enabled = (name) => accessError(name) ??
+          (Object.hasOwn(store, name) && typeof store[name] === 'function' ? undefined : 'unsupported-operation');
+        return { status: 'ok', version: 1, access, operations: [...supported].filter((name) => !enabled(name)),
+          ...(operation !== undefined && { requested: { operation, status: enabled(operation) ?? 'available' } }) };
+      }
+      if (!Object.hasOwn(requests, action) || !onlyKeys(input, requests[action].slice(1))) fail('invalid-request');
+      const failure = accessError(action);
+      if (failure) fail(failure);
+      const store = openSecondBrain();
+      if (!Object.hasOwn(store, action) || typeof store[action] !== 'function') fail('unsupported-operation');
+      const data = action === 'read' ? store.read(input.path) : store[action](input);
+      return { status: 'ok', ...data };
+    } catch (error) {
+      const failure = storageError(error);
+      return { status: failure.status, error: failure.code, message: failure.message,
+        ...(discovering && { version: 1, access, operations: [] }) };
+    }
+  };
 }
