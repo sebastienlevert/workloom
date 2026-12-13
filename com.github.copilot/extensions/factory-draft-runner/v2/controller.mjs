@@ -14,7 +14,8 @@ import { askDecision, decisionStatus, readDecision, readDecisionAnswer, uncertai
 import { formatDecisionStatus } from './progress.mjs';
 import { createReality } from './reality.mjs';
 import { canContinuePlanHold, planProgressText } from './plan.mjs';
-import { BatchHold, batchForMember, checkBatchPrerequisites, issueSelector, readBatchPosition, verifyBatchMember } from './batch.mjs';
+import { BatchHold, batchForMember, batchReplacementAuthority, checkBatchPrerequisites, issueSelector,
+  readBatchPosition, verifyBatchMember } from './batch.mjs';
 import { resetBatchFence, resetRunFence, resetRunRetired } from './reset-fence.mjs';
 import { pendingRestart } from './restart.mjs';
 import { activeStatus, providerDisconnected, readRecoveryAttempt, RecoveryHold, resumableStatus, resumeNativeAttempt,
@@ -211,7 +212,7 @@ function checkRequestCurrent(events, index, scope, request, readSelection, match
   if (superseded) throw new FactoryAuthorityHold('Original Factory request was stopped, replaced, or is no longer verifiably current.');
 }
 
-function fullRequest(events, { session, scope, action, original, expectedInvocation, matchesRun }) {
+function fullRequest(events, { session, scope, action, original, expectedInvocation, matchesRun, batch }) {
   const unified = expectedInvocation !== undefined || Boolean(original);
   const index = events.findLastIndex((event) => userFactoryEvent(event) && (original ? event.id === original.id :
     requestSelection(event.data.arguments, scope, unified)?.action === action));
@@ -221,7 +222,7 @@ function fullRequest(events, { session, scope, action, original, expectedInvocat
   if (!request?.id || (expectedInvocation !== undefined && request.invocation?.trim() !== expectedInvocation) ||
       selection?.endpoint !== scope.endpoint || selection.action !== action ||
       original && digest(request) !== digest(original)) return;
-  checkRequestCurrent(events, index, scope, request, undefined, matchesRun);
+  checkRequestCurrent(events, index, scope, request, batch && ((text) => batchRead(text, batch)), matchesRun);
   return request;
 }
 
@@ -248,6 +249,14 @@ function batchRead(text, batch) {
   if (!batch || typeof text !== 'string' || /[\r\n]/.test(text)) return false;
   const tokens = text.trim().split(/\s+/);
   if (tokens.length === 1 && tokens[0] === '--status') return true;
+  if (tokens.includes('--force')) {
+    try {
+      const request = normalizeFactoryStart(text, batch);
+      const target = request.issues[0];
+      return request.restart === 'force' && target?.host === batch.host &&
+        target.repository === batch.repository && batch.issues.some(({ issue }) => issue === target.issue);
+    } catch { return false; }
+  }
   const alias = continuationSelector(text) || resumeSelector(text);
   let selector = alias;
   if (tokens.length === 2 && ['status', 'resume'].includes(tokens[0])) selector = tokens[1];
@@ -648,7 +657,11 @@ export async function guardV2Delivery({ ctx, journal, observeRequest = observeV2
   if (admission.request.batchId) {
     const batch = verifyBatchMember(journal, scope, admission.request, ctx.args.releasedBatchMember);
     assert(actor.writeAccess === true && actor.role === batch.actor.role, 'Batch actor access changed at the delivery boundary.');
-    if (!cleanup) await observeBatch({ batch, original: admission.request });
+    if (!cleanup) {
+      await observeBatch({ batch, original: admission.request });
+      const authority = batchReplacementAuthority(journal, batch, scope, ctx.args.releasedBatchMember);
+      if (authority) await observeV2Request({ session, scope, action: authority.action, original: authority, batch });
+    }
   } else if (!cleanup) await observeRequest({ session, scope, action: admission.request.action, original: admission.request });
   const after = await readNative();
   assert(after?.runId === ctx.runId && after.attempt === nativeAttempt && after.status === 'running',
@@ -1051,10 +1064,11 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       digest(record.validationSettings ?? null) === digest(validationSettings ?? null) &&
       digest(record.workflowArgs?.validationSettings ?? null) === digest(validationSettings ?? null)),
     'Retained validation settings disagree with the original admission.');
+    const supersededPr = restartAdmission?.priorPr ?? predecessor?.supersededPr;
     const binding = {
       scope,
       ...(validationSettings && { validationSettings }),
-      ...(restartAdmission?.priorPr && { supersededPr: restartAdmission.priorPr }),
+      ...(supersededPr && { supersededPr }),
       ...(admission ? { admission } : {}),
       ...(batchAdmission && { batchPolicyPin }),
       ...(batchRecovery?.released && { releasedBatchMember: batchRecovery.released }),
@@ -1305,6 +1319,8 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const observed = batch ? await observeBatch?.({ batch, original }) :
       await observeRequest({ session, scope, action: original.action, original });
     if (!observed || digest(observed) !== digest(original)) throw new RecoveryHold('Original Factory authority does not match this job.');
+    const authority = batch && batchReplacementAuthority(journal, batch, scope, record.releasedBatchMember);
+    if (authority) await observeV2Request({ session, scope, action: authority.action, original: authority, batch });
   };
   const readActor = async (batch) => {
     const actor = await verifyActor(scope, signal);
@@ -1506,6 +1522,7 @@ export function readV2BatchAdmission(journal, scope, request) {
   const attempts = readV2Attempts(journal, v2IssueKey(scope));
   const { attempt, record, reservation } = latestV2Attempt(attempts);
   if (!record || !reservation) return;
+  if (resetRunRetired(journal, record.runId) && digest(record.scope) !== digest(scope)) return;
   assert(record.attempt === attempt && reservation.attempt === attempt &&
     [record, reservation].every((row) => digest(row.scope) === digest(scope) &&
       digest(row.admission.request) === digest(request)) && digest(record.admission) === digest(reservation.admission),

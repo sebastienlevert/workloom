@@ -31,9 +31,9 @@ import { currentBlockerInstructions, currentBlockerSchema } from './reported-hol
 import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema } from './capability-holds.mjs';
 import { bindV2Scope, createV2ProviderRecovery, FactoryAuthorityHold, findV2Record, findV2Run, handleV2Action, hasV2Admission, observeV2BatchRequest, observeV2RestartRequest, readV2Attempts,
   observeV2Request, readV2BatchAdmission } from './v2/controller.mjs';
-import { BatchHold, batchForMember, createBatchController, issueSelector } from './v2/batch.mjs';
+import { BatchHold, batchForceMember, batchForMember, createBatchController, issueSelector } from './v2/batch.mjs';
 import { createFactoryReset } from './v2/reset.mjs';
-import { createFactoryRestart } from './v2/restart.mjs';
+import { createFactoryRestart, readRestartReceipt } from './v2/restart.mjs';
 import { resetRunRetired } from './v2/reset-fence.mjs';
 import { createReality, defaultExec } from './v2/reality.mjs';
 import { workflowV2Name } from './v2/workflow.mjs';
@@ -2379,6 +2379,10 @@ export function createController({ session, journal, workflow, workflowV2,
         throw error;
       }
     },
+    observeMember: async (batch, active) => {
+      const original = active.replacement?.authority;
+      if (original) await observeV2Request({ session, scope: active.scope, action: original.action, original, batch });
+    },
     confirm: (input) => v2ConfirmBatch({ session, ...input }), checkMode: () => executionModeHold(session),
     ...(v2RecoverBatch && { recoverAuthority: (input) => v2RecoverBatch({ session, ...input }) }),
     foreignOwner: (target) => hasV2Admission(journal, target) || legacyOwner(target),
@@ -2392,13 +2396,17 @@ export function createController({ session, journal, workflow, workflowV2,
     }),
   });
   const reset = createFactoryReset({ session, journal, realityFactory: v2RealityFactory, confirm: confirmReset });
-  const restart = createFactoryRestart({ session, journal, realityFactory: v2RealityFactory,
+  const restart = createFactoryRestart({ session, journal, realityFactory: v2RealityFactory, bindScope: bindV2Scope,
     confirm: confirmRestart, readAttempts: readV2Attempts, observeRequest: observeV2RestartRequest,
-    start: ({ scope, repoDir, authority, literal, invocation, operationKey, priorPr }) =>
+    observeBatch: (input) => v2BatchObserver({ session, ...input }),
+    start: ({ scope, repoDir, authority, literal, invocation, operationKey, priorPr, batch, policyPin }) =>
       handleV2Action({ session, journal, workflowV2, args: { action: 'start', scope, repoDir }, invocation,
         realityFactory: v2RealityFactory, boundedPlan: v2BoundedPlan, verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
-        restartAdmission: { operationKey, priorPr },
-        observeRequest: (input) => observeV2RestartRequest({ ...input, original: authority, expectedInvocation: literal }) }),
+        restartAdmission: { operationKey, priorPr }, batchAdmission: batch, batchPolicyPin: policyPin,
+        observeRequest: async (input) => {
+          await observeV2RestartRequest({ ...input, original: authority, expectedInvocation: literal });
+          return batch ? v2BatchObserver({ session, batch, original: batch.request }) : authority;
+        } }),
   });
   let controlCalls = 0, resetting = false;
   const recoverProvider = createV2ProviderRecovery({ session, journal, workflowV2, realityFactory: v2RealityFactory,
@@ -2458,8 +2466,11 @@ export function createController({ session, journal, workflow, workflowV2,
           if (prepared.host !== target.host || prepared.repository !== target.repository) {
             throw new BatchHold('The verified repository changed before restart.');
           }
-          return await restart({ target: issues[0], prepared, request, literal: args.request.trim(), invocation,
+          const execute = () => restart({ target: issues[0], prepared, request, literal: args.request.trim(), invocation,
             ...(dispatch && { fingerprint: args.intakeFingerprint }) });
+          if (dispatch && readRestartReceipt(journal, issues[0], args.intakeFingerprint)) return await execute();
+          const member = dispatch && batchForceMember(journal, issues[0], session.sessionId);
+          return await (member ? v2Batch.replace(member.batch, execute) : execute());
         } finally {
           if (dispatch) resetting = false;
         }

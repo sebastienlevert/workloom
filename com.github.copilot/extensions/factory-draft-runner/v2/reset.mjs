@@ -1,5 +1,5 @@
 import { digest } from '../journal.mjs';
-import { BatchHold, batchForMember, readBatchPosition } from './batch.mjs';
+import { BatchHold, batchForMember, pendingBatchForce, readBatchPosition } from './batch.mjs';
 import { readBaseIntegrations } from './base-integration.mjs';
 import { v2IssueKey, ownsPr, readDecision } from './decision.mjs';
 import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidence.mjs';
@@ -53,6 +53,7 @@ export function createFactoryReset({ session, journal, realityFactory, confirm }
     const inventory = await nativeInventory(workflow, signal);
     const entries = groupedJournal(journal);
     const runs = [], batches = [], held = [];
+    const replacing = new Set();
     const attributed = new Set();
     for (const [key, pin] of entries) {
       const match = reservationKey.exec(key);
@@ -87,6 +88,12 @@ export function createFactoryReset({ session, journal, realityFactory, confirm }
           record.request.batchId === id && digest([sessionId, record.request.id]) === id &&
           record.issues.every((target) => batchForMember(journal, target) === id), 'Batch ownership or membership is incomplete.');
         const position = readBatchPosition(journal, record);
+        if (pendingBatchForce(journal, record, position.active)) {
+          replacing.add(id);
+          held.push({ batchId: id, issue: position.active.issue,
+            reason: 'A force replacement is unresolved; reset will not retire this batch or drop its queue.' });
+          continue;
+        }
         const members = runs.filter((run) => run.batchId === id);
         if (!position.order.length && !members.some((run) => active.has(run.status))) continue;
         const missingActive = position.active?.scope && ![...entries.values()].some((row) =>
@@ -107,11 +114,12 @@ export function createFactoryReset({ session, journal, realityFactory, confirm }
           : 'Native Factory run has no verified reset owner in this session.' });
       }
     }
-    const refs = runs.map(({ scope, runId, batchId, status }) => ({
+    const eligible = runs.filter(({ batchId }) => !replacing.has(batchId));
+    const refs = eligible.map(({ scope, runId, batchId, status }) => ({
       repository: scope.repository, issue: scope.issue, runId, batchId, status,
     }));
     const fingerprint = digest([sessionId, refs.map(({ status: _status, ...ref }) => ref), batches, held]);
-    return { fingerprint, runs, refs, batches, held };
+    return { fingerprint, runs: eligible, refs, batches, held };
   }
 
   async function observeRun(run) {

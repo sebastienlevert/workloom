@@ -83,9 +83,12 @@ their existing routes.
 For one exact issue with `--restart` or `--force`, use the shared native
 preflight/dispatch with unchanged arguments. Report the preview's discard
 and preserve list; dry runs stop there. `--restart` uses a native
-confirmation. `--force` skips only that confirmation and requires an exact
-host-verified user invocation. Neither may replace an active batch member,
-reuse old merge consent, or continue a previous attempt.
+confirmation and is standalone only. `--force` skips only that confirmation
+and requires an exact host-verified user invocation. In a native sequential
+batch it can replace only the current settled, undelivered member at the
+original endpoint (for example, `#123 --ship --force`). It preserves the
+batch's completed and pending members; it never skips a slot or changes the
+authority for later issues.
 
 For a fresh start, preserve the exact arguments as written, without the slash
 command. Discover `workloom_factory_runner` and call
