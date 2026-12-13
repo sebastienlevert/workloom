@@ -562,6 +562,15 @@ ownership and stop on competing implementation rather than claiming a lock.
 
 ## Per-issue owner chain
 
+An authorized feature coordinator can optionally use the shared local
+[second-brain capability](../../docs/second-brain.md#capability-discovery-and-access)
+for the current issue. When it serves the actual request, use the installed
+interface's `discover` before selecting an operation. This does not authorize
+new writes or a new host connection. Pass only the minimum useful structured
+references to eligible workers under the existing phase contract, never a
+collection path, bulk content or private evidence. Do not check the store by
+default, make availability a gate, or substitute notes for Factory evidence.
+
 For a new run use the [Factory review panel](references/review-panel.md) with
 [bounded lens scheduling](references/review-scheduling.md) for
 independent Architecture, Engineering and defensive Security reviews, with one

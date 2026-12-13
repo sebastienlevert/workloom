@@ -27,8 +27,8 @@ function fixture(t) {
     assert.equal(code, ['ok', 'disabled'].includes(payload.status) ? 0 : 1, stdout);
     return payload;
   };
-  const call = (request, cwd = a) => {
-    const { status, stdout, stderr, error } = spawnSync(process.execPath, [cli], {
+  const call = (request, cwd = a, args = []) => {
+    const { status, stdout, stderr, error } = spawnSync(process.execPath, [cli, ...args], {
       cwd, env, input: JSON.stringify(request), encoding: 'utf8',
     });
     assert.ifError(error);
@@ -366,6 +366,87 @@ test('threaded board rejects unsafe addresses and distinguishes invalid records 
   assert.deepEqual(observed.items.map(({ threadId }) => threadId), ['handoff']);
   renameSync(root, join(workspace, 'moved'));
   assert.equal(call({ action: 'boardList', recipient: boardRole }).status, 'unavailable');
+});
+
+test('shared capability discovers the foundation independently and honors the operations exposed by its host', (t) => {
+  const { configure, call, env, root } = fixture(t);
+  const discover = { action: 'discover', operation: 'memoryAdd' };
+  const disabled = call(discover);
+  assert.equal(disabled.status, 'disabled');
+  assert.deepEqual(disabled.operations, []);
+  configure();
+  writeFileSync(join(root, 'invalid.md'), Buffer.from([255]));
+  const foundation = ['status', 'read', 'search', 'create', 'update'];
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { readFileSync } from 'node:fs';
+    import { createSecondBrainClient } from ${JSON.stringify(library)};
+    const { operations, request } = JSON.parse(readFileSync(0, 'utf8'));
+    const call = createSecondBrainClient({ operations });
+    process.stdout.write(JSON.stringify([call(request), call({ action: 'memoryAdd', id: 'no', text: 'No.' })]));
+  `], { env, input: JSON.stringify({ operations: foundation, request: discover }), encoding: 'utf8' });
+  assert.ifError(child.error);
+  assert.equal(child.stderr, '');
+  assert.equal(child.status, 0);
+  const [available, unsupported] = JSON.parse(child.stdout);
+  assert.deepEqual(available, { status: 'ok', version: 1, access: 'read-write', operations: foundation,
+    requested: { operation: 'memoryAdd', status: 'unsupported-operation' } });
+  assert.equal(unsupported.error, 'unsupported-operation');
+  assert(!existsSync(join(root, 'Workloom')));
+  const full = call(discover);
+  assert.equal(full.requested.status, 'available');
+  assert.deepEqual(full.operations.slice(0, foundation.length), foundation);
+  for (const action of ['memoryRead', 'memoryAdd', 'memoryRevise', 'noteCreate', 'noteList', 'noteRead',
+    'boardOpen', 'boardReply', 'boardRead', 'boardList']) assert(full.operations.includes(action));
+  assert.doesNotMatch(JSON.stringify(full), /invalid\.md|collection|writeDirectory/);
+  assert(!existsSync(join(root, 'Workloom')));
+  assert.equal(call({ action: 'doesNotExist' }).error, 'invalid-request');
+});
+
+test('shared capability passes scoped records between script, standalone skill, and local Factory callers', (t) => {
+  const { configure, call, a } = fixture(t);
+  configure();
+  const skill = fileURLToPath(new URL('../skills/investigate/', import.meta.url));
+  const coordinator = fileURLToPath(new URL('../skills/factory/', import.meta.url));
+  const worker = join(coordinator, 'references');
+  for (const path of [join(skill, 'SKILL.md'), join(coordinator, 'SKILL.md'), join(worker, 'phase-contract.md')]) {
+    assert.match(readFileSync(path, 'utf8'), /\]\((?:\.\.\/){2,3}docs\/second-brain\.md#capability-discovery-and-access\)/);
+  }
+  const narrowed = ['--read-only'];
+  const document = call({ action: 'create', path: 'Workloom/reproduction.md', text: 'Independent reproduction.' }, a);
+  assert.equal(document.status, 'ok');
+  assert.equal(call({ action: 'read', path: document.path }, skill, narrowed).revision, document.revision);
+  assert.equal(call({ action: 'memoryAdd', id: 'lesson', text: 'A durable lesson.' }, a).status, 'ok');
+  assert.deepEqual(call({ action: 'memoryRead' }, skill, narrowed).entries, [{ id: 'lesson', text: 'A durable lesson.' }]);
+  const note = call({ ...noteRequest, scope: issueNotes }, coordinator);
+  assert.equal(note.status, 'ok');
+  assert.equal(call({ action: 'noteRead', ref: note.ref }, worker, narrowed).text, noteRequest.text);
+  const post = call(openingPost, a);
+  assert.equal(post.status, 'ok');
+  const forWorker = call({ action: 'boardList', recipient: boardRole, scope: issueNotes }, coordinator);
+  assert.equal(forWorker.items[0].threadId, post.threadId);
+  assert.equal(call({ action: 'boardRead', threadId: forWorker.items[0].threadId }, worker, narrowed).post.revision, post.revision);
+});
+
+test('shared capability refuses worker writes and distinguishes unavailable storage without effect', (t) => {
+  const { configure, call, a, root, workspace } = fixture(t);
+  configure();
+  const access = ['--read-only'];
+  const discover = call({ action: 'discover', operation: 'noteCreate' }, a, access);
+  assert.equal(discover.access, 'read-only');
+  assert.equal(discover.requested.status, 'read-only');
+  assert.deepEqual(discover.operations, ['status', 'read', 'search', 'memoryRead', 'noteList', 'noteRead', 'boardRead', 'boardList']);
+  const requests = [{ action: 'create', path: 'Workloom/test.md', text: 'Not authorized.' },
+    { action: 'update', path: 'Workloom/test.md', text: 'Not authorized.', expectedRevision: '0'.repeat(64) },
+    { action: 'memoryAdd', id: 'test', text: 'Not authorized.' },
+    { action: 'memoryRevise', id: 'test', text: 'Not authorized.', expectedRevision: '0'.repeat(64) },
+    { ...noteRequest, scope: issueNotes }, openingPost, firstReply];
+  for (const request of requests) assert.equal(call(request, a, access).error, 'read-only');
+  assert.equal(call({ ...openingPost, access: 'read-write' }, a, access).error, 'invalid-request');
+  assert(!existsSync(join(root, 'Workloom')));
+  renameSync(root, join(workspace, 'moved'));
+  const unavailable = call({ action: 'discover' }, a, access);
+  assert.equal(unavailable.status, 'unavailable');
+  assert.deepEqual(unavailable.operations, []);
 });
 
 test('second brain rejects invalid configuration and never substitutes another root', (t) => {
