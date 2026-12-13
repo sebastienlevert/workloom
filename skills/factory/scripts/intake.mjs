@@ -51,13 +51,18 @@ export function factoryStartOptions(text) {
         `Invalid Factory option value: ${token}.`);
       flags.set(token, value);
     } else {
-      assert(['--ship', '--runner', '--v2', '--skill-led', '--sequential', '--parallel', '--auto', '--dry-run', '--plan-only'].includes(token),
+      assert(['--ship', '--runner', '--v2', '--skill-led', '--sequential', '--parallel', '--auto', '--dry-run', '--plan-only',
+        '--restart', '--force'].includes(token),
         `Unsupported Factory option: ${token}.`);
       flags.set(token, true);
     }
   }
   const auto = flags.has('--auto'), parallel = flags.has('--parallel');
   const route = flags.has('--skill-led') ? 'skill-led' : flags.has('--runner') ? flags.has('--v2') ? 'native-v2' : 'native-v1' : 'auto';
+  const restart = flags.has('--force') ? 'force' : flags.has('--restart') ? 'confirm' : undefined;
+  assert(!restart || !auto && !parallel && selectors.length === 1 && ['auto', 'native-v2'].includes(route) &&
+    !flags.has('--review-lens-concurrency') && !(flags.has('--force') && flags.has('--restart')),
+  'Start over requires one exact native v2 issue; choose either --restart or --force.');
   assert(selectors.length, 'Supply an issue or repository.');
   assert(!flags.has('--v2') || flags.has('--runner'), '--v2 is an advanced --runner option.');
   assert(route !== 'skill-led' || !flags.has('--runner'), 'Choose either --runner or --skill-led.');
@@ -68,6 +73,7 @@ export function factoryStartOptions(text) {
   assert(!flags.has('--coordination') || route === 'native-v1', '--coordination requires the legacy runner.');
   const selected = endpoint ?? (auto || flags.has('--ship') ? 'merge' : 'draft');
   return {
+    ...(restart && { restart }),
     selectors, route, endpoint: selected, endpointExplicit: Boolean(endpoint || auto || flags.has('--ship')),
     ship: flags.has('--ship') || selected === 'merge', auto, dryRun: flags.has('--dry-run') || flags.has('--plan-only'),
     mode: parallel ? 'parallel' : 'sequential', maxAgents: flags.get('--max-agents') ?? 1,
@@ -82,6 +88,7 @@ export function normalizeFactoryStart(text, checkout) {
   const checked = checkout?.host && repositoryRef(checkout.host, checkout.repository);
   const repoOnly = selectors.length === 1 && /^(?:https:\/\/([^/]+)\/)?([a-z\d_-]+\/[a-z\d_.-]+)\/?$/i.exec(selectors[0]);
   if (repoOnly) {
+    assert(!options.restart, 'Start over requires one exact issue, not a repository.');
     const target = repositoryRef(repoOnly[1], repoOnly[2]);
     assert(target, 'Invalid Factory repository selector.');
     return { ...options, target, selection: options.auto ? 'auto' : 'next', batch: false, issues: [] };
@@ -109,6 +116,8 @@ export function normalizeFactoryStart(text, checkout) {
     }
   }
   const legacyBatch = options.route === 'native-v2' && (selectors.length > 1 || /^#?\d+-/.test(selectors[0]));
+  assert(!options.restart || issues.size === 1 && !legacyBatch && !/^#?\d+-/.test(selectors[0]),
+    'Start over requires one exact issue, not a range.');
   return { ...options, target, selection: 'explicit', batch: issues.size > 1 || legacyBatch, issues: [...issues.values()] };
 }
 
@@ -125,7 +134,7 @@ export function routeFactoryStart(request, { availability, owner, checkout } = {
     : request.mode === 'parallel' || request.reviewLensConcurrency ? 'Native v2 does not support these concurrency options.'
     : request.batch && (request.endpoint !== 'merge' || request.issues.length > 16) ? 'Native v2 supports sequential merge batches of at most 16 issues.'
     : undefined;
-  if (unsupported) return request.route === 'auto' ? { status: 'unsupported', route: 'skill-led', reason: unsupported }
+  if (unsupported) return request.route === 'auto' && !request.restart ? { status: 'unsupported', route: 'skill-led', reason: unsupported }
     : { status: 'blocked', reason: unsupported };
   return { status: 'ready', route: request.route === 'native-v1' ? 'native-v1' : 'native-v2', reason: 'Native runner supports the unchanged request.' };
 }

@@ -16,6 +16,7 @@ import { createReality } from './reality.mjs';
 import { canContinuePlanHold, planProgressText } from './plan.mjs';
 import { BatchHold, batchForMember, checkBatchPrerequisites, issueSelector, readBatchPosition, verifyBatchMember } from './batch.mjs';
 import { resetBatchFence, resetRunFence, resetRunRetired } from './reset-fence.mjs';
+import { pendingRestart } from './restart.mjs';
 import { activeStatus, providerDisconnected, readRecoveryAttempt, RecoveryHold, resumableStatus, resumeNativeAttempt,
   resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
 
@@ -69,7 +70,7 @@ function attemptNativeKey(baseKey, attempt) {
   return `${baseKey}:attempt-${attempt}:native`;
 }
 
-function readV2Attempts(journal, baseKey) {
+export function readV2Attempts(journal, baseKey) {
   const keys = journal.keysWithPrefix(`${baseKey}:attempt-`);
   const numbers = new Set(keys.flatMap((key) => {
     const match = /:attempt-([1-9]\d*):(?:reserve|native)$/.exec(key);
@@ -228,6 +229,18 @@ function fullRequest(events, { session, scope, action, original, expectedInvocat
 export async function observeV2Request(input) {
   const request = fullRequest(await requestEvents(input.session), input);
   if (!request) throw new Error('No matching host-verified original Factory request for this endpoint and item.');
+  return request;
+}
+
+export async function observeV2RestartRequest(input) {
+  const events = await requestEvents(input.session);
+  const request = fullRequest(events, input);
+  const index = events.findLastIndex(userFactoryEvent);
+  if (!request || events[index]?.id !== request.id || events.slice(index + 1).some((row) =>
+    rootEvent(row) && row.type === 'user.message' && !row.data?.isAutopilotContinuation &&
+    factoryMessage(row)?.[1] !== request.invocation)) {
+    throw new FactoryAuthorityHold('No current host-verified exact start-over command. Nothing further was changed.');
+  }
   return request;
 }
 
@@ -610,10 +623,12 @@ export async function guardV2Delivery({ ctx, journal, observeRequest = observeV2
       latest.reservation && [latest.reservation, latest.record].every((row) =>
         digest(row.scope) === digest(scope) && digest(row.admission) === digest(admission) &&
         row.batchPolicyPin === ctx.args.batchPolicyPin && row.releasedBatchMember === ctx.args.releasedBatchMember &&
-        digest(row.repairItem ?? null) === digest(ctx.args.repairItem ?? null)),
+        digest(row.repairItem ?? null) === digest(ctx.args.repairItem ?? null) &&
+        digest(row.supersededPr ?? null) === digest(ctx.args.supersededPr ?? null)),
     'Delivery reservation or native receipt is missing, superseded or mismatched.');
   };
-  assert(scope.endpoint === 'merge' || scope.endpoint === 'ready' && operation === 'ready',
+  assert(scope.endpoint === 'merge' || scope.endpoint === 'ready' && operation === 'ready' ||
+    operation === 'restart-link' && ctx.args.supersededPr && !cleanup,
     'Original Factory endpoint does not authorize this effect.');
   verifyReservation();
   const readNative = () => session.workflow.getRun(ctx.runId);
@@ -629,6 +644,7 @@ export async function guardV2Delivery({ ctx, journal, observeRequest = observeV2
   const actor = await reality.readDeliveryActor({ signal: ctx.signal });
   assert(actor.id === admission.actor.id && actor.login.toLowerCase() === scope.actor.toLowerCase(),
     'GitHub account changed from the admitted owner.');
+  if (operation === 'restart-link') assert(actor.writeAccess === true, 'The restart writer no longer has repository access.');
   if (admission.request.batchId) {
     const batch = verifyBatchMember(journal, scope, admission.request, ctx.args.releasedBatchMember);
     assert(actor.writeAccess === true && actor.role === batch.actor.role, 'Batch actor access changed at the delivery boundary.');
@@ -787,7 +803,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   observeRequest = observeV2Request,
   verifyActor = (scope, signal) => realityFactory(scope).readDeliveryActor({ signal }),
   batchAdmission, batchPolicyPin, batchRecovery, foreignOwner = () => false,
-  renewRequest, observeBatch, automatic = false, selectedRun, listedRevision,
+  renewRequest, observeBatch, automatic = false, selectedRun, listedRevision, restartAdmission,
 }) {
   const action = args.action;
   assert(['start', 'status', 'resume', 'promote', 'continue'].includes(action), `Unsupported Factory v2 action "${action}"`);
@@ -795,6 +811,10 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
 
   if (action === 'start' || action === 'promote') {
     const scope = bindV2Scope(args.scope);
+    const restartKey = pendingRestart(journal, scope);
+    assert(restartAdmission ? restartKey === restartAdmission.operationKey &&
+      journal.read(restartKey)?.previous.owners.every(({ runId }) => resetRunRetired(journal, runId)?.restart === scope.authorityRef)
+      : !restartKey, 'Factory has an unresolved start-over operation; reconcile it before another admission.');
     assert(!resetBatchFence(journal, batchAdmission?.id), 'Factory reset fenced this batch.');
     assert(!foreignOwner(scope), 'A legacy Factory admission already owns this issue.');
     assert(batchAdmission ? batchForMember(journal, scope) === batchAdmission.id : !batchForMember(journal, scope),
@@ -1034,6 +1054,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const binding = {
       scope,
       ...(validationSettings && { validationSettings }),
+      ...(restartAdmission?.priorPr && { supersededPr: restartAdmission.priorPr }),
       ...(admission ? { admission } : {}),
       ...(batchAdmission && { batchPolicyPin }),
       ...(batchRecovery?.released && { releasedBatchMember: batchRecovery.released }),
@@ -1477,7 +1498,8 @@ export function findV2Record(journal, target) {
 }
 
 export function hasV2Admission(journal, target) {
-  return readV2Attempts(journal, v2IssueKey(target)).some(({ record }) => !resetRunRetired(journal, record?.runId));
+  return !!pendingRestart(journal, target) ||
+    readV2Attempts(journal, v2IssueKey(target)).some(({ record }) => !resetRunRetired(journal, record?.runId));
 }
 
 export function readV2BatchAdmission(journal, scope, request) {

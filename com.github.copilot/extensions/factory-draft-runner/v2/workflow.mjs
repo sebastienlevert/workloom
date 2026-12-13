@@ -2888,6 +2888,30 @@ export function defineAutonomousWorkflow({
         if (candidatePublication) await observed('Could not verify candidate publication', () => reconcileCandidatePublication({
           journal, item, scope, io: reality, pr: livePr, signal: ctx.signal, acknowledged: `${item.key}:${candidatePublication}:intent`,
         }));
+        if (item && args.supersededPr && !candidateRead('restart-pr-link')) {
+          const old = await reality.readPr(args.supersededPr.number, ctx.signal);
+          if (old.state !== 'closed' || old.nodeId !== args.supersededPr.nodeId ||
+              old.headSha !== args.supersededPr.headSha || livePr?.state !== 'open' ||
+              !ownsCandidatePr(livePr) || livePr.headSha !== headSha || old.number === livePr.number) {
+            candidateHold('Retired and replacement PR identity could not be verified for the historical link.');
+          }
+          const marker = `<!-- workloom:restart:${scope.authorityRef} -->`;
+          const body = `This Factory attempt was retired. Its replacement for #${scope.issue} is ${livePr.url}.`;
+          const hash = digest(`${marker}\n${sanitizeText(body)}`);
+          const retained = candidateRead('restart-pr-link-intent');
+          const link = retained ? await reality.findPublishedProof({ number: old.number, marker, bodyHash: hash, signal: ctx.signal })
+            : await reality.postCommentIdempotent({ number: old.number, marker, body, verify: true, signal: ctx.signal,
+              beforeWrite: async () => {
+                await authorize('restart-link');
+                verifyNotReset();
+                candidateClaim('restart-pr-link-intent', { hash });
+              } });
+          if (!link?.id || retained && retained.hash !== hash ||
+              !await reality.verifyPublication({ kind: 'proof', number: old.number, ref: publicationRef(link, marker, body), signal: ctx.signal })) {
+            candidateHold('The historical PR link could not be verified; do not replay its publication.');
+          }
+          candidateClaim('restart-pr-link', { id: link.id, hash });
+        }
         if (firstBatchPublication) {
           if (pr.created !== true || !ownsCandidatePr(livePr) || livePr?.state !== 'open' || livePr.isDraft !== true ||
               livePr.nodeId !== pr.nodeId || livePr.headSha !== headSha || livePr.baseSha !== baseSha ||
