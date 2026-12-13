@@ -15,6 +15,8 @@ import {
   sectionReviewerSchema,
 } from './prompts.mjs';
 import { createV2Reporter } from './progress.mjs';
+import { assertIntegrationWitness, assertLiveIntegration, integrationScope, readBaseIntegrations,
+  verifyOwnedIntegration } from './base-integration.mjs';
 import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.mjs';
 import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
 import { createReality, PlanDiscoveryError } from './reality.mjs';
@@ -867,9 +869,81 @@ export function defineAutonomousWorkflow({
         const found = await reality.findPrByBranch(scope.branch, ctx.signal);
         if (found) await ensureNoIntent(await reality.readPr(found.number, ctx.signal));
       };
-      const syncCheckout = async (expected) => {
+      let ownedConflict;
+      const readIntegrations = () => item ? readBaseIntegrations(journal, item.key) : {};
+      const verifyIntegrationPr = async (intent) => {
+        const live = await reality.readPr(intent.pr, ctx.signal);
+        await ensureNoIntent(live);
+        await assertLiveIntegration({ io: reality, scope, intent, live, signal: ctx.signal });
+        await reality.verifyWorktree(checkout);
+        if (await reality.readPublishedBranch(checkout) !== intent.prHead) {
+          throw new CandidateHold('Unattributable checkout: the published branch no longer matches the original PR head.');
+        }
+      };
+      const syncCheckout = async (expected, published) => {
         await ensureCandidateIntentClear();
-        return reality.syncBase({ ...checkout, base: scope.base, expectedHead: expected?.headSha ?? decisionBoundary?.headSha, expectedBase: decisionBoundary?.baseSha });
+        if (readIntegrations().pending) throw new CandidateHold('Base integration write is uncertain or awaiting Address; do not replay.');
+        let effect;
+        const integration = item && published?.state === 'open' && {
+          beforeMerge: async ({ headSha, baseSha, identity }) => {
+            const after = itemEvidence.writes.at(-1)?.ordinal ?? 'admission';
+            const retained = retainedPublishedCheckout();
+            if (!expected || !isCleanCheckout(expected) || expected.headSha !== headSha ||
+                retained?.headSha !== headSha || retained.headTree !== expected.headTree ||
+                retained.checkout !== checkoutFingerprint(expected) || !exactTree(expected.headTree)) {
+              throw new CandidateHold('Unattributable checkout: clean starting revision lacks a matching source or sync receipt.');
+            }
+            if (published.headSha !== headSha && !await reality.isAncestor({
+              ...checkout, fromSha: published.headSha, toSha: headSha,
+            })) throw new CandidateHold('Unattributable checkout: clean starting revision does not contain the published PR head.');
+            const intent = { item: item.key, admission: item.admission, attempt: item.attempt,
+              predecessor: item.predecessor ?? null, runId: ctx.runId, scope: integrationScope(scope), acceptance,
+              after, identity, headSha, headTree: expected.headTree, checkout: retained.checkout, baseSha,
+              pr: published.number, nodeId: published.nodeId, prHead: published.headSha };
+            lastCandidate = { ...lastCandidate, pr: intent.pr, prUrl: published.url, headSha, baseSha };
+            const { nextKey, pending } = readIntegrations();
+            if (pending) throw new CandidateHold('A competing base integration already owns this item; do not replay.');
+            if (!journal.claim(`${nextKey}:intent`, intent) || digest(journal.read(`${nextKey}:intent`)) !== digest(intent)) {
+              throw new CandidateHold('Base integration intent claim is uncertain or competing; do not replay.');
+            }
+            effect = { key: nextKey, intent };
+            return intent;
+          },
+          beforeWrite: async (intent) => {
+            await ensureAcceptance();
+            await verifyIntegrationPr(intent);
+            if (batchMember) await authorize('execute');
+            else await reality.readReviewPolicy({ base: scope.base, endpoint });
+            const current = readIntegrations().pending;
+            const writes = readItemEvidence(journal, item.key).writes;
+            if (current?.key !== effect.key || current.result || digest(current.intent) !== digest(intent) ||
+                digest(writes) !== digest(itemEvidence.writes) || outstandingDelivery(ledger.read())) {
+              throw new CandidateHold('Base integration claim has competing effects; do not merge.');
+            }
+            ctx.signal?.throwIfAborted();
+          },
+          recordConflict: (witness) => {
+            const result = { status: 'conflicts', intent: digest(effect.intent), witness };
+            const key = `${effect.key}:result`;
+            if (!journal.claim(key, result) || digest(journal.read(key)) !== digest(result)) {
+              throw new CandidateHold('Base integration conflict receipt is competing; do not dispatch a writer.');
+            }
+            effect.result = result;
+          },
+        };
+        try {
+          const sync = await reality.syncBase({ ...checkout, base: scope.base, expectedHead: expected?.headSha ?? decisionBoundary?.headSha,
+            expectedBase: decisionBoundary?.baseSha, integration });
+          if (integration && sync.status === 'conflicts' && !effect?.result) {
+            throw new CandidateHold('Unattributable checkout: no verified conflict witness from an owned integration.');
+          }
+          return { ...sync, integration: effect };
+        } catch (error) {
+          if (effect && !effect.result && !isHardAbort(error) && !ctx.signal?.aborted) {
+            throw new CandidateHold(`Base integration write is uncertain; do not replay. ${boundedText(error.message, 350)}`);
+          }
+          throw error;
+        }
       };
       const requireUnchangedCheckout = async (expected, baseSha, action) => {
         const current = await readCheckout(baseSha);
@@ -881,7 +955,7 @@ export function defineAutonomousWorkflow({
       const requireCleanRecovery = async () => {
         const current = await readCheckout();
         if (!isCleanCheckout(current)) {
-          throw new CandidateHold('Checkout has uncommitted changes or a pending merge; reconcile them before recovery writes.');
+          throw new CandidateHold('Unattributable checkout: uncommitted changes or a pending merge without verified ownership; reconcile before recovery writes.');
         }
         return current;
       };
@@ -902,6 +976,27 @@ export function defineAutonomousWorkflow({
         else if (journal ? !journal.claim(`${sourceKey}:${key}`, value) : memReceipts.has(key)) {
           throw new CandidateHold('Unpublished source receipt already exists; reconcile checkout ownership before another write.');
         } else if (!journal) memReceipts.set(key, value);
+      };
+      const retainedPublishedCheckout = () => syncReceipts().latest ??
+        (itemEvidence.writes.length ? candidateRead(`outcome:${itemEvidence.writes.at(-1).ordinal}`) : candidateRead('starting-checkout'));
+      const observeConflict = async (effect, conflictFiles) => {
+        const { intent } = effect;
+        let current;
+        try { current = await readCheckout(intent.baseSha); }
+        catch (error) {
+          if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+          const key = `${effect.key}:unstable`;
+          if (!journal.read(key)) journal.claim(key, { intent: digest(intent) });
+          throw new CandidateHold('Unstable base integration observation: the owned Git conflict witness was retained; reobserve read-only after settlement.');
+        }
+        if (current.branch !== scope.branch || current.headSha !== intent.headSha || current.headTree !== intent.headTree ||
+            current.mergeHead !== intent.baseSha || digest([...current.conflictFiles].sort()) !== digest([...conflictFiles].sort())) {
+          throw new CandidateHold('Unattributable checkout: full observation differs from the original conflict witness.');
+        }
+        await assertIntegrationWitness({ effect, io: reality, scope, signal: ctx.signal });
+        ownedConflict = effect;
+        reporter.logDiagnostic('Address', 'Owned base integration awaiting conflict resolution');
+        return current;
       };
       const handoffIdentity = {
         item: item?.key ?? ctx.runId, host: scope.host, repository: scope.repository, issue: scope.issue,
@@ -1011,10 +1106,13 @@ export function defineAutonomousWorkflow({
       };
       const observeSync = async (sync, expected) => {
         if (sync.status === 'up-to-date') return requireUnchangedCheckout(expected, sync.baseSha, 'resuming after base sync');
-        const current = await readCheckout(sync.baseSha);
+        if (sync.status === 'conflicts' && sync.integration) return observeConflict(sync.integration, sync.conflictFiles);
+        const current = await observed(sync.integration ? 'Base integration write is uncertain; do not replay' :
+          'Could not observe base sync', () => readCheckout(sync.baseSha));
         if (current.branch !== scope.branch || current.headSha !== sync.headSha ||
             (sync.status === 'merged' ? !isCleanCheckout(current) : sync.status !== 'conflicts' || current.headSha !== expected.headSha)) {
-          throw new CandidateHold('Checkout does not match the observed base sync; reconcile before another write.');
+          throw new CandidateHold(`${sync.integration ? 'Base integration write is uncertain; do not replay. ' : ''
+          }Checkout does not match the observed base sync; reconcile before another write.`);
         }
         if (sync.status === 'merged') {
           if (!existingPr) {
@@ -1023,9 +1121,13 @@ export function defineAutonomousWorkflow({
             authored &&= current.headTree !== current.baseTree;
           }
           const receipts = syncReceipts();
-          candidateClaim(`${receipts.prefix}${receipts.count + 1}`, { headSha: current.headSha, checkout: checkoutFingerprint(current),
+          const receiptKey = `${receipts.prefix}${receipts.count + 1}`;
+          candidateClaim(receiptKey, { headSha: current.headSha, checkout: checkoutFingerprint(current),
             previousHead: expected.headSha, previousTree: expected.headTree, headTree: current.headTree,
             baseSha: sync.baseSha, baseTree: current.baseTree, authored });
+          if (sync.integration && !journal.claim(`${sync.integration.key}:result`, {
+            status: 'merged', intent: digest(sync.integration.intent), headSha: current.headSha, receiptKey,
+          })) throw new CandidateHold('Base integration clean outcome is competing; reconcile before another write.');
         }
         return current;
       };
@@ -1051,7 +1153,15 @@ export function defineAutonomousWorkflow({
       }
       observePrHead(existingPr);
       if (!item) observeDisplayPr(existingPr);
-      const recovered = await reconcileDelivery(existingPr, issue);
+      if (item && existingPr && observeDisplayPr(existingPr)) {
+        lastCandidate = { ...lastCandidate, pr: existingPr.number, prUrl: existingPr.url,
+          headSha: existingPr.headSha, baseSha: existingPr.baseSha };
+      }
+      const pendingIntegration = readIntegrations().pending;
+      if (pendingIntegration && (args.promotion || outstandingDelivery(ledger.read()))) {
+        throw new CandidateHold('Unresolved base integration and competing delivery effects; no candidate mutations are allowed.');
+      }
+      const recovered = !pendingIntegration && await reconcileDelivery(existingPr, issue);
       if (recovered) return recovered;
       if (args.reconcileOnly) throw new CandidateHold('Queue reconciled read-only; there is no verified current authority for a new effect.');
       if (args.promotion) return promoteDraft(existingPr);
@@ -1437,7 +1547,16 @@ export function defineAutonomousWorkflow({
       if (batchMember) {
         await observed('Factory batch execution authority could not be verified', () => authorize('execute'));
       }
-      if (itemEvidence?.writes.length || priorDecision || batchMember && candidateRead('batch-created-checkout')) {
+      let recoveredConflict;
+      if (pendingIntegration) {
+        const conflictFiles = await verifyOwnedIntegration({ effect: pendingIntegration, journal, item,
+          predecessor: item.predecessor, session: ctx.session, io: reality, scope,
+          live: existingPr && await reality.readPr(existingPr.number, ctx.signal),
+          expected: retainedPublishedCheckout(), after: itemEvidence.writes.at(-1)?.ordinal ?? 'admission', signal: ctx.signal });
+        await verifyIntegrationPr(pendingIntegration.intent);
+        recoveredConflict = { status: 'conflicts', baseSha: pendingIntegration.intent.baseSha,
+          headSha: pendingIntegration.intent.headSha, conflictFiles, integration: pendingIntegration };
+      } else if (itemEvidence?.writes.length || priorDecision || batchMember && candidateRead('batch-created-checkout')) {
         await reality.verifyWorktree(checkout);
       } else {
         const created = await reality.ensureWorktree({ ...checkout, base: scope.base, createOnly: batchMember });
@@ -1461,7 +1580,7 @@ export function defineAutonomousWorkflow({
       }
 
       let recoveryCheckout;
-      if (item || !existingPr) {
+      if (!recoveredConflict && (item || !existingPr)) {
         const current = recoveryCheckout = await requireCleanRecovery();
         const receipts = syncReceipts();
         const starting = candidateRead('starting-checkout');
@@ -1488,10 +1607,11 @@ export function defineAutonomousWorkflow({
         if (allowedStart) candidateClaim('starting-checkout', { headSha: current.headSha, checkout: fingerprint,
           headTree: current.headTree, authored: false });
       }
-      const initialSync = await syncCheckout(recoveryCheckout);
+      const initialSync = recoveredConflict ?? await syncCheckout(recoveryCheckout, existingPr);
       if (decisionBoundary && (initialSync.headSha !== decisionBoundary.headSha || initialSync.baseSha !== decisionBoundary.baseSha ||
-          initialSync.status !== 'up-to-date')) throw new CandidateHold('Candidate changed while checking the decision boundary.');
-      const initialWt = recoveryCheckout ? await observeSync(initialSync, recoveryCheckout) : await readCheckout(initialSync.baseSha);
+          initialSync.status !== 'up-to-date' && !recoveredConflict)) throw new CandidateHold('Candidate changed while checking the decision boundary.');
+      const initialWt = recoveryCheckout || recoveredConflict
+        ? await observeSync(initialSync, recoveryCheckout) : await readCheckout(initialSync.baseSha);
       if (item && existingPr?.state === 'open' && existingPr.headSha !== initialWt.headSha &&
           !await observed('Could not verify existing published candidate ancestry', () =>
             reality.isAncestor({ worktree: scope.worktree, fromSha: existingPr.headSha, toSha: initialWt.headSha, signal: ctx.signal }))) {
@@ -2026,7 +2146,7 @@ export function defineAutonomousWorkflow({
         // 3b. Sync with latest target branch (skip if MERGE_HEAD conflicts are already pending resolution)
         if (item || !existingPr) await requireUnchangedCheckout(observedCheckout, baseSha, 'sync or repair');
         if (nextTask !== 'resolve-conflicts') {
-          const sync = await syncCheckout(item || !existingPr ? observedCheckout : undefined);
+          const sync = await syncCheckout(item || !existingPr ? observedCheckout : undefined, pr);
           baseSha = sync.baseSha;
           headSha = sync.headSha;
           if (item || !existingPr) observedCheckout = await observeSync(sync, observedCheckout);
@@ -2176,6 +2296,7 @@ export function defineAutonomousWorkflow({
               continue;
             }
             if (!isBuild && repairs.remaining === 0) {
+              if (ownedConflict) lastBlocker = 'Owned base integration awaiting Address; no repair allowance remains.';
               return exhaust(iter, { phase: 'Address', taskKind: nextTask, detail: boundedText(repairDetails || lastBlocker, 2_500) });
             }
             if (pr) {
@@ -2193,10 +2314,24 @@ export function defineAutonomousWorkflow({
             await reality.verifyWorktree(checkout);
             await requireUnchangedCheckout(wt, baseSha, 'source dispatch');
             if (needsPlan) acceptedPlan = planReview.verify(await planInputs(baseSha));
+            const resolvingIntegration = ownedConflict;
+            if (resolvingIntegration) {
+              if (nextTask !== 'resolve-conflicts') candidateHold('Owned base integration is awaiting Address; no other writer is allowed.');
+              await verifyIntegrationPr(resolvingIntegration.intent);
+              if (batchMember) await authorize('execute');
+              await assertIntegrationWitness({ effect: resolvingIntegration, io: reality, scope, signal: ctx.signal });
+              const retained = readIntegrations().pending;
+              if (retained?.key !== resolvingIntegration.key || digest(retained.result) !== digest(resolvingIntegration.result) ||
+                  digest(readItemEvidence(journal, item.key).writes) !== digest(itemEvidence.writes) ||
+                  outstandingDelivery(ledger.read())) {
+                candidateHold('Owned base integration has competing effects; no writer is allowed.');
+              }
+            }
             ctx.signal?.throwIfAborted();
             const sourceClaim = { ordinal, label, runId: ctx.runId, claimedAt: now(), headSha: wt.headSha, baseSha,
               checkout: checkoutFingerprint(wt), headTree: wt.headTree, baseTree: wt.baseTree, authored,
               ...(needsPlan && { planRevision: planReview.verifiedRevision }),
+              ...(resolvingIntegration && { integration: digest(resolvingIntegration.intent) }),
               prHead: pr?.headSha ?? null };
             claim(`write:${ordinal}`, sourceClaim);
             itemEvidence.writes.push(sourceClaim);
@@ -2243,7 +2378,17 @@ export function defineAutonomousWorkflow({
             if (['empty', 'incomplete', 'blocked', 'conflict'].includes(status) && workerCheckout !== sourceClaim.checkout) {
               candidateHold('Checkout changed without an attributable source outcome; reconcile the claimed source batch.');
             }
+            if (resolvingIntegration && (status !== 'done' || !isCleanCheckout(wt) ||
+                !await reality.verifyIntegrationCommit({ ...checkout, intent: resolvingIntegration.intent, headSha }))) {
+              candidateHold('Owned base integration write is uncertain: Address did not produce an attributable clean resolution with both recorded parents; do not replay or refund.');
+            }
             recordSource(sourceClaim, wt, status);
+            if (resolvingIntegration) {
+              if (!journal.claim(`${resolvingIntegration.key}:resolved`, { intent: sourceClaim.integration, ordinal, headSha })) {
+                candidateHold('Owned base integration resolution receipt is competing; no further writes are allowed.');
+              }
+              ownedConflict = null;
+            }
             refreshEvidence();
           } else {
             await reality.verifyWorktree(checkout);
@@ -2412,7 +2557,7 @@ export function defineAutonomousWorkflow({
         const validatedHead = headSha;
         const validatedBase = baseSha;
         if (item || !existingPr) await requireUnchangedCheckout(wt, baseSha, 'pre-push sync');
-        const prePushSync = await syncCheckout(item || !existingPr ? wt : undefined);
+        const prePushSync = await syncCheckout(item || !existingPr ? wt : undefined, pr);
         baseSha = prePushSync.baseSha;
         headSha = prePushSync.headSha;
         if (item || !existingPr) observedCheckout = await observeSync(prePushSync, wt);

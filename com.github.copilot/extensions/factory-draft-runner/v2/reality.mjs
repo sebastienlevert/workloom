@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { constants as bufferLimits } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { lstat, open, readFile, readlink } from 'node:fs/promises';
+import { lstat, open, readFile, readlink, realpath } from 'node:fs/promises';
 import { dirname, join, win32 } from 'node:path';
 import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
@@ -13,6 +13,13 @@ import { byteHash, exactUtf8, issueAcceptance, reviewLimits, sectionPatch, valid
 
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
+const otherGitOperations = ['CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'MERGE_AUTOSTASH',
+  'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_START', 'index.lock'];
+const gitBlobHash = (bytes) => createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+const statKeys = ['dev', 'ino', 'mode', 'size', 'birthtimeNs', 'mtimeNs', 'ctimeNs'];
+const statIdentity = (stat) => statKeys.map((key) => String(stat[key]));
+const sameStat = (a, b, opening = false) => a && b && statKeys.every((key) =>
+  a[key] === b[key] || opening && process.platform === 'win32' && key === 'ctimeNs');
 
 export class PlanDiscoveryError extends Error {}
 export class PlanSourceError extends Error {}
@@ -109,6 +116,7 @@ export function defaultExec(file, args, options = {}) {
       }
       const err = new Error(`Command failed with exit code ${code}: ${file} ${args.join(' ')}`);
       err.code = code;
+      err.exited = Number.isInteger(code);
       if (!hash) err.stdout = Buffer.concat(stdoutChunks).toString('utf8');
       err.stderr = stderr;
       reject(err);
@@ -170,7 +178,7 @@ export function createReality({
   const host = githubHost(rawHost);
   const repoRoot = `repos/${repository}`;
   const [owner] = repository.split('/');
-  const gitEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' };
+  const gitEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0' };
 
   async function git(cwd, args, options = {}) {
     const { stdout } = await exec('git', ['--no-pager', ...args], { cwd, env: gitEnv, ...options });
@@ -442,7 +450,34 @@ export function createReality({
     return { worktree, reused: false };
   }
 
-  async function syncBase({ worktree, branch, base, expectedHead, expectedBase, signal }) {
+  function assertWorktreeEnvironment() {
+    assert(!['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'].some((key) => gitEnv[key]),
+      'Git environment redirects the worktree or index.');
+  }
+
+  async function worktreeIdentity({ worktree, branch, signal }) {
+    assertWorktreeEnvironment();
+    await verifyWorktree({ worktree, branch, signal });
+    const root = await realpath(worktree);
+    const gitDir = await git(root, ['rev-parse', '--absolute-git-dir'], { signal });
+    const [directory, dotGit, administration] = await Promise.all([root, join(root, '.git'), gitDir]
+      .map((path) => lstat(path, { bigint: true })));
+    assert(directory.isDirectory() && (dotGit.isFile() || dotGit.isDirectory()) && administration.isDirectory(),
+      'Unsupported worktree identity.');
+    // Directory timestamps can change as a consequence of the merge itself.
+    return { gitDir, id: digest([root, await realpath(gitDir), ...[directory, dotGit, administration]
+      .map((stat) => [stat.dev, stat.ino, stat.birthtimeNs].map(String))]) };
+  }
+
+  async function assertIdleIndex(worktree, gitDir, signal) {
+    const busy = ['MERGE_HEAD', 'AUTO_MERGE', ...otherGitOperations];
+    assert(!busy.some((name) => existsSync(join(gitDir, name))), 'Checkout has another Git operation in progress.');
+    const flags = nulRecords(await git(worktree, ['ls-files', '-v', '-z'], { signal }), 'clean index inventory', true);
+    assert(flags.every((entry) => entry.startsWith('H ')), 'Checkout index has unsupported visibility flags.');
+  }
+
+  async function syncBase({ worktree, branch, base, expectedHead, expectedBase, signal, integration }) {
+    if (integration) assertWorktreeEnvironment();
     await verifyWorktree({ worktree, branch, signal });
     await git(worktree, ['fetch', 'origin', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
     const baseSha = await git(worktree, ['rev-parse', `refs/remotes/origin/${base}`], { signal });
@@ -451,6 +486,7 @@ export function createReality({
     if (expectedBase && baseSha !== expectedBase) throw new Error('Target base changed before decision continuation.');
     const mergeHead = await readMergeHead(worktree, signal);
     if (mergeHead) {
+      if (integration) throw new Error('Unattributable checkout: a merge already exists without an owned integration witness.');
       if (mergeHead !== baseSha) throw new Error('Unfinished merge targets an earlier base; reconcile it before continuing.');
       const files = await git(worktree, ['diff', '--name-only', '--diff-filter=U'], { signal });
       return { status: 'conflicts', baseSha, headSha, conflictFiles: files ? files.split(/\r?\n/) : [] };
@@ -458,11 +494,35 @@ export function createReality({
     try {
       await git(worktree, ['merge-base', '--is-ancestor', baseSha, expectedHead ?? 'HEAD'], { signal });
       return { status: 'up-to-date', baseSha, headSha, conflictFiles: [] };
-    } catch { /* Not an ancestor yet; merge non-destructively. */ }
+    } catch (error) {
+      if (integration && (error.code !== 1 || signal?.aborted)) throw error;
+    }
 
+    let intent;
+    if (integration) {
+      const { gitDir, id } = await worktreeIdentity({ worktree, branch, signal });
+      await assertIdleIndex(worktree, gitDir, signal);
+      intent = await integration.beforeMerge({ headSha, baseSha, identity: id });
+      await integration.beforeWrite(intent);
+      const current = await worktreeState({ worktree, baseSha, includeDirtyContent: true, signal });
+      assert(current.branch === branch && current.headSha === headSha && current.headTree === intent.headTree &&
+        !current.dirtyFiles.length && !current.mergeHead && !current.conflictFiles.length &&
+        (await worktreeIdentity({ worktree, branch, signal })).id === id, 'Clean starting checkout changed before integration.');
+      await assertIdleIndex(worktree, gitDir, signal);
+      signal?.throwIfAborted();
+    }
     try {
-      await git(worktree, ['merge', '--no-ff', '--no-edit', baseSha], { signal });
-    } catch {
+      await git(worktree, [...(integration ? ['-c', 'rerere.enabled=false'] : []),
+        'merge', ...(integration ? ['-s', 'ort'] : []), '--no-ff', '--no-edit', baseSha], { signal });
+    } catch (error) {
+      if (integration) {
+        if (error.code !== 1 || error.exited !== true || signal?.aborted) {
+          throw new Error('Base integration write is uncertain: Git did not report a normal conflict exit.');
+        }
+        const witness = await conflictWitness({ worktree, branch, signal, intent });
+        integration.recordConflict(witness.hash);
+        return { status: 'conflicts', baseSha, headSha, conflictFiles: witness.conflictFiles };
+      }
       const conflictsRaw = await git(worktree, ['diff', '--name-only', '--diff-filter=U'], { signal });
       const conflictFiles = conflictsRaw ? conflictsRaw.split(/\r?\n/).filter(Boolean) : [];
       if (!conflictFiles.length) throw new Error('Git merge failed without conflict markers');
@@ -480,12 +540,11 @@ export function createReality({
     return { status: 'merged', baseSha, headSha, conflictFiles: [] };
   }
 
-  async function dirtyContent(worktree, entries, signal) {
+  async function dirtyContent(worktree, entries, signal, gitBlobs = false) {
     const paths = [...new Set(entries.map((entry) => entry.slice(3)))].sort();
     if (paths.length > 512) throw new Error('Dirty checkout exceeds the content evidence path bound.');
     let remaining = MAX_DIRTY_BYTES;
     const files = [];
-    const sameStat = (a, b) => a && b && ['dev', 'ino', 'mode', 'size', 'mtimeNs', 'ctimeNs'].every((key) => a[key] === b[key]);
     const stat = (path) => lstat(path, { bigint: true }).catch((error) => {
       if (error.code !== 'ENOENT') throw error;
       return null;
@@ -505,18 +564,24 @@ export function createReality({
         if (info && !info.isDirectory()) throw new Error('Dirty checkout path traverses a non-directory.');
       }
       const file = join(worktree, ...parts);
-      const before = await stat(file);
+      let before = await stat(file);
       if (!before) {
         files.push([path, null]);
         continue;
       }
       if (before.isSymbolicLink()) {
-        files.push([path, 'link', (await readlink(file, { encoding: 'buffer' })).toString('base64')]);
+        const link = await readlink(file, { encoding: 'buffer' });
+        files.push([path, 'link', gitBlobs
+          ? gitBlobHash(link) : link.toString('base64')]);
       } else if (before.isFile() && before.size <= BigInt(remaining)) {
         const handle = await open(file, 'r');
         try {
-          if (!sameStat(before, await handle.stat({ bigint: true }))) throw new Error('Dirty checkout changed while reading its contents.');
-          const hash = createHash('sha256');
+          // NTFS can update the directory entry's cached change time on open.
+          const opened = await handle.stat({ bigint: true });
+          if (!sameStat(before, opened, true)) throw new Error('Dirty checkout changed while reading its contents.');
+          before = opened;
+          const hash = createHash(gitBlobs ? 'sha1' : 'sha256');
+          if (gitBlobs) hash.update(`blob ${before.size}\0`);
           let bytes = 0;
           for await (const chunk of handle.createReadStream({ autoClose: false, end: Number(before.size), signal })) {
             bytes += chunk.length;
@@ -534,8 +599,96 @@ export function createReality({
         throw new Error('Dirty checkout contains an unsupported entry or exceeds the content evidence byte bound.');
       }
       if (!sameStat(before, await stat(file))) throw new Error('Dirty checkout changed while reading its contents.');
+      if (gitBlobs) files.at(-1).push(statIdentity(before));
+    }
+    if (gitBlobs) {
+      for (const [path, mode, , identity] of files) {
+        const current = await stat(join(worktree, ...path.split('/')));
+        if ((current && !mode) || (mode && (!current || digest(statIdentity(current)) !== digest(identity)))) {
+          throw new Error('Dirty checkout changed while reading its contents.');
+        }
+      }
     }
     return files;
+  }
+
+  async function conflictWitness({ worktree, branch, intent, signal }) {
+    const mismatch = (ok, detail) => assert(ok, `Unattributable checkout: ${detail}.`);
+    const { gitDir, id } = await worktreeIdentity({ worktree, branch, signal });
+    mismatch(id === intent.identity, 'worktree identity differs from the integration intent');
+    const options = { signal };
+    const snapshot = async () => {
+      const [head, index, state] = await Promise.all([
+        git(worktree, ['rev-parse', 'HEAD', 'HEAD^{tree}'], options),
+        git(worktree, ['ls-files', '--stage', '-z'], options),
+        dirtyContent(gitDir, ['index', 'MERGE_HEAD', 'ORIG_HEAD', 'AUTO_MERGE', 'MERGE_MSG', 'MERGE_MODE']
+          .map((name) => ` M ${name}`), signal, true),
+      ]);
+      mismatch(!otherGitOperations.some((name) => existsSync(join(gitDir, name))) &&
+        state.every(([, mode]) => typeof mode === 'number'), 'worktree has a competing operation or incomplete merge state');
+      return { head, index, state };
+    };
+    const before = await snapshot();
+    const tree = await git(worktree, ['rev-parse', '--verify', 'AUTO_MERGE^{tree}'], options);
+    const holdsRef = (name, oid) => before.state.find(([path]) => path === name)?.[2] === gitBlobHash(Buffer.from(`${oid}\n`));
+    mismatch(before.head === `${intent.headSha}\n${intent.headTree}` && holdsRef('MERGE_HEAD', intent.baseSha) &&
+      holdsRef('ORIG_HEAD', intent.headSha) && isSha(tree) && holdsRef('AUTO_MERGE', tree),
+    'HEAD, ORIG_HEAD, MERGE_HEAD or AUTO_MERGE is not the pinned merge');
+    const mergeBase = await git(worktree, ['merge-base', '--all', intent.headSha, intent.baseSha], options);
+    mismatch(isSha(mergeBase), 'the merge has no single verifiable merge base');
+    const inventory = async (revision) => new Map(nulRecords(
+      await git(worktree, ['ls-tree', '-r', '-z', revision], options), 'merge tree inventory', true,
+    ).map((entry) => {
+      const match = /^(100644|100755|120000) blob ([a-f0-9]{40})\t([\s\S]+)$/.exec(entry);
+      mismatch(match, 'merge contains an unsupported tree entry');
+      return [match[3], `${match[1]} ${match[2]}`];
+    }));
+    const [output, ...inputs] = await Promise.all([tree, mergeBase, intent.headSha, intent.baseSha].map(inventory));
+    mismatch(output.size <= 512, 'merge tree exceeds the exact observation path bound');
+    const index = new Map();
+    for (const entry of nulRecords(before.index, 'merge index inventory')) {
+      const match = /^((?:100644|100755|120000) [a-f0-9]{40}) ([0-3])\t([\s\S]+)$/.exec(entry);
+      mismatch(match, 'merge contains an unsupported index entry');
+      const [, blob, stage, path] = match;
+      if (!index.has(path)) index.set(path, new Map());
+      mismatch(!index.get(path).has(stage), 'merge index stages are ambiguous');
+      index.get(path).set(stage, blob);
+    }
+    const conflictFiles = [];
+    mismatch(index.size === output.size, 'index paths differ from the Git conflict tree');
+    for (const [path, stages] of index) {
+      if (stages.has('0')) {
+        mismatch(stages.size === 1 && stages.get('0') === output.get(path), 'clean index entries differ from the Git conflict tree');
+      } else {
+        mismatch(output.get(path)?.startsWith('100') && stages.size === 3 && inputs.every((input, i) =>
+          input.get(path)?.startsWith('100') && stages.get(String(i + 1)) === input.get(path)),
+        'conflict stages differ from the pinned merge inputs or require unsupported conflict handling');
+        conflictFiles.push(path);
+      }
+    }
+    mismatch(conflictFiles.length && !await git(worktree, ['ls-files', '--others', '-z'], options),
+      'merge has no unmerged paths or has unexpected worktree files');
+    const files = await dirtyContent(worktree, [...output.keys()].map((path) => ` M ${path}`), signal, true);
+    const fileMode = await git(worktree, ['config', '--bool', 'core.filemode'], options);
+    for (const [path, mode, blob] of files) {
+      const expected = output.get(path);
+      const gitMode = mode === 'link' ? '120000' : mode && (fileMode === 'true'
+        ? (mode & 0o100 ? '100755' : '100644') : expected.slice(0, 6));
+      mismatch(`${gitMode} ${blob}` === expected && (mode === 'link') === expected.startsWith('120000'),
+        'worktree bytes, file type or mode differ from the Git conflict tree');
+    }
+    const after = await snapshot();
+    if (digest(after) !== digest(before) || await git(worktree, ['ls-files', '--others', '-z'], options) ||
+        (await worktreeIdentity({ worktree, branch, signal })).id !== id) {
+      throw new Error('Merge state changed while reading its contents.');
+    }
+    return { hash: digest([id, tree, before, files]), conflictFiles };
+  }
+
+  async function verifyIntegrationCommit({ worktree, branch, intent, headSha, signal }) {
+    const { id } = await worktreeIdentity({ worktree, branch, signal });
+    return id === intent.identity && await git(worktree, ['rev-list', '--parents', '-1', 'HEAD'], { signal }) ===
+      `${headSha} ${intent.headSha} ${intent.baseSha}`;
   }
 
   async function worktreeState({ worktree, baseSha, includeDirtyContent = false, signal }) {
@@ -546,7 +699,7 @@ export function createReality({
     const countRaw = baseSha ? await git(worktree, ['rev-list', '--count', `${baseSha}..HEAD`], { signal }) : null;
     const statusArgs = ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'];
     const dirtyRaw = includeDirtyContent
-      ? (await exec('git', ['--no-pager', ...statusArgs, '-z', '--no-renames'], { cwd: worktree, signal })).stdout
+      ? (await exec('git', ['--no-pager', ...statusArgs, '-z', '--no-renames'], { cwd: worktree, signal, env: gitEnv })).stdout
       : await git(worktree, statusArgs, { signal });
     const dirtyFiles = dirtyRaw.split(includeDirtyContent ? '\0' : /\r?\n/).filter(Boolean);
     const conflictsRaw = await git(worktree, ['diff', '--name-only', '--diff-filter=U'], { signal });
@@ -1998,6 +2151,8 @@ export function createReality({
     ensureWorktree,
     verifyWorktree,
     syncBase,
+    conflictWitness,
+    verifyIntegrationCommit,
     worktreeState,
     readTree,
     discoverPlanInputs,

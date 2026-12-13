@@ -343,9 +343,19 @@ checkout and repository write preflights still apply where required.
   An interrupted worker without an attributable checkout outcome holds even
   if the worker is settled and the checkout has advanced. Recovery requires
   an exact match to retained checkout evidence, including any observed clean
-  base sync; ancestry alone is insufficient. A dirty checkout is compared by
-  content before cleanup, and uncommitted changes or pending merges hold on
-  recovery. Fetch and push destinations must match the admitted repository.
+  base sync; ancestry alone is insufficient. Uncommitted changes and pending
+  merges normally hold on recovery. The narrow exception is a controller-owned
+  integration on the existing open PR: before merging, Factory claims the exact
+  clean revision, target, checkout and owning attempt. A normal Git conflict
+  exit can retain an independent witness of the merge state, index and conflict
+  tree. If a later checkout read is unstable, no worker starts; reobserve
+  read-only after settlement. Only a settled owner with matching live PR and
+  target, original authority, and an unchanged witness can resume directly in
+  `Address(resolve-conflicts)`. Observation is free; the Address dispatch
+  consumes one repair. An uncertain merge or Address write is not replayed,
+  and aborting the merge is not a recorded resolution. Batch release and
+  historical delivery cannot adopt an unresolved integration. Fetch and push
+  destinations must match the admitted repository.
   Legacy items keep their original iteration accounting across other admissions;
   a follow-up holds if the original maximum cannot be verified. Status reports repair
   usage, full and delta panels, and reasons for widening separately.
