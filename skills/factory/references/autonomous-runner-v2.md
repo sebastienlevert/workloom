@@ -44,8 +44,10 @@ the same batch, even if the member was already delivered, is pending, or is
 still linked after release. For a standalone issue it resumes that issue.
 Use `owner/repo#227` or an issue URL if the repository is not clear. An exact
 `/workloom:factory <batch-id> --continue` also works.
-If a reload lost the original native confirmation, the runner can ask once
-to continue the original repository, actor, issue set, and merge endpoint.
+New native batch confirmation is recorded against the exact roster and session
+history, so a reload can verify it without asking again. If an older batch lacks
+that receipt, explicit recovery can ask once to continue the original repository,
+actor, issue set, and merge endpoint.
 It resumes an interrupted attempt when possible, otherwise admits one
 successor for an eligible settled hold using the same checkout, work, and
 budgets. A separately verified merge and issue closure may settle an item
@@ -54,6 +56,26 @@ Do not resubmit the list. Status and resume can also use an exact member with
 `--runner --v2 --status` or `--runner --v2 --resume`. If a native start or
 delivery effect is unknown, Factory holds rather than replaying the write or
 skipping to the next issue.
+
+### Resuming after a reload
+
+In the original session, use `/workloom:factory <run-id> --resume` or
+`/workloom:factory owner/repo#123 --resume`. Use an exact run ID if the issue
+owner is ambiguous. Resume preserves the admitted endpoint, actor, checkout,
+branch, PR and remaining budgets. It attaches to live work, resumes the same
+interrupted native run, or reserves one successor for a verified settled hold.
+An unchanged validated draft resumes at the unfinished review or delivery
+gate, not at Plan or Build. Moved revisions invalidate only the affected
+evidence; unknown writes are reconciled, not repeated.
+
+After provider registration, Factory checks a bounded page of this session's
+own runs once. Only a provider-disconnected halt with native resume eligibility,
+verified zero live workers and current authority can resume automatically.
+Automatic recovery never prompts or starts a replacement. If only an earlier
+native dialog was lost, explicit resume can ask once for the original job and
+endpoint. It cannot replace revoked authority or approve a different endpoint.
+Inspect the exact run's status for its phase, recovery state and any remaining
+hold. An uncertain resume receipt refers to the same run; do not start again.
 
 `/workloom:factory release <batch-id> #<issue>` explicitly removes a settled
 active member after confirming its identity and effects. This keeps its
@@ -158,9 +180,9 @@ in-flight guard is not a host/process-isolation guarantee.
   callback supplies arguments, not necessarily verified human origin.
   The accepted confirmation supplies consent; generated flags, messages and
   saved references do not. An unavailable or rejected confirmation leaves
-  the run unstarted. Keep the owning extension loaded for a confirmed run:
-  if the live confirmation is lost on reload, the runner holds rather than
-  replaying it. Same-item continuations preserve the endpoint, owner, original
+  the run unstarted. After a restart, a current durable confirmation can be
+  reused. Missing or unverifiable confirmation holds rather than replaying the
+  original command. Same-item continuations preserve the endpoint, owner, original
   request, branch, checkout, and repair budget.
 - The runner pins supported regular root policy files and verified absences
   from the exact base tree. It evaluates supported sidecars with the bundled

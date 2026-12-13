@@ -23,6 +23,7 @@ const lifecycle = [
   '#277 settled failures still repair once and unchanged passing inputs reuse controller Test',
   '#277 concurrent or unknown validation cannot launch another command for the same worktree',
   '#277 a passing cache entry cannot replace missing execution ownership evidence',
+  '#241 automatic recovery shares the active batch member claim with explicit batch resume',
   'an existing serial panel resumes under its original owner bytes and without a scheduling pin',
   'pre-rename public and Enterprise runs resume the original candidate with their pinned owners',
   'a pre-host kickoff resumes against its exact pinned owners, without loosening the digest',

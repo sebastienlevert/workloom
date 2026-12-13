@@ -4,6 +4,7 @@ import { githubHost, githubRoot } from '../../../../skills/setup-repo/scripts/gi
 import { issueSelector, normalizeFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidence.mjs';
+import { RecoveryHold, resumeNativeAttempt, resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
 import { readBaseIntegrations, verifyOwnedIntegration } from './base-integration.mjs';
 import { resetBatchFence, resetBatchRetired } from './reset-fence.mjs';
 
@@ -351,7 +352,8 @@ export function createBatchController({ session, journal, realityFactory, prepar
       Number.isSafeInteger(run.attempt) && (!run.workflowName || run.workflowName === workflowName),
     `Exact native run detail is unavailable for #${active.issue}.`);
     if (detail.status !== run.status || detail.attempt !== undefined && detail.attempt !== run.attempt) return null;
-    return { ...run, liveAgentCount: detail.liveAgentCount };
+    return { ...run, liveAgentCount: detail.liveAgentCount, canResume: detail.canResume ?? run.canResume,
+      revision: detail.revision ?? run.revision };
   };
   const terminal = (native) => native?.liveAgentCount === 0 && ['completed', 'cancelled'].includes(native.status);
   const claimTransition = (batch, active, record, kind, released) => {
@@ -447,7 +449,9 @@ export function createBatchController({ session, journal, realityFactory, prepar
       (record && journal.read(`${record.repairItem.key}:batch-published-pr`)?.pr) ?? (active?.scope &&
       deliveryLedger(journal, active.scope).read().find(({ intent }) => intent.runId === record?.runId)?.intent.pr);
     const resultStatus = native?.runId === record?.runId ? native?.result?.status ?? null : null;
-    const reason = hold?.reason ??
+    const recovery = native?.runId === record?.runId && native && (resumeReceipt(journal, native) ??
+      journal.read(`v2:run:${native.runId}:recovery:${native.attempt}:auto-hold`));
+    const reason = hold?.reason ?? recovery?.reason ?? (resultStatus === 'blocked' ? native.result.blocker : undefined) ??
       (!active && !completed.length ? batch.holds[order[0]] : undefined) ??
       (active?.scope && !record ? 'Active reservation has no verified native start receipt; do not retry admission.' :
         record && !native ? 'Exact native run is unavailable.' : undefined);
@@ -516,13 +520,20 @@ export function createBatchController({ session, journal, realityFactory, prepar
           await checkBatchPrerequisites(batch, active.scope, completed, realityFactory, signal);
           const hold = await checkMode();
           requireEvidence(!hold, hold?.reason);
+          const before = await verifyRecoveryEffects({ journal, record: { ...record, scope: active.scope }, native,
+            reality: realityFactory, signal });
+          requireEvidence(!before.merged, 'Delivery settled during recovery; inspect the current batch without replay.');
           await observe({ batch, original: batch.request });
           requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this resume.');
-          requireEvidence(journal.claim(`${key}:resume:${slot}:${record.attempt}:${native.attempt}:${native.revision ?? 'unknown'}`,
-            { runId: record.runId }), 'The exact native resume is already reserved; inspect its current state.');
-          signal?.throwIfAborted();
-          const resumed = await session.workflow.resume(record.runId, { notifyOnComplete: true, logPhaseNames: false });
-          requireEvidence(resumed?.runId === record.runId, 'Native resume receipt does not match the original batch run.');
+          const result = await resumeNativeAttempt({ session, journal, native, batchId: batch.id, signal, verifyCurrent: async () => {
+            const latest = await readNative(active, record);
+            requireEvidence(latest && !resetBatchFence(journal, batch.id) && readAdmission(active.scope, batch.request)?.runId === record.runId &&
+              (!latest.liveAgentCount || ['running', 'pending'].includes(latest.status)),
+            'The native attempt or its original batch ownership changed before resume.');
+            await observe({ batch, original: batch.request });
+            return latest;
+          } });
+          requireEvidence(!result.reason, result.reason);
           return 'watch';
         }
         if (native.result?.status === 'queued') return 'wait';
@@ -635,7 +646,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
         blocking.set(batch.id, {});
         return state;
       } catch (error) {
-        const reason = error instanceof BatchHold ? error.message :
+        const reason = error instanceof BatchHold || error instanceof RecoveryHold ? error.message :
           signal?.aborted ? 'Factory batch observation was cancelled; resume the original batch.' :
             'Factory batch evidence or native receipt could not be verified; inspect the same batch without replay.';
         const hold = { reason, ...(error.order && { order: error.order }), ...(error.waiting && { waiting: true }) };

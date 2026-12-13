@@ -16,6 +16,8 @@ import { createReality } from './reality.mjs';
 import { canContinuePlanHold, planProgressText } from './plan.mjs';
 import { BatchHold, batchForMember, checkBatchPrerequisites, issueSelector, readBatchPosition, verifyBatchMember } from './batch.mjs';
 import { resetBatchFence, resetRunFence, resetRunRetired } from './reset-fence.mjs';
+import { activeStatus, providerDisconnected, readRecoveryAttempt, RecoveryHold, resumableStatus, resumeNativeAttempt,
+  resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
 // Strict Git ref check (leading alphanumeric, no control chars, no option-like leading '-', no '..' or '.lock').
@@ -87,6 +89,15 @@ function latestV2Attempt(attempts) {
   return attempts.at(-1) ?? { attempt: 0, reservation: null, record: null };
 }
 
+const v2NativeEntry = /^v2:kickoff:.+#[1-9]\d*(?::attempt-[1-9]\d*:native)?$/;
+export function findV2Run(journal, runId) {
+  const { entries, incomplete } = journal.scanEntries((key) => v2NativeEntry.test(key));
+  const matches = entries.filter(({ key, value }) => value?.runId === runId && value.scope &&
+    key === (key.endsWith(':native') ? attemptNativeKey(v2IssueKey(value.scope), value.attempt) : v2IssueKey(value.scope)));
+  if (incomplete || matches.length > 1) throw new BatchHold('Factory cannot verify a unique journal owner for this run ID.');
+  return matches[0]?.value;
+}
+
 const endpointOf = (scope) => scope.endpoint ?? 'draft';
 const isPausedQueue = (scope, journal) => {
   const rows = deliveryLedger(journal, scope).read();
@@ -137,11 +148,15 @@ const factoryMessage = (row) => typeof row.data?.content === 'string'
   && /^\/(?:workloom:)?factory\s+([^\r\n]+)$/.exec(row.data.content.trim());
 const continuationSelector = (text) => typeof text === 'string' && !/[\r\n]/.test(text) &&
   /^[ \t]*(\S+)[ \t]+--continue[ \t]*$/.exec(text)?.[1];
-function continuesIssue(text, scope) {
-  const selector = continuationSelector(text);
+const resumeSelector = (text) => typeof text === 'string' && !/[\r\n]/.test(text) &&
+  /^[ \t]*(\S+)[ \t]+--resume[ \t]*$/.exec(text)?.[1];
+function continuesIssue(text, scope, matchesRun) {
+  const selector = continuationSelector(text) || resumeSelector(text);
   if (!selector || !scope) return false;
   const target = issueSelector(selector, /^#?\d+$/.test(selector) ? scope : undefined);
-  return target?.host === githubHost(scope.host) && target.repository === scope.repository.toLowerCase() && target.issue === scope.issue;
+  return target ? Boolean(resumeSelector(text)) ||
+    target.host === githubHost(scope.host) && target.repository === scope.repository.toLowerCase() && target.issue === scope.issue :
+    matchesRun?.(selector, scope) === true;
 }
 const revokesRequest = (row) => rootEvent(row) && row.type === 'user.message' && !row.data?.isAutopilotContinuation &&
   typeof row.data?.content === 'string' &&
@@ -155,13 +170,25 @@ async function requestEvents(session) {
   return events;
 }
 
-function checkRequestCurrent(events, index, scope, request, readSelection) {
+function checkRequestCurrent(events, index, scope, request, readSelection, matchesRun) {
   const isRead = (text) => {
     if (typeof text !== 'string') return false;
     if (text.trim() === '--status' || /^--reset[ \t]+--dry-run$/.test(text.trim())) return true;
-    try { if (factoryStartOptions(text).dryRun) return true; } catch { /* Not a fresh start. */ }
+    try {
+      if (factoryStartOptions(text).dryRun) return true;
+      if (!readSelection) {
+        const checkout = { host: githubHost(scope.host), repository: scope.repository };
+        const start = normalizeFactoryStart(text, checkout);
+        // A separate single-item admission does not revoke this one.
+        if (!start.batch && start.issues.length === 1 && v2IssueKey(start.issues[0]) !== v2IssueKey(scope)) return true;
+      }
+    } catch { /* Not a fresh start. */ }
     return readSelection ? readSelection(text) :
-      continuesIssue(text, scope) || ['resume', 'status'].includes(requestSelection(text, scope)?.action);
+      continuesIssue(text, scope, matchesRun) || (() => {
+        const selection = requestSelection(text, scope);
+        return selection?.action === 'status' || selection?.action === 'resume' &&
+          (selection.endpoint === scope.endpoint || !/(?:\s--(?:draft|ready|merge|mode))(?:\s|$)/.test(text));
+      })();
   };
   const subsequent = events.slice(index + 1);
   const superseded = subsequent.some((row, position) => {
@@ -183,7 +210,7 @@ function checkRequestCurrent(events, index, scope, request, readSelection) {
   if (superseded) throw new FactoryAuthorityHold('Original Factory request was stopped, replaced, or is no longer verifiably current.');
 }
 
-function fullRequest(events, { session, scope, action, original, expectedInvocation }) {
+function fullRequest(events, { session, scope, action, original, expectedInvocation, matchesRun }) {
   const unified = expectedInvocation !== undefined || Boolean(original);
   const index = events.findLastIndex((event) => userFactoryEvent(event) && (original ? event.id === original.id :
     requestSelection(event.data.arguments, scope, unified)?.action === action));
@@ -193,7 +220,7 @@ function fullRequest(events, { session, scope, action, original, expectedInvocat
   if (!request?.id || (expectedInvocation !== undefined && request.invocation?.trim() !== expectedInvocation) ||
       selection?.endpoint !== scope.endpoint || selection.action !== action ||
       original && digest(request) !== digest(original)) return;
-  checkRequestCurrent(events, index, scope, request);
+  checkRequestCurrent(events, index, scope, request, undefined, matchesRun);
   return request;
 }
 
@@ -208,7 +235,7 @@ function batchRead(text, batch) {
   if (!batch || typeof text !== 'string' || /[\r\n]/.test(text)) return false;
   const tokens = text.trim().split(/\s+/);
   if (tokens.length === 1 && tokens[0] === '--status') return true;
-  const alias = continuationSelector(text);
+  const alias = continuationSelector(text) || resumeSelector(text);
   let selector = alias;
   if (tokens.length === 2 && ['status', 'resume'].includes(tokens[0])) selector = tokens[1];
   else if (tokens.length === 3 && ['release', 'resume-member'].includes(tokens[0])) {
@@ -239,12 +266,13 @@ export async function observeV2BatchRequest({ session, original, batch }) {
 }
 
 export class FactoryAuthorityHold extends Error {}
+class FactoryConfirmationMissing extends FactoryAuthorityHold {}
 
 export const factoryCommandName = 'workloom-factory';
 
 export function createV2RequestAuthority(journal, { now = Date.now, confirm = elicitFactoryDecision } = {}) {
-  let nativeCommand, supplemental;
-  const batchConfirmations = new Map();
+  let nativeCommand;
+  const supplemental = new Map();
   const recent = (time) => Number.isFinite(time) && now() >= time && now() - time <= 300_000;
   const matches = (request, scope, action, unified) => {
     const selection = requestSelection(request.invocation, scope, unified);
@@ -257,6 +285,46 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
   };
   const scopeIdentity = ({ host, repository, issue, endpoint, actor, base, branch, worktree, backend, authorityRef }) =>
     digest([githubHost(host), repository.toLowerCase(), issue, endpoint, actor.toLowerCase(), base, branch, worktree, backend, authorityRef]);
+  const confirmationKey = (request) => `v2:confirmation:${digest([request.sessionId, request.id])}`;
+  const matchesRun = (id, scope) => {
+    const run = findV2Run(journal, id);
+    return run && (scopeIdentity(run.scope) === scopeIdentity(scope) || v2IssueKey(run.scope) !== v2IssueKey(scope));
+  };
+  const checkCurrent = (events, index, scope, request) => checkRequestCurrent(events, index, scope, request, undefined, matchesRun);
+  const replacedByNativeCommand = (events, index, scope, requestId) => {
+    if (!nativeCommand || nativeCommand.request.id === requestId ||
+        events.findIndex(({ id }) => id === nativeCommand.anchor) < index) return false;
+    try {
+      const start = normalizeFactoryStart(nativeCommand.request.invocation, { host: githubHost(scope.host), repository: scope.repository });
+      return start.issues.some((target) => v2IssueKey(target) === v2IssueKey(scope));
+    } catch { return true; }
+  };
+  function verifyOriginalAnchor(events, session, scope, original) {
+    if (original.sessionId !== session.sessionId || !matches(original, scope, original.action, true)) {
+      throw new FactoryAuthorityHold('Original Factory endpoint, session or issue does not match this recovery.');
+    }
+    const pin = journal.read(confirmationKey(original));
+    if (pin?.version === 2) {
+      if (pin.request !== digest(original) || pin.scope !== scopeIdentity(scope)) {
+        throw new FactoryAuthorityHold('Original Factory confirmation scope differs from this admission.');
+      }
+      return anchorIndex(events, pin.anchor);
+    }
+    const index = events.findIndex((event) => userFactoryEvent(event) && event.id === original.id);
+    const following = index < 0 ? [] : events.slice(index + 1);
+    const command = following.find((event) => rootEvent(event) && (event.type === 'user.message' || userFactoryEvent(event)));
+    if (pin?.version === 1 && events[index]?.data.arguments === undefined && command?.type === 'user.message' &&
+        !command.data?.isAutopilotContinuation && factoryMessage(command)?.[1] === original.invocation) return events.indexOf(command);
+    // Older native command callbacks were not persisted. The exact admitted job proves
+    // ownership for a new dialog, not consent; require its whole session history to remain current.
+    if (pin?.version === 1 && /^[a-f0-9-]{36}$/.test(original.id)) {
+      const { record, reservation } = latestV2Attempt(readV2Attempts(journal, v2IssueKey(scope)));
+      const start = events.findIndex((event) => rootEvent(event) && event.type === 'session.start');
+      if (start >= 0 && [record, reservation].every((row) => row?.admission?.request &&
+          digest(row.admission.request) === digest(original) && scopeIdentity(row.scope) === scopeIdentity(scope))) return start;
+    }
+    throw new FactoryAuthorityHold('The original native Factory command cannot be verified in this session history.');
+  }
 
   return {
     async command(session, context) {
@@ -294,21 +362,20 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       const events = await requestEvents(session);
       const explicitIndex = events.findLastIndex(userFactoryEvent);
       const nativeIndex = nativeCommand ? events.findIndex(({ id }) => id === nativeCommand.anchor) : -1;
-      const batchConfirmation = batchConfirmations.get(original?.batchId);
-      if (batchConfirmation?.renewed) {
-        if (digest(batchConfirmation.request) !== digest(original) || original.sessionId !== session.sessionId) {
-          throw new BatchHold('Renewed authority does not match the original batch.');
-        }
-        checkRequestCurrent(events, anchorIndex(events, batchConfirmation.anchor), batch, original, (text) => batchRead(text, batch));
-        return original;
-      }
-      if (original?.source) {
-        if (!batchConfirmation || digest(batchConfirmation.request) !== digest(original) ||
-            original.sessionId !== session.sessionId ||
-            nativeCommand?.request.id !== batchConfirmation.nativeCommandId) {
+        if (original?.source) {
+          const receipt = journal.read(`${confirmationKey(original)}:batch`);
+          if (!receipt) {
           throw new BatchHold('Original Factory batch confirmation is no longer verifiable.');
         }
-        checkRequestCurrent(events, anchorIndex(events, batchConfirmation.anchor), batch, original,
+          if (receipt.version !== 1 || receipt.request !== digest(original) || receipt.batch !== digest(batch) ||
+              original.sessionId !== session.sessionId) {
+            throw new BatchHold('The retained confirmation does not match the exact original Factory batch.');
+          }
+          const index = anchorIndex(events, receipt.anchor);
+          if (nativeCommand && nativeCommand.request.id !== original.id && nativeIndex >= index) {
+            throw new BatchHold('A newer native Factory command replaced the batch request.');
+          }
+          checkRequestCurrent(events, index, batch, original,
           (text) => batchRead(text, batch));
         return original;
       }
@@ -353,7 +420,12 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
         throw new BatchHold('Factory batch merge was not confirmed. No native run was started.');
       }
       invocation.signal?.throwIfAborted();
-      batchConfirmations.set(batch.id, { request: batch.request, anchor: original.anchor, nativeCommandId });
+      const current = await requestEvents(session);
+      checkRequestCurrent(current, anchorIndex(current, original.anchor), batch, batch.request, (text) => batchRead(text, batch));
+      invocation.signal?.throwIfAborted();
+      if (!journal.claim(`${confirmationKey(batch.request)}:batch`, {
+        version: 1, request: digest(batch.request), batch: digest(batch), anchor: original.anchor,
+      })) throw new BatchHold('The exact batch confirmation is already reserved; inspect its status.');
     },
     async recoverBatch({ session, batch, action, issue, signal }) {
       if (batch.request.sessionId !== session.sessionId || session.capabilities?.ui?.elicitation !== true ||
@@ -367,6 +439,9 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
         if (events.slice(original + 1).some((row) => revokesRequest(row) ||
             rootEvent(row) && row.type === 'session.snapshot_rewind')) {
           throw new BatchHold('The original batch authority was revoked or rewound; no merge recovery was started.');
+        }
+        if (!journal.claim(`${confirmationKey(batch.request)}:batch-renewal`, { batch: digest(batch), anchor })) {
+          throw new BatchHold('Native confirmation was already requested for this batch; inspect its original recovery.');
         }
       }
       const target = `${githubRoot(batch)} as ${batch.actor.login} (batch ${batch.id})`;
@@ -382,27 +457,41 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       signal?.throwIfAborted();
       const current = await requestEvents(session);
       checkRequestCurrent(current, anchorIndex(current, anchor), batch, batch.request, (text) => batchRead(text, batch));
-      if (!release) batchConfirmations.set(batch.id, { request: batch.request, anchor, renewed: true });
+      signal?.throwIfAborted();
+      if (!release && !journal.claim(`${confirmationKey(batch.request)}:batch`, {
+        version: 1, request: digest(batch.request), batch: digest(batch), anchor,
+      })) throw new BatchHold('The exact batch recovery confirmation is already reserved; inspect its status.');
     },
     async observe(input) {
       const { session, scope, action, original, invocation, expectedInvocation } = input;
       const unified = expectedInvocation !== undefined || Boolean(original);
       const events = await requestEvents(session);
       if (original?.source === 'native-confirmation') {
-        if (!supplemental || digest(original) !== digest(supplemental.request) ||
-            original.sessionId !== session.sessionId || scopeIdentity(scope) !== supplemental.scope ||
-            !matches(original, scope, action, unified) ||
-            (nativeCommand && nativeCommand.request.id !== supplemental.nativeCommandId)) {
-          throw new FactoryAuthorityHold('The original Factory confirmation is no longer available in this extension session.');
+        const live = supplemental.get(original.id);
+        if (!live) {
+          const originalIndex = verifyOriginalAnchor(events, session, scope, original);
+          if (replacedByNativeCommand(events, originalIndex, scope, original.id)) {
+            throw new FactoryAuthorityHold('A newer native Factory command replaced the original request.');
+          }
+          checkCurrent(events, originalIndex, scope, original);
+          throw new FactoryConfirmationMissing('The original Factory confirmation is no longer available; explicit resume needs native confirmation for the original job.');
         }
-        checkRequestCurrent(events, anchorIndex(events, supplemental.anchor), scope, original);
+        if (digest(original) !== digest(live.request) || original.sessionId !== session.sessionId ||
+            scopeIdentity(scope) !== live.scope || !matches(original, scope, action, unified)) {
+          throw new FactoryAuthorityHold('The original Factory confirmation is no longer available for this scope.');
+        }
+        const index = anchorIndex(events, live.anchor);
+        if (replacedByNativeCommand(events, index, scope, original.id)) {
+          throw new FactoryAuthorityHold('A newer native Factory command replaced the original request.');
+        }
+        checkCurrent(events, index, scope, original);
         return original;
       }
       const nativeIndex = nativeCommand && events.findIndex(({ id }) => id === nativeCommand.anchor);
       const explicitIndex = events.findLastIndex(userFactoryEvent);
       if (original || ((!nativeCommand || nativeIndex < explicitIndex) &&
           events[explicitIndex]?.data.arguments !== undefined)) {
-        const request = fullRequest(events, input);
+        const request = fullRequest(events, { ...input, matchesRun });
         if (request) {
           if (nativeCommand && nativeIndex >= 0 && events.findIndex(({ id }) => id === request.id) <= nativeIndex) {
             throw new FactoryAuthorityHold('A newer native Factory command replaced the original request.');
@@ -432,16 +521,17 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
         }
         request = { id: event.id, invocation: args, sessionId: session.sessionId, action };
         anchor = command.id;
-        checkRequestCurrent(events, explicitIndex, scope, request);
+        checkCurrent(events, explicitIndex, scope, request);
       }
       if (expectedInvocation !== undefined && request.invocation.trim() !== expectedInvocation) {
         throw new FactoryAuthorityHold('Proposed arguments differ from the original Factory request.');
       }
-      checkRequestCurrent(events, anchorIndex(events, anchor), scope, request);
+      checkCurrent(events, anchorIndex(events, anchor), scope, request);
       if (session.capabilities?.ui?.elicitation !== true || typeof session.ui?.elicitation !== 'function') {
         throw new FactoryAuthorityHold('This host did not supply verified Factory arguments or a native confirmation dialog.');
       }
-      if (!journal.claim(`v2:confirmation:${digest([session.sessionId, request.id])}`, { version: 1 })) {
+      const confirmed = { ...request, source: 'native-confirmation' };
+      if (!journal.claim(confirmationKey(confirmed), { version: 2, request: digest(confirmed), scope: scopeIdentity(scope), anchor })) {
         throw new FactoryAuthorityHold('This Factory request already used its confirmation. Check status before issuing a new command.');
       }
       await input.beforeConfirm?.();
@@ -456,15 +546,51 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       if (answer.state !== 'answered' || answer.selection !== mode) {
         throw new FactoryAuthorityHold('Factory delivery was not confirmed. No native run was started.');
       }
-      const confirmed = { ...request, source: 'native-confirmation' };
       invocation.signal?.throwIfAborted();
       const current = await requestEvents(session);
-      checkRequestCurrent(current, anchorIndex(current, anchor), scope, confirmed);
+      checkCurrent(current, anchorIndex(current, anchor), scope, confirmed);
       if (nativeCommand?.request.id !== nativeCommandId) {
         throw new FactoryAuthorityHold('A newer native Factory command replaced the original request.');
       }
-      supplemental = { request: confirmed, scope: scopeIdentity(scope), anchor, nativeCommandId };
+      supplemental.set(confirmed.id, { request: confirmed, scope: scopeIdentity(scope), anchor });
       return confirmed;
+    },
+    async renew({ session, scope, original, native, invocation }) {
+        if (original.source !== 'native-confirmation' || invocation.sessionId !== session.sessionId || invocation.agentId ||
+          session.capabilities?.ui?.elicitation !== true || typeof session.ui?.elicitation !== 'function') {
+        throw new FactoryConfirmationMissing('This host cannot renew native confirmation for the exact original Factory job.');
+      }
+      const events = await requestEvents(session);
+      const index = verifyOriginalAnchor(events, session, scope, original);
+      checkCurrent(events, index, scope, original);
+      const exactResume = events.slice(index + 1).findLast((row) => {
+        if (!rootEvent(row) || row.data?.isAutopilotContinuation) return false;
+        const raw = userFactoryEvent(row) ? row.data.arguments : row.type === 'user.message' && factoryMessage(row)?.[1];
+        const selector = resumeSelector(raw) || continuationSelector(raw);
+        if (!selector) return requestSelection(raw, scope)?.action === 'resume';
+        const issue = issueSelector(selector, /^#?\d+$/.test(selector) ? scope : undefined);
+        return selector === native.runId || issue && v2IssueKey(issue) === v2IssueKey(scope);
+      });
+      const key = `v2:resume-confirmation:${digest([original.id, scopeIdentity(scope), native.runId, native.attempt, exactResume?.id ?? null])}`;
+      if (!journal.claim(key, { version: 1 })) {
+        throw new FactoryConfirmationMissing('Native confirmation was already requested for this attempt; no new work started.');
+      }
+      const answer = await confirm(session, `Resume Factory v2 run ${native.runId} for ${githubRoot(scope)}/issues/${scope.issue} ` +
+        `as ${scope.actor}, with its original ${scope.endpoint} endpoint, checkout, branch and budgets? ` +
+        'No scope or gate changes are authorized.', [
+        { id: 'confirm', title: `Resume the original ${scope.endpoint} job` }, { id: 'hold', title: 'Do not resume' },
+      ]);
+      if (answer.state !== 'answered' || answer.selection !== 'confirm') {
+        throw new FactoryConfirmationMissing('Factory recovery was not confirmed. No native work was dispatched.');
+      }
+      invocation.signal?.throwIfAborted();
+      const latest = await requestEvents(session);
+      const anchor = events[index].id;
+      if (replacedByNativeCommand(latest, anchorIndex(latest, anchor), scope, original.id)) {
+        throw new FactoryAuthorityHold('A newer native Factory command replaced the original request.');
+      }
+      checkCurrent(latest, anchorIndex(latest, anchor), scope, original);
+      supplemental.set(original.id, { request: original, scope: scopeIdentity(scope), anchor });
     },
   };
 }
@@ -648,6 +774,8 @@ function reportRun(native, record, journal) {
   return {
     engine: 'v2', runId: native.runId, nativeStatus: native.status,
     issue: `${githubRoot(record.scope)}/issues/${record.scope.issue}`, endpoint: record.scope.endpoint,
+    ...(native.currentPhase?.title && { phase: native.currentPhase.title }),
+    reuse: { branch: record.scope.branch, worktree: record.scope.worktree, backend: record.scope.backend },
     result: native.result ?? null,
     ...(record.decisionSuccessor && { continuation: record.decisionSuccessor }),
     ...(readDecision(journal, record.runId) && { decision: decisionStatus(journal, readDecision(journal, record.runId)) }),
@@ -657,8 +785,9 @@ function reportRun(native, record, journal) {
 
 export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality, boundedPlan = 2,
   observeRequest = observeV2Request,
-  verifyActor = (scope, signal) => createReality(scope).readDeliveryActor({ signal }),
-  batchAdmission, batchPolicyPin, batchRecovery, resumeAlias, foreignOwner = () => false,
+  verifyActor = (scope, signal) => realityFactory(scope).readDeliveryActor({ signal }),
+  batchAdmission, batchPolicyPin, batchRecovery, foreignOwner = () => false,
+  renewRequest, observeBatch, automatic = false, selectedRun, listedRevision,
 }) {
   const action = args.action;
   assert(['start', 'status', 'resume', 'promote', 'continue'].includes(action), `Unsupported Factory v2 action "${action}"`);
@@ -1004,16 +1133,25 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     } });
   }
 
+  if (action === 'resume') assert(Object.entries(args).every(([key, value]) => value === undefined ||
+    ['action', 'engine', 'host', 'repository', 'issue', 'runId'].includes(key)), 'Resume cannot change the original endpoint or execution settings.');
+  const selected = args.runId && (selectedRun ?? findV2Run(journal, args.runId));
+  if (args.runId && !selected) return null;
   const target = { repository: args.repository, issue: args.issue, host: storedGitHubHost(args.host) };
   assert(isCanonicalGitHubRepository(target.repository) && Number.isSafeInteger(target.issue) && target.issue > 0,
     'Exact repository and issue are required');
   const baseKey = v2IssueKey(target);
+  assert(!selected || baseKey === v2IssueKey(selected.scope), 'The selected native run belongs to a different issue or repository.');
   const attempts = readV2Attempts(journal, baseKey);
   const latest = latestV2Attempt(attempts);
   if (!latest.record) return latest.reservation ? {
     engine: 'v2', status: 'admission-uncertain',
     report: `Factory v2 attempt ${latest.attempt} has no verified native receipt. Inspect session runs; do not retry an uncertain start.`,
   } : null;
+  if (selected && selected.runId !== latest.record.runId &&
+      (automatic || !selected.repairItem || selected.repairItem.key !== latest.record.repairItem?.key || resetRunFence(journal, selected.runId))) {
+    return { engine: 'v2', status: 'blocked', runId: selected.runId, reason: 'This run is not the current attempt of the selected Factory job.' };
+  }
   if (resetRunFence(journal, latest.record.runId)) {
     const retired = resetRunRetired(journal, latest.record.runId);
     return { engine: 'v2', runId: latest.record.runId, endpoint: latest.record.scope.endpoint,
@@ -1021,8 +1159,12 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       reason: retired ? 'This Factory run was reset and cannot continue.' : 'Factory reset is reconciling this run; it cannot continue.' };
   }
 
-  const native = await session.workflow.getRun(latest.record.runId);
+  let native = await session.workflow.getRun(latest.record.runId);
   assert(native?.runId === latest.record.runId, 'Native run identity differs from the admission receipt');
+  if (action === 'status') {
+    try { native = await readRecoveryAttempt(session.workflow, native.runId, workflowV2Name); }
+    catch { /* Keep status available even when current native detail is unavailable. */ }
+  }
   if (action === 'continue') {
     assert(args.engine === 'v2' && typeof args.host === 'string' && /^[a-f0-9]{64}$/.test(args.requestId ?? '') &&
       Object.keys(args).every((key) => ['action', 'engine', 'host', 'repository', 'issue', 'requestId'].includes(key)),
@@ -1054,12 +1196,14 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const hold = await executionModeHold(session);
     if (hold) return hold;
     const detail = await session.workflow.getRunDetail(native.runId);
-    if (['paused', 'halted', 'error'].includes(native.status) && detail?.runId === native.runId &&
-        detail.status === native.status && detail.liveAgentCount === 0) {
-      invocation.signal?.throwIfAborted();
-      const resumed = await session.workflow.resume(native.runId, { notifyOnComplete: true, logPhaseNames: false });
-      assert(resumed?.runId === native.runId, 'Resumed decision boundary differs from the original run.');
-      const reported = reportRun(resumed, latest.record, journal);
+    if (resumableStatus(native.status) && detail?.runId === native.runId &&
+        detail.status === native.status && detail.liveAgentCount === 0 && detail.canResume === true) {
+      const read = () => readRecoveryAttempt(session.workflow, native.runId, workflowV2Name);
+      const current = await read();
+      const resumed = await resumeNativeAttempt({ session, journal, native: current,
+        signal: invocation.signal, verifyCurrent: read });
+      const reported = reportRun(resumed.native, latest.record, journal);
+      if (resumed.reason) return { ...reported, status: 'blocked', reason: resumed.reason };
       return { ...reported, report: `${reported.report}\n\nReopened only to settle the durable boundary after interruption. Invoke continue again once settled.` };
     }
     assert((native.status === 'completed' && native.result?.decision?.id === request.id ||
@@ -1105,33 +1249,221 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       ...(repairItem ? { repairItem } : { maxIterations: legacyMaximum + legacyAllowance, predecessorRunIds }) };
     return admit({ session, journal, workflowV2, baseKey, attempt, workflowArgs, record });
   }
+  const { record } = latest;
+  const { scope, admission } = record;
+  const signal = invocation?.signal;
+  const recoveryKey = `v2:run:${native.runId}:recovery:${native.attempt}`;
+  const retainedMerge = journal.read(`${recoveryKey}:merged`);
+  if (retainedMerge) return reportRun({ ...native, status: 'completed', result: retainedMerge }, record, journal);
+  const held = (reason, kind = 'held', current = native) => {
+    const view = reportRun(current, record, journal);
+    return { ...view, status: 'blocked', reason, recovery: kind, report: `${view.report}\n\nRecovery held: ${reason}` };
+  };
+  const settledHold = native.status === 'completed' && ['blocked', 'pending-ci'].includes(native.result?.status) &&
+    native.result.runId === native.runId && native.result.issue === scope.issue &&
+    native.result.endpoint === scope.endpoint &&
+    (!native.result.planHold || canContinuePlanHold(native.result.planHold.kind, native.result.planHold.round, record.planSettings?.maximum));
+  const original = admission?.request;
+  const verifyOwner = () => {
+    const current = latestV2Attempt(readV2Attempts(journal, baseKey));
+    if (!latest.reservation || digest(current) !== digest(latest) || resetRunFence(journal, record.runId) ||
+        ![latest.reservation, record].every((row) => digest(row.scope) === digest(scope) &&
+          digest(row.admission ?? null) === digest(admission ?? null) &&
+          digest(row.repairItem ?? null) === digest(record.repairItem ?? null) &&
+          digest(row.validationSettings ?? null) === digest(record.workflowArgs?.validationSettings ?? null)) ||
+        original?.sessionId !== session.sessionId || !Number.isSafeInteger(admission.actor?.id)) {
+      throw new RecoveryHold('Original Factory reservation, authority or current owner could not be verified.');
+    }
+    if (original.batchId) {
+      if (!automatic) throw new RecoveryHold('Use the original Factory batch to resume this member.');
+      return verifyBatchMember(journal, scope, original, record.releasedBatchMember, record.batchPolicyPin);
+    }
+    if (batchForMember(journal, scope) || foreignOwner(scope)) throw new RecoveryHold('A different Factory owner now controls this issue.');
+  };
+  const readAuthority = async (batch) => {
+    const observed = batch ? await observeBatch?.({ batch, original }) :
+      await observeRequest({ session, scope, action: original.action, original });
+    if (!observed || digest(observed) !== digest(original)) throw new RecoveryHold('Original Factory authority does not match this job.');
+  };
+  const readActor = async (batch) => {
+    const actor = await verifyActor(scope, signal);
+    if (actor?.id !== admission.actor.id || actor.login?.toLowerCase() !== scope.actor.toLowerCase() ||
+        actor.writeAccess !== true || batch && actor.role !== batch.actor.role) {
+      throw new RecoveryHold('GitHub actor or repository access changed from the original Factory job.');
+    }
+  };
+  if (action === 'status') {
+    if (activeStatus(native.status) || readDecision(journal, native.runId)) return reportRun(native, record, journal);
+    const observed = journal.read(`${recoveryKey}:auto-hold`);
+    const receipt = resumeReceipt(journal, native);
+    if (receipt?.reason) return held(receipt.reason, receipt.status);
+    if (observed) return held(observed.reason, observed.kind);
+    if (resumableStatus(native.status) || settledHold) {
+      if (resumableStatus(native.status) && native.canResume !== true) {
+        return held('Copilot has not verified that this exact native attempt is resumable.');
+      }
+      try { await readAuthority(verifyOwner()); }
+      catch (error) {
+        if (error instanceof FactoryConfirmationMissing) return held(error.message, 'confirmation-required');
+        if (error instanceof FactoryAuthorityHold || error instanceof RecoveryHold) return held(error.message);
+        return held('Factory could not verify the current original authority.');
+      }
+      const view = reportRun(native, record, journal);
+      const recovery = settledHold ? 'settled-hold' : 'interruption';
+      return { ...view, recovery, report: `${view.report}\n\nUse resume for the exact run ID or issue to continue the original ${scope.endpoint} job.` };
+    }
+  }
+
   if (action === 'resume') {
-    if (readDecision(journal, native.runId)) return reportRun(native, latest.record, journal);
-    const resumable = ['paused', 'halted', 'error'].includes(native.status);
-    if (resumeAlias && !resumable) return reportRun(native, latest.record, journal);
-    assert(resumable, `Factory v2 run ${latest.record.runId} is ${native.status}, not resumable`);
-    const { scope, admission } = latest.record;
-    assert(latest.reservation && digest(latest.reservation.scope) === digest(scope) &&
-      digest(latest.reservation.admission ?? null) === digest(admission ?? null) &&
-      (!admission || admission.request.sessionId === session.sessionId),
-      'Original Factory reservation or owner could not be verified.');
-    const hold = await executionModeHold(session);
-    if (hold) return hold;
-    invocation?.signal?.throwIfAborted();
-    const resumed = await session.workflow.resume(latest.record.runId, { notifyOnComplete: true, logPhaseNames: false });
-    assert(resumed?.runId === latest.record.runId, 'Resumed native run differs from the admission receipt');
-    return {
-      engine: 'v2',
-      runId: resumed.runId,
-      nativeStatus: resumed.status,
-      issue: `${githubRoot(latest.record.scope)}/issues/${latest.record.scope.issue}`,
-      endpoint: latest.record.scope.endpoint,
-      result: resumed.result ?? null,
-      report: formatV2Status(resumed, latest.record, journal),
+    if (readDecision(journal, native.runId) || activeStatus(native.status) || native.result?.status === 'merged') {
+      return reportRun(native, record, journal);
+    }
+    const rememberHold = (reason, kind) => {
+      if (automatic) journal.claim(`${recoveryKey}:auto-hold`, { reason, kind });
+      return held(reason, kind);
     };
+    if (automatic && native.status !== 'halted') return rememberHold('Only a provider-disconnected halt is eligible for automatic recovery.');
+    if (!settledHold && !resumableStatus(native.status) && native.result?.status !== 'queued') {
+      return reportRun(native, record, journal);
+    }
+    try {
+      const batch = verifyOwner();
+      const read = () => readRecoveryAttempt(session.workflow, native.runId, workflowV2Name);
+      const current = await read();
+      if (current.attempt !== native.attempt || current.status !== native.status) return reportRun(current, record, journal);
+      native = current;
+      if (automatic && current.revision !== listedRevision) {
+        throw new RecoveryHold('The native attempt changed since the provider recovery snapshot.');
+      }
+      if (automatic && (current.failureMismatch || !providerDisconnected(current.failure, native.runId))) {
+        throw new RecoveryHold('Native halt was not attributed to the Factory provider disconnect.');
+      }
+      if (current.liveAgentCount !== 0) throw new RecoveryHold('Native workers are live or their settlement is unknown.');
+      if (automatic && current.canResume !== true) throw new RecoveryHold('Copilot reports that this exact native attempt is not resumable.');
+      const effects = () => verifyRecoveryEffects({ journal, record, native: current, reality: realityFactory, signal, automatic });
+      const observed = await effects();
+      if (observed.merged) {
+        journal.claim(`${recoveryKey}:merged`, observed.merged);
+        return reportRun({ ...current, status: 'completed', result: observed.merged }, record, journal);
+      }
+      if (!settledHold && current.canResume !== true) throw new RecoveryHold('Copilot reports that this exact native attempt is not resumable.');
+      const hold = await executionModeHold(session);
+      if (hold) throw new RecoveryHold(hold.reason);
+      await readActor(batch);
+      try { await readAuthority(batch); }
+      catch (error) {
+        if (!(error instanceof FactoryConfirmationMissing) || automatic || !renewRequest) throw error;
+        await renewRequest({ session, scope, original, native: current, invocation });
+        const afterConfirmation = await effects();
+        if (afterConfirmation.merged) throw new RecoveryHold('Delivery changed during confirmation; inspect the exact current run.');
+        await readActor(batch);
+      }
+      if (batch) {
+        const io = realityFactory(batch);
+        const baseSha = await io.readRemoteRef(scope.base, signal);
+        if (await io.readBatchPolicy({ base: scope.base, baseSha }, signal) !== record.batchPolicyPin) {
+          throw new RecoveryHold('Trusted target policy changed from the original Factory batch admission.');
+        }
+        await checkBatchPrerequisites(batch, scope, readBatchPosition(journal, batch).completed, realityFactory, signal);
+      }
+      const verifyCurrent = async () => {
+        await readActor(batch);
+        await readAuthority(batch);
+        const detail = await read();
+        verifyOwner();
+        if (detail.status === current.status && (detail.liveAgentCount !== 0 || !settledHold && detail.canResume !== true) ||
+            automatic && detail.status === 'halted' && (detail.failureMismatch || !providerDisconnected(detail.failure, detail.runId))) {
+          throw new RecoveryHold('Native attempt activity or halt identity changed during recovery.');
+        }
+        return detail;
+      };
+      if (!settledHold) {
+        const outcome = await resumeNativeAttempt({ session, journal, native: current,
+          batchId: batch?.id, automatic, signal, verifyCurrent });
+        if (outcome.reason) return rememberHold(outcome.reason, outcome.status);
+        return { ...reportRun({ ...current, ...outcome.native }, record, journal), recovery: outcome.status };
+      }
+      const previousArgs = record.workflowArgs;
+      if (automatic || !record.repairItem || !previousArgs || record.reconcileOnly ||
+          digest(previousArgs.scope) !== digest(scope) || digest(previousArgs.admission) !== digest(admission) ||
+          digest(previousArgs.repairItem) !== digest(record.repairItem)) {
+        throw new RecoveryHold('Settled hold has no verified reusable execution settings; inspect the original job.');
+      }
+      const beforeStart = await verifyCurrent();
+      if (beforeStart.attempt !== current.attempt || beforeStart.revision !== current.revision || beforeStart.status !== current.status) {
+        return reportRun(beforeStart, record, journal);
+      }
+      signal?.throwIfAborted();
+      const attempt = latest.attempt + 1;
+      const nextAdmission = { ...admission, attempt };
+      const repairItem = { ...record.repairItem, attempt, predecessor: native.runId };
+      const { runId: _runId, workflowArgs: _args, createdAt: _created, ...prior } = record;
+      const next = { ...prior, attempt, admission: nextAdmission, repairItem, recoveredFrom: native.runId };
+      if (!journal.claim(attemptReservationKey(baseKey, attempt), { ...next, reservedAt: Date.now() })) {
+        const racing = latestV2Attempt(readV2Attempts(journal, baseKey)).record;
+        return racing && racing.runId !== native.runId ? reportRun(await session.workflow.getRun(racing.runId), racing, journal) :
+          held('A same-item successor is already reserved. Inspect this job; do not dispatch again.', 'uncertain');
+      }
+      const result = await admit({ session, journal, workflowV2, baseKey, attempt, record: next,
+        workflowArgs: { ...previousArgs, admission: nextAdmission, repairItem } });
+      return { ...result, recovery: 'successor', recoveredFrom: native.runId,
+        report: `${result.report}\n\nReusing ${native.result.pr ? `PR #${native.result.pr}, ` : ''}the original checkout, branch and completed evidence subject to current revisions and gates.` };
+    } catch (error) {
+      signal?.throwIfAborted();
+      const racing = latestV2Attempt(readV2Attempts(journal, baseKey));
+      if (racing.attempt > latest.attempt) {
+        return racing.record ? reportRun(await session.workflow.getRun(racing.record.runId), racing.record, journal) :
+          held('A same-item successor is reserved without a verified native receipt; do not retry.', 'uncertain');
+      }
+      if (resumableStatus(native.status)) {
+        try {
+          const now = await session.workflow.getRun(native.runId);
+          if (now?.runId === native.runId && (activeStatus(now.status) || now.attempt > native.attempt)) {
+            return { ...reportRun(now, record, journal), recovery: 'attached' };
+          }
+        } catch { /* Keep the more specific recovery hold below. */ }
+      }
+      const reason = error instanceof RecoveryHold || error instanceof FactoryAuthorityHold || error instanceof BatchHold
+        ? sanitizeText(error.message) : 'Factory could not verify current GitHub, checkout or native recovery evidence.';
+      return rememberHold(reason, error instanceof FactoryConfirmationMissing ? 'confirmation-required' : error.kind);
+    }
   }
 
   return reportRun(native, latest.record, journal);
+}
+
+export function createV2ProviderRecovery(options) {
+  let pass;
+  return () => pass ??= (async () => {
+    const { session, journal, signal } = options;
+    if (typeof session.workflow?.listRuns !== 'function' || typeof session.workflow?.getRunDetail !== 'function') return [];
+    const limit = 16;
+    const page = await session.workflow.listRuns({ limit });
+    if (!Array.isArray(page?.runs)) throw new RecoveryHold('Host could not verify the session-local Factory runs.');
+    const { entries, incomplete } = journal.scanEntries((key) => v2NativeEntry.test(key));
+    if (incomplete) throw new RecoveryHold('Factory journal ownership is incomplete; no automatic recovery was dispatched.');
+    const owned = new Map();
+    for (const { key, value } of entries) {
+      if (value?.runId && value.scope &&
+          key === (key.endsWith(':native') ? attemptNativeKey(v2IssueKey(value.scope), value.attempt) : v2IssueKey(value.scope))) {
+        owned.set(value.runId, owned.has(value.runId) ? null : value);
+      }
+    }
+    return Promise.all(page.runs.filter((row) =>
+      row.workflowName === workflowV2Name && row.status === 'halted' && owned.get(row.runId)?.admission?.request.sessionId === session.sessionId)
+      .slice(-limit)
+      .map(async ({ runId, revision }) => {
+        const selectedRun = owned.get(runId);
+        const { repository, issue, host } = selectedRun.scope;
+        try {
+          const result = await handleV2Action({ ...options, automatic: true, selectedRun, listedRevision: revision,
+            args: { action: 'resume', runId, repository, issue, host }, invocation: { sessionId: session.sessionId, signal } });
+          return { runId, ...result };
+        } catch {
+          return { runId, status: 'blocked', reason: 'Exact native run or its Factory ownership is unavailable.' };
+        }
+      }));
+  })();
 }
 
 export function findV2Record(journal, target) {

@@ -39,6 +39,8 @@ the [executor contract](references/executor-contract.md), not another batch.
 /workloom:factory --reset
 /workloom:factory --reset --dry-run
 /workloom:factory #227 --continue
+/workloom:factory #227 --resume
+/workloom:factory <run-id> --resume
 /workloom:factory status <batch-id>
 /workloom:factory resume <batch-id>
 ```
@@ -64,7 +66,7 @@ which runs were retired, which pending entries were dropped, and any holds.
 Do not retry uncertain cancellation, change the issue queue elsewhere, remove
 project artifacts, or start replacement work.
 
-For exactly one issue reference or batch ID followed by `--continue`, call
+For exactly one issue reference, exact v2 run ID, or batch ID followed by `--resume` or `--continue`, call
 `workloom_factory_runner` with only `{ "action": "resume", "continuationTarget": "<target>" }`.
 Pass the target as written; do not ask for an opaque batch ID when the user gives
 any original member issue. An issue already delivered, pending, active, or still

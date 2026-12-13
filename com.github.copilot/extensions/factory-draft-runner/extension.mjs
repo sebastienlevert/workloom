@@ -62,5 +62,19 @@ const batchObservation = new AbortController();
 session.on('session.shutdown', () => batchObservation.abort());
 handle = createController({ session, journal, workflow, workflowV2, nativeAssessmentSupport,
   v2RequestObserver: authority.observe, v2BatchObserver: authority.observeBatch, v2ConfirmBatch: authority.confirmBatch,
-  v2RecoverBatch: authority.recoverBatch,
+  v2RecoverBatch: authority.recoverBatch, v2RenewRequest: authority.renew,
   v2BatchSignal: batchObservation.signal });
+
+// joinSession() resolves after the host has registered this provider's workflows.
+void handle.recoverProvider().then(async (runs) => {
+  for (const run of runs) {
+    const next = run.reason ? `held: ${run.reason}` :
+      run.result?.status === 'merged' ? 'delivery reconciled as merged.' :
+        run.recovery === 'resumed' ? 'resumed the same native run.' : 'kept the current native state; no replacement was started.';
+    await session.log(`Factory v2 recovery (${run.runId}): ${next}`);
+  }
+}).catch(async () => {
+  if (!batchObservation.signal.aborted) {
+    await session.log('Factory v2 automatic recovery could not verify its session-local runs. Use exact run status or explicit resume.');
+  }
+}).catch(() => {});
