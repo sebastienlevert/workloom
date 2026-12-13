@@ -5,6 +5,7 @@ import { issueSelector, normalizeFactoryStart } from '../../../../skills/factory
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidence.mjs';
 import { readBaseIntegrations, verifyOwnedIntegration } from './base-integration.mjs';
+import { resetBatchFence, resetBatchRetired } from './reset-fence.mjs';
 
 export class BatchHold extends Error {}
 const requireEvidence = (ok, reason) => { if (!ok) throw new BatchHold(reason); };
@@ -14,8 +15,21 @@ export const issueIdentity = ({ host, repository, issue }) => `${githubHost(host
 const label = ({ host, repository, issue }) => `${githubRoot({ host, repository })}/issues/${issue}`;
 const batchKey = (id) => `v2:batch:${id}`;
 const memberKey = (target) => `v2:batch-member:${digest(issueIdentity(target))}`;
+function memberReservation(journal, target) {
+  let key = memberKey(target);
+  const seen = new Set();
+  for (let entry; (entry = journal.read(key));) {
+    const { batchId } = entry;
+    requireEvidence(idPattern.test(batchId) && !seen.has(batchId) && seen.size < 100,
+      'Factory batch ownership history is ambiguous.');
+    if (!resetBatchRetired(journal, batchId)) return { key, batchId };
+    seen.add(batchId);
+    key = `${memberKey(target)}:after:${batchId}`;
+  }
+  return { key };
+}
 export const batchForMember = (journal, target) => target?.repository && Number.isSafeInteger(target.issue)
-  ? journal.read(memberKey(target))?.batchId : undefined;
+  ? memberReservation(journal, target).batchId : undefined;
 
 export { issueSelector };
 
@@ -213,6 +227,7 @@ function releasedMember(journal, batch, issue) {
 }
 
 export function verifyBatchMember(journal, scope, request, released, policyPin) {
+  requireEvidence(!resetBatchFence(journal, request.batchId), 'Factory reset fenced this batch; it cannot dispatch or continue.');
   const batch = journal.read(batchKey(request.batchId));
   requireEvidence(batch?.version === 1 && batch.id === request.batchId && digest(batch.request) === digest(request) &&
     batchForMember(journal, scope) === batch.id, 'Original Factory batch membership or authority changed.');
@@ -409,6 +424,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
     requireEvidence(policy === active.policyPin, 'Trusted target policy changed from the original batch admission.');
     const hold = await checkMode();
     requireEvidence(!hold, hold?.reason);
+    requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this recovery.');
     await ensureAuthority(batch, signal);
     const current = await readNative(active, record);
     requireEvidence(terminal(current) && current.attempt === native.attempt && current.revision === native.revision,
@@ -453,11 +469,13 @@ export function createBatchController({ session, journal, realityFactory, prepar
     const key = batchKey(batch.id);
     for (let pass = 0; pass <= batch.issues.length; pass++) {
       signal?.throwIfAborted();
+      requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this batch; it cannot advance.');
       const { slot, completed, deliveries, active, removed = [] } = readBatchPosition(journal, batch);
       if (slot === batch.issues.length) return 'done';
       requireEvidence(batch.issues.every((target) => batchForMember(journal, target) === batch.id),
         'Batch member reservation is incomplete or belongs to another admission.');
       await ensureAuthority(batch, signal, resume ? 'resume' : undefined);
+      requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this batch; it cannot advance.');
       if (active) {
         if (active.delivered) {
           await checkActor(batch, signal);
@@ -465,6 +483,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
             exact: active.delivered, signal });
           requireEvidence(proof && digest(proof) === digest(active.delivered),
             `Historical delivery for #${active.issue} could not be reverified.`);
+          requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this batch settlement.');
           journal.claim(`${key}:settled:${slot}`, { reservation: digest(active), delivery: proof });
           continue;
         }
@@ -475,6 +494,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
         await checkActor(batch, signal);
         const outcome = await observed(`Could not reverify delivery and closure for #${active.issue}.`, () =>
           settledDelivery({ journal, batch, active, record, native, io: realityFactory(batch), signal }), signal);
+        requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this batch settlement.');
         if (outcome) {
           journal.claim(`${key}:settled:${slot}`, { reservation: digest(active), delivery: outcome });
           continue;
@@ -483,6 +503,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
           const proof = await realityFactory(batch).readHistoricalBatchDelivery({ issue: active.issue, base: batch.base, signal });
           if (proof) {
             await verifyEffects(batch, active, record, signal, { historical: proof });
+            requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this batch settlement.');
             claimTransition(batch, active, record, 'adopt');
             journal.claim(`${key}:settled:${slot}`, { reservation: digest(active), delivery: proof });
             continue;
@@ -496,6 +517,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
           const hold = await checkMode();
           requireEvidence(!hold, hold?.reason);
           await observe({ batch, original: batch.request });
+          requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this resume.');
           requireEvidence(journal.claim(`${key}:resume:${slot}:${record.attempt}:${native.attempt}:${native.revision ?? 'unknown'}`,
             { runId: record.runId }), 'The exact native resume is already reserved; inspect its current state.');
           signal?.throwIfAborted();
@@ -538,6 +560,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
       requireEvidence(!scope || idPattern.test(policyPin), `Could not verify the original target policy pin for #${issue}.`);
       await observe({ batch, original: batch.request });
       signal?.throwIfAborted();
+      requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this batch before the next reservation.');
       requireEvidence(!scope || !foreignOwner(scope), `Issue #${issue} already has a native delivery owner.`);
       const graphFingerprint = digest(graph);
       saveGraph(`${key}:graph:${slot}:${graphFingerprint}`, graph);
@@ -592,6 +615,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
       current.revision === native.revision, 'Native ownership changed during release confirmation.');
     await verifyEffects(batch, target, record, signal);
     signal?.throwIfAborted();
+    requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this release.');
     claimTransition(batch, target, record, 'release');
     const release = { slot, reservation: digest(target), runId: record.runId, attempt: record.attempt, nativeAttempt: native.attempt };
     requireEvidence(journal.claim(`${key}:release:${issue}`, release) ||
@@ -600,6 +624,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
   }
 
   function drive(batch, signal, action, issue) {
+    if (resetBatchFence(journal, batch.id)) return Promise.resolve('hold');
     const current = transitions.get(batch.id);
     if (current) return action && (current.action !== action || current.issue !== issue)
       ? current.promise.then(() => drive(batch, signal, action, issue)) : current.promise;
@@ -634,6 +659,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
     const runner = (async () => {
       let backoff = 100;
       while (true) {
+        if (resetBatchFence(journal, batch.id)) return;
         await sleep(backoff, signal);
         const state = await drive(batch, signal);
         if (state === 'done' || state === 'hold') return;
@@ -691,8 +717,11 @@ export function createBatchController({ session, journal, realityFactory, prepar
       'A Factory owner appeared during preflight; no new batch was admitted.');
       saveGraph(`${key}:original`, graph);
       requireEvidence(journal.claim(key, batch), 'This Factory batch admission is already reserved; use status.');
-      for (const target of issues) requireEvidence(journal.claim(memberKey(target), { batchId: id }),
-        `Issue #${target.issue} was concurrently claimed; this batch is held without launching work.`);
+      for (const target of issues) {
+        const member = memberReservation(journal, target);
+        requireEvidence(!member.batchId && journal.claim(member.key, { batchId: id }),
+          `Issue #${target.issue} was concurrently claimed; this batch is held without launching work.`);
+      }
       const state = await drive(batch, signal);
       if (state === 'wait' || state === 'watch') watch(batch);
       return view(batch);
@@ -709,6 +738,12 @@ export function createBatchController({ session, journal, realityFactory, prepar
     requireEvidence(batch?.version === 1 && batch.id === id && batch.request?.batchId === id &&
       batch.request.sessionId === session.sessionId && digest([session.sessionId, batch.request.id]) === id,
       'Factory v2 batch was not found in the original owning session.');
+    if (resetBatchFence(journal, id)) {
+      const retired = resetBatchRetired(journal, id);
+      return { engine: 'v2', batchId: id, status: retired ? 'reset' : 'blocked',
+        reason: retired ? 'This batch was reset and cannot continue.' : 'Factory reset is reconciling this batch; it cannot continue.',
+        dropped: retired?.pending ?? [] };
+    }
     if (args.action === 'resume' || memberControl) {
       requireEvidence(!memberControl || batch.issues.some(({ issue }) => issue === args.issue),
         'No matching member in the original batch.');

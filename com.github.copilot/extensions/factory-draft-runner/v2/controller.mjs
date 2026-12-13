@@ -15,6 +15,7 @@ import { formatDecisionStatus } from './progress.mjs';
 import { createReality } from './reality.mjs';
 import { canContinuePlanHold, planProgressText } from './plan.mjs';
 import { BatchHold, batchForMember, checkBatchPrerequisites, issueSelector, readBatchPosition, verifyBatchMember } from './batch.mjs';
+import { resetBatchFence, resetRunFence, resetRunRetired } from './reset-fence.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
 // Strict Git ref check (leading alphanumeric, no control chars, no option-like leading '-', no '..' or '.lock').
@@ -157,7 +158,7 @@ async function requestEvents(session) {
 function checkRequestCurrent(events, index, scope, request, readSelection) {
   const isRead = (text) => {
     if (typeof text !== 'string') return false;
-    if (text.trim() === '--status') return true;
+    if (text.trim() === '--status' || /^--reset[ \t]+--dry-run$/.test(text.trim())) return true;
     try { if (factoryStartOptions(text).dryRun) return true; } catch { /* Not a fresh start. */ }
     return readSelection ? readSelection(text) :
       continuesIssue(text, scope) || ['resume', 'status'].includes(requestSelection(text, scope)?.action);
@@ -476,6 +477,8 @@ export async function guardV2Delivery({ ctx, journal, observeRequest = observeV2
     'No verified owning session and original authority for this delivery.');
   const key = v2IssueKey(scope);
   const verifyReservation = () => {
+    assert(!resetRunFence(journal, ctx.runId) && !resetBatchFence(journal, admission.request.batchId),
+      'Factory reset fenced this delivery owner.');
     const latest = latestV2Attempt(readV2Attempts(journal, key));
     assert(latest.attempt === admission.attempt && latest.record?.runId === ctx.runId &&
       latest.reservation && [latest.reservation, latest.record].every((row) =>
@@ -663,6 +666,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
 
   if (action === 'start' || action === 'promote') {
     const scope = bindV2Scope(args.scope);
+    assert(!resetBatchFence(journal, batchAdmission?.id), 'Factory reset fenced this batch.');
     assert(!foreignOwner(scope), 'A legacy Factory admission already owns this issue.');
     assert(batchAdmission ? batchForMember(journal, scope) === batchAdmission.id : !batchForMember(journal, scope),
       'This issue belongs to a Factory v2 batch; use its status or resume.');
@@ -674,7 +678,8 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       args.maxIterations > 0 && args.maxIterations <= 10, 'Factory v2 maxIterations must be between 1 and 10');
     const normalizedPhases = normalizePhaseOverrides(args.phases);
     const baseKey = v2IssueKey(scope);
-    const attempts = readV2Attempts(journal, baseKey);
+    const history = readV2Attempts(journal, baseKey);
+    const attempts = history.filter(({ record }) => !resetRunRetired(journal, record?.runId));
     const latest = latestV2Attempt(attempts);
     assert(!batchAdmission || !latest.attempt || batchRecovery?.runId === latest.record?.runId &&
       latest.record?.batchPolicyPin === batchPolicyPin &&
@@ -692,6 +697,9 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
           endpoint: scope.endpoint,
           report: `Factory v2 start attempt ${uncertain.attempt} was reserved without a verified native runId; inspect session runs before retrying.`,
         };
+      }
+      if (resetRunFence(journal, latest.record.runId)) {
+        throw new BatchHold('Factory reset is reconciling the prior run; it cannot continue or be replaced.');
       }
       const native = previousNative = await session.workflow.getRun(latest.record.runId);
       assert(native?.runId === latest.record.runId, 'Native run identity differs from the admission receipt');
@@ -731,7 +739,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     if (hold) return hold;
     invocation?.signal?.throwIfAborted();
 
-    const nextAttempt = latest.attempt + 1;
+    const nextAttempt = latestV2Attempt(history).attempt + 1;
     const pathKey = (path) => {
       if (win32.isAbsolute(path) && /^[a-z]:/i.test(path)) return win32.normalize(path).replace(/\\+$/, '').toLowerCase();
       return normalize(path).replace(/\/+$/, '');
@@ -809,9 +817,17 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       }
     } else {
       assert(!promoting, 'Promotion requires the original verified draft checkout, actor and branch.');
-      assert(attempts.every(({ record: { scope: prior } }) => prior.authorityRef !== scope.authorityRef &&
+      assert(history.every(({ record: { scope: prior } }) => prior.authorityRef !== scope.authorityRef &&
         prior.branch !== scope.branch && pathKey(prior.worktree) !== pathKey(scope.worktree)),
       'Separate admission requires distinct authority, branch and worktree.');
+      const retired = history.filter(({ record }) => resetRunRetired(journal, record?.runId));
+      if (retired.length) {
+        const io = realityFactory({ ...scope, repoDir: args.repoDir });
+        for (const branch of new Set(retired.map(({ record }) => record.scope.branch))) {
+          const pr = await io.findPrByBranch(branch, invocation.signal);
+          if (pr?.state === 'open') throw new BatchHold(`Reset preserved existing PR #${pr.number}; reconcile it before starting again.`);
+        }
+      }
     }
     const repairItem = previousItem
       ? { ...previousItem.repairItem, predecessor: previousItem.runId, attempt: nextAttempt }
@@ -923,6 +939,8 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     assert(!inheritedPlan || digest(inheritedPlan) === digest(planSettings),
         'Same-item continuation must preserve the admitted Plan round allowance and lenses.');
     const reserveKey = attemptReservationKey(baseKey, nextAttempt);
+    assert(!resetRunFence(journal, latest.record?.runId) && !resetBatchFence(journal, batchAdmission?.id),
+      'Factory reset fenced this owner before admission.');
     assert(!foreignOwner(scope), 'A legacy Factory admission now owns this issue.');
     assert(batchAdmission ? verifyBatchMember(journal, scope, request, batchRecovery?.released) : !batchForMember(journal, scope),
       'Native issue ownership changed before admission.');
@@ -982,6 +1000,12 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     engine: 'v2', status: 'admission-uncertain',
     report: `Factory v2 attempt ${latest.attempt} has no verified native receipt. Inspect session runs; do not retry an uncertain start.`,
   } : null;
+  if (resetRunFence(journal, latest.record.runId)) {
+    const retired = resetRunRetired(journal, latest.record.runId);
+    return { engine: 'v2', runId: latest.record.runId, endpoint: latest.record.scope.endpoint,
+      status: retired ? 'reset' : 'blocked',
+      reason: retired ? 'This Factory run was reset and cannot continue.' : 'Factory reset is reconciling this run; it cannot continue.' };
+  }
 
   const native = await session.workflow.getRun(latest.record.runId);
   assert(native?.runId === latest.record.runId, 'Native run identity differs from the admission receipt');
@@ -1107,7 +1131,7 @@ export function findV2Record(journal, target) {
 }
 
 export function hasV2Admission(journal, target) {
-  return readV2Attempts(journal, v2IssueKey(target)).length > 0;
+  return readV2Attempts(journal, v2IssueKey(target)).some(({ record }) => !resetRunRetired(journal, record?.runId));
 }
 
 export function readV2BatchAdmission(journal, scope, request) {

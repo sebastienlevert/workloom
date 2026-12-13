@@ -17,6 +17,7 @@ import {
 import { createV2Reporter } from './progress.mjs';
 import { assertIntegrationWitness, assertLiveIntegration, integrationScope, readBaseIntegrations,
   verifyOwnedIntegration } from './base-integration.mjs';
+import { resetBatchFence, resetRunFence } from './reset-fence.mjs';
 import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.mjs';
 import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
 import { createReality, PlanDiscoveryError } from './reality.mjs';
@@ -502,6 +503,14 @@ export function defineAutonomousWorkflow({
       const args = ctx.args ?? {};
       const scope = args.scope ?? {};
       const endpoint = scope.endpoint ?? 'draft';
+      const resetFenced = () => resetRunFence(journal, ctx.runId) || resetBatchFence(journal, args.admission?.request.batchId);
+      if (resetFenced()) {
+        return { engine: 'v2', runId: ctx.runId, issue: scope.issue, endpoint, status: 'blocked',
+          blocker: 'Factory reset fenced this run; no source or delivery work may start.' };
+      }
+      const verifyNotReset = () => {
+        if (resetFenced()) throw new CandidateHold('Factory reset fenced this run; no new work may start.');
+      };
       const item = args.repairItem;
       const batchMember = Boolean(args.admission?.request.batchId);
       const candidateVersion = legacyCandidateProtocol ? undefined : candidateEvidenceVersion;
@@ -580,7 +589,8 @@ export function defineAutonomousWorkflow({
       };
       const readAgent = (phase, label, prompt, options, hooks) =>
         callReadOnlyAgent(ctx, label, prompt, options, {
-          ...hooks, now, onFailure: (status, elapsedMs) => reporter.logDiagnostic(phase, status, {
+          ...hooks, beforeAttempt: () => { verifyNotReset(); hooks?.beforeAttempt?.(); },
+          now, onFailure: (status, elapsedMs) => reporter.logDiagnostic(phase, status, {
             model: options.model, reasoningEffort: options.reasoningEffort, elapsedMs, usage: 'complete',
           }),
         });
@@ -934,6 +944,7 @@ export function defineAutonomousWorkflow({
           },
         };
         try {
+          verifyNotReset();
           const sync = await reality.syncBase({ ...checkout, base: scope.base, expectedHead: expected?.headSha ?? decisionBoundary?.headSha,
             expectedBase: decisionBoundary?.baseSha, integration });
           if (integration && sync.status === 'conflicts' && !effect?.result) {
@@ -1036,6 +1047,7 @@ export function defineAutonomousWorkflow({
         }
         ctx.phase('Test');
         const started = now();
+        verifyNotReset();
         const result = await reality.runValidation({ ...options, suite });
         const after = await requireUnchangedCheckout(current, baseSha, 'sync or repair after Test');
         if (after.headTree !== current.headTree || after.baseTree !== current.baseTree) {
@@ -1561,6 +1573,7 @@ export function defineAutonomousWorkflow({
       } else if (itemEvidence?.writes.length || priorDecision || batchMember && candidateRead('batch-created-checkout')) {
         await reality.verifyWorktree(checkout);
       } else {
+        verifyNotReset();
         const created = await reality.ensureWorktree({ ...checkout, base: scope.base, createOnly: batchMember });
         if (batchMember) {
           if (created.worktree !== scope.worktree || created.reused) throw new CandidateHold('Batch checkout creation is not attributable.');
@@ -2085,6 +2098,7 @@ export function defineAutonomousWorkflow({
           repairInputs = { baseSha, inputs: await readInputs() };
         } else if (evidence.phase === 'Test') {
           ctx.phase('Test');
+          verifyNotReset();
           const validation = await reality.runValidation({ ...checkout, baseSha, commands: args.validationCommands });
           if (!validation.ok) {
             nextTask = 'fix-tests';
@@ -2211,6 +2225,7 @@ export function defineAutonomousWorkflow({
               const bounded = Boolean(planReview.handoff);
               const marker = `<!-- workloom:v2-plan:${scope.issue} -->`;
               const body = `## Implementation plan\n\n${bounded ? 'Plan reached its iteration limit without independent acceptance.\n\n' : ''}${plan}`;
+              verifyNotReset();
               const posted = await reality.postCommentIdempotent({
                 number: scope.issue, marker, body, signal: ctx.signal,
                 beforeWrite: async () => {
@@ -2274,6 +2289,7 @@ export function defineAutonomousWorkflow({
               { label, schema: addressSchema, ...cfg.modelOpts }
             );
           const dispatch = async () => {
+            verifyNotReset();
             reporter.logDiagnostic(phaseName, isBuild ? 'Implementing plan' : 'Applying repairs', { ...cfg.modelOpts, usage: 'pending' });
             const workStart = now();
             try {
@@ -2633,6 +2649,7 @@ export function defineAutonomousWorkflow({
             candidateClaim('batch-publication-intent', { headSha, baseSha });
           }
         }
+        verifyNotReset();
         const pushedHead = publishedCandidate?.headSha ?? await reality.pushBranch({ ...checkout, expectedHead: headSha });
         if (pushedHead !== headSha) candidateHold('Pushed head differs from the locally validated revision.');
         const prTitle = conventionalTitle(issue);
@@ -2651,6 +2668,7 @@ export function defineAutonomousWorkflow({
         if (batchMember && !publishedCandidate) {
           await observed('Factory batch PR authority could not be verified', () => authorize('execute'));
         }
+        verifyNotReset();
         pr = publishedCandidate ?? await reality.ensureDraftPr({
           branch: scope.branch,
           base: scope.base,
@@ -3066,6 +3084,7 @@ export function defineAutonomousWorkflow({
           if (batchMember && !reconcileOnly) {
             await observed('Factory batch review publication authority could not be verified', () => authorize('execute'));
           }
+          verifyNotReset();
           const postedReview = await observed('Independent review publication could not be verified', () => reality.postReviewIdempotent({
             pr: pr.number, headSha, marker, body, verify: true, reconcileOnly, signal: ctx.signal,
           }));
@@ -3204,6 +3223,7 @@ export function defineAutonomousWorkflow({
             await observed('Factory batch proof publication authority could not be verified', () => authorize('execute'));
           }
           candidateClaim(proofKey, { marker: proofMarker, hash: proofHash });
+          verifyNotReset();
           const postedProof = await observed('Delivery proof publication could not be verified', () => reality.postCommentIdempotent({
             number: pr.number, marker: proofMarker, body: proofBody, verify: true, signal: ctx.signal,
           }));

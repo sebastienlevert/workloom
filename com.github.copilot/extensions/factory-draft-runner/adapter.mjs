@@ -23,7 +23,7 @@ import { controllerHolds, critiquePageEntry, describeProgress, displayHoldReason
   formatFinish, formatOverview, formatStatus, localTimestamp,
   logEntry, logProgress, predecessorHolds, readUsage } from './progress.mjs';
 import { batchItemId, batchItemResult, bindBatch, runBatch } from './batch.mjs';
-import { chooseCoordinationAction, escalateHold, executionModeHold, legacyAcknowledgementSettled, pendingInput,
+import { chooseCoordinationAction, elicitFactoryDecision, escalateHold, executionModeHold, legacyAcknowledgementSettled, pendingInput,
   settleLegacyBlockedInput } from './human-input.mjs';
 import { observeHoldCheckout } from './hold-checkout.mjs';
 import { boundedReportRead } from './reporting-budget.mjs';
@@ -32,6 +32,8 @@ import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema } from 
 import { bindV2Scope, FactoryAuthorityHold, findV2Record, handleV2Action, hasV2Admission, observeV2BatchRequest,
   observeV2Request, readV2BatchAdmission } from './v2/controller.mjs';
 import { BatchHold, batchForMember, createBatchController, issueSelector } from './v2/batch.mjs';
+import { createFactoryReset } from './v2/reset.mjs';
+import { resetRunRetired } from './v2/reset-fence.mjs';
 import { createReality, defaultExec } from './v2/reality.mjs';
 import { workflowV2Name } from './v2/workflow.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
@@ -1965,7 +1967,8 @@ async function overview(workflow, journal, signal, now) {
   }
   for (const id of foreignIds) if (runs.has(id)) ambiguous.add(id);
   incomplete ||= ambiguous.size > 0;
-  const active = [...runs.values()].filter((run) => activeRun(run) && !ambiguous.has(run.runId));
+  const active = [...runs.values()].filter((run) => activeRun(run) && !ambiguous.has(run.runId) &&
+    !resetRunRetired(journal, run.runId));
   incomplete ||= active.length > activeLimit;
   const admissions = new Map();
   const v2Records = new Map();
@@ -2330,7 +2333,8 @@ export function createController({ session, journal, workflow, workflowV2,
   schedulePanels = true, coordinationEnabled = true, nativeAssessmentSupport, v2RequestObserver, v2VerifyActor,
   v2RealityFactory = createReality, v2PrepareBatch = prepareV2Batch, v2BatchObserver = observeV2BatchRequest,
   resolveCheckout = resolveFactoryCheckout,
-  v2ConfirmBatch = async () => {}, v2RecoverBatch, v2BoundedPlan, v2BatchSleep, v2BatchSignal, now = Date.now }) {
+  v2ConfirmBatch = async () => {}, v2RecoverBatch, v2BoundedPlan, v2BatchSleep, v2BatchSignal,
+  confirmReset = elicitFactoryDecision, now = Date.now }) {
   assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
   assert([0, 1, privateCritiqueVersion, critiqueRoundsVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
   assert(workerRecoveryProtocol === 0 || workerRecoveryProtocol === workerRecoveryVersion, 'Unknown worker recovery protocol');
@@ -2365,7 +2369,32 @@ export function createController({ session, journal, workflow, workflowV2,
       observeRequest: () => v2BatchObserver({ session, batch, original: batch.request }),
     }),
   });
-  return async function handle(args, invocation) {
+  const reset = createFactoryReset({ session, journal, realityFactory: v2RealityFactory, confirm: confirmReset });
+  let controlCalls = 0, resetting = false;
+  return async (args, invocation) => {
+    assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
+    const resetRequest = typeof args?.request === 'string' && /^--reset(?:[ \t]+--dry-run)?$/.test(args.request.trim());
+    if (resetRequest && ['preflight', 'dispatch'].includes(args.action)) {
+      const dispatch = args.action === 'dispatch';
+      assert(Object.keys(args).length === (dispatch ? 3 : 2) &&
+        (!dispatch || /^[a-f0-9]{64}$/.test(args.intakeFingerprint ?? '')), 'Use the exact reset request and its preview fingerprint.');
+      if (resetting || dispatch && controlCalls) throw new BatchHold('Factory control is in flight; inspect ownership before resetting.');
+      if (dispatch) resetting = true;
+      try {
+        return await reset({ signal: invocation.signal, dryRun: args.request.trim() !== '--reset',
+          ...(dispatch && { fingerprint: args.intakeFingerprint }) });
+      } finally {
+        if (dispatch) resetting = false;
+      }
+    }
+    if (resetting && !['overview', 'status'].includes(args?.action)) {
+      throw new BatchHold('Factory reset is reconciling jobs; no new work can be dispatched.');
+    }
+    controlCalls++;
+    try { return await handle(args, invocation); }
+    finally { controlCalls--; }
+  };
+  async function handle(args, invocation) {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
     if (['preflight', 'dispatch'].includes(args?.action)) {
       const dispatch = args.action === 'dispatch';
@@ -2967,5 +2996,5 @@ export function createController({ session, journal, workflow, workflowV2,
       assert(digest(journal.read(`${key}:native`)) === digest(run), 'Native admission receipt differs');
     }
     return statusView(admitted, kickoff, journal, session.workflow, undefined, session);
-  };
+  }
 }

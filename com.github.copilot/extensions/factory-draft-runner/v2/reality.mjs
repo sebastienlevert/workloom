@@ -327,6 +327,12 @@ export function createReality({
     return sha;
   }
 
+  async function readResetPublishedBranch({ worktree, branch, signal }) {
+    const root = await resolveBaseRepo(worktree, signal);
+    await verifyOrigin(root, signal);
+    return readPublishedBranch({ worktree: root, branch, signal });
+  }
+
   async function findPrByBranch(branch, signal) {
     const list = await ghApi(`${repoRoot}/pulls?state=all&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=10`, { signal });
     if (!Array.isArray(list) || !list.length) return null;
@@ -2176,6 +2182,7 @@ export function createReality({
     verifyOrigin,
     readRemoteRef,
     readPublishedBranch,
+    readResetPublishedBranch,
     findPrByBranch,
     readPr,
     ensureWorktree,

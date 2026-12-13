@@ -10,7 +10,7 @@
   "tools": [
     {
       "name": "workloom_factory_runner",
-      "description": "Preview or dispatch the original Factory request; list, inspect or resume existing runs; recover, retry, checkpoint or promote exact supported Factory work.",
+      "description": "Preview or dispatch the original Factory request (including session reset); list, inspect or resume existing runs; recover, retry, checkpoint or promote exact supported Factory work.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
