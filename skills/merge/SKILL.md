@@ -45,7 +45,7 @@ Explicit draft/ready Ship, review, approval and policy files alone grant no merg
    data/schema/permission changes, reversibility/recovery and evidence gaps.
    Use available repository criteria, not an invented score or blanket
    "docs are safe" rule.
-   [The opt-in example](../approve/assets/APPROVALS.md) illustrates a risk matrix;
+   [The opt-in example](../approve/assets/APPROVALS.example.md) illustrates a risk matrix;
    it is not authority or a universal risk appetite. Unknown risk stays unknown.
 4. Evaluate confidence **against the evidence required for that risk**: current
    substantive code review, resolved consequential findings, focused acceptance

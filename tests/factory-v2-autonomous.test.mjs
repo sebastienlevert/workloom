@@ -1397,6 +1397,31 @@ test('createReality pins exact trusted policy presence, type and blob and evalua
   assert.match(changed.reason, /renewed explicit authority/);
 });
 
+test('#203 passive examples do not shadow the root policy or exempt active nested policy', async () => {
+  const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const asset = 'skills/approve/assets/';
+  const examples = ['APPROVALS.example.md', 'APPROVALS.example.yml'].map((name) => [asset + name, read(asset + name)]);
+  const markdown = [['APPROVALS.md', read('APPROVALS.md')]];
+  const passing = ['APPROVALS.yml', read('APPROVALS.yml')];
+  const changed = { filename: `${asset}guide.md`, status: 'modified', additions: 2, deletions: 2 };
+  const packaging = { id: 1, head_sha: HEAD_SHA_1, name: 'packaging', conclusion: 'success', status: 'completed',
+    app: { slug: 'github-actions' }, details_url: PUBLIC_ROOT + '/actions/runs/400/job/401' };
+  const evidence = { ...testEvidence, risk: { value: 'moderate', recovery: 'Revert the candidate commit.' } };
+  for (const [policies, extra, expected] of [
+    [[...markdown, passing, ...examples], {}, true],
+    [[...markdown, ['APPROVALS.yml', testPolicy.replace('comments, seats: 1', 'blocks')], ...examples], {}, /blocked delivery/],
+    [[...markdown, passing, ...examples, [asset + 'APPROVALS.yml', examples[1][1]]], {}, /nested APPROVALS.*active policy filename/],
+    [[...markdown, passing, ...examples, ['approvals.yml', testPolicy]], {}, /Ambiguous trusted policy/],
+    [[...markdown, passing, ...examples], { treeFailure: true }, /Cannot read the base tree/],
+  ]) {
+    const { evaluate, state } = deliveryReality({ policies, changed, checks: [packaging], ...extra });
+    const gate = await evaluate({ evidence });
+    assert.deepEqual(state.effects, []);
+    assert.equal(gate.eligible, expected === true, gate.reason);
+    if (expected !== true) assert.match(gate.reason, expected);
+  }
+});
+
 const installedPolicyFixture = process.env.WORKLOOM_TEST_INSTALLED_POLICY;
 if (['bundled', 'missing'].includes(installedPolicyFixture)) {
   test('installed policy gate fixture', async () => {
