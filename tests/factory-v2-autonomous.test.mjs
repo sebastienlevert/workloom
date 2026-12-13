@@ -23,6 +23,7 @@ import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageW
   from '../com.github.copilot/extensions/factory-draft-runner/v2/candidate-store.mjs';
 import { defineAutonomousWorkflow as currentWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
 import { createV2Reporter } from '../com.github.copilot/extensions/factory-draft-runner/v2/progress.mjs';
+import { PlanHold } from '../com.github.copilot/extensions/factory-draft-runner/v2/plan.mjs';
 import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
 import manifest from '../com.github.copilot/extensions/factory-draft-runner/extension.json' with { type: 'json' };
 
@@ -2309,7 +2310,7 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
         sessionId: session.sessionId, invocation: 'synthetic exact selection', action }),
     });
     const start = (options = {}) => action({ action: 'start', scope, maxIterations: maximum, reviewTopology: 'separate', ...options });
-    const run = async (admission, handler, { pause, planHandler, afterContext, useCurrent, ...args } = {}) => {
+    const run = async (admission, handler, { pause, planHandler, afterContext, useCurrent, resultBoundary, ...args } = {}) => {
       const native = runs.get(admission.runId);
       const { ctx, phases, logs } = makeFakeContext({ ...native.args, ...args }, async (prompt, opts) => {
         if (planHandler && (opts.label.startsWith('v2:plan:') || opts.label.startsWith('v2:plan-review:'))) return planHandler(prompt, opts);
@@ -2320,9 +2321,10 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
       afterContext?.(ctx);
       Object.assign(ctx, { runId: native.runId, session, pause });
       Object.assign(native, { phases, logs });
-      const result = await (workspace
+      const rawResult = await (workspace
         ? defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {}, legacyCandidateProtocol: !modern })
         : useCurrent ? nextWorkflow : workflow).run(ctx);
+      const result = resultBoundary ? resultBoundary(rawResult) : rawResult;
       native.status = 'completed';
       native.canResume = false;
       native.revision++;
@@ -2350,6 +2352,99 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
   });
   const cadenceSymptoms = 'Resume skips a cadence tick and duplicate telemetry repeats the same tick (shared scheduler cursor).';
   const architectureFindingId = (text) => digest(['architecture', text]).slice(0, 16);
+
+function nativeResultBoundary(result) {
+  const persisted = JSON.parse(JSON.stringify(result));
+  assert.deepEqual(result, persisted, 'Native workflow result must not contain nested undefined values.');
+  return persisted;
+}
+
+test('#266 native blocked results survive pre-PR and published-candidate checkout holds', async (t) => {
+  for (const published of [false, true]) await t.test(published ? 'existing PR' : 'after Build, before PR', async () => {
+    const scope = makeScope({ issue: 266 });
+    const blocker = 'Dirty checkout contains an unsupported path.';
+    const fx = beginRepairScenario({
+      scope,
+      initial: published ? {
+        headSha: HEAD_SHA_1, commitsAhead: 1,
+        pr: { number: 101, nodeId: 'PR_101', url: `${PUBLIC_ROOT}/pull/101`, state: 'open',
+          isDraft: true, headSha: HEAD_SHA_1, baseSha: BASE_SHA, headRepoFullName: 'octo/demo' },
+      } : {},
+      gitRuntime(io, state) {
+        return { ...io, async worktreeState(options) {
+          if (state.validateCalls) throw new Error(blocker);
+          return io.worktreeState(options);
+        } };
+      },
+    });
+    const admission = await fx.start();
+    let builds = 0;
+    const result = await fx.run(admission, (_prompt, { label }) => {
+      assert.match(label, /^v2:build:/);
+      builds++;
+      return buildHead(fx.state);
+    }, { resultBoundary: nativeResultBoundary });
+    assert.equal(builds, published ? 0 : 1);
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /Dirty checkout contains an unsupported path\./);
+    assert.equal(result.headSha, HEAD_SHA_1);
+    assert.equal(result.baseSha, BASE_SHA);
+    assert.equal(result.pr ?? null, published ? 101 : null);
+    assert.equal(result.prUrl ?? null, published ? `${PUBLIC_ROOT}/pull/101` : null);
+    assert.equal(result.planUrl ?? null, null);
+    assert.equal(result.reviewUrl ?? null, null);
+    const status = await fx.action({ action: 'status', repository: scope.repository, issue: scope.issue });
+    assert.equal(status.nativeStatus, 'completed');
+    assert.deepEqual(status.result, result);
+    assert.match(status.report, /Dirty checkout contains an unsupported path\./);
+    assert.equal(fx.state.validateCalls, 1);
+    assert.deepEqual([fx.state.pushCalls, fx.state.commentCalls, fx.state.reviews.length,
+      fx.state.readyCalls, fx.state.mergeCalls], [0, 0, 0, 0, 0]);
+  });
+});
+
+test('#266 terminal normalization preserves nested evidence and explicit nulls', async () => {
+  const fx = beginRepairScenario({ scope: makeScope({ issue: 266 }) });
+  const admission = await fx.start();
+  const diagnostic = {
+    source: 'verified fixture observation', absent: undefined, explicit: null,
+    observations: [undefined, { reason: 'Missing capability', reference: undefined }],
+  };
+  const result = await fx.run(admission, () => buildHead(fx.state), {
+    resultBoundary: nativeResultBoundary,
+    afterContext(ctx) {
+      const phase = ctx.phase;
+      ctx.phase = (name, ...args) => {
+        if (name === 'Test') throw new PlanHold('prerequisite', 'Required capability is unavailable.', { diagnostic });
+        return phase(name, ...args);
+      };
+    },
+  });
+  assert.equal(result.status, 'blocked');
+  assert.deepEqual(result.planHold, { kind: 'prerequisite', diagnostic: {
+    source: diagnostic.source, explicit: null, observations: [null, { reason: 'Missing capability' }],
+  } });
+  assert.equal(fx.runs.get(admission.runId).result.blocker, 'Required capability is unavailable.');
+  assert.equal(fx.state.pushCalls, 0);
+});
+
+test('#266 cancellation and host limits still reject instead of returning a blocked result', async (t) => {
+  for (const error of [
+    Object.assign(new Error('Cancelled'), { name: 'AbortError' }),
+    Object.assign(new Error('Host limit reached'), { data: { code: 'workflow_limit_reached' } }),
+  ]) await t.test(error.message, async () => {
+    const fx = beginRepairScenario({
+      scope: makeScope({ issue: 266 }),
+      runValidation() { throw error; },
+    });
+    const admission = await fx.start();
+    await assert.rejects(fx.run(admission, () => buildHead(fx.state), {
+      resultBoundary() { assert.fail('An aborted workflow must not publish a terminal result.'); },
+    }), (actual) => actual === error);
+    assert.equal(fx.runs.get(admission.runId).result, undefined);
+    assert.equal(fx.state.pushCalls, 0);
+  });
+});
 
 function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, candidateRisk, ...overrides } = {}) {
   const events = [];

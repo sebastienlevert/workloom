@@ -626,7 +626,7 @@ export function defineAutonomousWorkflow({
       };
 
       const finish = (fields, mergeRepository) => {
-        const outcome = {
+        const outcome = JSON.parse(JSON.stringify({
           engine: 'v2',
           runId: ctx.runId,
           issue: scope.issue,
@@ -643,7 +643,7 @@ export function defineAutonomousWorkflow({
             ...(planReview.handoff.reviewGaps?.length && { reviewGaps: planReview.handoff.reviewGaps }),
           } }),
           ...(fields.blocker ? { blocker: sanitizeText(fields.blocker) } : {}),
-        };
+        }));
         outcome.report = reporter.formatFinishTable(outcome, mergeRepository);
         try { ctx.log(outcome.report); } catch { /* Best-effort logging. */ }
         return outcome;
