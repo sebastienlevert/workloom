@@ -6,6 +6,7 @@ import { createController, prepareV2Batch } from '../com.github.copilot/extensio
 import { declaredPrerequisites, parseBatchInvocation, readBatchGraph, stableDependencyOrder }
   from '../com.github.copilot/extensions/factory-draft-runner/v2/batch.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
+import { normalizeFactoryStart, routeFactoryStart } from '../skills/factory/scripts/intake.mjs';
 
 const target = { host: 'github.com', repository: 'octo/demo' };
 const ref = (issue) => ({ ...target, issue });
@@ -18,6 +19,7 @@ test('native merge batches resolve bounded ranges and aliases in the original ch
   assert.deepEqual(parse('1-3 #2 Octo/Demo#3 https://github.com/OCTO/DEMO/issues/4 2-5'), [1, 2, 3, 4, 5]);
   assert.deepEqual(parse('octo/demo#42 42'), [42]);
   assert.deepEqual(parse('#2-#3'), [2, 3]);
+  assert.deepEqual(parseBatchInvocation('--ship #2-#3', target), [ref(2), ref(3)]);
   assert.throws(() => parse('1-17'), /range/);
   assert.throws(() => parse('1-16 17'), /16 distinct/);
   assert.throws(() => parse('3-1 2'), /range/);
@@ -29,6 +31,52 @@ test('native merge batches resolve bounded ranges and aliases in the original ch
   assert.throws(() => parse('1 2 --parallel'), /--parallel/);
   assert.throws(() => parse('1 2 --auto'), /--auto/);
   assert.throws(() => parseBatchInvocation('1 2' + flags, {}), /unambiguous/);
+});
+
+test('#235 shared Factory intake preserves scope, endpoint, and finite execution limits', () => {
+  const single = normalizeFactoryStart('--ship #42', target);
+  const legacy = normalizeFactoryStart('octo/demo#42 --runner --v2 --merge', target);
+  for (const key of ['target', 'issues', 'endpoint', 'mode', 'maxAgents', 'selection']) {
+    assert.deepEqual(single[key], legacy[key]);
+  }
+  const enterprise = normalizeFactoryStart('https://git.example.org/OCTO/DEMO/issues/42 --mode ready', target);
+  assert.deepEqual(enterprise.issues, [{ ...target, host: 'git.example.org', issue: 42 }]);
+  assert.equal(enterprise.endpoint, 'ready');
+  const explicit = normalizeFactoryStart('1-3 #2 8 --ship --mode draft --parallel --max-agents 2', target);
+  assert.deepEqual(explicit.issues, [ref(1), ref(2), ref(3), ref(8)]);
+  assert.equal(explicit.endpoint, 'draft');
+  assert.equal(explicit.maxAgents, 2);
+  assert.equal(normalizeFactoryStart('#42 octo/demo#42 --mode draft', target).batch, false);
+  assert.equal(normalizeFactoryStart('octo/demo', target).selection, 'next');
+  const auto = normalizeFactoryStart('octo/demo --auto --limit 3 --project https://github.com/orgs/octo/projects/1', target);
+  assert.equal(auto.endpoint, 'merge');
+  assert.equal(auto.selection, 'auto');
+  assert.equal(auto.limit, 3);
+  assert.match(auto.project, /projects\/1$/);
+  assert.throws(() => normalizeFactoryStart('#42'), /unambiguous checkout/);
+  for (const line of ['#42 --parallel', '#42 --max-agents 2', '#42 --mode draft --merge',
+    '#42 --auto', 'octo/demo --auto --limit 0', '#42 #43 octo/elsewhere#44', '#42 --ship --invented']) {
+    assert.throws(() => normalizeFactoryStart(line, target));
+  }
+});
+
+test('#235 separates a verified native capability gap from unknown authorization or ownership', () => {
+  const decide = (text, facts) => routeFactoryStart(normalizeFactoryStart(text, target), { checkout: target, ...facts });
+  const available = { availability: 'available' };
+  for (const supported of ['#42', '#42 --mode ready', '#42 --merge', '42-43 --ship', '#42 --runner --v2']) {
+    assert.equal(decide(supported, available).route, 'native-v2');
+  }
+  for (const unsupported of ['octo/demo --auto', '42 43 --mode ready', '42 43 --parallel --max-agents 2 --merge']) {
+    assert.equal(decide(unsupported, available).status, 'unsupported');
+    assert.equal(decide(unsupported, available).route, 'skill-led');
+  }
+  assert.equal(decide('#42', { availability: 'absent' }).status, 'unsupported');
+  assert.equal(decide('#42 --runner', available).route, 'native-v1');
+  assert.equal(decide('#42 --skill-led', available).route, 'skill-led');
+  assert.equal(decide('#42 --runner --v2', { availability: 'absent' }).status, 'blocked');
+  assert.equal(decide('#42 --skill-led', { availability: 'denied' }).status, 'blocked');
+  assert.equal(decide('#42', { availability: 'unknown' }).status, 'blocked');
+  assert.equal(decide('#42 --skill-led', { availability: 'absent', owner: 'native-v2' }).status, 'existing');
 });
 
 test('explicit prerequisite records ignore mentions, quotations and code; reject inconsistent links', () => {

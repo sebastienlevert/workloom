@@ -207,6 +207,114 @@ test('#233 refuses conflicting or unbound input and never re-asks a consumed con
   });
 });
 
+function intakeFixture(text, { rootArguments = true, command = false, absent = false } = {}) {
+  const fixture = consentFixture({ includeSkill: !command, full: rootArguments });
+  if (!command) {
+    if (rootArguments) fixture.events[1].data.arguments = text;
+    fixture.events[2].data.content = `/workloom:factory ${text}`;
+  }
+  const target = { host: 'github.com', repository: 'octo/demo' };
+  const env = { target, starts: [], mode: 'interactive' };
+  fixture.session.rpc.mode.get = async () => env.mode;
+  fixture.session.workflow.start = async (_workflow, { args }) => {
+    env.starts.push(args);
+    if (env.uncertain) throw new Error('Native start reply lost');
+    return { runId: 'intake-run', status: 'running' };
+  };
+  const read = async () => ({ id: 17, login: 'alice', writeAccess: true });
+  const handle = createController({
+    session: fixture.session, journal: fixture.journal, ...(!absent && { workflowV2: 'registered-v2' }),
+    resolveCheckout: async () => ({ target: env.target, repoDir: 'E:\\octo\\demo' }),
+    v2PrepareBatch: async () => ({
+      ...env.target, repoDir: 'E:\\octo\\demo', base: 'main', actor: await read(),
+      destination: (_id, issue) => ({ base: 'main', branch: `feat/intake-${issue}`, worktree: `E:\\octo\\intake-${issue}`, issue }),
+    }),
+    v2RealityFactory: () => ({
+      readIssue: async (number) => ({ number, state: 'open' }),
+      verifyBatchDestination: async () => {},
+      readRemoteRef: async () => BASE_SHA,
+    }),
+    v2VerifyActor: read, v2RequestObserver: fixture.authority.observe,
+  });
+  const call = (args) => handle(args, fixture.owner);
+  const preview = (request = text) => call({ action: 'preflight', request });
+  const dispatch = ({ intakeFingerprint }, request = text) => call({ action: 'dispatch', request, intakeFingerprint });
+  return { ...fixture, env, preview, dispatch };
+}
+
+test('#235 unified Factory previews without effects and dispatches each original endpoint exactly once', async (t) => {
+  for (const [text, endpoint] of [['#42', 'draft'], ['#42 --mode ready', 'ready'], ['--ship #42', 'merge']]) {
+    await t.test(endpoint, async () => {
+      const fixture = intakeFixture(text);
+      const selected = await fixture.preview();
+      assert.equal(selected.status, 'ready');
+      assert.equal(selected.route, 'native-v2');
+      assert.equal(selected.endpoint, endpoint);
+      assert.deepEqual(selected.issues, [42]);
+      assert.equal(fixture.env.starts.length, 0);
+      assert.equal(fixture.forms.length, 0);
+      const result = await fixture.dispatch(selected);
+      assert.equal(result.runId, 'intake-run');
+      assert.equal(result.route, 'native-v2');
+      const [{ scope, admission }] = fixture.env.starts;
+      assert.equal(scope.endpoint, endpoint);
+      assert.equal(admission.request.invocation, text);
+      assert.equal(scope.mergeConsent, endpoint === 'merge' ? '--runner --merge' : undefined);
+      assert.equal(fixture.forms.length, 0);
+      assert.equal((await fixture.dispatch(selected)).status, 'existing');
+      assert.equal(fixture.env.starts.length, 1);
+      fixture.events.push({ type: 'skill.invoked', id: 'status', data: { name: 'factory', pluginName: 'workloom',
+        trigger: 'user-invoked', arguments: '--status' } });
+      fixture.events.push({ type: 'skill.invoked', id: 'dry', data: { name: 'factory', pluginName: 'workloom',
+        trigger: 'user-invoked', arguments: '#43 --dry-run' } });
+      assert.deepEqual(await fixture.authority.observe({ session: fixture.session, scope, action: 'start',
+        original: admission.request }), admission.request);
+    });
+  }
+});
+
+test('#235 unified Factory rechecks the exact preview, dry runs, ownership and uncertain admission', async () => {
+  const fixture = intakeFixture('#42 --ship');
+  const first = await fixture.preview();
+  fixture.env.target = { ...fixture.env.target, repository: 'octo/elsewhere' };
+  assert.match((await fixture.dispatch(first)).reason, /changed since preview/);
+  fixture.env.target = first.target;
+  const dry = await fixture.preview('#42 --ship --dry-run');
+  assert.equal(dry.dryRun, true);
+  assert.match((await fixture.dispatch(dry, '#42 --ship --dry-run')).reason, /dry run never/);
+  await assert.rejects(fixture.dispatch(await fixture.preview('#42 --mode ready'), '#42 --mode ready'), /original/);
+  fixture.env.mode = 'plan';
+  assert.equal((await fixture.preview()).status, 'blocked');
+  assert.equal(fixture.env.starts.length, 0);
+  fixture.env.mode = 'interactive';
+  fixture.env.uncertain = true;
+  await assert.rejects(fixture.dispatch(first), /Native start reply lost/);
+  const held = await fixture.preview();
+  assert.equal(held.status, 'existing');
+  assert.equal(held.route, 'native-v2');
+  assert.equal((await fixture.dispatch(first)).status, 'existing');
+  assert.equal(fixture.env.starts.length, 1);
+  const unsupported = await intakeFixture('#42 --ship', { absent: true }).preview();
+  assert.equal(unsupported.status, 'unsupported');
+  assert.equal(unsupported.route, 'skill-led');
+  assert.deepEqual(unsupported.issues, [42]);
+  assert.equal(unsupported.endpoint, 'merge');
+});
+
+test('#235 legacy native command uses shared intake and exactly one scoped confirmation', async () => {
+  const text = 'octo/demo#42 --runner --v2 --merge';
+  const fixture = intakeFixture(text, { command: true });
+  await fixture.command();
+  assert.match(fixture.sent[0].prompt, /action preflight.*action dispatch.*intakeFingerprint/);
+  assert.equal(fixture.env.starts.length, 0);
+  assert.equal(fixture.forms.length, 0);
+  const selected = await fixture.preview();
+  assert.equal((await fixture.dispatch(selected)).runId, 'intake-run');
+  assert.equal(fixture.forms.length, 1);
+  assert.equal((await fixture.dispatch(selected)).status, 'existing');
+  assert.equal(fixture.env.starts.length, 1);
+});
+
 function makeScope(overrides = {}) {
   return {
     host: 'github.com',
@@ -2276,7 +2384,8 @@ function dependencyBatchFixture(t, selection, options = {}) {
   const invoke = async (args) => {
     const request = new AbortController();
     try {
-      const input = args.continuationTarget === undefined ? { engine: 'v2', ...args } : args;
+      const input = args.continuationTarget === undefined && !['preflight', 'dispatch'].includes(args.action)
+        ? { engine: 'v2', ...args } : args;
       return await controller(input, { sessionId: session.sessionId, signal: request.signal });
     } finally {
       request.abort();
@@ -2326,6 +2435,22 @@ function dependencyBatchFixture(t, selection, options = {}) {
     get journal() { return journal; },
     start: () => invoke({ action: 'start', batch: true }) };
 }
+
+test('#235 ordinary sequential merge list uses the existing native dependency queue', async (t) => {
+  const h = dependencyBatchFixture(t, '228 227', { issues: [227, 228] });
+  const request = '228 227 --ship';
+  h.events[0].data.arguments = request;
+  const selected = await h.invoke({ action: 'preflight', request });
+  assert.deepEqual(selected.issues, [228, 227]);
+  assert.equal(selected.route, 'native-v2');
+  assert.deepEqual(h.launches, []);
+  const result = await h.invoke({ action: 'dispatch', request, intakeFingerprint: selected.intakeFingerprint });
+  assert.deepEqual(result.originalOrder, [227, 228]);
+  assert.equal(result.activeIssue, 227, result.reason);
+  assert.deepEqual(h.launches, [[227, BASE_SHA]]);
+  assert.equal((await h.invoke({ action: 'preflight', request })).status, 'existing');
+  assert.equal(h.forms.length, 0);
+});
 
 test('#232 native dependency batch hands off sequentially without another user invocation', async (t) => {
   for (const selection of ['227 228-231', '228-231 227']) await t.test(selection, async (t) => {

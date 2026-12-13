@@ -6289,7 +6289,7 @@ test('Factory overview renderer keeps untrusted display text inside one cell and
   assert(!inlines.some(({ type }) => type === 'html_inline' || type === 'code_inline'));
 });
 
-test('the shared catalog discovers the opt-in Factory runner and the skill routes to the same tool', () => {
+test('the shared catalog exposes one Factory intake and keeps legacy operations', () => {
   const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
   const manifest = JSON.parse(read('../com.github.copilot/extensions/factory-draft-runner/extension.json'));
   assert.deepEqual(manifest.tools.map(({ name }) => name), ['workloom_factory_runner']);
@@ -6301,6 +6301,9 @@ test('the shared catalog discovers the opt-in Factory runner and the skill route
   assert.match(read('../skills/factory/SKILL.md'), /--runner[\s\S]*references\/draft-runner\.md/);
   assert(manifest.tools[0].parameters.properties.action.enum.includes('promote'));
   assert(manifest.tools[0].parameters.properties.action.enum.includes('overview'));
+  assert(manifest.tools[0].parameters.properties.action.enum.includes('preflight'));
+  assert(manifest.tools[0].parameters.properties.action.enum.includes('dispatch'));
+  assert.match(read('../skills/factory/SKILL.md'), /\{ "action": "preflight", "request": "<original arguments>" \}/);
   assert.match(read('../skills/factory/SKILL.md'), /\/workloom:factory --status[\s\S]*\{ "action": "overview" \}/);
   assert.match(read('../skills/factory/SKILL.md'), /--runner --promote --merge/);
   assert.match(read('../skills/factory/references/merge-runner.md'), /action: "promote"/);

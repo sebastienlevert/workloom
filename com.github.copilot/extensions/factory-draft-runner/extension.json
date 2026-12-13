@@ -4,19 +4,27 @@
   "commands": [
     {
       "name": "workloom-factory",
-      "description": "Start native Factory v2 for one qualified issue or one explicit sequential merge batch."
+      "description": "Compatibility shortcut for the shared /workloom:factory intake."
     }
   ],
   "tools": [
     {
       "name": "workloom_factory_runner",
-      "description": "List active Workloom workflows; start, inspect or resume an exact run or Factory v2 merge batch; release or recover an exact settled batch member; retry an eligible settled hold; export/adopt a proof checkpoint; reopen a Factory v2 developer decision; or promote a verified single-issue draft.",
+      "description": "Preview or dispatch the original Factory request; list, inspect or resume existing runs; recover, retry, checkpoint or promote exact supported Factory work.",
       "parameters": {
         "type": "object",
         "additionalProperties": false,
         "required": ["action"],
         "properties": {
-          "action": { "type": "string", "enum": ["overview", "start", "status", "resume", "release", "resume-member", "retry", "checkpoint", "continue", "promote"] },
+          "action": { "type": "string", "enum": ["preflight", "dispatch", "overview", "start", "status", "resume", "release", "resume-member", "retry", "checkpoint", "continue", "promote"] },
+          "request": {
+            "type": "string", "minLength": 1, "maxLength": 4096,
+            "description": "Only with preflight or dispatch. Exact original Factory arguments without the slash command. Preflight performs no delivery effects; dispatch admits supported native work only after verifying the original request."
+          },
+          "intakeFingerprint": {
+            "type": "string", "pattern": "^[a-f0-9]{64}$",
+            "description": "Dispatch only: exact fingerprint returned by the preceding read-only preflight."
+          },
           "batch": { "const": true, "description": "Only with action start and engine v2. Verify the original explicit sequential merge selection from the host; supply no other scope or options." },
           "batchId": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Exact original Factory v2 merge batch. For release or resume-member, include only engine v2, this ID, and the exact member issue number." },
           "continuationTarget": { "type": "string", "maxLength": 4096, "description": "Only with action resume and no other fields. For <target> --continue, pass the single original issue reference (any batch member is valid) or exact batch ID as written." },

@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile, validateFactoryConfig } from '../../../skills/factory/scripts/phase-config.mjs';
+import { normalizeFactoryStart, routeFactoryStart } from '../../../skills/factory/scripts/intake.mjs';
 import { githubHost, githubRepoArg, githubRoot, isCanonicalGitHubRepository, parseGitHubRemote, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyLens, consolidatePanel, isPanelHoldReason, lensFormatHold, panelBodyHold, panelBodyLimit, panelIntakeVersion,
   panelDispatchHold, panelFindingGuidance, panelHistoryHold, panelRecoveryHold } from '../../../skills/factory/scripts/review-panel.mjs';
@@ -28,7 +29,8 @@ import { observeHoldCheckout } from './hold-checkout.mjs';
 import { boundedReportRead } from './reporting-budget.mjs';
 import { currentBlockerInstructions, currentBlockerSchema } from './reported-hold.mjs';
 import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema } from './capability-holds.mjs';
-import { bindV2Scope, FactoryAuthorityHold, findV2Record, handleV2Action, hasV2Admission, observeV2BatchRequest, readV2BatchAdmission } from './v2/controller.mjs';
+import { bindV2Scope, FactoryAuthorityHold, findV2Record, handleV2Action, hasV2Admission, observeV2BatchRequest,
+  observeV2Request, readV2BatchAdmission } from './v2/controller.mjs';
 import { BatchHold, batchForMember, createBatchController, issueSelector } from './v2/batch.mjs';
 import { createReality, defaultExec } from './v2/reality.mjs';
 import { workflowV2Name } from './v2/workflow.mjs';
@@ -2339,6 +2341,7 @@ export function createController({ session, journal, workflow, workflowV2,
       ['session.start', 'session.resume', 'session.context_changed'].includes(event.type) && event.data?.context?.cwd);
     return context?.data.context.cwd ?? process.cwd();
   };
+  const legacyOwner = (target) => journal.read(issueKey(target)) || journal.read(promotionKey(target));
   const v2Batch = createBatchController({
     session, journal, realityFactory: v2RealityFactory, bindScope: bindV2Scope, workflowName: workflowV2Name,
     sleep: v2BatchSleep, observationSignal: v2BatchSignal,
@@ -2352,8 +2355,7 @@ export function createController({ session, journal, workflow, workflowV2,
     },
     confirm: (input) => v2ConfirmBatch({ session, ...input }), checkMode: () => executionModeHold(session),
     ...(v2RecoverBatch && { recoverAuthority: (input) => v2RecoverBatch({ session, ...input }) }),
-    foreignOwner: (target) => hasV2Admission(journal, target) || journal.read(issueKey(target)) ||
-      journal.read(promotionKey(target)),
+    foreignOwner: (target) => hasV2Admission(journal, target) || legacyOwner(target),
     readAdmission: (scope, request) => readV2BatchAdmission(journal, scope, request),
     startItem: (batch, scope, policyPin, signal, batchRecovery) => handleV2Action({
       session, journal, workflowV2, batchAdmission: batch, batchPolicyPin: policyPin, batchRecovery,
@@ -2365,6 +2367,79 @@ export function createController({ session, journal, workflow, workflowV2,
   });
   return async function handle(args, invocation) {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
+    if (['preflight', 'dispatch'].includes(args?.action)) {
+      const dispatch = args.action === 'dispatch';
+      assert(typeof args.request === 'string' && (dispatch
+        ? Object.keys(args).length === 3 && /^[a-f0-9]{64}$/.test(args.intakeFingerprint ?? '')
+        : Object.keys(args).length === 2), 'Factory dispatch requires the exact original arguments and its preflight fingerprint.');
+      const cwd = await checkoutDirectory();
+      const { target: checkout, repoDir } = await resolveCheckout(v2RealityFactory, invocation.signal, cwd);
+      let request;
+      try { request = normalizeFactoryStart(args.request, checkout); }
+      catch (error) { throw new BatchHold(error.message); }
+      const { target, issues, endpoint, selection, mode, maxAgents } = request;
+      const owners = new Set(issues.flatMap((issue) => [
+        ...(batchForMember(journal, issue) || hasV2Admission(journal, issue) ? ['native-v2'] : []),
+        ...(legacyOwner(issue) ? ['native-v1'] : []),
+      ]));
+      const installed = typeof session.workflow?.start === 'function' &&
+        (request.route === 'native-v1' ? workflow : workflowV2);
+      const selected = owners.size > 1 ? { status: 'blocked', reason: 'Multiple Factory owners; inspect the exact existing run.' }
+        : routeFactoryStart(request, { availability: installed ? 'available' : 'absent', owner: [...owners][0], checkout });
+      const expectedInvocation = args.request.trim();
+      const intakeFingerprint = digest([session.sessionId, repoDir, checkout, expectedInvocation, request]);
+      const legacyDefault = selected.route === 'native-v1' && !request.batch && !request.endpointExplicit;
+      const preview = { ...selected, target, issues: issues.map(({ issue }) => issue), selection,
+        endpoint: legacyDefault ? null : endpoint, mode, maxAgents, phase: 'intake', intakeFingerprint,
+        ...(legacyDefault && { deliveryDefault: 'trusted-base' }),
+        ...(request.limit && { limit: request.limit }),
+        ...(request.dryRun && { dryRun: true }) };
+      if (dispatch && intakeFingerprint !== args.intakeFingerprint) {
+        return { ...preview, status: 'blocked', reason: 'Factory request or checkout changed since preview; no delivery started.' };
+      }
+      if (!request.dryRun) {
+        const hold = await executionModeHold(session);
+        if (hold) return { ...preview, ...hold };
+      }
+      if (!dispatch) return preview;
+      if (request.dryRun || preview.status !== 'ready' || preview.route !== 'native-v2') {
+        return { ...preview, status: preview.status === 'existing' ? 'existing' : 'blocked',
+          reason: request.dryRun ? 'A dry run never dispatches Factory delivery.' : preview.reason };
+      }
+      if (request.batch) {
+        const result = await v2Batch({ action: 'start', engine: 'v2', batch: true }, invocation, expectedInvocation);
+        return { ...preview, ...result, phase: 'admission' };
+      }
+      const prepared = await v2PrepareBatch(v2RealityFactory, invocation.signal, cwd);
+      if (prepared.host !== target.host || prepared.repository !== target.repository) {
+        throw new BatchHold('Factory checkout changed after selecting the request; no delivery started.');
+      }
+      const [{ issue }] = issues;
+      const authorityRef = digest([session.sessionId, target.host, target.repository, issue, expectedInvocation]);
+      const destination = prepared.destination(authorityRef, issue);
+      const io = v2RealityFactory({ ...target, repoDir: prepared.repoDir });
+      let baseSha;
+      try {
+        const source = await io.readIssue(issue, invocation.signal);
+        if (source.number !== issue || source.state !== 'open') throw new BatchHold('The selected Factory issue is not open.');
+        await io.verifyBatchDestination(destination, invocation.signal);
+        baseSha = await io.readRemoteRef(prepared.base, invocation.signal);
+      } catch (error) {
+        invocation.signal?.throwIfAborted();
+        if (error instanceof BatchHold) throw error;
+        throw new BatchHold('Could not verify the issue, task destination or live base before admission.');
+      }
+      if (legacyOwner(issues[0])) {
+        return { ...preview, status: 'existing', route: 'native-v1', reason: 'A legacy Factory owner now exists; use status or resume.' };
+      }
+      const scope = { ...target, ...destination, baseSha, actor: prepared.actor.login, backend: 'subagent',
+        authorityRef, endpoint, ...(endpoint === 'merge' && { mergeConsent: '--runner --merge' }) };
+      const result = await handleV2Action({ session, journal, workflowV2, args: { action: 'start', scope, repoDir: prepared.repoDir },
+        invocation, realityFactory: v2RealityFactory, boundedPlan: v2BoundedPlan, verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
+        observeRequest: (input) => (v2RequestObserver ?? observeV2Request)({ ...input, expectedInvocation }),
+      });
+      return { ...preview, ...result, status: result.status ?? result.nativeStatus ?? 'unknown', phase: 'admission' };
+    }
     const resumeAlias = args?.continuationTarget !== undefined;
     if (resumeAlias) {
       assert(args.action === 'resume' && Object.keys(args).length === 2 &&
@@ -2397,7 +2472,7 @@ export function createController({ session, journal, workflow, workflowV2,
     if (memberBatch && !['status', 'resume'].includes(args.action)) {
       return { status: 'blocked', reason: 'This issue already belongs to a Factory v2 batch; use its status or resume.' };
     }
-    const v2Options = { session, journal, workflowV2, args, invocation,
+    const v2Options = { session, journal, workflowV2, args, invocation, foreignOwner: legacyOwner,
       observeRequest: v2RequestObserver, verifyActor: v2VerifyActor, realityFactory: v2RealityFactory, resumeAlias };
     if (args?.engine === 'v2' || args?.engine === undefined && args?.action === 'promote' &&
         findV2Record(journal, v2Target) && !journal.read(issueKey(v2Target))) {
@@ -2859,8 +2934,8 @@ export function createController({ session, journal, workflow, workflowV2,
         return { status: 'blocked', reason: 'The original Implement preflight could not be reverified before reservation.' };
       }
     }
-    if ((batch?.issues ?? [target]).some((item) => batchForMember(journal, item))) {
-      return { status: 'blocked', reason: 'A selected issue already belongs to a Factory v2 batch.' };
+    if ((batch?.issues ?? [target]).some((item) => batchForMember(journal, item) || hasV2Admission(journal, item))) {
+      return { status: 'blocked', reason: 'A selected issue already belongs to a Factory v2 admission.' };
     }
     if (!journal.claim(key, kickoff)) {
       if (implementRecovery) return { status: 'blocked', reason: 'The one Implement successor is already reserved. Use status or resume.' };

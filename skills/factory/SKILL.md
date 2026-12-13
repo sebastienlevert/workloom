@@ -4,10 +4,10 @@ description: >
   Deliver an ordered list of GitHub issues or a bounded --auto triaged backlog
   (default at most five admissions). Run sequentially unless explicit --parallel
   --max-agents N is selected. Use Flight Deck coordinator sessions when selected
-  or verified in use, otherwise use subagents. Select --runner for native
-  single-issue delivery, an explicit v1 draft batch, or an explicit sequential
-  v2 dependency batch with `--v2 --merge`. Manual mode
-  defaults to one issue and a draft PR. Select --mode draft or --mode ready for
+  or verified in use on the skill-led route, otherwise use subagents.
+  Supported ordinary starts select the native runner through one shared intake.
+  Legacy --runner remains a compatibility option. Manual mode defaults to one
+  issue and a draft PR. Select --mode draft or --mode ready for
   non-merging delivery. --ship delegates the remaining lifecycle to Ship and
   defaults to gated merge unless a non-merging endpoint is selected. Use --merge
   or legacy --mode merge for policy-gated issue-to-merge delivery. Never imply
@@ -27,44 +27,18 @@ the [executor contract](references/executor-contract.md), not another batch.
 ## Input and authority
 
 ```text
-/factory owner/repo
-/factory owner/repo#123 --mode ready
-/factory owner/repo#123 --runner
-/factory owner/repo#123 --runner --coordination deterministic
-/factory owner/repo#123 --runner --mode draft
-/factory owner/repo#123 --runner --mode ready
-/factory owner/repo#123 --runner --merge
-/factory owner/repo#123 owner/repo#124 --runner
-/factory owner/repo#123 owner/repo#124 --runner --parallel --max-agents 2
-/factory owner/repo#123 --review-lens-concurrency 1
+/workloom:factory owner/repo
+/workloom:factory owner/repo#123
+/workloom:factory owner/repo#123 --mode ready
+/workloom:factory owner/repo#123 --ship
+/workloom:factory 227 228-231 --merge
+/workloom:factory owner/repo#123 owner/repo#124 --parallel --max-agents 2 --ship
+/workloom:factory owner/repo --auto --limit 3
+/workloom:factory owner/repo#123 --dry-run
 /workloom:factory --status
-/factory owner/repo#123 --runner --status
-/factory owner/repo#123 --runner --resume
-/factory owner/repo#123 --runner --retry
-/factory owner/repo#123 --runner --retry --merge
-/factory owner/repo#123 --runner --checkpoint
-/factory owner/repo#123 --runner --continue [--merge]
-/factory owner/repo#123 --runner --promote --merge
-/factory owner/repo#123 --runner --v2
-/factory owner/repo#123 --runner --v2 --merge
-/factory 227 228-231 --runner --v2 --merge
-/factory owner/repo#123 --ship
-/factory owner/repo#123 --merge
-/factory owner/repo#123 owner/repo#124 owner/repo#125 --ship
-/factory owner/repo#123 owner/repo#124 --ship --merge
-/factory owner/repo#123 owner/repo#124 --mode merge
-/factory owner/repo#123 owner/repo#124 --sequential --ship
-/factory owner/repo#123 owner/repo#124 --parallel --max-agents 2 --ship
-/factory owner/repo --auto
-/factory owner/repo --auto --limit 3 --project <project-or-view-url>
-/factory owner/repo --auto --parallel --max-agents 3 --limit 5
-/factory resume <batch-id>
 /workloom:factory #227 --continue
-/workloom:factory <batch-id> --continue
-/factory status <batch-id>
-/factory release <batch-id> #<issue>
-/factory resume-member <batch-id> #<issue>
-/factory stop <batch-id>
+/workloom:factory status <batch-id>
+/workloom:factory resume <batch-id>
 ```
 
 These are skill-request options, not executable CLI commands. Route a bare
@@ -89,7 +63,51 @@ or ambiguous target without launching work. Explicit checkpoint adoption
 (`--runner --continue [--merge]`) and v2 decision requests with a request ID keep
 their existing routes.
 
-The opt-in `--runner` route uses the [trusted-base delivery default](references/ready-runner.md)
+### Shared start intake
+
+For a fresh start, preserve the exact arguments as written, without the slash
+command. Discover `workloom_factory_runner` and call
+`{ "action": "preflight", "request": "<original arguments>" }`. This resolves
+and normalizes the selection, endpoint, execution mode and bounds without
+launching work. A verified checkout origin is required for bare issue numbers
+and ranges. The native route supports a single explicit issue (draft, ready,
+or merge), or an explicit sequential merge batch. It does not support dynamic
+selection, parallel issues, or explicit panel concurrency through this intake.
+Before any fresh dispatch, reconcile known skill-led ownership as well. A
+known or possibly admitted skill-led run keeps its owner regardless of a
+native preview.
+
+- `ready` with `native-v2`: report target, selected work, endpoint and route
+  reason. Call `dispatch` once with the original `request` and the returned
+  `intakeFingerprint`. The runner rechecks the request and obtains native
+  confirmation only where the host lacks exact original arguments. Do not
+  construct a scope, reroute to a different backend, or synthesize another slash
+  invocation. Report actual phase/run/PR and hold reason when known.
+- `unsupported` with `skill-led`, `ready` with `skill-led`, or confirmed
+  absence of the native tool before any admission: proceed below only if the
+  skill-led path can honor the same request and the original authorization.
+  Check the existing session ownership first; if ownership is unavailable,
+  hold rather than assume nothing ran. Normalize using the shared
+  [intake parser](scripts/intake.mjs), `node <installed intake.mjs>
+  "<original arguments>" <verified host> <verified owner/repo>`, and pin that
+  selection, endpoint, limits and literal original authority in the existing
+  parent record. Report the selected route and reason before any admission.
+  `--skill-led` is an explicit compatibility override, not a recovery operation.
+- `existing`, blocked, a denied tool call, missing verification, or unknown
+  admission: report the exact owner or blocker and use only read/status or the
+  original authorized continuation. Never fall back after possible admission.
+  `--dry-run` and plan-only always stop after read-only normalization/preflight.
+- `ready` with `native-v1`: use the explicit legacy compatibility contract below
+  with the same normalized input; do not send a v2 dispatch.
+
+Status and resume use the original owner's recorded contract and receipts even
+if the host's available routes changed; they do not select a new backend.
+These are operations on a recorded run, not fresh starts. A scoped status
+without a legacy engine override uses the existing owner lookup, not intake.
+
+### Compatibility routes and recovery
+
+The explicit legacy `--runner` route uses the [trusted-base delivery default](references/ready-runner.md)
 for new starts, falling back to draft when no default is declared. Discover the
 packaged `workloom_factory_runner` tool to run these operations. Fresh runner
 starts use [agentic coordination](references/runner-coordination.md). At a real
@@ -121,24 +139,20 @@ It does not reset the budget or authorize a new plan comment. Use explicit
 [batch runner](references/batch-runner.md) for multiple explicit issues in
 order, sequentially or with `--parallel --max-agents N`. For `--checkpoint`
 or `--continue`, follow the [shared checkpoint contract](references/shared-checkpoint.md).
-Select `--runner --v2` (`engine: "v2"` on `workloom_factory_runner`) to use the
-thin, self-healing [autonomous runner v2](references/autonomous-runner-v2.md):
+The selected [autonomous runner v2](references/autonomous-runner-v2.md) uses
 deterministic Git/GitHub/validation/policy checks in controller code, private
 Planner/Critic loops, one independent reviewer covering the configured lenses
 per new review panel, automatic base-drift/test/review/CI self-healing, and
-immediate blocker settlement. For single-issue merge mode, the packaged
-`/workloom-factory owner/repo#123 --runner --v2 --merge` shortcut also routes
-here. Verify the same checkout and kickoff scope; the runner handles any
-native confirmation needed for the exact issue and endpoint. Do not create a
-second slash invocation. Use `reviewTopology: "separate"` on a new v2
-admission when required; existing items retain their admitted topology.
-For multiple explicit selectors (including a range) with `--runner --v2 --merge`,
-route directly to the [native v2 batch contract](references/autonomous-runner-v2.md#sequential-merge-batches).
-Call `workloom_factory_runner` once with only
-`{ "action": "start", "engine": "v2", "batch": true }`. The runner verifies
-the original root invocation against the current checkout, reads dependencies,
-and admits one item at a time. Do not create worktrees, synthesize individual
-commands, provide `scopes` or generated options, or use another backend.
+immediate blocker settlement. The `--runner --v2` spelling and
+`/workloom-factory` shortcut use the same intake as compatibility inputs.
+For advanced v2 starts, retain the exact [runner contract](references/autonomous-runner-v2.md)
+for configuration such as `reviewTopology: "separate"` required by a repository.
+Do not change review topology for work already admitted.
+For explicit sequential merge lists (including ranges), the native
+[batch contract](references/autonomous-runner-v2.md#sequential-merge-batches)
+verifies and orders prerequisites and admits one item at a time. Do not
+create worktrees, generate scope options, or dispatch individual starts for
+the native list.
 For `status <batch-id>` or `resume <batch-id>` on that route, pass the action,
 `engine: "v2"` and `batchId`. An exact member with `--runner --v2 --status` or
 `--resume` also locates the batch from its original session.
@@ -150,10 +164,10 @@ authority, preserves the original member history, and never counts removal as
 delivery. Use `resume-member` to recover that exact released task independently.
 An ordinary `resume` reconciles a settled active item in place and can renew
 lost confirmation; do not resubmit the list or edit the journal.
-To continue a verified draft from this same session, follow the
+To merge a verified draft from this same session, use `--runner --promote --merge` under the
 [promotion contract](references/merge-runner.md#promote-a-verified-draft).
 Use `--mode draft` or `--mode ready` for an explicit non-merge endpoint.
-Only `--runner --merge` uses the [guarded merge endpoint](references/merge-runner.md).
+On legacy v1, `--runner --merge` uses the [guarded merge endpoint](references/merge-runner.md).
 Autopilot does not grant merge consent. Do not combine these controls or also
 enter the model-coordinated path below.
 A repository-only request selects **one issue by default**, through triage in the
