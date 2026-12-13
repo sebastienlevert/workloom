@@ -8,7 +8,13 @@ Both files are required for automated approval submission. Explicit merge uses
 [merge's optional-policy modes](../../merge/SKILL.md#policy-files-are-optional-for-explicit-merge):
 verified absence alone does not block it, but every present policy remains
 binding. Missing/invalid/ambiguous evidence cannot produce a successful evaluator
-result. Installing the toolkit adopts neither template.
+result. Installing the toolkit adopts neither template. Both bundled examples
+use `.example` filenames so they do not appear as active policy in the trusted
+tree. To adopt them, review and copy their contents to the repository root as
+`APPROVALS.md` and `APPROVALS.yml`. An applicable file using an active policy
+name is not exempt because it appears in an examples directory or contains
+sample text. An older base that still uses those active names must be refreshed
+before it can benefit from the rename.
 
 ## Version 1 rule model
 
@@ -16,7 +22,7 @@ The portable rule structure uses **Copilot** provider names: `verdict.copilot`,
 `copilot/code_review`, `copilot/diff`. Keep those names; don't add a second provider
 namespace or pretend this is a byte-identical provider-specific schema. Extensions
 use glob patterns, not invented `file_types`/`auto_approve` keys. Start from the
-[sidecar example](../assets/APPROVALS.yml), which defaults to `mode: observe`.
+[sidecar example](../assets/APPROVALS.example.yml), which defaults to `mode: observe`.
 
 | Location | Keys and values |
 |---|---|

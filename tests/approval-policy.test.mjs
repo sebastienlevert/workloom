@@ -177,7 +177,7 @@ test('refuses malformed schema/YAML, unknown facts, partial evidence and unsafe 
 });
 
 test('bundled sidecar previews safely and protects policy files from its documentation fast path', () => {
-  const text = readFileSync(new URL('../skills/approve/assets/APPROVALS.yml', import.meta.url), 'utf8');
+  const text = readFileSync(new URL('../skills/approve/assets/APPROVALS.example.yml', import.meta.url), 'utf8');
   const observe = parsePolicy(text);
   assert.equal(evaluatePolicy(observe, snapshot(['README.md'])).automationApprovalAllowed, false);
   const enforce = parsePolicy(text.replace('mode: observe', 'mode: enforce'));

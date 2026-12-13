@@ -1431,7 +1431,10 @@ export function createReality({
       const dir = path.slice(0, slash + 1);
       return slash >= 0 && (!files || files.some((file) => file.path.startsWith(dir) || file.previousPath?.startsWith(dir)));
     });
-    if (nested.length) throw new Error('Applicable nested APPROVALS hierarchy is not supported: ' + nested.map(({ path }) => path).join(', '));
+    if (nested.length) {
+      throw new Error('An applicable nested APPROVALS file uses an active policy filename; hierarchical evaluation is not supported. ' +
+        'Passive examples use separate .example filenames.');
+    }
     const exact = (name) => {
       const matches = policies.filter(({ path }) => path.toLowerCase() === name.toLowerCase());
       if (matches.length > 1 || matches[0] && matches[0].path !== name) throw new Error('Ambiguous trusted policy path: ' + name);
