@@ -55,6 +55,26 @@ Do not resubmit the list. Status and resume can also use an exact member with
 delivery effect is unknown, Factory holds rather than replaying the write or
 skipping to the next issue.
 
+### Resuming after a reload
+
+In the original session, use `/workloom:factory <run-id> --resume` or
+`/workloom:factory owner/repo#123 --resume`. Use an exact run ID if the issue
+owner is ambiguous. Resume preserves the admitted endpoint, actor, checkout,
+branch, PR and remaining budgets. It attaches to live work, resumes the same
+interrupted native run, or reserves one successor for a verified settled hold.
+An unchanged validated draft resumes at the unfinished review or delivery
+gate, not at Plan or Build. Moved revisions invalidate only the affected
+evidence; unknown writes are reconciled, not repeated.
+
+After provider registration, Factory checks a bounded page of this session's
+own runs once. Only a provider-disconnected halt with native resume eligibility,
+verified zero live workers and current authority can resume automatically.
+Automatic recovery never prompts or starts a replacement. If only an earlier
+native dialog was lost, explicit resume can ask once for the original job and
+endpoint. It cannot replace revoked authority or approve a different endpoint.
+Inspect the exact run's status for its phase, recovery state and any remaining
+hold. An uncertain resume receipt refers to the same run; do not start again.
+
 `/workloom:factory release <batch-id> #<issue>` explicitly removes a settled
 active member after confirming its identity and effects. This keeps its
 history and checkout and does not mark it delivered. Eligible independent

@@ -97,20 +97,23 @@ test('#201 unrelated status questions do not revoke verified merge consent', asy
 test('#249 standalone --continue resumes an exact existing issue and reports active or completed runs', async () => {
   const journal = memoryJournal();
   const scope = makeScope({ endpoint: 'merge' });
-  const run = { runId: 'standalone', status: 'paused', attempt: 1 };
+  const run = { runId: 'standalone', status: 'paused', attempt: 1, revision: 1,
+    workflowName: workflowV2Name, canResume: true, liveAgentCount: 0 };
   const sessionId = 'continue-owner';
-  const admission = { request: { sessionId, id: 'original' } };
+  const admission = { attempt: 1, request: { sessionId, id: 'original' }, actor: { id: 17, login: 'alice' } };
   const key = v2IssueKey(scope);
-  assert(journal.claim(`${key}:attempt-1:reserve`, { scope, admission }));
-  assert(journal.claim(`${key}:attempt-1:native`, { scope, admission, runId: run.runId }));
+  assert(journal.claim(`${key}:attempt-1:reserve`, { scope, admission, attempt: 1 }));
+  assert(journal.claim(`${key}:attempt-1:native`, { scope, admission, attempt: 1, runId: run.runId }));
   const resumes = [];
   const session = { sessionId, getEvents: async () => [], rpc: { mode: { get: async () => 'interactive' } },
     workflow: {
       async getRun(id) { assert.equal(id, run.runId); return run; },
-      async resume(id) { resumes.push(id); run.status = 'running'; return run; },
+      async getRunDetail(id) { assert.equal(id, run.runId); return run; },
+      async resume(id) { resumes.push(id); Object.assign(run, { status: 'running', attempt: 2, revision: 2 }); return run; },
       async start() { assert.fail('The alias cannot start an issue'); },
     } };
   const controller = createController({ session, journal,
+    v2RequestObserver: async ({ original }) => original, v2RealityFactory: makeFakeReality().realityFactory,
     resolveCheckout: async () => ({ target: { repository: 'octo/demo', host: 'github.com' } }) });
   const call = (continuationTarget, extra = {}) => controller({ action: 'resume', continuationTarget, ...extra }, { sessionId });
   const first = await call('42');
@@ -677,9 +680,9 @@ function makeFakeReality(overrides = {}) {
     async ensureDraftPr({ branch, base, title, body }) {
       if (state.pr) return state.pr;
       state.pr = {
-        number: 101,
-        nodeId: 'PR_101',
-        url: 'https://github.com/octo/demo/pull/101',
+        number: state.prNumber ?? 101,
+        nodeId: `PR_${state.prNumber ?? 101}`,
+        url: `https://github.com/octo/demo/pull/${state.prNumber ?? 101}`,
         state: 'open',
         isDraft: true,
         title,
@@ -1769,6 +1772,8 @@ test('controller routes engine=v2 start/status/resume/overview while preserving 
             runId,
             workflowName: workflowV2Name,
             status: 'running',
+            attempt: 1,
+            liveAgentCount: 0,
             revision: 1,
             startedAt: Date.now() - 30_000,
             observedAt: Date.now(),
@@ -1784,6 +1789,7 @@ test('controller routes engine=v2 start/status/resume/overview while preserving 
           existing.status = 'running';
           existing.phases = [{ title: 'Review', status: 'running' }];
           existing.revision++;
+          existing.attempt++;
           return existing;
         },
         async getRun(runId) { return runStore.get(runId); },
@@ -1793,6 +1799,7 @@ test('controller routes engine=v2 start/status/resume/overview while preserving 
     };
 
     const handle = createController({ session, journal, workflow: workflowV1, workflowV2,
+      v2RealityFactory: makeFakeReality().realityFactory,
       v2RequestObserver: async ({ scope, action, original }) => original ?? ({ id: 'human-' + scope.issue,
         invocation: 'synthetic exact selection', sessionId: session.sessionId, action }),
       v2VerifyActor: async () => ({ login: 'alice', id: 17, writeAccess: true }),
@@ -2292,7 +2299,7 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
       rpc: { mode: { async get() { return 'autopilot'; } } },
       workflow: {
         async start(_wf, { args }) {
-          const run = { runId: `candidate-${runs.size + 1}`, status: 'running', liveAgentCount: 0, agents: [], args,
+          const run = { runId: `candidate-${runs.size + 1}`, status: 'running', attempt: 1, liveAgentCount: 0, agents: [], args,
             workflowName: workflowV2Name, revision: 1, currentPhase: { title: 'Review' } };
           runs.set(run.runId, run);
           return run;
@@ -2300,7 +2307,7 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
         async getRun(runId) { return runs.get(runId); },
         async getRunDetail(runId) { return runs.get(runId); },
         async listRuns() { return { runs: [...runs.values()], omittedOlder: 0 }; },
-        async resume(runId) { const run = runs.get(runId); run.status = 'running'; return run; },
+        async resume(runId) { const run = runs.get(runId); run.status = 'running'; run.attempt++; run.revision++; return run; },
       },
     };
     const action = (args, invocation = { sessionId: session.sessionId }) => handleV2Action({ session, journal, args, invocation, realityFactory, boundedPlan,
@@ -2340,7 +2347,7 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
       runs.set(run.runId, run);
       return run;
     };
-    return { state, runs, get journal() { return journal; }, start, run, action, workflow, session, seedLegacy,
+    return { state, runs, get journal() { return journal; }, start, run, action, workflow, session, seedLegacy, realityFactory,
       reopenJournal() { journal = openJournal(workspace); return journal; }, reviewerName: Object.keys(workflow.agents)[0] };
   }
 
@@ -2548,10 +2555,11 @@ function dependencyBatchFixture(t, selection, options = {}) {
       },
       async getRun(id) { return runs.get(id); },
       async getRunDetail(id) { return options.foreignDetail ? { ...runs.get(id), runId: 'foreign' } : runs.get(id); },
+      async listRuns() { return { runs: [...runs.values()].map((row) => ({ ...row })) }; },
       async resume(id) {
         resumes.push(id);
         const current = runs.get(id);
-        assert.equal(current.status, 'paused');
+        assert.ok(current.status === 'paused' || options.disconnected && current.status === 'halted');
         Object.assign(current, { status: 'running', attempt: current.attempt + 1, revision: current.revision + 1 });
         return current;
       },
@@ -2640,6 +2648,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
     return tip;
   }
   return { invoke, reopen, finish, waitFor, launches, worktrees, effects, byIssue, events, actor, runs, resumes, forms, externalMerge,
+    recoverProvider: () => controller.recoverProvider(),
     get journal() { return journal; },
     start: () => invoke({ action: 'start', batch: true }) };
 }
@@ -3021,6 +3030,22 @@ test('#232 concurrent resume reuses the exact paused attempt and its budget', as
   assert.deepEqual(h.launches.map(([issue]) => issue), [227]);
 });
 
+test('#241 automatic recovery shares the active batch member claim with explicit batch resume', async (t) => {
+  const h = dependencyBatchFixture(t, '227 228', { disconnected: true });
+  const start = await h.start();
+  h.reopen();
+  const native = h.runs.get(start.runId);
+  Object.assign(native, { status: 'halted', canResume: true,
+    failure: { type: 'workflow_provider_disconnected', runId: start.runId } });
+  const original = structuredClone(native.args);
+  const [pass] = await Promise.all([h.recoverProvider(), h.invoke({ action: 'resume', batchId: start.batchId })]);
+  assert.equal(pass[0].runId, start.runId);
+  assert.deepEqual(h.resumes, [start.runId], JSON.stringify(pass.map(({ reason }) => reason)));
+  assert.deepEqual(h.launches.map(([issue]) => issue), [227]);
+  assert.deepEqual(native.args, original);
+  assert.deepEqual(h.effects, []);
+});
+
 test('#232 verified historical delivery does not create a new native run or checkout', async (t) => {
   const h = dependencyBatchFixture(t, '227 228');
   const foundation = h.byIssue.get(227);
@@ -3263,6 +3288,234 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     state.commitsAhead++;
     return doneWriting;
   };
+
+test('#241 a reload continues the validated #238 draft at Review with the original budget', async (t) => {
+  for (const authorityKind of ['durable', 'renewed', 'declined', 'revoked', 'changed-scope', 'moved-base']) {
+    await t.test(authorityKind, async (t) => {
+      const workspace = join(process.cwd(), `.factory-recovery-${randomUUID()}`);
+      mkdirSync(workspace);
+      t.after(() => rmSync(workspace, { recursive: true, force: true }));
+      const scope = makeScope({ issue: 232 });
+      let interrupted = true;
+      const fx = beginRepairScenario({ workspace, scope, initial: { prNumber: 238 },
+        readPrFeedback(state) {
+          if (interrupted && state.pr) throw new Error('Review evidence lookup unavailable');
+          return [];
+        } });
+      const full = ['durable', 'moved-base'].includes(authorityKind);
+      const text = 'octo/demo#232 --runner --v2 --draft';
+      const events = [{ id: 'original', type: 'skill.invoked', data: {
+        trigger: 'user-invoked', name: 'factory', pluginName: 'workloom', ...(full && { arguments: text }),
+      } }, ...(full ? [] : [{ id: 'original-command', type: 'user.message', timestamp: '2026-12-13T14:00:00Z',
+        data: { content: `/workloom:factory ${text}` } }])];
+      const forms = [];
+      const { session } = fx;
+      Object.assign(session, { getEvents: async () => events, capabilities: { ui: { elicitation: true } },
+        ui: { async elicitation(form) {
+          forms.push(form.message);
+          return forms.length === 1 ? { action: 'accept', content: { decision: 'start' } } :
+            authorityKind === 'declined' ? { action: 'decline' } : { action: 'accept', content: { decision: 'confirm' } };
+        } } });
+      const reopen = () => {
+        const journal = fx.reopenJournal();
+        const authority = createV2RequestAuthority(journal, { now: () => Date.parse('2026-12-13T14:00:01Z') });
+        const controller = createController({ journal, session, v2RequestObserver: authority.observe, v2RenewRequest: authority.renew,
+          v2RealityFactory: fx.realityFactory, v2BoundedPlan: false });
+        return (args) => controller(args, { sessionId: session.sessionId });
+      };
+      const start = await reopen()({ action: 'start', engine: 'v2', scope, maxIterations: 3, reviewTopology: 'separate', publishPlan: true });
+      const before = await fx.run(start, (_prompt, { label }) => {
+        assert.match(label, /^v2:build:/);
+        return buildHead(fx.state);
+      });
+      assert.equal(before.status, 'blocked', before.blocker);
+      assert.equal(before.pr, 238);
+      const original = structuredClone(fx.runs.get(start.runId).args);
+      const beforeCounts = [fx.state.validateCalls, fx.state.pushCalls, fx.state.comments.length];
+      interrupted = false;
+      if (authorityKind === 'revoked') events.push({ type: 'user.message', data: { content: 'Stop this run' } });
+      if (authorityKind === 'moved-base') fx.state.baseSha = BASE_SHA_2;
+      const call = reopen();
+      if (authorityKind === 'changed-scope') {
+        await assert.rejects(call({ action: 'resume', runId: start.runId, endpoint: 'merge' }), /not endpoint/);
+        assert.equal(fx.runs.size, 1);
+        assert.equal(forms.length, 1);
+        return;
+      }
+      const resume = () => call({ action: 'resume', runId: start.runId });
+      const status = await call({ action: 'status', runId: start.runId });
+      if (authorityKind === 'renewed') assert.equal(status.recovery, 'confirmation-required');
+      const receipts = await Promise.all([resume(), resume()]);
+      if (['declined', 'revoked'].includes(authorityKind)) {
+        assert.ok(receipts.every(({ status }) => status === 'blocked'));
+        assert.match(receipts[0].reason, /not confirmed|already requested|stopped, replaced/);
+        assert.equal(forms.length, authorityKind === 'declined' ? 2 : 1);
+        assert.equal(fx.runs.size, 1);
+        return;
+      }
+      const next = receipts.find((row) => row.recovery === 'successor');
+      assert.ok(next, JSON.stringify(receipts.map(({ recovery, reason }) => ({ recovery, reason }))));
+      assert.equal(fx.runs.size, 2);
+      assert.equal(next.recoveredFrom, start.runId);
+      assert.equal((await resume()).runId, next.runId);
+      assert.equal(forms.length, full ? 0 : 2);
+      if (!full) assert.match(forms.at(-1), /run candidate-1.*\/issues\/232.*original draft endpoint/);
+      const nextArgs = fx.runs.get(next.runId).args;
+      assert.deepEqual(nextArgs.scope, original.scope);
+      assert.deepEqual(nextArgs.admission.request, original.admission.request);
+      assert.deepEqual(nextArgs.repairItem, { ...original.repairItem, attempt: 2, predecessor: start.runId });
+      assert.equal(nextArgs.publishPlan, true);
+      const out = await fx.run(next, (_prompt, { label }) => {
+        assert.match(label, /^v2:review:/);
+        return cleanReview();
+      }, { planHandler: () => assert.fail('A validated existing draft does not need another Plan round') });
+      assert.equal(out.status, 'verified-draft', out.blocker);
+      assert.equal(out.pr, 238);
+      assert.equal(fx.state.pushCalls, beforeCounts[1]);
+      assert.equal(fx.state.comments.length, beforeCounts[2] + 1, 'Only Prove publishes a comment on resume');
+      assert.equal(fx.state.validateCalls, beforeCounts[0] + Number(authorityKind === 'moved-base'));
+    });
+  }
+});
+
+test('#241 provider readiness resumes only exact interrupted attempts, once across reconnect and manual resume', async (t) => {
+  const workspace = join(process.cwd(), `.factory-recovery-${randomUUID()}`);
+  mkdirSync(workspace);
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  let launches = 0, lists = 0, forms = 0;
+  const runs = new Map(), optionsByRun = new Map(), events = [], dispatched = [];
+  const sessionId = 'provider-owner';
+  const session = { sessionId, getEvents: async () => events, rpc: { mode: { get: async () => 'interactive' } },
+    capabilities: { ui: { elicitation: true } }, ui: { async elicitation() {
+      forms++;
+      return { action: 'accept', content: { decision: 'start' } };
+    } },
+    workflow: {
+      async start(_workflow, options) {
+        const runId = `run-${++launches}`;
+        optionsByRun.set(runId, structuredClone(options));
+        const run = { runId, workflowName: workflowV2Name, status: 'running', attempt: 1, revision: 1, liveAgentCount: 0 };
+        runs.set(runId, run);
+        return { ...run };
+      },
+      async listRuns() { lists++; return { runs: [...runs.values()].map((run) => ({ ...run })) }; },
+      async getRun(id) { return { ...runs.get(id) }; },
+      async getRunDetail(id) {
+        const run = runs.get(id);
+        return { ...run, runId: run.foreignDetail ? 'foreign' : run.runId, terminal: { failure: run.failure } };
+      },
+      async resume(id, options) {
+        const row = runs.get(id);
+        dispatched.push(id);
+        assert.deepEqual(options, { notifyOnComplete: true, logPhaseNames: false }, 'Host ceilings are not overridden');
+        if (row.hostError) throw row.hostError;
+        Object.assign(row, { status: 'running', attempt: 2, revision: 2 });
+        if (row.lostAcknowledgment) throw new Error('Host started the exact attempt but its acknowledgement was lost');
+        return { ...row };
+      },
+    } };
+  session.rpc.workflow = { async resume({ runId, ...options }) {
+    return { workflowName: workflowV2Name, run: await session.workflow.resume(runId, options) };
+  } };
+  const ios = new Map(), states = new Map();
+  const reopen = () => {
+    const journal = openJournal(workspace);
+    const authority = createV2RequestAuthority(journal);
+    const controller = createController({ session, journal,
+      v2RequestObserver: authority.observe, v2RenewRequest: authority.renew,
+      v2RealityFactory: ({ issue }) => ios.get(issue),
+    });
+    return { journal, controller, call: (args) => controller(args, { sessionId }) };
+  };
+  const initial = reopen();
+  async function seed(issue, fault = {}) {
+    const endpoint = issue === 206 ? 'ready' : issue === 271 ? 'merge' : 'draft';
+    const scope = makeScope({ issue, endpoint, ...(endpoint === 'merge' && { mergeConsent: '--runner --merge' }) });
+    const { realityFactory, state } = makeFakeReality({ initial: { issue: { number: issue, state: 'open', title: 'Original scope', body: 'Bound requirements.' } } });
+    ios.set(issue, realityFactory());
+    states.set(issue, state);
+    const text = `octo/demo#${issue} --runner --v2 --${endpoint}`;
+    const root = { trigger: 'user-invoked', name: 'factory', pluginName: 'workloom' };
+    events.push({ id: `original-${issue}`, type: 'skill.invoked', data: { ...root, ...(!fault.nativeConsent && { arguments: text }) } });
+    if (fault.nativeConsent) events.push({ id: `command-${issue}`, type: 'user.message', timestamp: new Date().toISOString(),
+      data: { content: `/workloom:factory ${text}` } });
+    const admitted = await initial.call({ action: 'start', engine: 'v2', scope, maxIterations: 3 });
+    assert.equal(admitted.nativeStatus, 'running', admitted.reason);
+    const id = admitted.runId;
+    const run = runs.get(id);
+    const item = optionsByRun.get(id).args.repairItem;
+    initial.journal.claim(`${item.key}:completed-fixture-checkpoint`, { phase: 'Plan', spent: 2 });
+    Object.assign(run, { status: 'halted', canResume: true, failure: { type: 'workflow_provider_disconnected', runId: id },
+      currentPhase: { title: 'Plan review' }, ...fault });
+    return id;
+  }
+  const first = await seed(206);
+  const second = await seed(257);
+  const nonResumable = await seed(260, { canResume: false });
+  const live = await seed(261, { liveAgentCount: 1 });
+  const unknown = await seed(262, { foreignDetail: true });
+  const paused = await seed(263, { status: 'paused' });
+  const stopped = await seed(264, { status: 'cancelled' });
+  const failed = await seed(265, { failure: { type: 'workflow_limit_reached' } });
+  const uncertain = await seed(266, { hostError: new Error('Resume reply lost') });
+  const capacity = await seed(267, { hostError: Object.assign(new Error('Capacity unavailable'),
+    { name: 'WorkflowResumeError', code: 'workflow_limits_invalid' }) });
+  const effects = await seed(268);
+  const revoked = await seed(269);
+  events.push({ id: 'replacement', type: 'skill.invoked', data: {
+    ...events.at(-1).data, arguments: 'octo/demo#269 --runner --v2 --ready',
+  } });
+  const confirmationRequired = await seed(270, { nativeConsent: true });
+  const completedMerge = await seed(271);
+  const lostAcknowledgment = await seed(272, { lostAcknowledgment: true });
+  const mergeArgs = optionsByRun.get(completedMerge).args;
+  const mergedState = states.get(271);
+  mergedState.issue.state = 'closed';
+  mergedState.pr = { ...openCandidate(), state: 'merged', isDraft: false, mergeCommitSha: MERGE_SHA };
+  ios.get(271).readHistoricalBatchDelivery = async ({ issue, base, exact }) => {
+    assert.equal(issue, 271);
+    assert.equal(base, 'main');
+    assert.deepEqual(exact, { pr: 101, nodeId: 'PR_101', headSha: HEAD_SHA_1, mergeCommitSha: MERGE_SHA });
+    return exact;
+  };
+  deliveryLedger(initial.journal, mergeArgs.scope).reserve({ runId: completedMerge, operation: 'merge',
+    authority: mergeArgs.admission.request.id, pr: 101, nodeId: 'PR_101', headSha: HEAD_SHA_1 })(
+    { status: 'merged', mergeCommitSha: MERGE_SHA });
+  deliveryLedger(initial.journal, optionsByRun.get(effects).args.scope).reserve({ runId: effects, nodeId: 'UNKNOWN', operation: 'ready' });
+  runs.set('foreign', { runId: 'foreign', workflowName: workflowV2Name, status: 'halted', canResume: true });
+
+  const { controller, call, journal } = reopen();
+  const [auto, duplicate] = await Promise.all([controller.recoverProvider(), controller.recoverProvider(),
+    call({ action: 'resume', runId: first })]);
+  assert.equal(lists, 1);
+  assert.deepEqual(auto, duplicate);
+  const results = new Map(auto.map((row) => [row.runId, row]));
+  for (const id of [paused, stopped, 'foreign']) assert.ok(!results.has(id));
+  for (const [id, reason] of [[nonResumable, /not resumable/], [live, /workers are live/], [unknown, /attempt could not be verified/],
+    [failed, /not attributed/], [uncertain, /reply is unverified/], [capacity, /capacity/],
+    [effects, /Outstanding native ready/], [revoked, /stopped, replaced/], [confirmationRequired, /confirmation is no longer available/]]) {
+    assert.match(results.get(id)?.reason ?? '', reason);
+  }
+  assert.equal(results.get(second).recovery, 'resumed');
+  assert.equal(results.get(lostAcknowledgment).recovery, 'resumed');
+  assert.equal(results.get(completedMerge).result.status, 'merged');
+  assert.equal((await call({ action: 'resume', runId: completedMerge })).result.mergeCommit, MERGE_SHA);
+  assert.equal(forms, 1, 'Recovery never prompts automatically');
+  for (const id of [first, second]) {
+    assert.equal(runs.get(id).attempt, 2);
+    assert.equal(dispatched.filter((value) => value === id).length, 1);
+    const { args } = optionsByRun.get(id);
+    assert.equal(args.repairItem.maximum, 3);
+    assert.equal(args.scope.endpoint, id === first ? 'ready' : 'draft');
+    assert.deepEqual(journal.read(`${args.repairItem.key}:completed-fixture-checkpoint`), { phase: 'Plan', spent: 2 });
+  }
+  assert.match((await call({ action: 'status', runId: uncertain })).reason, /reply is unverified/);
+  await reopen().controller.recoverProvider();
+  await call({ action: 'resume', runId: uncertain });
+  assert.deepEqual(dispatched.toSorted(), [first, second, uncertain, capacity, lostAcknowledgment].toSorted());
+  assert.equal(launches, 15, 'Provider recovery did not start a successor');
+});
+
   const resolvePrior = (prompt) => [...prompt.matchAll(/^- \[([a-f0-9]{16})\] architecture:/gm)].map(([, id]) => ({
     id, status: 'verified-resolved', evidence: 'Traced the affected caller and verified the resume sequence on this revision.',
   }));

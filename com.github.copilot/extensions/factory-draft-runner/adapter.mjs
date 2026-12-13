@@ -29,7 +29,7 @@ import { observeHoldCheckout } from './hold-checkout.mjs';
 import { boundedReportRead } from './reporting-budget.mjs';
 import { currentBlockerInstructions, currentBlockerSchema } from './reported-hold.mjs';
 import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema } from './capability-holds.mjs';
-import { bindV2Scope, FactoryAuthorityHold, findV2Record, handleV2Action, hasV2Admission, observeV2BatchRequest,
+import { bindV2Scope, createV2ProviderRecovery, FactoryAuthorityHold, findV2Record, findV2Run, handleV2Action, hasV2Admission, observeV2BatchRequest,
   observeV2Request, readV2BatchAdmission } from './v2/controller.mjs';
 import { BatchHold, batchForMember, createBatchController, issueSelector } from './v2/batch.mjs';
 import { createFactoryReset } from './v2/reset.mjs';
@@ -2330,7 +2330,7 @@ export function createController({ session, journal, workflow, workflowV2,
   profileReaders, resolveProfile = (target) => pinProfile(session.rpc?.model, undefined, { ...profileReaders, target }),
   feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = critiqueRoundsVersion, phaseStartProtocol = 1,
   baseMovement = baseMovementVersion, workerRecoveryProtocol = workerRecoveryVersion, capabilityProtocol = capabilityVersion,
-  schedulePanels = true, coordinationEnabled = true, nativeAssessmentSupport, v2RequestObserver, v2VerifyActor,
+  schedulePanels = true, coordinationEnabled = true, nativeAssessmentSupport, v2RequestObserver, v2VerifyActor, v2RenewRequest,
   v2RealityFactory = createReality, v2PrepareBatch = prepareV2Batch, v2BatchObserver = observeV2BatchRequest,
   resolveCheckout = resolveFactoryCheckout,
   v2ConfirmBatch = async () => {}, v2RecoverBatch, v2BoundedPlan, v2BatchSleep, v2BatchSignal,
@@ -2371,7 +2371,10 @@ export function createController({ session, journal, workflow, workflowV2,
   });
   const reset = createFactoryReset({ session, journal, realityFactory: v2RealityFactory, confirm: confirmReset });
   let controlCalls = 0, resetting = false;
-  return async (args, invocation) => {
+  const recoverProvider = createV2ProviderRecovery({ session, journal, workflowV2, realityFactory: v2RealityFactory,
+    observeRequest: v2RequestObserver, verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
+    observeBatch: (input) => v2BatchObserver({ session, ...input }), signal: v2BatchSignal });
+  const controller = async (args, invocation) => {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
     const resetRequest = typeof args?.request === 'string' && /^--reset(?:[ \t]+--dry-run)?$/.test(args.request.trim());
     if (resetRequest && ['preflight', 'dispatch'].includes(args.action)) {
@@ -2394,6 +2397,8 @@ export function createController({ session, journal, workflow, workflowV2,
     try { return await handle(args, invocation); }
     finally { controlCalls--; }
   };
+  controller.recoverProvider = recoverProvider;
+  return controller;
   async function handle(args, invocation) {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
     if (['preflight', 'dispatch'].includes(args?.action)) {
@@ -2478,6 +2483,8 @@ export function createController({ session, journal, workflow, workflowV2,
         typeof args.continuationTarget === 'string' && args.continuationTarget.length <= 4096,
       'Use --continue with only one existing issue reference or batch ID.');
       const selector = args.continuationTarget;
+      const exact = !/^#?[1-9]\d*$/.test(selector) && /^[\w.-]{1,256}$/.test(selector) && findV2Run(journal, selector);
+      if (exact) return handle({ action: 'resume', runId: selector }, invocation);
       if (/^[a-f0-9]{64}$/.test(selector)) return v2Batch({ action: 'resume', engine: 'v2', batchId: selector }, invocation);
       const local = /^#?[1-9]\d*$/.test(selector);
       const target = issueSelector(selector, local
@@ -2490,6 +2497,15 @@ export function createController({ session, journal, workflow, workflowV2,
       if (v1 && v2) throw new BatchHold('Both v1 and v2 own records for this issue. Use the exact existing runner or batch to resume.');
       args = { action: 'resume', ...target, ...(v2 && { engine: 'v2' }) };
     }
+    if (args?.runId !== undefined) {
+      assert(['resume', 'status'].includes(args.action) && Object.keys(args).length === 2 &&
+        typeof args.runId === 'string' && /^[\w.-]{1,256}$/.test(args.runId),
+      'Exact run recovery accepts only a native run ID, not endpoint or execution options.');
+      const record = findV2Run(journal, args.runId);
+      if (!record || record.admission?.request.sessionId !== session.sessionId) return { status: 'not-found', engine: 'v2' };
+      const { repository, issue, host } = record.scope;
+      args = { ...args, engine: 'v2', repository, issue, host };
+    }
     if (args?.action === 'overview') {
       assert(Object.keys(args).length === 1, 'Factory overview accepts no target or execution options');
       return overview(session.workflow, journal, invocation.signal, now);
@@ -2499,13 +2515,19 @@ export function createController({ session, journal, workflow, workflowV2,
     const memberBatch = batchForMember(journal, v2Target);
     if (args?.batch !== undefined || args?.batchId !== undefined ||
         (args?.engine !== 'v1' && memberBatch && ['status', 'resume'].includes(args.action))) {
-      return v2Batch(args, invocation);
+      if (!args.runId) return v2Batch(args, invocation);
+      const { runId, ...batchArgs } = args;
+      const status = await v2Batch({ ...batchArgs, action: 'status' }, invocation);
+      if (status.runId !== runId && status.activeIssue !== args.issue) {
+        return { engine: 'v2', status: 'blocked', runId, reason: 'The selected run no longer owns the active Factory batch member.' };
+      }
+      return args.action === 'status' ? status : v2Batch(batchArgs, invocation);
     }
     if (memberBatch && !['status', 'resume'].includes(args.action)) {
       return { status: 'blocked', reason: 'This issue already belongs to a Factory v2 batch; use its status or resume.' };
     }
     const v2Options = { session, journal, workflowV2, args, invocation, foreignOwner: legacyOwner,
-      observeRequest: v2RequestObserver, verifyActor: v2VerifyActor, realityFactory: v2RealityFactory, resumeAlias };
+      observeRequest: v2RequestObserver, renewRequest: v2RenewRequest, verifyActor: v2VerifyActor, realityFactory: v2RealityFactory };
     if (args?.engine === 'v2' || args?.engine === undefined && args?.action === 'promote' &&
         findV2Record(journal, v2Target) && !journal.read(issueKey(v2Target))) {
       const handled = await handleV2Action(v2Options);

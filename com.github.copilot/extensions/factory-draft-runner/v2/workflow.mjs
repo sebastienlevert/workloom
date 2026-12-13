@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { reconcileCandidatePublication } from './recovery.mjs';
 import { githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import {
   addressPrompt,
@@ -1146,6 +1147,9 @@ export function defineAutonomousWorkflow({
         return current;
       };
       const existingPr = await reality.findPrByBranch(scope.branch, ctx.signal);
+      if (item) await observed('Could not settle candidate publication', async () => reconcileCandidatePublication({
+        journal, item, scope, io: reality, pr: existingPr && await reality.readPr(existingPr.number, ctx.signal), signal: ctx.signal,
+      }));
       if (batchMember) {
         const owned = candidateRead('batch-published-pr');
         if (existingPr ? !owned || owned.pr !== existingPr.number || owned.nodeId !== existingPr.nodeId :
@@ -1570,7 +1574,7 @@ export function defineAutonomousWorkflow({
         await verifyIntegrationPr(pendingIntegration.intent);
         recoveredConflict = { status: 'conflicts', baseSha: pendingIntegration.intent.baseSha,
           headSha: pendingIntegration.intent.headSha, conflictFiles, integration: pendingIntegration };
-      } else if (itemEvidence?.writes.length || priorDecision || batchMember && candidateRead('batch-created-checkout')) {
+      } else if (itemEvidence?.writes.length || priorDecision || item?.predecessor && existingPr || batchMember && candidateRead('batch-created-checkout')) {
         await reality.verifyWorktree(checkout);
       } else {
         verifyNotReset();
@@ -2225,15 +2229,31 @@ export function defineAutonomousWorkflow({
               const bounded = Boolean(planReview.handoff);
               const marker = `<!-- workloom:v2-plan:${scope.issue} -->`;
               const body = `## Implementation plan\n\n${bounded ? 'Plan reached its iteration limit without independent acceptance.\n\n' : ''}${plan}`;
+              const key = `plan-publication:${scope.issue}`;
+              const intent = item && candidateRead(key);
               verifyNotReset();
-              const posted = await reality.postCommentIdempotent({
+              const posted = intent ? {
+                ...(candidateRead(`${key}:published`) ?? await reality.findPublishedProof({
+                  number: scope.issue, marker, bodyHash: intent.hash, signal: ctx.signal,
+                })), reused: true,
+              } : await reality.postCommentIdempotent({
                 number: scope.issue, marker, body, signal: ctx.signal,
                 beforeWrite: async () => {
                   if (await verifyPlan() !== plan || Boolean(planReview.handoff) !== bounded) {
                     throw new PlanHold('stale', 'The verified Plan changed before optional publication. Reconcile before publishing.');
                   }
+                  if (item) candidateClaim(key, { hash: digest(`${marker}\n${sanitizeText(body)}`) });
                 },
               });
+              if (item && candidateRead(key) && !candidateRead(`${key}:published`)) {
+                if (!posted.id) candidateHold('Plan publication has no verified outcome. No comment was replayed.');
+                const receipt = intent ? posted : publicationRef(posted, marker, body);
+                if (receipt.hash !== candidateRead(key).hash ||
+                    !await reality.verifyPublication({ kind: 'plan', number: scope.issue, ref: receipt, signal: ctx.signal })) {
+                  candidateHold('Plan publication could not be attributed to this admission. No comment was replayed.');
+                }
+                candidateClaim(`${key}:published`, { id: receipt.id, url: receipt.url, hash: receipt.hash });
+              }
               if (!posted.reused || await reality.verifyPublication({
                 kind: 'plan', number: scope.issue, ref: publicationRef(posted, marker, body), signal: ctx.signal,
               })) {
@@ -2650,6 +2670,11 @@ export function defineAutonomousWorkflow({
           }
         }
         verifyNotReset();
+        const candidatePublication = item && !publishedCandidate &&
+          `candidate-publication:${digest([headSha, baseSha])}`;
+        if (candidatePublication) candidateClaim(`${candidatePublication}:intent`, {
+          headSha, baseSha, ...(pr && { pr: pr.number, nodeId: pr.nodeId }),
+        });
         const pushedHead = publishedCandidate?.headSha ?? await reality.pushBranch({ ...checkout, expectedHead: headSha });
         if (pushedHead !== headSha) candidateHold('Pushed head differs from the locally validated revision.');
         const prTitle = conventionalTitle(issue);
@@ -2678,6 +2703,9 @@ export function defineAutonomousWorkflow({
           signal: ctx.signal,
         });
         const livePr = publishedCandidate ?? await reality.readPr(pr.number, ctx.signal);
+        if (candidatePublication) await observed('Could not verify candidate publication', () => reconcileCandidatePublication({
+          journal, item, scope, io: reality, pr: livePr, signal: ctx.signal, acknowledged: `${item.key}:${candidatePublication}:intent`,
+        }));
         if (firstBatchPublication) {
           if (pr.created !== true || !ownsCandidatePr(livePr) || livePr?.state !== 'open' || livePr.isDraft !== true ||
               livePr.nodeId !== pr.nodeId || livePr.headSha !== headSha || livePr.baseSha !== baseSha ||
