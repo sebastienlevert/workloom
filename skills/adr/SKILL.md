@@ -1,18 +1,65 @@
 ---
-name: new-adr
+name: adr
 description: >
   Author or update an architecture decision record in any project using its own
   conventions. Use for "new ADR", "record this architectural decision", or
   "document the alternatives and tradeoffs". Separate proposed from accepted
-  decisions; use a fresh-base task worktree and draft PR for persisted changes.
-  No product-specific tooling, mandatory ADR gate, or automatic implementation.
+  decisions. Use --reverse-engineer to recover significant decisions across a
+  repository or for one capability. Authorized standalone writes use a fresh-base
+  worktree and draft PR. No mandatory ADR gate or automatic implementation.
 ---
 
-# New ADR
+# Architecture decision record
 
 Record a significant, durable choice and its tradeoffs. An ADR explains **why**
 a decision was made; a specification owns the behavioral requirements. Routine
 renaming, helper extraction, or a small bug fix does not require an ADR.
+
+## Reverse-engineer significant decisions
+
+Use `/workloom:adr --reverse-engineer [--scope <capability>] [--draft | --write]`.
+Without `--scope`, inventory the entire authorized repository. With a scope,
+recover significant decisions for that capability; note related dependencies
+without recovering unrelated decisions. Use the
+[shared recovery workflow](../spec/references/reverse-engineering.md) to bind
+the source revision, find governing records, trace evidence and report coverage.
+
+Reuse the repository's ADR conventions, records, identifiers, statuses, index
+and supersession links. Keep an existing status unless actual decision evidence
+supports a change. If shipped behavior departs from an accepted record, report
+the divergence without replacing the historical decision or inferring
+supersession. If no convention applies, use one `adr/` Markdown location
+with `adr/README.md` as its index. Label a new recovered record without approval
+evidence **Recovered — approval unverified** (or the project's non-accepted
+equivalent); neither implementation nor a merged PR establishes acceptance.
+
+Use the project's format, keeping these evidence categories distinct:
+
+| Category | Record |
+|---|---|
+| Implemented choice and scope | Cite code, configuration, tests or linked changes showing what shipped, and where it applies. Link behavioral specs instead of duplicating requirements. |
+| Documented rationale | Cite the explanation in an ADR, issue/PR discussion, design doc or relevant history. Label a deduction **inferred**, not an original reason. If explanations conflict, cite both and keep the conflict open. |
+| Alternatives actually considered | Attribute only recorded alternatives and tradeoffs. Mark unrecorded alternatives as unrecorded; do not apply the ordinary authoring template's options exercise to recovered history. |
+| Consequences | Separate observed effects from documented expected effects and from inferred costs or benefits. |
+| Approval and status | Cite explicit architectural approval or mark it missing/unavailable. Do not invent approval, votes, dates, options or supersession. Preserve historical records and links. |
+
+Focus on durable choices with material tradeoffs. Report uncertain or
+inaccessible evidence and uncovered areas. Missing history does not block an
+honest recovery draft; do not turn evidence gaps into an interview that
+retroactively decides what happened.
+
+An explicit `--draft` or chat-only request takes precedence; reverse engineering
+defaults to a read-only draft without explicit write authority. For authorized
+in-task writes, reuse the bound issue, worktree and PR and return the document
+changes to the caller without separate delivery. Authorized standalone
+persistence (`--write` or an explicit request to persist) follows the delivery
+section below and rechecks evidence at the refreshed base as described in the
+shared workflow. Deliver the scoped set in one draft PR against one qualifying
+closing issue. Discovery does not authorize publication; do not create an issue
+or PR per decision or change application code.
+
+See [Workloom's recovered ADR index](../../adr/README.md) for example decisions
+with distinct evidence and approval limits.
 
 ## Establish the decision
 
@@ -65,9 +112,10 @@ Link contracts instead of duplicating requirements and acceptance lists.
 
 ## Persist and deliver when requested
 
-A chat-only draft makes no files or GitHub changes. `/new-adr <request>` or an
-explicit request to save the decision in the repository authorizes scoped document
-changes and a draft PR, including one missing scoped delivery issue under
+A chat-only draft makes no files or GitHub changes. In ordinary authoring,
+`/workloom:adr <request>` or an explicit request to save the decision in the
+repository authorizes scoped document changes and a draft PR,
+including one missing scoped delivery issue under
 [pr's closing contract](../pr/SKILL.md#issue-closure), not source implementation.
 Reuse a qualifying existing issue first; a chat-only draft creates none.
 
@@ -85,7 +133,7 @@ For persisted work:
   project's relevant document/link checks and review consistency; do not run
   unrelated application builds or add a documentation gate to ordinary tasks.
 - Resolve a qualifying closing issue before committing/publishing, or obtain
-  the one missing record-delivery issue through new-issue under
+  the one missing record-delivery issue through [`/workloom:issue`](../issue/SKILL.md) under
   [pr's closing contract](../pr/SKILL.md#issue-closure). Proposed status and broader
   work stay honest.
 - Inspect/stage owned files, follow the

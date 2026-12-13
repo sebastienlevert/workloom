@@ -49,7 +49,7 @@ preparation where available, under the
    decisions, unavailable permissions or contradictory commitments.
 
 Resolve one canonical original work issue. If no issue exists for the requested
-feature, this implementation request authorizes [new-issue](../new-issue/SKILL.md)
+feature, this implementation request authorizes [`/workloom:issue`](../issue/SKILL.md)
 to research/create that one actual work item before planning. Reuse an existing
 issue when it owns the outcome; never create a separate linked planning issue.
 [plan-issue](../plan-issue/SKILL.md) owns the full plan comment on that issue.

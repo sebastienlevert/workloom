@@ -135,8 +135,8 @@ On confirmation:
   without an existing request to produce that artifact.
 - For a previously authorized artifact request, return the original request,
   confirmed brief, evidence and explicit deferrals to its owner:
-  [new-adr](../new-adr/SKILL.md), [new-epic](../new-epic/SKILL.md), or
-  [new-issue](../new-issue/SKILL.md). The owner follows its existing drafting,
+  [`/workloom:adr`](../adr/SKILL.md), [new-epic](../new-epic/SKILL.md), or
+  [`/workloom:issue`](../issue/SKILL.md). The owner follows its existing drafting,
   duplicate, status and publication rules; clarification does not widen them.
 - Reuse the confirmed brief on handoff or resume. Do not restart clarification
   unless a new material gap appears. Never recursively invoke the caller.

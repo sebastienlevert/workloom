@@ -8,7 +8,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const skill = (name) => readFileSync(join(root, 'skills', name, 'SKILL.md'), 'utf8');
 
 test('issue creation automatically prepares triage and applies it only after verified publication', () => {
-  const text = skill('new-issue');
+  const text = skill('issue');
   assert.match(text, /Automatically invoke \[triage\][\s\S]*creation mode, prepare\s+phase/);
   assert.match(text, /after research and before publication/);
   assert.match(text, /same triage owner in \*\*creation mode, apply phase\*\*/);
@@ -35,7 +35,7 @@ test('creation triage uses board impact and native values without widening advis
 });
 
 test('drafts, missing policy, duplicate delivery and epic creation retain scoped pending behavior', () => {
-  const triage = skill('triage'), issue = skill('new-issue'), epic = skill('new-epic');
+  const triage = skill('triage'), issue = skill('issue'), epic = skill('new-epic');
   assert.match(triage, /Draft\/proposal and duplicate\/reused issues cause no writes/);
   assert.match(triage, /return \*\*priority pending\*\*/);
   assert.match(triage, /Default to publishing the assessment without invented metadata/);
@@ -45,8 +45,8 @@ test('drafts, missing policy, duplicate delivery and epic creation retain scoped
   assert.match(triage, /reconcile current native values before\s+continuing/);
   assert.match(triage, /Never blindly retry unknown writes, recreate the issue/);
   assert.match(issue, /not invented labels\/options or a false applied claim/);
-  assert.match(epic, /Invoke \[new-issue\][\s\S]*\*\*epic parent\*\*/);
-  assert.match(epic, /authorized new child, invoke the same new-issue owner/);
+  assert.match(epic, /Invoke \[`\/workloom:issue`\][\s\S]*\*\*epic parent\*\*/);
+  assert.match(epic, /authorized new child, invoke the same `\/workloom:issue` owner/);
   assert.match(epic, /distinguish requirement priority from project-board priority/);
   const workspace = readFileSync(join(root, 'skills', 'init', 'assets', 'AGENTS.md'), 'utf8');
   assert.match(workspace, /automatically invokes `triage` creation mode/);

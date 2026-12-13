@@ -155,18 +155,32 @@ function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validati
   }));
 }
 
+function matchesPinnedOwners(instructions, expected) {
+  if (digest(instructions) === expected) return true;
+  // Verify the old packet byte-for-byte, but dispatch the live issue handoffs.
+  const priorHandoffs = { ...instructions };
+  for (const owner of ['triage', 'plan-issue', 'implement', 'pr']) {
+    if (!Object.hasOwn(instructions, owner)) continue;
+    priorHandoffs[owner] = instructions[owner]
+      .replaceAll('[`/workloom:issue`](../issue/SKILL.md)', '[new-issue](../new-issue/SKILL.md)')
+      .replaceAll('`/workloom:issue` owns deduplication', 'New-issue owns deduplication')
+      .replaceAll('`/workloom:issue`', 'new-issue');
+  }
+  return digest(priorHandoffs) === expected;
+}
+
 export function pinnedOwnerInstructions(instructions, expected, legacyPublic) {
-  if (digest(instructions) === expected) return instructions;
+  if (matchesPinnedOwners(instructions, expected)) return instructions;
   const guides = instructions['draft-runner']?.split(routingGuide);
   assert(!guides || guides.length <= 2, 'Ambiguous repository routing guidance; hold original run');
   if (guides?.length === 2) instructions = { ...instructions, 'draft-runner': guides[0] };
-  if (digest(instructions) === expected) return instructions;
+  if (matchesPinnedOwners(instructions, expected)) return instructions;
 
   // Restore only the historical guide sentence; the original complete digest still decides.
   const parts = instructions['draft-runner']?.split(runnerDiscovery);
   assert(!parts || parts.length <= 2, 'Ambiguous runner tool discovery; hold original run');
   const renamed = parts?.length === 2 ? { ...instructions, 'draft-runner': parts.join(legacyRunnerDiscovery) } : undefined;
-  if (renamed && digest(renamed) === expected) return renamed;
+  if (renamed && matchesPinnedOwners(renamed, expected)) return renamed;
 
   if (legacyPublic) {
     for (const candidate of renamed ? [instructions, renamed] : [instructions]) {
@@ -175,7 +189,7 @@ export function pinnedOwnerInstructions(instructions, expected, legacyPublic) {
         assert(parts.length <= 2, 'Ambiguous GitHub target guidance; hold original run');
         return [name, parts[0]];
       }));
-      if (digest(original) === expected) return original;
+      if (matchesPinnedOwners(original, expected)) return original;
     }
   }
   assert.fail('Pinned owning skills changed; hold original run');

@@ -5682,9 +5682,11 @@ test('v2 queue follow-up reconciles read-only before allowing any mutation', asy
     const root = mkdtempSync(join(dirname(checkout), '.factory-224-'));
     const worktree = join(root, 'repo');
     t.after(() => rmSync(root, { force: true, recursive: true }));
+    assert.ok(relative(checkout, worktree).startsWith(`..${sep}`), `Git fixture must be outside the checkout: ${worktree}`);
     mkdirSync(worktree);
     const git = (...args) => execFileSync('git', ['-C', worktree, ...args], { maxBuffer: 64 * 1024 * 1024 });
     git('init', '--quiet', '--initial-branch=main');
+    if (inventory && process.platform === 'win32') git('config', 'core.longpaths', 'true');
     git('config', 'user.name', 'Fixture');
     git('config', 'user.email', 'fixture@example.test');
     git('config', 'core.autocrlf', 'false');

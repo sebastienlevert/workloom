@@ -617,7 +617,7 @@ another implementation or pretend a typed checklist executed it.
 | Repository setup, only when needed/requested | [setup-repo](../setup-repo/SKILL.md) | Verified destination/layout, preserving existing work. |
 | Issue readiness/selection | [triage](../triage/SKILL.md), backlog/next-work mode | The selected canonical issue, acceptance and blockers; automatic mode obtains one current selection receipt for each available admission slot. Explicit issues are never substituted. |
 | Root cause, only when unclear | [investigate](../investigate/SKILL.md) | Evidence and bounded correction plan. |
-| Contracts/decisions, only when warranted | [new-spec](../new-spec/SKILL.md), [new-adr](../new-adr/SKILL.md) | Necessary project-native contract, without invented approval. |
+| Contracts/decisions, only when warranted | [`/workloom:spec`](../spec/SKILL.md), [`/workloom:adr`](../adr/SKILL.md) | Necessary project-native contract, without invented approval. |
 | Verification plan | [test-plan](../test-plan/SKILL.md) | Reuse implement's integrated planning, not a second plan. |
 | Risk-triggered plan critique | Existing `review` profile and capable read-only critique operation | Challenge the original issue's invariant/coverage model before code; current accepted receipt, not a GitHub approval or new planning issue. |
 | Implementation and first draft | [implement](../implement/SKILL.md) | Verified full-plan comment on the selected issue through [plan-issue](../plan-issue/SKILL.md), validated push, task worktree and canonical draft PR. |
