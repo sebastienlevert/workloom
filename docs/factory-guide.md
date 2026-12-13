@@ -156,7 +156,10 @@ Test across continuation. Do not delete the intent or assume that killing a shel
 proves its descendants stopped. In-process coordination is not a cross-process
 lock; original native ownership and durable receipts still apply.
 
-For focused iteration on this path:
+In Workloom itself, `npm test` is the quick contract and Factory smoke gate;
+`npm run test:full` adds the exhaustive repository regression suite. This does
+not change any other repository's Test command or trusted gate requirements.
+For focused iteration on validation and owned integration:
 
 ```text
 node --test "--test-name-pattern=#277|#206" tests/factory-v2-autonomous.test.mjs

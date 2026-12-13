@@ -424,15 +424,16 @@ for Node tests that invoke it. Before opening a PR:
 | `npm run validate` | Checks Agent Plugins 1.0.0 root manifest and Agent Skills frontmatter offline, plus host catalog parity, skill discovery, and README catalog links. |
 | `npm run pages:build` | Generates the documentation site in `.pages/workloom/`. |
 | `npm run pages:validate` | Checks generated inventory coverage, revision, internal links, fragments and assets at `/workloom/`. |
-| `npm test` | Runs the Node test suite. |
+| `npm test` | Runs quick Markdown contracts and representative Factory smoke checks. Use this for everyday feedback. |
+| `npm run test:full` | Runs the complete Node regression suite, including the historical Factory Git and lifecycle cases. Use it when changing or investigating those paths. |
 | `git diff --check` | Checks the unstaged patch for whitespace errors. Use `git diff --cached --check` after staging. |
 
 The [Validate marketplace workflow](.github/workflows/validate-marketplace.yml)
-also runs checks outside that local sequence. Its Linux packaging job installs
-Chromium and runs `npm run test:paper:browser` with `PAPER_BROWSER=chromium`.
-Its Windows video job installs Python dependencies, checks the toolchain, and
-runs `npm run test:video`. Those checks do not run as part of the default local
-sequence above.
+runs the lean Factory checks and the other repository tests in parallel with
+Chromium setup and paper browser checks. Both must pass for `packaging` to
+succeed. Windows video checks run independently. A manual workflow run adds the
+complete Node regression suite. Neither the browser nor the video checks are
+part of the default local command.
 
 For a local site preview, run `npm run pages:build` and `npm run pages:validate`,
 then run `python -m http.server 8000 --bind 127.0.0.1 --directory .pages` and open

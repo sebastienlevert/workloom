@@ -8176,7 +8176,7 @@ describe('Isolated owned base integration', { concurrency: 2 }, () => {
           async exec(file, args, options) {
             const check = [60_000, 300_000, 1_800_000].includes(options.timeout);
             if (check) executions.push({ file, args });
-            assert.ok(file === 'git' || check && args.includes('npm'), 'No hosting tools in Test.');
+            assert.ok(file === 'git' || check && (file === 'npm' || args.includes('npm')), 'No hosting tools in Test.');
             if (file === 'git' && (args.includes('ls-tree') || args.includes('cat-file'))) {
               assert.ok(args.includes('--no-replace-objects'), 'Test input reads must use the exact Git objects.');
             }
