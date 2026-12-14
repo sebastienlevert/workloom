@@ -82,6 +82,12 @@ reviewer. A launched or legacy unknown write is never retried on the same
 candidate. When a verified target fast-forwards, an attributable prior advisory
 intent with complete readback may be recorded as historical (not as delivered).
 Factory then evaluates the new candidate without replaying the old review.
+When a sealed candidate Review lacks classifications for blocking findings,
+Factory can inspect the exact missing IDs once, read-only. Source repair
+requires current pinned source evidence and the original correction gates;
+missing or contradictory evidence still holds. Provider-ready recovery can
+continue one matching legacy inspection hold on the original draft, without
+changing its budget. Moved targets still require current review evidence.
 For the exact final candidate verdict validation hold, Factory can also
 admit one same-item successor for the active batch member. The original
 attempt must be settled, the owned draft still open at the retained head,
