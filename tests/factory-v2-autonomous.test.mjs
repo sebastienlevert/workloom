@@ -958,10 +958,13 @@ function makeFakeReality(overrides = {}) {
       const { id, url } = matches[0];
       return { id, url, hash: bodyHash };
     },
-    async postReviewIdempotent({ pr, headSha, marker, body, reconcileOnly }) {
+    async postReviewIdempotent({ pr, headSha, marker, body, reconcileOnly, beforeWrite }) {
       const existing = state.reviews.find((r) => r.pr === pr && r.marker === marker);
       if (existing) return { ...existing, reused: true };
       if (reconcileOnly) throw new Error('Review publication outcome unverified.');
+      await overrides.beforeReview?.('prepared', state);
+      await beforeWrite?.();
+      await overrides.beforeReview?.('launched', state);
       const review = {
         id: state.reviews.length + 1,
         pr,
@@ -975,9 +978,13 @@ function makeFakeReality(overrides = {}) {
       overrides.afterReview?.(state);
       return review;
     },
-    async findPublishedReview({ pr, headSha, marker, bodyHash }) {
+    async findPublishedReview({ pr, headSha, marker, bodyHash, strict }) {
+      await overrides.beforeReviewRead?.(state);
       const matches = state.reviews.filter((r) =>
         r.pr === pr && r.headSha === headSha && r.marker === marker && digest(r.body) === bodyHash);
+      if (strict && (matches.length > 1 || state.reviews.filter((r) => r.marker === marker).length !== matches.length)) {
+        throw new Error('Review publication readback is duplicate or contradictory.');
+      }
       if (matches.length !== 1) return null;
       const { id, url, body } = matches[0];
       return { id, url, hash: digest(`${marker}\n${body}`) };
@@ -3140,6 +3147,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
       body: options.bodies?.[issue] ?? declarations[issue] ?? '' };
     const { state, realityFactory } = makeFakeReality({ initial: { issue: issueValue, pins: pin },
       ...(candidateSource && { readDiff: (_state, params) => candidateSource.readDiff(params) }),
+      ...options.reviewPublication,
       ...(options.testRepair && { runValidation: (state, params) => options.testRepair.validate(issue, state, params) }) });
     const io = realityFactory();
     byIssue.set(issue, { issue: issueValue, state, io: {
@@ -4299,6 +4307,65 @@ test('#318 provider ready verifies and recovers exactly one already-launched bat
     assert.equal(h.forms.length, 1);
     assert.deepEqual(h.effects, []);
   });
+});
+
+test('#320 provider recovery resumes a prepared or historical review intent without replaying an unknown write', async (t) => {
+  for (const scenario of ['unlaunched', 'posted', 'unknown', 'legacy advanced', 'legacy current', 'ambiguous', 'denied']) {
+    await t.test(scenario, async (t) => {
+      const interruption = new DOMException('Provider disconnected', 'AbortError');
+      let disconnect = true, reviewers = 0, builds = 0, writes = 0;
+      const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true, disconnected: true,
+        finalReview: { reply() { reviewers++; return {}; }, built() { builds++; } }, baseRefresh: { reject: () => false },
+        reviewPublication: {
+          beforeReview(stage) {
+            if (disconnect && stage === (scenario === 'unknown' ? 'launched' : 'prepared') && scenario !== 'posted') throw interruption;
+          },
+          afterReview() { writes++; if (disconnect) throw interruption; },
+          beforeReviewRead() { if (!disconnect && scenario === 'denied') throw new Error('Review API denied'); },
+        },
+      });
+      const first = await h.start();
+      await assert.rejects(h.finish(first.runId), (e) => e === interruption);
+      const native = h.runs.get(first.runId), key = native.args.repairItem.key;
+      const intentKey = h.journal.keysWithPrefix(`${key}:review-intent:`).find((k) => !k.endsWith(':launched'));
+      const { marker, bodyHash, prepared } = h.journal.read(intentKey);
+      assert.ok(prepared);
+      assert.equal(Boolean(h.journal.read(`${intentKey}:launched`)), ['posted', 'unknown'].includes(scenario));
+      if (scenario.startsWith('legacy')) {
+        rmSync(h.journal.pathFor(intentKey));
+        assert.ok(h.journal.claim(intentKey, { marker, bodyHash }));
+      }
+      if (scenario === 'legacy advanced') h.moveTarget(BASE_SHA_2);
+      if (scenario === 'ambiguous') h.byIssue.get(227).state.reviews.push({ marker, body: 'different', headSha: HEAD_SHA_1 });
+      Object.assign(native, { status: 'halted', canResume: true, revision: 2,
+        failure: { type: 'workflow_provider_disconnected', runId: native.runId } });
+      disconnect = false;
+      h.reopen();
+      const [recovered] = await h.recoverProvider();
+      if (!['unlaunched', 'posted', 'legacy advanced'].includes(scenario)) {
+        assert.equal(recovered.status, 'blocked', JSON.stringify(recovered));
+        assert.deepEqual(h.resumes, []);
+        assert.equal(writes, 0);
+        assert.deepEqual(h.effects, []);
+        return;
+      }
+      assert.deepEqual(h.resumes, [first.runId], recovered.reason);
+      assert.equal(Boolean(h.journal.read(`${intentKey}:historical`)), scenario === 'legacy advanced');
+      if (scenario === 'legacy advanced') assert.equal(h.journal.read(`${intentKey}:published`), undefined);
+      const result = await h.finish(first.runId);
+      assert.equal(result.status, 'merged', result.blocker);
+      assert.equal(result.pr, 1227);
+      assert.equal(builds, 1);
+      assert.equal(reviewers, scenario === 'legacy advanced' ? 2 : 1);
+      assert.equal(writes, 1);
+      assert.equal(result.repairs.consumed, 0);
+      const advanced = await h.waitFor(async () => {
+        const current = await h.invoke({ action: 'status', batchId: first.batchId });
+        return current.activeIssue === 228 && current;
+      });
+      assert.deepEqual(advanced.completed, [227]);
+    });
+  }
 });
 
 function addForceCommand(h, request) {
@@ -10789,6 +10856,7 @@ describe('Isolated owned base integration', { concurrency: 2 }, () => {
     const stored = { id: 17, html_url: 'https://github.com/octo/demo/pull/101#pullrequestreview-17',
       user: { login: 'alice' }, commit_id: HEAD_SHA_2, state: 'COMMENTED', body: `${marker}\n${body}` };
     let posts = 0;
+    let remoteReviews = [{ ...stored, id: 16, body: `${marker}\nDifferent verdict` }, { ...stored, id: 18, user: { login: 'other' } }];
     const reality = createReality({
       host: 'github.com', repository: 'octo/demo', actor: 'alice',
       exec: async (file, args, options) => {
@@ -10800,8 +10868,7 @@ describe('Isolated owned base integration', { concurrency: 2 }, () => {
         }
         const reply = (value) => ({ stdout: JSON.stringify(value) });
         if (args.includes('repos/octo/demo/pulls/101/reviews?per_page=100')) {
-          return reply([[{ ...stored, id: 16, body: `${marker}\nDifferent verdict` },
-            { ...stored, id: 18, user: { login: 'other' } }]]);
+          return reply([remoteReviews]);
         }
         if (args.includes('repos/octo/demo/pulls/101/reviews')) {
           posts++;
@@ -10822,6 +10889,16 @@ describe('Isolated owned base integration', { concurrency: 2 }, () => {
     assert.equal(posted.id, stored.id);
     const ref = { id: posted.id, url: posted.url, hash: digest(stored.body) };
     assert.equal(await reality.verifyPublication({ kind: 'review', number: 101, headSha: HEAD_SHA_2, ref }), true);
+    const strictRequest = { pr: 101, headSha: HEAD_SHA_2, marker, bodyHash: digest(body), strict: true };
+    await assert.rejects(reality.findPublishedReview(strictRequest), /duplicate or contradictory/);
+    const guarded = { pr: 101, headSha: HEAD_SHA_2, marker, body, verify: true, beforeWrite: () => assert.fail('No ambiguous write') };
+    await assert.rejects(reality.postReviewIdempotent(guarded), /duplicate or contradictory/);
+    remoteReviews = [];
+    await assert.rejects(reality.postReviewIdempotent({ ...guarded, beforeWrite() { throw new Error('Launch not admitted'); } }),
+      /Launch not admitted/);
+    assert.equal(posts, 1);
+    assert.equal((await reality.postReviewIdempotent({ ...guarded, beforeWrite: () => assert.equal(posts, 1) })).id, stored.id);
+    assert.equal(posts, 2);
     stored.body += '\nEdited.';
     assert.equal(await reality.verifyPublication({ kind: 'review', number: 101, headSha: HEAD_SHA_2, ref }), false);
   });
