@@ -3108,10 +3108,12 @@ function dependencyBatchFixture(t, selection, options = {}) {
     230: 'Depends on #227 for shared storage and structured access.',
     231: 'Depends on #227. Capability discovery can land independently.',
   };
+  const candidateSource = options.finalReview && measuredReality(() => largeFile('runtime.mjs', 'export const candidate = true;'));
   for (const issue of [...issues, 999]) {
     const issueValue = { number: issue, url: `${PUBLIC_ROOT}/issues/${issue}`, state: 'open', title: `Issue ${issue}`,
       body: options.bodies?.[issue] ?? declarations[issue] ?? '' };
     const { state, realityFactory } = makeFakeReality({ initial: { issue: issueValue, pins: pin },
+      ...(candidateSource && { readDiff: (_state, params) => candidateSource.readDiff(params) }),
       ...(options.testRepair && { runValidation: (state, params) => options.testRepair.validate(issue, state, params) }) });
     const io = realityFactory();
     byIssue.set(issue, { issue: issueValue, state, io: {
@@ -3347,6 +3349,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
       if (label.startsWith('v2:build:')) {
         options.rescue?.beforeBuild?.({ label, native, issue: native.args.scope.issue });
         options.testRepair?.built?.(native.args.scope.issue);
+        options.finalReview?.built?.(native.args.scope.issue);
         buildHead(state);
         return doneWriting;
       }
@@ -3356,11 +3359,12 @@ function dependencyBatchFixture(t, selection, options = {}) {
       if (label.startsWith('v2:review:')) return cleanReview({
         lensCoverage: native.args.reviewLenses, contextRanges: [], relatedSections: [], contextPage: pageId(prompt),
         risk: { value: 'moderate', recovery: 'Revert the candidate commit.' },
+        ...options.finalReview?.reply(prompt, { label }),
       });
       assert.fail(`Unexpected worker ${label}`);
     });
     Object.assign(ctx, { session, runId, signal: observation.signal });
-    const result = await currentWorkflow({ journal, legacyCandidateProtocol: true,
+    const result = await currentWorkflow({ journal, legacyCandidateProtocol: !options.finalReview,
       checkResetConflicts: ({ ctx, reality }) => checkFreshV2Admission({ session, journal, scope: ctx.args.scope,
         signal: ctx.signal, realityFactory: () => reality, onlyReset: true }),
       realityFactory: (scope) => ({
@@ -4074,6 +4078,61 @@ test('#311 reconnect settles an unchanged interrupted test repair and keeps watc
       assert.deepEqual(h.effects, [227]);
     });
   }
+});
+
+test('#314 a settled invalid final verdict recovers once on provider ready without replaying Build or Test', async (t) => {
+  for (const scenario of ['recover', 'changed draft', 'persistent failure']) await t.test(scenario, async (t) => {
+    let builds = 0, retries = 0, allowReview = false;
+    const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true, finalReview: {
+      built(issue) { if (issue === 227) assert.equal(++builds, 1); },
+      reply(prompt, { label }) {
+        if (label.includes(':verdict-retry')) {
+          retries++;
+          assert.match(prompt, /Final verdict correction/);
+          assert.match(prompt, /Return dispositions: \[\]/);
+        }
+        return allowReview ? {} : { dispositions: [{ id: 'invented-observation', status: 'open', evidence: 'not a finding ID' }] };
+      },
+    } });
+    const start = await h.start();
+    const held = await h.finish(start.runId);
+    assert.equal(held.status, 'blocked', held.blocker);
+    assert.match(held.blocker, /final candidate response lacks valid coverage/);
+    assert.equal(retries, 1);
+    const { state } = h.byIssue.get(227);
+    assert.equal(state.validateCalls, 1);
+    if (scenario === 'changed draft') state.pr.headSha = HEAD_SHA_2;
+    h.reopen();
+    const [ready, duplicate] = await Promise.all([h.recoverProvider(), h.recoverProvider()]);
+    assert.deepEqual(ready, duplicate);
+    if (scenario === 'changed draft') {
+      assert.deepEqual(h.launches.map(([number]) => number), [227]);
+      assert.match(ready[0]?.reason ?? '', /changed before automatic Review recovery/);
+      return;
+    }
+    const next = await h.invoke({ action: 'status', batchId: start.batchId });
+    assert.equal(ready[0]?.recovery, 'review-successor', ready[0]?.reason);
+    assert.notEqual(next.runId, start.runId);
+    assert.equal(next.pr, held.pr);
+    assert.deepEqual(next.pending, [228]);
+    allowReview = scenario === 'recover';
+    const finished = await h.finish(next.runId);
+    assert.equal(state.validateCalls, 1, 'Unchanged Test evidence is reusable');
+    assert.equal(h.forms.length, 1, 'Startup must not ask for consent');
+    if (!allowReview) {
+      assert.equal(finished.status, 'blocked', finished.blocker);
+      h.reopen();
+      await h.recoverProvider();
+      assert.deepEqual(h.launches.map(([number]) => number), [227, 227], 'Failure cannot buy another automatic successor');
+      return;
+    }
+    assert.equal(finished.status, 'merged', finished.blocker);
+    const advanced = await h.waitFor(async () => {
+      const view = await h.invoke({ action: 'status', batchId: start.batchId });
+      return view.activeIssue === 228 && view;
+    });
+    assert.deepEqual(advanced.completed, [227]);
+  });
 });
 
 function addForceCommand(h, request) {
@@ -7816,7 +7875,8 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
 
   test('#298 candidate review recovers mixed missing source and stops cyclic rereads in the same panel', async (t) => {
     const repo = candidateGit224(t);
-    for (const mode of ['corrected', 'overlap cycle', 'repeated absent', 'synthesis coverage gap']) await t.test(mode, async () => {
+    for (const mode of ['corrected', 'overlap cycle', 'repeated absent', 'synthesis coverage gap',
+      'synthesis dispositions', 'correction omits finding']) await t.test(mode, async () => {
       const journal = openJournal(join(repo.root, `progress-${mode.replaceAll(' ', '-')}`));
       const requests = [];
       const fx = candidateScenario224(repo, { fixtureJournal: journal,
@@ -7829,15 +7889,28 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       const range = { revision: 'head', path: 'src/source-0.mjs', start: 30, end: 70 };
       const miss = { revision: 'head', path: 'src/unavailable[0].mjs' };
       const fix = { revision: 'head', path: 'src/source-1.mjs', start: 12, end: 15 };
-      const overlap = mode === 'overlap cycle' || mode === 'synthesis coverage gap';
+      const overlap = mode !== 'corrected' && mode !== 'repeated absent';
       let turns = 0, builds = 0;
+      let synthesisPage;
       const result = await fx.run(admission, (prompt, { label, schema }) => {
         if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state, repo.inline); }
         assert.match(label, /^v2:review:panel-1:/);
         const reply = (extra = {}) => sectionClean({ lensCoverage: dimensionsFor224, contextPage: pageId(prompt), ...extra });
         const ask = (...contextRanges) => reply({ contextRanges, contextNote: `Current observations from turn ${turns}.` });
         const synthesisTurn = 4;
+        if (label.includes(':verdict-retry')) {
+          turns++;
+          assert.match(prompt, /Final verdict correction/);
+          assert.match(prompt, /Return dispositions: \[\]/);
+          assert.equal(pageId(prompt), synthesisPage);
+          assert.equal(schema.properties.contextRanges.maxItems, 0);
+          assert.equal(schema.properties.relatedSections.maxItems, 0);
+          if (mode === 'synthesis dispositions' || mode === 'correction omits finding') return reply();
+          assert.equal(mode, 'synthesis coverage gap');
+          return reply({ lensCoverage: ['engineering'] });
+        }
         if (++turns === synthesisTurn && mode !== 'corrected') {
+          synthesisPage = pageId(prompt);
           assert.match(label, /:synthesis-/);
           assert.match(prompt, /Verdict-only synthesis/);
           assert.match(prompt, /Exact patch section 1/);
@@ -7851,6 +7924,11 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
             return ask(miss);
           }
           assert.match(prompt, /"src\/source-0\.mjs" lines 82–90/);
+          if (mode === 'synthesis dispositions') return reply({
+            dispositions: [{ id: 'verify-owner-before-progress', status: 'open', evidence: 'not a controller-issued finding' }],
+          });
+          if (mode === 'correction omits finding') return reply({ verdict: 'changes_requested', dispositions: undefined,
+            findings: [{ text: candidateFinding224, lenses: ['architecture'] }] });
           return mode === 'synthesis coverage gap' ? reply({ lensCoverage: ['engineering'] }) : reply();
         }
         switch (turns) {
@@ -7889,22 +7967,24 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       const key = fx.runs.get(admission.runId).args.repairItem.key;
       const evidence = readItemEvidence(journal, key);
       assert.equal(evidence.panels.length, 1);
-      if (mode === 'corrected' || mode === 'overlap cycle') {
+      if (['corrected', 'overlap cycle', 'synthesis dispositions'].includes(mode)) {
         assert.equal(result.status, 'verified-draft', result.blocker);
-        assert.equal(turns, mode === 'corrected' ? 3 : 4);
+        assert.equal(turns, mode === 'corrected' ? 3 : mode === 'synthesis dispositions' ? 5 : 4);
         if (mode === 'corrected') assert.deepEqual(requests.map(({ path }) => path), [range.path, range.path, miss.path, fix.path]);
         assert.ok(evidence.candidatePanels.get(1).coverage);
         assert.equal(evidence.reviews.length, 1);
       } else {
         assert.equal(result.status, 'blocked', result.blocker);
         assert.match(result.blocker, mode === 'repeated absent' ? /synthesis requested another lookup/ : /lacks valid coverage/);
-        assert.equal(turns, 4);
+        assert.equal(turns, mode === 'repeated absent' ? 4 : 5);
         assert.equal(evidence.candidatePanels.get(1).coverage, null);
         assert.deepEqual(fx.state.reviews, []);
         assert.deepEqual(fx.state.comments, []);
         if (mode === 'repeated absent') {
           assert.deepEqual(requests.map(({ path }) => path), [miss.path]);
-          assert.ok(evidence.candidatePanels.get(1).findings.some(({ text }) => text === candidateFinding224));
+        }
+        if (mode === 'repeated absent' || mode === 'correction omits finding') {
+          assert.equal(evidence.candidatePanels.get(1).findings.filter(({ text }) => text === candidateFinding224).length, 1);
         }
       }
     });
