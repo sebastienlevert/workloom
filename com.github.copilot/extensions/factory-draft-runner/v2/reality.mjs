@@ -38,7 +38,9 @@ export class DependencyReadError extends Error {
   }
 }
 
-function classifyDependencyRead(error) {
+export const publicationReadExhausted = 'GitHub issue read failed after three bounded attempts';
+
+function classifyGitHubRead(error) {
   if (error?.killed === true) return 'transient';
   if (['ENOENT', 'EACCES', 'EPERM'].includes(error?.code) && !error.exited) return 'cli';
   if (!error?.exited || error.code !== 1 || typeof error.stderr !== 'string') return 'unknown';
@@ -237,7 +239,8 @@ export function createReality({
     return stdout.trim();
   }
 
-  async function ghApi(endpoint, { method = 'GET', body, paginate = false, rawPages = false, signal } = {}) {
+  async function ghApi(endpoint, { method = 'GET', body, paginate = false, rawPages = false, signal,
+    retryPublicationRead = false } = {}) {
     const args = ['api', '--hostname', host, endpoint, '--method', method];
     if (paginate) args.push('--paginate', '--slurp');
     let input;
@@ -245,7 +248,22 @@ export function createReality({
       args.push('--input', '-');
       input = JSON.stringify(body);
     }
-    const { stdout } = await exec('gh', args, { input, signal });
+    const read = () => exec('gh', args, { input, signal });
+    let response;
+    if (retryPublicationRead) {
+      assert(method === 'GET' && body === undefined && !paginate, 'Publication retries require a single read-only GET.');
+      for (const wait of [250, 750, null]) {
+        signal?.throwIfAborted();
+        try { response = await read(); break; }
+        catch (error) {
+          signal?.throwIfAborted();
+          if (classifyGitHubRead(error) !== 'transient') throw error;
+          if (wait === null) throw new Error(publicationReadExhausted);
+          await delay(wait, undefined, { signal });
+        }
+      }
+    } else response = await read();
+    const { stdout } = response;
     const parsed = parseJson(stdout, `gh api ${endpoint}`);
     if (!paginate) return parsed;
     if (!Array.isArray(parsed) || !parsed.length || !rawPages && parsed.some((page) => !Array.isArray(page))) {
@@ -262,8 +280,8 @@ export function createReality({
     return response.data;
   }
 
-  async function readIssue(issueNumber, signal, strict = false) {
-    const data = await ghApi(`${repoRoot}/issues/${issueNumber}`, { signal });
+  async function readIssue(issueNumber, signal, strict = false, { retryPublicationRead } = {}) {
+    const data = await ghApi(`${repoRoot}/issues/${issueNumber}`, { signal, retryPublicationRead });
     if (data.number !== issueNumber || data.pull_request || typeof data.title !== 'string' ||
         !('body' in data) || (data.body !== null && typeof data.body !== 'string')) {
       throw new Error('Could not read original issue acceptance.');
@@ -304,7 +322,7 @@ export function createReality({
         break;
       } catch (error) {
         signal?.throwIfAborted();
-        const kind = classifyDependencyRead(error);
+        const kind = classifyGitHubRead(error);
         if (kind !== 'transient' || wait === null) throw new DependencyReadError(kind);
         await delay(wait, undefined, { signal });
       }

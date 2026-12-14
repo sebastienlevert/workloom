@@ -19,7 +19,7 @@ import { batchForMember, checkBatchPrerequisites, issueIdentity } from '../com.g
 import { checkoutFingerprint } from '../com.github.copilot/extensions/factory-draft-runner/v2/decision.mjs';
 import { fenceResetBatch, fenceResetRun, resetRunFence, resetRunRetired } from '../com.github.copilot/extensions/factory-draft-runner/v2/reset-fence.mjs';
 import { deliveryLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
-import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
+import { createReality, defaultExec, publicationReadExhausted } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
 import { verifyRecoveryEffects } from '../com.github.copilot/extensions/factory-draft-runner/v2/recovery.mjs';
 import { conflictObservationHold, conflictUnexpectedFiles, IntegrationTargetChanged } from '../com.github.copilot/extensions/factory-draft-runner/v2/base-integration.mjs';
 import { byteHash, readItemEvidence, reviewLimits } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
@@ -3461,7 +3461,10 @@ function dependencyBatchFixture(t, selection, options = {}) {
     exec: options.dependencyExec });
   const realityFactory = (scope) => ({
     ...byIssue.get(scope.issue)?.io,
-    async readIssue(issue) { return { ...byIssue.get(issue)?.issue }; },
+    async readIssue(issue, _signal, _strict, optionsRead) {
+      if (optionsRead?.retryPublicationRead) options.publicationIssueRead?.(issue);
+      return { ...byIssue.get(issue)?.issue };
+    },
     async readBatchIssue(issue) { return { ...byIssue.get(issue)?.issue }; },
     async readBatchPrerequisites(issue) {
       if (dependencyReader) return dependencyReader.readBatchPrerequisites(issue);
@@ -3979,6 +3982,84 @@ test('#232 batch preflight prevents invalid, cyclic, unavailable and externally 
     assert.deepEqual(h.launches, []);
     assert.deepEqual(h.effects, []);
     assert.deepEqual(h.worktrees, []);
+  });
+});
+
+test('#330 publication acceptance retries only transient issue GETs and honors cancellation', async (t) => {
+  for (const kind of ['success after timeout', 'exhausted', 'denied', 'rate limited', 'malformed', 'cancelled']) await t.test(kind, async () => {
+    let reads = 0;
+    const cancel = new AbortController();
+    const timeout = Object.assign(new Error('Timed out'), { killed: true });
+    const io = createReality({ ...makeScope(), async exec(file, args) {
+      assert.equal(file, 'gh');
+      assert.deepEqual(args, ['api', '--hostname', 'github.com', 'repos/octo/demo/issues/42', '--method', 'GET']);
+      reads++;
+      if (kind === 'cancelled') cancel.abort();
+      if (kind === 'exhausted' || kind === 'cancelled' || kind === 'success after timeout' && reads === 1) throw timeout;
+      if (kind === 'denied' || kind === 'rate limited') throw Object.assign(new Error(kind), {
+        exited: true, code: 1, stderr: `gh: ${kind} (HTTP ${kind === 'denied' ? 403 : 429})`,
+      });
+      return { stdout: kind === 'malformed' ? '{not-json' : JSON.stringify({ number: 42, title: 'Example', body: 'Acceptance', state: 'open' }) };
+    } });
+    const pending = io.readIssue(42, cancel.signal, false, { retryPublicationRead: true });
+    if (kind === 'success after timeout') assert.equal((await pending).number, 42);
+    else await assert.rejects(pending, kind === 'exhausted' ? new RegExp(publicationReadExhausted) :
+      kind === 'cancelled' ? { name: 'AbortError' } : undefined);
+    assert.equal(reads, kind === 'success after timeout' ? 2 : kind === 'exhausted' ? 3 : 1);
+  });
+});
+
+test('#330 a settled pre-publication read hold recovers the original tested draft once', async (t) => {
+  for (const scenario of ['legacy timeout', 'retry exhaustion', 'changed draft', 'publication intent', 'missing Test result']) await t.test(scenario, async (t) => {
+    let missingVerdict = true, failRead = false, builds = 0;
+    const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true, baseRefresh: { reject: () => false },
+      finalReview: { built() { builds++; }, reply() {
+        return missingVerdict ? { dispositions: [{ id: 'invented', status: 'open', evidence: 'not a finding' }] } : {};
+      } },
+      publicationIssueRead() {
+        if (failRead) throw new Error(scenario === 'retry exhaustion' ? publicationReadExhausted : 'Command timed out after 60000ms: gh');
+      },
+    });
+    const first = await h.start();
+    assert.match((await h.finish(first.runId)).blocker, /final candidate response lacks valid coverage/);
+    h.moveTarget(BASE_SHA_2);
+    h.reopen();
+    const [review] = await h.recoverProvider();
+    assert.equal(review.recovery, 'review-successor', review.reason);
+    failRead = true;
+    const held = await h.finish(review.successorRunId);
+    assert.match(held.blocker, /^Could not verify authorized inputs before publication:/);
+    const { state } = h.byIssue.get(227);
+    const { key } = h.runs.get(held.runId).args.repairItem;
+    const tested = h.journal.keysWithPrefix(`${key}:test:v1:`).map((path) => h.journal.read(path))
+      .find(({ runId }) => runId === held.runId);
+    assert.ok(tested?.execution);
+    if (scenario === 'changed draft') state.pr.headSha = INPUT_SHA;
+    if (scenario === 'publication intent') {
+      assert.ok(h.journal.claim(`${key}:candidate-publication:${digest([tested.binding.headSha, held.baseSha])}:intent`,
+        { pr: held.pr, nodeId: state.pr.nodeId, headSha: tested.binding.headSha, baseSha: held.baseSha }));
+    }
+    if (scenario === 'missing Test result') rmSync(h.journal.pathFor(`${key}:${tested.execution}`));
+    h.reopen();
+    const [ready, duplicate] = await Promise.all([h.recoverProvider(), h.recoverProvider()]);
+    assert.deepEqual(duplicate, ready);
+    const positive = ['legacy timeout', 'retry exhaustion'].includes(scenario);
+    if (!positive) {
+      assert.notEqual(ready[0]?.recovery, 'publication-read-successor');
+      assert.equal(h.launches.length, 2);
+      return;
+    }
+    assert.equal(ready[0]?.recovery, 'publication-read-successor', ready[0]?.reason);
+    const next = await h.invoke({ action: 'status', batchId: first.batchId });
+    assert.equal(next.pr, held.pr);
+    assert.deepEqual(next.pending, [228]);
+    failRead = missingVerdict = false;
+    const result = await h.finish(next.runId);
+    assert.equal(result.status, 'merged', result.blocker);
+    assert.equal(state.validateCalls, 2, 'The same tested revision must not rerun Test after recovery');
+    assert.equal(builds, 1);
+    assert.equal(h.forms.length, 1);
+    assert.deepEqual(result.repairs, held.repairs);
   });
 });
 
