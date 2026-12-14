@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { digest } from '../journal.mjs';
 import { candidateEvidenceVersion, candidatePageId, candidateStageBinding, candidateStageWriter, exactDigest, writeCandidateRequest } from './candidate-store.mjs';
-import { assessFindings, byteHash, formatFinding, mergeCandidateFinding, validSourceSelector } from './evidence.mjs';
+import { assessFindings, byteHash, formatFinding, mergeCandidateFinding, reviewLimits, validSourceSelector } from './evidence.mjs';
 import { capacityError, splitContext } from './paging.mjs';
 import { candidateEvidenceRequestSchema, candidatePageReviewerSchema } from './prompts.mjs';
+import { CandidateSourceMissing } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
 export class CandidateEvidenceHold extends Error {}
@@ -12,6 +13,24 @@ const checked = (value) => Number.isSafeInteger(value) && value >= 0;
 const block = (kind, header, text, metadata = {}) => ({ header, text, offset: 0, ref: { kind, ...metadata } });
 const patchBlock = ({ id, start, end, hash, text }) =>
   block('patch', `Exact patch section ${id}: [${start}, ${end}) sha256 ${hash}`, text, { id, start, end, hash });
+
+function addExtent(extents, start, end) {
+  if (extents.some(([from, to]) => from <= start && end <= to)) return false;
+  const merged = [];
+  for (const [from, to] of extents) {
+    if (to < start || end < from) merged.push([from, to]);
+    else {
+      start = Math.min(start, from);
+      end = Math.max(end, to);
+    }
+  }
+  merged.push([start, end]);
+  extents.splice(0, extents.length, ...merged.sort(([a], [b]) => a - b));
+  return true;
+}
+
+const findingMilestones = ({ id, lenses = [], behavioral }) =>
+  [id, ...lenses.map((lens) => `${id}:${lens}`), ...(behavioral ? [`${id}:behavioral`] : [])];
 
 function sourceBlock(got, request, revision) {
   const start = request.start ?? 1;
@@ -135,8 +154,12 @@ export async function reviewCandidateUnit({
     if (open().length) mandatory.push(getEvidence('open-findings'));
     if (activeSection) mandatory.push(patchBlock(activeSection));
     if (stage === 'inline') for (const section of sections) mandatory.push(patchBlock(section));
-    // Remember blob identity across rereads without tracking which extents are new.
     const source = new Map();
+    const absent = new Set();
+    const evidenceSeen = new Set(mandatory.map(({ ref }) => ref.kind === 'patch' ? `section:${ref.id}` : ref.kind));
+    const findingsSeen = new Set(open().flatMap(findingMilestones));
+    let rereadCache = new Map();
+    let guided = false, progressed = false;
     let inspectedJointEvidence = false;
     let previous = null, batch = 0, turn = 0, note = '';
     let pendingBlocks = mandatory;
@@ -244,7 +267,13 @@ export async function reviewCandidateUnit({
         const page = { id, batch, root: batchRef, remaining: coverage, ack: raw.contextPage };
         previous = writer.record({ promptHash, findings: added, page, pieces,
           ...(verdict && { final: { resultHash: digest(verdict), coverage: dimensions ?? [unit] } }) });
-        for (const finding of added) mergeCandidateFinding(newFindings, finding);
+        for (const finding of added) {
+          mergeCandidateFinding(newFindings, finding);
+          for (const milestone of findingMilestones(finding)) {
+            if (!findingsSeen.has(milestone)) progressed = true;
+            findingsSeen.add(milestone);
+          }
+        }
         turn++;
         remaining = coverage;
         if (coverage.blocks) continue;
@@ -258,6 +287,9 @@ export async function reviewCandidateUnit({
           continue;
         }
         const requested = new Map();
+        const rereads = new Map();
+        let cacheBytes = 0;
+        const notices = [];
         let unavailable = false;
         for (const kind of actions.evidence) {
           const evidenceBlock = getEvidence(kind);
@@ -276,31 +308,68 @@ export async function reviewCandidateUnit({
           const revision = revisions.get(request?.revision);
           if (!revision || !request || !validSourceSelector(request)) hold('Invalid pinned candidate source selector.');
           ctx.signal?.throwIfAborted();
-          let got;
-          try {
-            got = await readContext({ revision, path: request.path, start: request.start, end: request.end, evidenceVersion: version });
-          } catch (error) {
-            if (isHardAbort(error) || ctx.signal?.aborted) throw error;
-            if (['EACCES', 'EPERM', 'permission_denied'].includes(error?.data?.code ?? error?.code) ||
-                /\b(?:permission denied|access is denied)\b/i.test(error?.stderr ?? '')) {
-              hold('Access to the requested pinned candidate source was denied.');
-            }
-            if (error?.code === 'candidate_source_capacity') hold('Requested pinned source exceeds native Node.js text capacity.');
-            hold('Requested pinned candidate source is unavailable or not verifiable text.');
+          const { path, start, end } = request;
+          const key = digest([revision, path]);
+          const selector = digest([key, start ?? null, end ?? null]);
+          const reportAbsence = () => notices.push(`${request.revision}:${JSON.stringify(sanitizeText(path))} is absent at the pinned revision.`);
+          if (absent.has(key)) {
+            reportAbsence();
+            continue;
           }
-          const part = sourceBlock(got, request, revision);
-          const key = digest([revision, request.path]);
+          let part = rereadCache.get(selector) ?? rereads.get(selector);
+          if (!part) {
+            try {
+              const got = await readContext({ revision, path, start, end, evidenceVersion: version });
+              part = sourceBlock(got, request, revision);
+            } catch (error) {
+              if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+              if (error instanceof CandidateEvidenceHold) throw error;
+              if (error instanceof CandidateSourceMissing) {
+                if (source.has(key)) hold('Requested candidate source disappeared after its pinned blob was verified.');
+                absent.add(key);
+                reportAbsence();
+                continue;
+              }
+              if (['EACCES', 'EPERM', 'permission_denied'].includes(error?.data?.code ?? error?.code) ||
+                  /\b(?:permission denied|access is denied)\b/i.test(error?.stderr ?? '')) {
+                hold('Access to the requested pinned candidate source was denied.');
+              }
+              if (error?.code === 'candidate_source_capacity') hold('Requested pinned source exceeds native Node.js text capacity.');
+              hold('Requested pinned candidate source is unavailable or not verifiable text.');
+            }
+          }
+          const { blobHash, object, totalLines, offset } = part.ref;
           const known = source.get(key);
-          if (known && (known.blobHash !== got.blobHash || known.object !== got.object || known.totalLines !== got.totalLines)) {
+          if (known && (known.blobHash !== blobHash || known.object !== object || known.totalLines !== totalLines)) {
             hold('Requested source evidence is stale or conflicts with the pinned blob.');
           }
-          if (!known) source.set(key, { blobHash: got.blobHash, object: got.object, totalLines: got.totalLines });
+          const evidence = known ?? { blobHash, object, totalLines, extents: [] };
+          source.set(key, evidence);
+          const length = Buffer.byteLength(part.text);
+          if (addExtent(evidence.extents, offset, offset + Math.max(1, length))) progressed = true;
+          const size = length + Buffer.byteLength(part.header) + 128;
+          if (!rereads.has(selector) && cacheBytes + size <= reviewLimits.inlinePromptBytes) {
+            rereads.set(selector, part);
+            cacheBytes += size;
+          }
           requested.set(digest(part.ref), part);
           inspectedJointEvidence = true;
         }
-        if (unavailable) requested.set('lookup-status', block('lookup-status', 'Evidence lookup status',
-          `One or more requested evidence selectors are unavailable. Use ${selectors}, relatedSections, or pinned contextRanges, ` +
-          'or finish if the available evidence suffices. This notice is not candidate evidence.'));
+        rereadCache = rereads;
+        for (const [kind, { ref }] of requested) {
+          if (ref.kind === 'source') continue;
+          if (!evidenceSeen.has(kind)) progressed = true;
+          evidenceSeen.add(kind);
+        }
+        if (unavailable) notices.push(`One or more requested evidence selectors are unavailable. Use ${selectors}, relatedSections, or pinned contextRanges.`);
+        if (!progressed) {
+          if (guided) hold('Candidate review made no progress after a guided reread; inspect the retained evidence and resolve the missing context before resuming Review.');
+          notices.push('This lookup adds no new evidence or findings. Use the verified reread to complete the current review, request new pinned evidence, or return the specific evidence gap.');
+        }
+        guided = !progressed;
+        progressed = false;
+        if (notices.length) requested.set('lookup-status', block('lookup-status', 'Evidence lookup status',
+          `${[...new Set(notices)].join('\n')}\nThis notice is not candidate evidence.`));
         pendingBlocks = [...requested.values()];
       }
       batch++;

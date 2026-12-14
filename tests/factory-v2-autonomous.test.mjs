@@ -6774,8 +6774,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
         if (mode === 'invalid final') {
           assert.match(prompt, /Keep the exact evidence already reviewed/);
           assert.match(prompt, /Complete file inventory \(ordered JSON\)/);
-          if (turn === 1) return ask({ evidence: ['inventory', 'inventory'] });
-          assert.equal(turn, 2);
+          assert.equal(turn, 1);
           return reply({ lensCoverage: ['architecture'] });
         }
         assert.match(prompt, /Evidence lookup status[\s\S]*notice is not candidate evidence/);
@@ -6805,6 +6804,77 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
         assert.equal(evidence.reviews.length, 1);
         if (mode === 'inline') assert.equal(turns.get('inline'), 3);
         else assert.equal(turns.get('final'), 2);
+      }
+    });
+  });
+
+  test('#298 candidate review recovers mixed missing source and stops cyclic rereads in the same panel', async (t) => {
+    const repo = candidateGit224(t);
+    for (const mode of ['corrected', 'overlap cycle', 'repeated absent']) await t.test(mode, async () => {
+      const journal = openJournal(join(repo.root, `progress-${mode.replaceAll(' ', '-')}`));
+      const requests = [];
+      const fx = candidateScenario224(repo, { fixtureJournal: journal,
+        readReviewContext(_state, params) {
+          requests.push(params);
+          return repo.real.readReviewContext(params);
+        },
+      });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      const range = { revision: 'head', path: 'src/source-0.mjs', start: 30, end: 70 };
+      const miss = { revision: 'head', path: 'src/unavailable[0].mjs' };
+      const fix = { revision: 'head', path: 'src/source-1.mjs', start: 12, end: 15 };
+      let turns = 0, builds = 0;
+      const result = await fx.run(admission, (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state, repo.inline); }
+        assert.match(label, /^v2:review:panel-1:/);
+        const reply = (extra = {}) => sectionClean({ lensCoverage: dimensionsFor224, contextPage: pageId(prompt), ...extra });
+        const ask = (...contextRanges) => reply({ contextRanges, contextNote: `Current observations from turn ${turns}.` });
+        switch (++turns) {
+          case 1:
+            if (mode === 'repeated absent') return ask(miss);
+            return ask(range, { ...range, start: 65, end: 95 }, ...(mode === 'corrected' ? [miss] : []));
+          case 2:
+            if (mode !== 'repeated absent') assert.match(prompt, /"src\/source-0\.mjs" lines 30–70/);
+            if (mode !== 'overlap cycle') {
+              assert.match(prompt, /head:"src\/unavailable\[0\]\.mjs" is absent at the pinned revision/);
+              assert.doesNotMatch(prompt, /Pinned source [^\n]*"src\/unavailable/);
+            }
+            if (mode === 'corrected') return ask(range, fix);
+            if (mode === 'repeated absent') return ask(miss, miss);
+            // This range bridges two prior reads but adds no bytes.
+            return ask({ ...range, start: 60, end: 80 });
+          case 3:
+            if (mode === 'corrected') {
+              assert.match(prompt, /"src\/source-0\.mjs" lines 30–70/);
+              assert.match(prompt, /"src\/source-1\.mjs" lines 12–15/);
+              return reply();
+            }
+            assert.equal(mode, 'overlap cycle');
+            assert.match(prompt, /This lookup adds no new evidence or findings/);
+            assert.match(prompt, /"src\/source-0\.mjs" lines 60–80/);
+            return ask({ ...range, start: 82, end: 90 });
+          default: assert.fail('A non-progressing review must not dispatch another page');
+        }
+      }, { planHandler: candidatePlan224 });
+      assert.equal(builds, 1);
+      assert.equal(fx.state.validateCalls, 1);
+      assert.equal(result.repairs.consumed, 0);
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      assert.equal(evidence.panels.length, 1);
+      if (mode === 'corrected') {
+        assert.equal(result.status, 'verified-draft', result.blocker);
+        assert.equal(turns, 3);
+        assert.deepEqual(requests.map(({ path }) => path), [range.path, range.path, miss.path, fix.path]);
+        assert.ok(evidence.candidatePanels.get(1).coverage);
+      } else {
+        assert.equal(result.status, 'blocked', result.blocker);
+        assert.match(result.blocker, /no progress after a guided reread/);
+        assert.equal(turns, mode === 'overlap cycle' ? 3 : 2);
+        assert.equal(evidence.candidatePanels.get(1).coverage, null);
+        assert.deepEqual(fx.state.reviews, []);
+        assert.deepEqual(fx.state.comments, []);
+        if (mode === 'repeated absent') assert.deepEqual(requests.map(({ path }) => path), [miss.path]);
       }
     });
   });
@@ -6928,7 +6998,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
   test('#224 invalid, denied and unfit evidence cannot decide or repair a candidate', async (t) => {
       const repo = candidateGit224(t);
       const cases = [
-        ['unknown section', /not inventoried/], ['missing file', /unavailable/],
+        ['unknown section', /not inventoried/], ['non-regular path', /unavailable or not verifiable/],
         ['denied', /was denied/], ['wrong revision', /pinned revision/], ['wrong hash', /hash verification/],
         ['wrong extent', /pinned revision/], ['missing ack', /acknowledge the exact/], ['foreign ack', /acknowledge the exact/],
         ['incomplete coverage', /lacks valid coverage/], ['premature final', /carry forward observations/],
@@ -6949,7 +7019,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
           },
         });
         const admission = await fx.start({ reviewTopology: 'consolidated' });
-        const ranges = [{ revision: 'head', path: mode === 'missing file' ? 'PRIVATE_224_PLAN.mjs' : 'src/source-0.mjs', start: 3, end: 90 }];
+        const ranges = [{ revision: 'head', path: mode === 'non-regular path' ? 'src' : 'src/source-0.mjs', start: 3, end: 90 }];
         let ackRetries = 0;
         const decide = async (prompt, { label }) => {
           if (label.startsWith('v2:build:')) return buildHead(fx.state, repo.inline);
