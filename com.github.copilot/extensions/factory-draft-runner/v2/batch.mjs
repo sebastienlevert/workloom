@@ -6,7 +6,7 @@ import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidence.mjs';
 import { RecoveryHold, resumeNativeAttempt, resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
 import { needsSourceRecovery, ownerSourceAdoptionKey, pendingTestExecution, validOwnerSourceOutcome } from './source-recovery.mjs';
-import { readBaseIntegrations, verifyOwnedIntegration } from './base-integration.mjs';
+import { integrationRefreshHold, integrationRefreshLimit, integrationScope, readBaseIntegrations, verifyOwnedIntegration } from './base-integration.mjs';
 import { DependencyReadError } from './reality.mjs';
 import { finalCandidateVerdictHold } from './candidate-review.mjs';
 import { resetBatchFence, resetBatchRetired, resetRunRetired } from './reset-fence.mjs';
@@ -15,6 +15,10 @@ export class BatchHold extends Error {}
 const requireEvidence = (ok, reason) => { if (!ok) throw new BatchHold(reason); };
 const idPattern = /^[a-f0-9]{64}$/;
 const sha = /^[a-f0-9]{40}$/;
+export const settledRecoveryKind = (blocker) =>
+  blocker === finalCandidateVerdictHold ? 'review' : blocker === integrationRefreshHold ? 'base' : null;
+const automaticRecoveryKey = (item, kind) =>
+  `${item}:automatic-${kind === 'review' ? 'final-review' : 'base-refresh'}-recovery:v1`;
 export const issueIdentity = ({ host, repository, issue }) => `${githubHost(host)}/${repository.toLowerCase()}#${issue}`;
 const label = ({ host, repository, issue }) => `${githubRoot({ host, repository })}/issues/${issue}`;
 const batchKey = (id) => `v2:batch:${id}`;
@@ -507,7 +511,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
         !current.conflictFiles.length && !current.mergeHead, 'The original checkout changed; reconcile it before release or recovery.');
     } else await io.verifyBatchDestination(active.scope, signal);
   };
-  async function recoverItem(batch, active, record, native, completed, signal, released, automaticReview = false) {
+  async function recoverItem(batch, active, record, native, completed, signal, released, automaticKind) {
     requireEvidence(terminal(native) && (native.status === 'cancelled' ||
       ['blocked', 'pending-ci'].includes(native.result?.status) && native.result.runId === record.runId &&
       native.result.issue === active.issue && native.result.endpoint === batch.endpoint),
@@ -530,29 +534,45 @@ export function createBatchController({ session, journal, realityFactory, prepar
       'The native attempt changed while verifying recovery.');
     if (checkpoint) requireEvidence(checkpoint === await verifyEffects(batch, active, record, signal, { recovery: true, native: current }),
       'The source checkpoint changed while verifying recovery.');
-    if (automaticReview) {
+    if (automaticKind) {
       const item = record.repairItem.key;
       const result = current.result;
       const evidence = readItemEvidence(journal, item);
       const panel = evidence.panels.at(-1);
       const retained = panel && evidence.candidatePanels.get(panel.sequence);
       const published = journal.read(`${item}:batch-published-pr`);
-      requireEvidence(result?.blocker === finalCandidateVerdictHold && published?.pr === result.pr && published.nodeId &&
-        panel?.pr === result.pr && panel.headSha === result.headSha && panel.baseSha === result.baseSha &&
-        retained && !retained.corrupt && !retained.coverage && !evidence.reviews.some(({ sequence }) => sequence === panel.sequence) &&
-        !pendingTestExecution(journal, record.repairItem) && !readBaseIntegrations(journal, item).pending &&
+      const integrations = readBaseIntegrations(journal, item);
+      requireEvidence(settledRecoveryKind(result?.blocker) === automaticKind && published?.pr === result.pr && published.nodeId &&
+        !pendingTestExecution(journal, record.repairItem) && !integrations.pending &&
         !outstandingDelivery(deliveryLedger(journal, active.scope).read()),
-      'The settled held review is not bound to an incomplete owned candidate.');
+      'The settled hold has competing effects or does not identify the owned candidate.');
+      let witness;
+      if (automaticKind === 'review') {
+        requireEvidence(panel?.pr === result.pr && panel.headSha === result.headSha && panel.baseSha === result.baseSha &&
+          retained && !retained.corrupt && !retained.coverage && !evidence.reviews.some(({ sequence }) => sequence === panel.sequence),
+        'The settled held review is not bound to an incomplete owned candidate.');
+        witness = { panel: digest(panel) };
+      } else {
+        const rows = integrations.records.filter(({ intent }) => intent.runId === record.runId);
+        requireEvidence(rows.length === integrationRefreshLimit && integrations.last?.intent.runId === record.runId &&
+          integrations.last.intent.baseSha === result.baseSha && rows.every(({ intent, launched, result: outcome }) =>
+            !launched && intent.launchProtocol === 1 && outcome?.status === 'not-started' &&
+            intent.attempt === record.repairItem.attempt && intent.admission === record.repairItem.admission &&
+            intent.scope === integrationScope(active.scope) && intent.pr === result.pr && intent.nodeId === published.nodeId &&
+            intent.prHead === result.headSha && intent.headSha === result.headSha),
+        'The held base refresh lacks exact settled pre-launch integration evidence.');
+        witness = { integrations: digest(rows.map(({ intent, result }) => [intent, result])) };
+      }
       const io = realityFactory({ ...batch, ...active.scope });
       const live = await io.readPr(result.pr, signal);
       requireEvidence(ownsPr(active.scope, live) && live.state === 'open' && live.isDraft === true &&
         live.nodeId === published.nodeId && live.headSha === result.headSha,
-      'The exact held draft changed before automatic Review recovery.');
+      `The exact held draft changed before automatic ${automaticKind === 'review' ? 'Review' : 'base'} recovery.`);
       const checked = await verifyRecoveryEffects({ journal, record: { ...record, scope: active.scope }, native: current,
         reality: realityFactory, signal, automatic: true });
       requireEvidence(!checked.merged && !checked.checkpoint && !pendingBatchForce(journal, batch, active) &&
         !resetBatchFence(journal, batch.id) && readAdmission(active.scope, batch.request)?.runId === record.runId,
-      'The original batch or its effects changed before Review recovery.');
+      'The original batch or its effects changed before automatic recovery.');
       await observe({ batch, original: batch.request });
       await observeMember(batch, active);
       await checkActor(batch, signal);
@@ -563,8 +583,8 @@ export function createBatchController({ session, journal, realityFactory, prepar
         digest(readBatchPosition(journal, batch).active) === digest(active) &&
         !pendingBatchForce(journal, batch, readBatchPosition(journal, batch).active) &&
         readAdmission(active.scope, batch.request)?.runId === record.runId &&
-        journal.claim(`${item}:automatic-final-review-recovery:v1`, { runId: record.runId, attempt: current.attempt, panel: digest(panel) }),
-      'Automatic final Review recovery was already attempted or the original owner changed.');
+        journal.claim(automaticRecoveryKey(item, automaticKind), { runId: record.runId, attempt: current.attempt, ...witness }),
+      'Automatic recovery of this hold was already attempted or the original owner changed.');
     }
     claimTransition(batch, active, record, 'successor', released);
     const result = await startItem(batch, active.scope, policy, signal, { runId: record.runId, released });
@@ -606,14 +626,14 @@ export function createBatchController({ session, journal, realityFactory, prepar
         (reason ? ` ${reason}` : '') };
   };
 
-  async function step(batch, signal, resume = false, reviewRunId) {
+  async function step(batch, signal, resume = false, recovery) {
     const key = batchKey(batch.id);
     for (let pass = 0; pass <= batch.issues.length; pass++) {
       signal?.throwIfAborted();
       requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this batch; it cannot advance.');
       const { slot, completed, deliveries, active, removed = [] } = readBatchPosition(journal, batch);
       if (slot === batch.issues.length) return 'done';
-      if (reviewRunId && (!active?.scope || readAdmission(active.scope, batch.request)?.runId !== reviewRunId)) return 'hold';
+      if (recovery && (!active?.scope || readAdmission(active.scope, batch.request)?.runId !== recovery.runId)) return 'hold';
       requireEvidence(!pendingBatchForce(journal, batch, active),
         'Reconcile the current member force replacement before advancing the batch.');
       requireEvidence(batch.issues.every((target) => batchForMember(journal, target) === batch.id),
@@ -636,9 +656,10 @@ export function createBatchController({ session, journal, realityFactory, prepar
         if (!native) return 'wait';
         if (['pending', 'running', 'waiting', 'waiting-for-input', 'awaiting-approval'].includes(native.status) || native.liveAgentCount) return 'wait';
         await checkActor(batch, signal);
-        if (reviewRunId) {
-          if (record.runId !== reviewRunId || native.status !== 'completed' || native.result?.blocker !== finalCandidateVerdictHold) return 'hold';
-          await recoverItem(batch, active, record, native, completed, signal, undefined, true);
+        if (recovery) {
+          if (record.runId !== recovery.runId || native.status !== 'completed' || native.revision !== recovery.revision ||
+              settledRecoveryKind(native.result?.blocker) !== recovery.kind) return 'hold';
+          await recoverItem(batch, active, record, native, completed, signal, undefined, recovery.kind);
           return 'watch';
         }
         const outcome = await observed(`Could not reverify delivery and closure for #${active.issue}.`, () =>
@@ -793,15 +814,15 @@ export function createBatchController({ session, journal, realityFactory, prepar
     return 'continue';
   }
 
-  function drive(batch, signal, action, issue, reviewRunId) {
+  function drive(batch, signal, action, issue, recovery) {
     if (resetBatchFence(journal, batch.id)) return Promise.resolve('hold');
     const current = transitions.get(batch.id);
     if (current) return action && (current.action !== action || current.issue !== issue)
-      ? current.promise.then(() => drive(batch, signal, action, issue, reviewRunId)) : current.promise;
+      ? current.promise.then(() => drive(batch, signal, action, issue, recovery)) : current.promise;
     const transition = (async () => {
       try {
-        const controlState = action && action !== 'resume' && !reviewRunId ? await control(batch, signal, action, issue) : undefined;
-        const state = controlState === 'wait' ? controlState : await step(batch, signal, action === 'resume', reviewRunId);
+        const controlState = action && action !== 'resume' && !recovery ? await control(batch, signal, action, issue) : undefined;
+        const state = controlState === 'wait' ? controlState : await step(batch, signal, action === 'resume', recovery);
         blocking.set(batch.id, {});
         return state;
       } catch (error) {
@@ -931,18 +952,19 @@ export function createBatchController({ session, journal, realityFactory, prepar
     }
     return result;
   };
-  controller.recoverSettledReview = async (record, signal) => {
+  controller.recoverSettled = async (record, native, signal) => {
     const id = record.admission?.request.batchId;
     const batch = id && journal.read(batchKey(id));
+    const kind = settledRecoveryKind(native.result?.blocker);
     if (!batch || resetBatchFence(journal, id) || batch.request.sessionId !== session.sessionId || record.releasedBatchMember ||
-        !record.repairItem || journal.read(`${record.repairItem.key}:automatic-final-review-recovery:v1`)) return;
+        !kind || !record.repairItem || journal.read(automaticRecoveryKey(record.repairItem.key, kind))) return;
     const { active } = readBatchPosition(journal, batch);
     if (!active?.scope || active.issue !== record.scope.issue || readAdmission(active.scope, batch.request)?.runId !== record.runId) return;
-    const state = await drive(batch, signal, 'recover-review', active.issue, record.runId);
+    const state = await drive(batch, signal, `recover-${kind}`, active.issue, { kind, runId: record.runId, revision: native.revision });
     if (state === 'watch' || state === 'wait') watch(batch);
     const next = readAdmission(active.scope, batch.request);
     return { ...await view(batch), ...(state === 'watch' && next?.runId && next.runId !== record.runId &&
-      { successorRunId: next.runId, recovery: 'review-successor' }) };
+      { successorRunId: next.runId, recovery: `${kind}-successor` }) };
   };
   controller.observeRecovered = (scope, runId) => {
     const id = batchForMember(journal, scope);

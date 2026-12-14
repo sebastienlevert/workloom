@@ -11,6 +11,7 @@ import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-
 import { parseFactoryRouting, validateValidationPolicy } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
+import { matchesPrTarget } from './base-integration.mjs';
 import { sourceSnapshot } from './source-recovery.mjs';
 import { byteHash, exactUtf8, issueAcceptance, reviewLimits, sectionPatch, validContextPath, validSourceSelector } from './evidence.mjs';
 
@@ -1946,16 +1947,26 @@ export function createReality({
   }
 
   const queueFields = 'id headCommit{oid} baseCommit{oid} enqueuer{login} pullRequest{id} state';
-  async function readDeliveryIntent({ pr, nodeId, headSha, baseSha, signal }) {
+  const nativeTargetMatches = (value, base, baseSha, projectedBase) =>
+    base
+      ? value.baseRef?.name === base && value.baseRef.target?.oid === baseSha && isSha(value.baseRefOid) &&
+        (value.baseRefOid === baseSha || value.baseRefOid === projectedBase)
+      : value.baseRefOid === baseSha;
+  const exactDeliveryBase = async (live, { base, baseSha, branch, worktree, signal }) =>
+    await matchesPrTarget({ io: { isAncestor, readRemoteRef }, scope: { repository, base, branch, worktree }, live, target: baseSha, signal }) &&
+    (live.baseSha === baseSha || await isAncestor({ worktree, fromSha: baseSha, toSha: live.headSha, signal }));
+
+  async function readDeliveryIntent({ pr, nodeId, headSha, base, baseSha, projectedBase, signal }) {
     const data = await ghGraphql(
       'query($id:ID!){node(id:$id){... on PullRequest{id number headRefOid baseRefOid isDraft state ' +
-      'headRefName baseRefName headRepository{nameWithOwner} baseRepository{nameWithOwner} ' +
+      'headRefName baseRefName baseRef{name target{oid}} headRepository{nameWithOwner} baseRepository{nameWithOwner} ' +
       'closingIssuesReferences(first:100){totalCount nodes{number repository{nameWithOwner}} pageInfo{hasNextPage}} ' +
       'reviews(first:1){totalCount} autoMergeRequest{enabledAt} mergeQueueEntry{' + queueFields + '}}}}',
       { id: nodeId }, signal);
     const value = data.node;
     if (!value || value.id !== nodeId || value.number !== pr || value.headRefOid !== headSha ||
-        value.baseRefOid !== baseSha || typeof value.isDraft !== 'boolean' || !['OPEN', 'MERGED', 'CLOSED'].includes(value.state) ||
+        !nativeTargetMatches(value, base, baseSha, projectedBase) || typeof value.isDraft !== 'boolean' ||
+        !['OPEN', 'MERGED', 'CLOSED'].includes(value.state) ||
         value.baseRepository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase() ||
         !Object.hasOwn(value, 'autoMergeRequest') || !Object.hasOwn(value, 'mergeQueueEntry')) {
       throw new Error('Live auto-merge and queue intent could not be verified on the exact PR.');
@@ -1973,20 +1984,20 @@ export function createReality({
       baseSha: entry.baseCommit.oid, nodeId, state: entry.state };
   }
 
-  async function readResolvedDiscussions({ pr, nodeId, headSha, baseSha, signal }) {
+  async function readResolvedDiscussions({ pr, nodeId, headSha, base, baseSha, projectedBase, signal }) {
     const cursors = new Set();
     const seen = new Map();
     let after = null;
     let total;
     do {
       const data = await ghGraphql(
-        'query($id:ID!,$after:String){node(id:$id){... on PullRequest{id number headRefOid baseRefOid ' +
+        'query($id:ID!,$after:String){node(id:$id){... on PullRequest{id number headRefOid baseRefOid baseRef{name target{oid}} ' +
         'reviewThreads(first:100,after:$after){totalCount nodes{id isResolved} pageInfo{hasNextPage endCursor}}}}}',
         { id: nodeId, after }, signal);
       const value = data.node;
       const threads = value?.reviewThreads;
       if (value?.id !== nodeId || value.number !== pr || value.headRefOid !== headSha ||
-          value.baseRefOid !== baseSha || !Number.isSafeInteger(threads?.totalCount) || threads.totalCount < 0 ||
+          !nativeTargetMatches(value, base, baseSha, projectedBase) || !Number.isSafeInteger(threads?.totalCount) || threads.totalCount < 0 ||
           total !== undefined && threads.totalCount !== total || !Array.isArray(threads.nodes) ||
           threads.nodes.length > 100 || typeof threads.pageInfo?.hasNextPage !== 'boolean') {
         throw new Error('Required discussion evidence is unavailable or changed during pagination.');
@@ -2141,14 +2152,15 @@ export function createReality({
       if (liveBase !== baseSha) return { ...deny('Target branch moved before delivery.'), baseMoved: true, liveBase };
       const livePr = await readPr(pr, signal);
       if (livePr.number !== pr || livePr.nodeId !== nodeId || livePr.state !== 'open' || livePr.headSha !== headSha ||
-          livePr.baseSha !== baseSha || livePr.baseRef !== base || livePr.headRef !== branch ||
+          livePr.baseRef !== base || livePr.headRef !== branch ||
           livePr.baseRepoFullName?.toLowerCase() !== repository.toLowerCase() ||
           livePr.headRepoFullName?.toLowerCase() !== repository.toLowerCase() ||
-          (operation === 'merge' && livePr.isDraft) || livePr.mergeable !== true) {
+          (operation === 'merge' && livePr.isDraft) || livePr.mergeable !== true || !await exactDeliveryBase(livePr, candidate)) {
         return deny('Exact PR, repositories, revisions, draft state or clean mergeability could not be verified.');
       }
       if (!new RegExp('^Closes #' + issue + '[ \\t]*\\r?$', 'm').test(livePr.body)) return deny('Standalone closing issue clause is missing.');
-      const intent = await readDeliveryIntent({ pr, nodeId, headSha, baseSha, signal });
+      const liveCandidate = { ...candidate, projectedBase: livePr.baseSha };
+      const intent = await readDeliveryIntent(liveCandidate);
       if (intent.autoMerge || intent.entry && intent.entry.id !== candidate.ownedEntry) return deny('External native delivery intent is present.');
       const target = intent.pr.closingIssuesReferences;
       if (intent.pr.state !== 'OPEN' || intent.pr.isDraft !== livePr.isDraft || intent.pr.headRefName !== branch ||
@@ -2210,6 +2222,9 @@ export function createReality({
         return deny('Cannot verify legacy branch signatures, lock, or restricted-push condition.');
       }
       if (queue.length > 1) return deny('Multiple effective native merge queue rules are ambiguous.');
+      if (operation === 'merge' && queue.length && (livePr.baseSha !== baseSha || intent.pr.baseRefOid !== baseSha)) {
+        return deny('Native queue admission requires an exact current PR base projection.');
+      }
       if (pullRules.some((rule) => rule.require_extra_approval_for_unattributed_changes)) {
         return deny('Cannot verify effective pull_request approval for unattributed changes.');
       }
@@ -2219,7 +2234,7 @@ export function createReality({
       }
       const needsDiscussion = Boolean(pins.markdown || pins.sidecar || legacy.required_conversation_resolution?.enabled ||
         pullRules.some((rule) => rule.required_review_thread_resolution));
-      const discussions = needsDiscussion ? await readResolvedDiscussions({ pr, nodeId, headSha, baseSha, signal }) : [];
+      const discussions = needsDiscussion ? await readResolvedDiscussions(liveCandidate) : [];
 
       const needsPusher = pullRules.some((rule) => rule.require_last_push_approval);
       const needsOwners = pullRules.some((rule) => rule.require_code_owner_reviews || rule.require_code_owner_review);
@@ -2457,7 +2472,7 @@ export function createReality({
       }
       const currentBase = await readRemoteRef(base, signal);
       if (currentBase !== baseSha) return { ...deny('Target moved at the end of the delivery gate.'), baseMoved: true, liveBase: currentBase };
-      const currentIntent = await readDeliveryIntent(candidate);
+      const currentIntent = await readDeliveryIntent(liveCandidate);
       if (currentIntent.autoMerge || currentIntent.entry?.id !== intent.entry?.id ||
           currentIntent.pr.isDraft !== intent.pr.isDraft || currentIntent.pr.state !== 'OPEN' ||
           digest(currentIntent.pr.closingIssuesReferences) !== digest(target)) {
@@ -2491,13 +2506,17 @@ export function createReality({
     if (liveBase !== baseSha) throw new Error('Target moved at the native delivery boundary.');
     const live = await readPr(pr, signal);
     if (live.number !== pr || live.state !== 'open' || live.nodeId !== nodeId || live.headSha !== headSha ||
-        live.headRef !== branch || live.baseRef !== base || live.baseSha !== baseSha ||
+        live.headRef !== branch || live.baseRef !== base ||
         live.baseRepoFullName?.toLowerCase() !== repository.toLowerCase() ||
         live.headRepoFullName?.toLowerCase() !== repository.toLowerCase() ||
-        live.isDraft !== (operation === 'ready') || !new RegExp('^Closes #' + issue + '[ \\t]*\\r?$', 'm').test(live.body)) {
+        live.isDraft !== (operation === 'ready') || !new RegExp('^Closes #' + issue + '[ \\t]*\\r?$', 'm').test(live.body) ||
+        !await exactDeliveryBase(live, candidate)) {
       throw new Error('PR changed at the native delivery boundary.');
     }
-    const intent = await readDeliveryIntent(candidate);
+    if (operation === 'enqueue' && live.baseSha !== baseSha) {
+      throw new Error('Native queue admission requires an exact current PR base projection.');
+    }
+    const intent = await readDeliveryIntent({ ...candidate, projectedBase: operation === 'enqueue' ? undefined : live.baseSha });
     if (intent.autoMerge || intent.entry || intent.pr.isDraft !== live.isDraft || intent.pr.state !== 'OPEN') {
       throw new Error('Conflicting or changed native delivery intent.');
     }
@@ -2517,7 +2536,8 @@ export function createReality({
     }
     const verified = await readPr(pr, signal);
     if (verified.nodeId !== nodeId || verified.isDraft || verified.state !== 'open' || verified.headSha !== headSha ||
-        verified.baseRef !== base || verified.baseSha !== baseSha) {
+        verified.baseRef !== base || !await exactDeliveryBase(verified, candidate) ||
+        await readRemoteRef(base, signal) !== baseSha) {
       throw new Error('PR ready transition could not be verified.');
     }
     return verified;

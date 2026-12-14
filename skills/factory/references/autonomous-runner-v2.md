@@ -536,9 +536,17 @@ checkout and repository write preflights still apply where required.
   integration on the existing open PR: before merging, Factory claims the exact
   clean revision, target, checkout and owning attempt. A separate durable
   launch fence distinguishes an unsent reservation from an uncertain Git write.
-  If the target moves or the PR base projection lags, Factory can retire a
-  proven unsent reservation and refresh within a finite bound. Older intents
-  without launch evidence are not assumed unsent. A normal Git conflict
+  If the PR still names the same target and Git proves its projected SHA is
+  an ancestor of the stable, independently verified target tip, Factory
+  integrates that tip without waiting for the projection to catch up.
+  Unverified or divergent projections and actual target movement still
+  require bounded refresh or a hold. Delivery evidence uses the current
+  target and, for a lagging projection, independently verifies GitHub's
+  named base ref without changing native queue receipt checks.
+  On provider ready, one same-item successor can recover the exact settled
+  base-refresh hold if every integration reserved by that attempt has a
+  verified pre-launch retirement. Older intents without launch evidence are
+  not assumed unsent. A normal Git conflict
   exit can retain an independent witness of the merge state, index and conflict
   tree. If a later checkout read is unstable, no worker starts; reobserve
   read-only after settlement. Only a settled owner with matching live PR,

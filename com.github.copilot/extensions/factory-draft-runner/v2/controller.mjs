@@ -15,14 +15,13 @@ import { formatDecisionStatus } from './progress.mjs';
 import { createReality } from './reality.mjs';
 import { canContinuePlanHold, planProgressText } from './plan.mjs';
 import { BatchHold, batchForMember, batchReplacementAuthority, checkBatchPrerequisites, issueSelector,
-  pendingBatchForce, readBatchPosition, verifyBatchMember } from './batch.mjs';
+  pendingBatchForce, readBatchPosition, settledRecoveryKind, verifyBatchMember } from './batch.mjs';
 import { resetAbandonments, resetAttemptAbandoned, resetBatchFence, resetRunFence, resetRunRetired } from './reset-fence.mjs';
 import { checkAbandonedAdmission } from './reset.mjs';
 import { pendingRestart } from './restart.mjs';
 import { activeStatus, providerDisconnected, readRecoveryAttempt, RecoveryHold, resumableStatus, resumeNativeAttempt,
   resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
 import { inlineRescueKey, ownerSourceAdoptionKey } from './source-recovery.mjs';
-import { finalCandidateVerdictHold } from './candidate-review.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
 // Strict Git ref check (leading alphanumeric, no control chars, no option-like leading '-', no '..' or '.lock').
@@ -1653,8 +1652,8 @@ export function createV2ProviderRecovery(options) {
     return (await Promise.all(page.runs.filter((row) => {
       const request = owned.get(row.runId)?.admission?.request;
       return row.workflowName === workflowV2Name && request?.sessionId === session.sessionId &&
-        (row.status === 'halted' || row.status === 'completed' && options.recoverSettledReview && request.batchId &&
-          (!row.result || row.result.blocker === finalCandidateVerdictHold));
+        (row.status === 'halted' || row.status === 'completed' && options.recoverSettled && request.batchId &&
+          (!row.result || settledRecoveryKind(row.result.blocker)));
     })
       .slice(-limit)
       .map(async ({ runId, revision, status }) => {
@@ -1664,8 +1663,8 @@ export function createV2ProviderRecovery(options) {
           if (status === 'completed') {
             const native = await readRecoveryAttempt(session.workflow, runId, workflowV2Name);
             if (native.status !== 'completed' || revision !== undefined && native.revision !== revision || native.liveAgentCount !== 0 ||
-                native.result?.status !== 'blocked' || native.result.blocker !== finalCandidateVerdictHold) return;
-            const result = await options.recoverSettledReview(selectedRun, signal);
+                native.result?.status !== 'blocked' || !settledRecoveryKind(native.result.blocker)) return;
+            const result = await options.recoverSettled(selectedRun, native, signal);
             return result && { ...result, runId };
           }
           const result = await handleV2Action({ ...options, automatic: true, selectedRun, listedRevision: revision,
