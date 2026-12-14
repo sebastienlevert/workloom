@@ -123,6 +123,11 @@ diagnose after the second unsuccessful same-cause attempt even when prior
 repairs had different evidence. The pinned replan threshold and Ship's
 same-cause stall guard still apply. On `inspect` or `reconcile`, refresh only the missing review or effect
 evidence; do not treat an unknown effect as a no-effect retry.
+In native Factory v2, a current sealed mixed review can route the verified
+source subset through the same admission checks without first classifying
+every other finding. Keep the remaining findings open and give Address only
+diagnostic context for them. This does not waive bound receipt/external holds,
+causal repeat checks, or independent review of the full outstanding ledger.
 
 For each deferred verified P2, delegate to the existing issue-creation owner
 under repository policy. Create or reuse one same-repository issue keyed to

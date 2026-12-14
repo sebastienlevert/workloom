@@ -106,6 +106,10 @@ exact, repository-relative pinned Git anchor. Rejections report the first
 failed check without exposing the worker response. A settled legacy one-call
 rejection can use one separately recorded corrected-contract inspection;
 verified or unknown effects are not replayed.
+When a sealed current Review already has an admissible source subset, Factory
+can route that subset to Address without classifying all the remaining findings
+first. The remaining findings stay open. An exact settled legacy mixed hold
+can recover once on the original draft through the same startup path.
 Before publication, only the issue acceptance GET gets bounded transient
 transport retries. If that read exhausts its retries after Test, provider-ready
 recovery can start one same-slot successor with exact passing Test and clean
