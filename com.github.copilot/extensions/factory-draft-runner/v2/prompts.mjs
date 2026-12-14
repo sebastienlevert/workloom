@@ -89,6 +89,8 @@ export const addressSchema = {
     blocked: { type: 'boolean' },
     conflict: { type: 'boolean' },
     reason: { type: 'string' },
+    focusedChecks: objectArray({ invariant: string, beforeHead: string, afterHead: string,
+      failure: string, rejection: string, success: string }),
   },
 };
 
@@ -114,7 +116,24 @@ export const candidateReviewerSchema = {
       type: 'object',
       required: ['finding', 'invariant', 'trigger', 'expected', 'observed', 'evidence'],
       properties: Object.fromEntries(['finding', 'invariant', 'trigger', 'expected', 'observed', 'evidence']
-        .map((key) => [key, { type: 'string' }])),
+        .map((key) => [key, { type: 'string' }]).concat([['assessment', {
+          type: 'object',
+          required: ['findingKey', 'severity', 'disposition', 'location', 'impact', 'rationale', 'limits', 'nextCheck', 'evidenceKind'],
+          properties: {
+            ...Object.fromEntries(['findingKey', 'location', 'impact', 'rationale', 'limits', 'nextCheck', 'owner', 'evidenceVersion']
+              .map((key) => [key, { type: 'string' }])),
+            severity: { type: 'string', enum: ['P0', 'P1', 'P2'] },
+            disposition: { type: 'string', enum: ['source', 'receipt', 'external', 'inspection'] },
+            evidenceKind: { type: 'string', enum: ['behavior', 'contract', 'live', 'fixture', 'verification-path', 'missing'] },
+            evidenceRange: { type: 'object', required: ['revision', 'path', 'start', 'end'], properties: {
+              revision: { type: 'string', enum: ['head', 'base'] }, path: string,
+              start: { type: 'integer' }, end: { type: 'integer' },
+            } },
+            recheck: { type: 'object', required: ['kind', 'name', 'appId'], properties: {
+              kind: { const: 'github-check' }, name: string, appId: { type: 'integer' },
+            } },
+          },
+        }]])),
     } },
     dispositions: { type: 'array', items: {
       type: 'object', required: ['id', 'status', 'evidence'],
@@ -386,7 +405,7 @@ const addressInstructions = {
   'clean-dirty': 'Review, stage, and commit (or clean) the uncommitted working-tree changes so the worktree is clean before validation.',
 };
 
-export function addressPrompt({ issue, repository, plan, worktree, branch, base, taskKind, details, reviewHistory, guidance, planHandoff, controllerValidation }) {
+export function addressPrompt({ issue, repository, plan, worktree, branch, base, taskKind, details, reviewHistory, guidance, planHandoff, controllerValidation, repairGroups }) {
   const historyBlock = formatReviewHistory(reviewHistory);
   return [
     `You are the Address engineer (Address phase: ${taskKind}) for ${repository}#${issue.number} in worktree ${worktree} (branch ${branch}, base ${base}).`,
@@ -398,6 +417,10 @@ export function addressPrompt({ issue, repository, plan, worktree, branch, base,
       'Diagnose the named settled failure and change source only for an evidenced in-scope defect. Run focused checks only, not the full suite or a duplicate final gate. Settle each command before editing or committing; return the scoped commit and focused-check results without pushing or posting.',
     ] : []),
     ...(taskKind === 'fix-review' ? ['Group symptoms with a common cause into one coherent repair; do not edit unrelated code.'] : []),
+    ...(repairGroups ? [
+      'Repair only the admitted groups below, P0 before P1. Reproduce each failure on the starting candidate at the affected entry point, then check both rejection and success on the final commit.',
+      'Return one focusedChecks entry per invariant, with beforeHead, afterHead, and concrete failure, rejection and success observations. Full validation, independent review and proof are separate controller gates.',
+    ] : []),
     'Work ONLY inside the assigned worktree. Never push directly to the base branch, never force-push, never merge the PR, and never weaken tests or gates to appear green.',
     'Fix the named in-scope defect or applicable requirement. Do not promote unrelated advice into another prerequisite.',
     'If the requirements appear incompatible, set conflict=true (and blocked=true), and provide the shared trigger, both incompatible expected results, the decisive check, and why no design can satisfy both. Do not edit for an unresolved tradeoff.',
@@ -449,6 +472,8 @@ export function reviewPrompt({
   inlineContext = [],
   pagedEvidence = false,
   planHandoff,
+  repairProtocol,
+  prerequisiteProofs,
 }) {
   const isPlan = subject === 'plan';
   const historyBlock = formatReviewHistory(reviewHistory);
@@ -462,7 +487,8 @@ export function reviewPrompt({
     ...(dimensions ? dimensionInstructions(dimensions) : [lensScopes[lens] ?? 'Review thoroughly for consequential defects and regressions.']),
     'Do NOT edit files, run destructive commands, or post to GitHub.',
     'Severity rules:',
-    dimensions
+    repairProtocol ? `- Put only verified P0/P1 blockers (defects or required prerequisites) in findings${dimensions ? ' as {text, lenses}' : ''} and set verdict="changes_requested". Retain each distinct finding.`
+      : dimensions
       ? '- Put ONLY concrete P0/P1 defects in findings as {text, lenses} and set verdict="changes_requested". Do not use prose in blockingFindings as a substitute for individual findings.'
       : '- Put ONLY concrete P0/P1 defects (broken requirements, real bugs, data loss, exploitable security flaws, broken compatibility, or missing critical coverage) in blockingFindings and set verdict="changes_requested".',
     '- For every new blocker, cite the consequential defect introduced or exposed by the change, or the specific applicable existing requirement. Name the source, impact and next action in the finding. An unrelated inherited concern or optional prerequisite is advisory.',
@@ -489,6 +515,14 @@ export function reviewPrompt({
       'Assess actual candidate risk under the target policy. In risk give the category and a concrete recovery path; use unknown if evidence is insufficient.',
       'List actionable blockers separately in findings, keeping common-cause symptoms together.',
       'For each finding, repeat its exact text in observations.finding. Give a stable behavior-based kebab-case invariant (not a lens, file, or symptom), the trigger, expected and observed behavior, and specific evidence on this head (a check result or code trace). Reuse the invariant, trigger and expected result for the same behavior; do not combine separate findings just because they touch the same file.',
+      ...(repairProtocol ? [
+        'For every blocker give a structured observations.assessment: a stable kebab-case findingKey (distinct behavior, not round or SHA), severity with rationale and concrete impact, exact location, what was not tested, and the smallest safe correction and decisive check in nextCheck.',
+        'Classify it as source (verified defect), receipt (stale or missing read-only evidence), external (authority, policy or provider prerequisite), or inspection (unverified concern). Use changes_requested with a structured finding for required prerequisites so the controller retains them; name the missing evidence and owner/provider or unknown, with the next read-only check.',
+        'For verified code defects supply evidenceKind behavior or contract and evidenceRange (revision head/base, file path and bounded start/end lines for the causal code or entry-point check). The controller fingerprints pinned source bytes, not the candidate SHA, replan, wording, or reviewer. A fixture or supported verification path is not live proof.',
+        'For distinct verified P2 improvements add structured P2 observations but do not add them to blocking findings. Use advisoryNotes alone for speculation. Do not propose changing source or repeating a panel solely for P2.',
+        'For a missing or stale exact-head GitHub check, provide recheck {kind:"github-check", name, appId} only if the check is the actual missing evidence and its provider App ID is verified. Do not use an unrelated passing check for a host or policy prerequisite.',
+        ...(prerequisiteProofs?.length ? [`New controller-observed prerequisite evidence on this candidate: ${JSON.stringify(prerequisiteProofs)}. Verify its actual relationship to the original requirement; keep the finding open if it does not resolve it.`] : []),
+      ] : []),
       ...(outstanding?.length ? [
         `For each prior finding ${dimensions ? 'assigned to the consolidated reviewer' : 'from your lens'}, return its exact id and status in dispositions. Use verified-resolved only with concrete independent evidence on this revision. Omission leaves it open.`,
         ...outstanding.map((f) => (dimensions ? formatFinding(f) : `- [${f.id}] ${f.lens}: ${f.text}`) + (f.behavioral

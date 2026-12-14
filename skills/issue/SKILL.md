@@ -181,3 +181,10 @@ include needed edits in the task's existing plan/worktree/PR.
 <!-- workloom:github-target:v1 -->
 Use the [verified GitHub target](../setup-repo/references/github-target.md)
 for issue operations. Qualify the repository and every API call by its host.
+
+For Factory's bounded deferred P2 route, the
+[deferred review Issue adapter](scripts/deferred-review-issue.mjs) preserves
+the same repository, original actor, issue permission and exact source review.
+Use one durable identity per underlying finding; reconcile uncertain delivery
+read-only. There is no implied implementation, priority taxonomy or merge
+authority, and an unavailable issue write is reported as a tracking gap.

@@ -22,6 +22,7 @@ import { reviewPanelPolicy } from '../skills/factory/scripts/review-panel.mjs';
 import { routingGit } from './helpers/factory-routing.mjs';
 import { scope, select, invoker, target, planHash, mergeScope, mergeCommit, privateEvidence, baseBaseline,
   hashBody, passed, harness } from './helpers/factory-draft-harness.mjs';
+import { assessment as repairAssessment, outside as outsidePrerequisite } from './helpers/review-repair-fixture.mjs';
 
 const privateFinding = { cause: 'journal-owner', observation: 'The reviewer owns a controller-side file read.',
   expected: 'The controller verifies its own journal.', correction: 'Pass the checked receipt to the reviewer.',
@@ -5349,6 +5350,56 @@ test('Factory runs three separate required lenses and publishes one exact COMMEN
   const proof = h.calls.find(({ attempt }) => attempt.phase === 'proof').attempt.inputs['publish-review'];
   assert.equal(proof.publication.state, 'COMMENTED');
   assert.equal(proof.publication.candidate.head, target.head);
+});
+
+test('#140 compatibility Council stops an external prerequisite before correction and groups source findings', async (t) => {
+  for (const variant of ['external baseline', 'external', 'repair']) await t.test(variant, async () => {
+    const repairProtocol = variant !== 'external baseline' ? 1 : undefined;
+    const h = await harness(t, { panel: true, loop: true, reviewRepairProtocol: repairProtocol,
+      onSettleError(error) { throw error; },
+      lensResponse(subject, result) {
+        const current = (variant === 'external baseline' || subject.candidate.head === target.head) &&
+          subject.lens.id === 'engineering';
+        const rows = !current ? [] : variant === 'repair'
+          ? [{ ...repairAssessment({ severity: 'P0' }), text: 'Unsafe start' },
+            { ...repairAssessment({ findingKey: 'preserve-guard' }), text: 'Dropped protection' }]
+          : [{ ...outsidePrerequisite, text: 'Missing native attestation' }];
+        return { ...result, ...(current && { finding: panelFinding }), ...(repairProtocol && { assessments: rows }) };
+      },
+      respond({ attempt, result }) {
+        if (attempt.phase !== 'correct' || !repairProtocol) return result;
+        const groups = attempt.inputs.correction.groups;
+        assert.equal(groups.length, 1);
+        assert.deepEqual(groups[0].findings.map(({ assessment }) => assessment.severity), ['P0', 'P1']);
+        return { ...result, receipt: { ...result.receipt, focusedChecks: [{ invariant: 'worker-start',
+          beforeHead: result.receipt.previousHead, afterHead: result.receipt.head,
+          failure: 'Unsafe start reproduced', rejection: 'Rejected missing attestation', success: 'Accepted valid attestation' }] } };
+      },
+    });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    const writes = h.calls.filter(({ attempt }) => attempt.phase === 'correct').length;
+    const panels = h.calls.filter(({ attempt }) => attempt.phase.startsWith('publish-')).length;
+    const proof = h.calls.find(({ attempt }) => attempt.phase === 'proof');
+    if (variant === 'external') {
+      assert.equal(result.status, 'blocked', result.reason);
+      assert.match(result.reason, /live worker restriction attestation.*Owner\/provider: unknown/);
+      assert.equal(panels, 1);
+      assert.equal(writes, 0);
+      assert.equal(proof, undefined);
+    } else if (variant === 'external baseline') {
+      assert.equal(result.status, 'blocked', result.reason);
+      assert.match(result.reason, /did not converge/);
+      assert.equal(panels, 2);
+      assert.equal(writes, 1);
+      assert.equal(proof, undefined);
+    } else {
+      assert.equal(result.status, 'verified-draft', result.reason);
+      assert.equal(panels, 2);
+      assert.equal(writes, 1);
+      assert.equal(proof.attempt.inputs['publish-re-review'].publication.candidate.head, 'e'.repeat(40));
+    }
+  });
 });
 
 test('only required panel findings trigger correction and all lenses review its validated head', async (t) => {

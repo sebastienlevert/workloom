@@ -211,6 +211,13 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
       ...(outcome.planUrl ? [`Plan comment: ${mdLink('Plan', outcome.planUrl)}`] : []),
       ...(outcome.reviewUrl ? [`Latest review: ${mdLink('Review', outcome.reviewUrl)}`] : []),
       ...(outcome.proofUrl ? [`Delivery proof: ${mdLink('Proof', outcome.proofUrl)}`] : []),
+      ...(outcome.correctionMetrics ? [
+        `Review-triggered source batches: ${outcome.correctionMetrics.sourceBatches}.`,
+        `Council dispositions: ${Object.entries(outcome.correctionMetrics.dispositions)
+          .map(([kind, count]) => `${kind}: ${count}`).join(', ') || 'none'}.`,
+        ...(outcome.deferredTracking ?? []).map(({ finding, url, gap }) =>
+          `Deferred ${finding}: ${url ? mdLink('Issue', url) : `tracking unavailable (${gap})`}.`),
+      ] : []),
     ];
 
     const table = [

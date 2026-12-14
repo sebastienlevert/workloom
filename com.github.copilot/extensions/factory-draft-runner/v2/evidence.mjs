@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { digest } from '../journal.mjs';
 import { candidateEvidenceVersion, readCandidateOutcome, readCandidatePanel } from './candidate-store.mjs';
+import { correctionFinding } from '../../../../skills/factory/scripts/correction-evidence.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
 export function reviewDiffProblem(diff, { requireChanges = false } = {}) {
@@ -148,6 +149,7 @@ export const reviewDispatchBinding = (panel, lens, section) => digest([
   panel.sequence, panel.mode, panel.fromSha, panel.headSha, panel.baseSha, panel.inputs,
   panel.patchHash, panel.manifest, panel.lenses, lens, section,
   ...(panel.reviewTopology === 'consolidated' ? [panel.reviewTopology] : []),
+  ...(panel.prerequisiteProofs ? [panel.prerequisiteProofs] : []),
 ]);
 
 export const sectionReceiptKey = (sequence, lens, id) => `section-review:${sequence}:${lens}:${id}`;
@@ -351,6 +353,23 @@ export function itemProgress(item, maximum) {
   };
 }
 
+function repairAssessment(row) {
+  if (!row?.assessment) return null;
+  const { evidenceKind, evidenceVersion, evidenceRange, ...assessment } = row.assessment;
+  return correctionFinding({ ...assessment,
+    ...Object.fromEntries(['invariant', 'trigger', 'expected', 'observed'].map((field) => [field, row[field]])),
+    evidence: { kind: evidenceKind, source: row.evidence, version: evidenceVersion, range: evidenceRange } });
+}
+
+export function deferredCandidateFindings(results, candidate) {
+  return results.flatMap(({ observations, findings }) => (Array.isArray(observations) ? observations : []).flatMap((row) => {
+    const assessment = repairAssessment(row);
+    return assessment?.severity === 'P2' && typeof row.finding === 'string' && !findings?.some((finding) =>
+      (finding.text ?? finding) === row.finding)
+      ? [{ text: boundedText(row.finding, 400), assessment, candidate, required: false }] : [];
+  }));
+}
+
 function addFindings(open, result, text, lenses, candidate) {
   const { lens } = result;
   const clean = sanitizeText(text);
@@ -367,8 +386,10 @@ function addFindings(open, result, text, lenses, candidate) {
     ? Object.fromEntries(fields.map((key) => [key, boundedText(row[key], 400).trim()])) : null;
   const retained = open.get(id);
   const bound = candidate && (behavioral || retained?.behavioral && digest(candidate) === digest(retained.candidate));
+  const assessment = candidate && repairAssessment(row);
   mergeCandidateFinding(open, { id, lens, text: clean, ...(lenses && { identity, lenses: [...lenses].sort() }),
-    ...(bound && { candidate }), ...(behavioral && { behavioral }) });
+    ...(bound && { candidate }), ...(behavioral && { behavioral }),
+    ...(assessment && { assessment, candidate }) });
 }
 
 export function mergeCandidateFinding(open, finding) {

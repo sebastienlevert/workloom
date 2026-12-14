@@ -25,6 +25,7 @@ import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageW
   from '../com.github.copilot/extensions/factory-draft-runner/v2/candidate-store.mjs';
 import { defineAutonomousWorkflow as currentWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
 import { createV2Reporter } from '../com.github.copilot/extensions/factory-draft-runner/v2/progress.mjs';
+import { assessment as repairAssessment, outside as outsidePrerequisite, improvement as reviewImprovement } from './helpers/review-repair-fixture.mjs';
 import { PlanHold } from '../com.github.copilot/extensions/factory-draft-runner/v2/plan.mjs';
 import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
 import manifest from '../com.github.copilot/extensions/factory-draft-runner/extension.json' with { type: 'json' };
@@ -2503,7 +2504,7 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
 });
 
   function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), fixtureJournal, workspace, modern = false,
-    boundedPlan = false, gitRuntime, ...realityOverrides } = {}) {
+    boundedPlan = false, gitRuntime, reviewRepairProtocol, ...realityOverrides } = {}) {
     const receipts = new Map();
     let journal = fixtureJournal ?? (workspace ? openJournal(workspace) : {
       read: (key) => receipts.get(key),
@@ -2543,7 +2544,7 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
         async resume(runId) { const run = runs.get(runId); run.status = 'running'; run.attempt++; run.revision++; return run; },
       },
     };
-    const action = (args, invocation = { sessionId: session.sessionId }) => handleV2Action({ session, journal, args, invocation, realityFactory, boundedPlan,
+    const action = (args, invocation = { sessionId: session.sessionId }) => handleV2Action({ session, journal, args, invocation, realityFactory, boundedPlan, reviewRepairProtocol,
       verifyActor: async () => ({ login: 'alice', id: 17, writeAccess: true }),
       observeRequest: async ({ scope, action, original }) => original ?? ({ id: scope.authorityRef,
         sessionId: session.sessionId, invocation: 'synthetic exact selection', action }),
@@ -8068,6 +8069,113 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       assert.equal(result.repairs.consumed, 0);
       assert.equal(fx.state.pr, null);
   });
+
+    test('#140 native review repair groups exact evidence and stops unverified prerequisites', async (t) => {
+      const observation = (finding, row) => {
+        const { invariant, trigger, expected, observed, evidence, ...rest } = row;
+        return { finding, invariant, trigger, expected, observed, evidence: evidence.source,
+          assessment: { ...rest, evidenceKind: evidence.kind, evidenceVersion: evidence.version,
+            ...(row.disposition === 'source' && { evidenceRange: { revision: 'head', path: 'runner.mjs', start: 42, end: 42 } }) } };
+      };
+      for (const variant of ['external baseline', 'external', 'reopen with observed check',
+        'repair baseline', 'repair', 'missing focused receipt', 'sha-only correction', 'same causal range']) await t.test(variant, async () => {
+        let trackingWrites = 0;
+        let freshProviderEvidence = false;
+        const legacy = variant.endsWith('baseline');
+        const external = variant.startsWith('external') || variant === 'reopen with observed check';
+        const namedCheck = { kind: 'github-check', name: 'Attestation', appId: 77 };
+        const fx = beginRepairScenario({ reviewRepairProtocol: legacy ? undefined : 1, maximum: 1,
+          readReviewContext(_state, selector) { return { ...selector, text: 'const decision = startWorker(request);' }; },
+          gitRuntime: (io) => ({
+            ...io,
+            async readReviewPrerequisite({ name, appId, headSha }) {
+              return freshProviderEvidence ? { name, appId, headSha, conclusion: 'success' } : null;
+            },
+            deferredIssueOwner: {
+              async find(_request, receipt) { return receipt ?? null; },
+              async create() { trackingWrites++; return { url: 'https://github.com/octo/demo/issues/901' }; },
+            },
+          }),
+        });
+        const repairs = [];
+        const first = await fx.start();
+        assert.equal(fx.runs.get(first.runId).args.validationSettings.reviewRepairProtocol, legacy ? undefined : 1);
+        const run = async (admission) => fx.run(admission, async (prompt, { label }) => {
+          if (label.startsWith('v2:build:')) return buildHead(fx.state);
+          if (label.startsWith('v2:address:')) {
+            repairs.push(label);
+            if (!legacy) assert.match(prompt, /P0 — Unsafe start[\s\S]*P1 — Dropped protection/);
+            const result = buildHead(fx.state, HEAD_SHA_2);
+            if (variant === 'sha-only correction') fx.state.headTree = HEAD_SHA_1;
+            if (variant === 'missing focused receipt' || legacy) return result;
+            return { ...result, focusedChecks: [{ invariant: 'worker-start', beforeHead: HEAD_SHA_1, afterHead: HEAD_SHA_2,
+              failure: 'Rejected request incorrectly starts the worker before the fix',
+              rejection: 'Missing attestation no longer starts a worker', success: 'Valid attestation starts one worker' }] };
+          }
+          if (!label.includes(':architecture:')) return cleanReview();
+          if (!label.includes('panel-1:') && variant === 'reopen with observed check') {
+            assert.match(prompt, /New controller-observed prerequisite evidence.*Attestation/);
+          }
+          if (!label.includes('panel-1:') && variant === 'same causal range') return cleanReview({
+            verdict: 'changes_requested', findings: ['Reworded unsafe start'], dispositions: resolvePrior(prompt),
+            observations: [observation('Reworded unsafe start', repairAssessment({ evidence: {
+              ...repairAssessment().evidence, version: 'b'.repeat(64),
+            } }))],
+          });
+          if (!label.includes('panel-1:') && variant !== 'external baseline') {
+            return cleanReview({ dispositions: resolvePrior(prompt) });
+          }
+          const rows = external ? [['Missing native attestation', { ...outsidePrerequisite,
+            ...(variant === 'reopen with observed check' && { recheck: namedCheck }) }]]
+            : [['Unsafe start', repairAssessment({ severity: 'P0' })],
+              ['Dropped protection', repairAssessment({ findingKey: 'preserve-guard' })]];
+          return cleanReview({ verdict: 'changes_requested', findings: rows.map(([finding]) => finding),
+            observations: [...rows, ['Clarify progress output', reviewImprovement]].map(([finding, row]) => observation(finding, row)) });
+        });
+        const result = await run(first);
+        assert.equal(trackingWrites, legacy ? 0 : 1);
+        if (!legacy) assert.equal(result.deferredTracking[0].url, 'https://github.com/octo/demo/issues/901');
+        if (variant === 'external baseline') {
+          assert.equal(result.status, 'blocked', result.blocker);
+          assert.equal(result.reviewPanels.full + result.reviewPanels.delta, 2);
+          assert.equal(repairs.length, 1);
+          assert.equal(fx.state.comments.length, 0);
+        } else if (external) {
+          assert.equal(result.status, 'blocked', result.blocker);
+          assert.match(result.blocker, /Need live worker restriction attestation.*Owner\/provider: unknown.*read-only/);
+          assert.equal(result.reviewPanels.full, 1);
+          assert.equal(repairs.length, 0);
+          assert.equal(fx.state.comments.length, 0);
+          const continued = await run(await fx.start());
+          assert.equal(continued.status, 'blocked', continued.blocker);
+          assert.equal(continued.reviewPanels.full, 1);
+          assert.equal(trackingWrites, 1);
+          if (variant === 'reopen with observed check') {
+            freshProviderEvidence = true;
+            const reopened = await run(await fx.start());
+            assert.equal(reopened.status, 'verified-draft', reopened.blocker);
+            assert.equal(reopened.reviewPanels.full, 2);
+            assert.equal(repairs.length, 0);
+          }
+        } else if (variant.startsWith('repair')) {
+          assert.equal(result.status, 'verified-draft', result.blocker);
+          assert.equal(result.reviewPanels.full + result.reviewPanels.delta, 2);
+          assert.equal(repairs.length, 1);
+          assert.equal(fx.state.comments.length, 1);
+        } else if (variant === 'missing focused receipt' || variant === 'sha-only correction') {
+          assert.equal(result.status, 'blocked', result.blocker);
+          assert.match(result.blocker, /focused failure, rejection and success receipt/);
+          assert.equal(result.reviewPanels.full, 1);
+          assert.equal(repairs.length, 1);
+          assert.equal(fx.state.comments.length, 0);
+        } else {
+          assert.equal(result.status, 'blocked');
+          assert.match(result.blocker, /no materially new causal evidence/);
+          assert.equal(result.reviewPanels.full + result.reviewPanels.delta, 2);
+          assert.equal(repairs.length, 1);
+        }
+      });
+    });
 
   test('#183 one repair buys one common-cause Address and exact delta verification, not a second audit', async () => {
     const diffs = [];

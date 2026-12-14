@@ -62,7 +62,7 @@ if (!session.workspacePath) throw new Error('Session-local durable Factory stora
 journal = openJournal(session.workspacePath);
 const batchObservation = new AbortController();
 session.on('session.shutdown', () => batchObservation.abort());
-handle = createController({ session, journal, workflow, workflowV2, nativeAssessmentSupport,
+handle = createController({ session, journal, workflow, workflowV2, nativeAssessmentSupport, reviewRepairProtocol: 1,
   v2RequestObserver: authority.observe, v2BatchObserver: authority.observeBatch, v2ConfirmBatch: authority.confirmBatch,
   v2RecoverBatch: authority.recoverBatch, v2RenewRequest: authority.renew,
   v2BatchSignal: batchObservation.signal });

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { correctionAdmission, correctionFinding, focusedCorrectionChecks, trackDeferredIssues } from '../../../skills/factory/scripts/correction-evidence.mjs';
 import { createHash } from 'node:crypto';
 import { isAbsolute, win32 } from 'node:path';
 import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-gates.mjs';
@@ -147,7 +148,7 @@ const actionable = (value) => value && typeof value === 'object' && !Array.isArr
 
 function validateReceipt(attempt, result) {
   const { phase, scope, inputs, critiqueRecovery, feedbackProtocol, panelProtocol, privateRecovery, privateCritiqueProtocol,
-    checkpointAcceptanceSha256, baseMovement, planMarker, capabilityProtocol, seededCapability, critiqueRounds } = attempt;
+    checkpointAcceptanceSha256, baseMovement, planMarker, capabilityProtocol, seededCapability, critiqueRounds, reviewRepairProtocol } = attempt;
   assert(result && result.attemptId === attempt.attemptId && result.binding === attempt.binding &&
     ['passed', 'blocked', 'unknown'].includes(result.status) &&
     keysAre(result, ['attemptId', 'binding', 'status', 'reason', 'receipt', ...(capabilityProtocol ? ['diagnostic'] : [])]),
@@ -228,6 +229,10 @@ function validateReceipt(attempt, result) {
         r.validationPolicySha256 === inputs.triage.validationPolicySha256
       : exact(['pr', 'head', 'feedback']));
   const reviewResult = () => current() && bounded(r.source, 512) && advisory() && reviewState() &&
+    (!reviewRepairProtocol || Array.isArray(r.findingEvidence) && r.findingEvidence.length <= 24 &&
+      r.findingEvidence.every(({ assessment, candidate, required, text }) =>
+        correctionFinding(assessment) && candidate === r.head && typeof required === 'boolean' && bounded(text, 400)) &&
+      r.clean === !r.findingEvidence.some(({ required }) => required)) &&
     (feedbackProtocol ? r.finding === undefined &&
       (r.clean === true && r.feedback === undefined || r.clean === false && actionable(r.feedback))
       : r.feedback === undefined && (r.clean === true && r.finding === undefined ||
@@ -314,15 +319,19 @@ function validateReceipt(attempt, result) {
       r.draft === true && bounded(r.validation, 512) && r.validationState === validationState,
     validate: () => validated() || defect(),
     review: () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel',
+      ...(reviewRepairProtocol ? ['findingEvidence'] : []),
       ...(attempt.coordination ? ['repairOptions'] : [])]) && reviewResult() && validRepairOptions(),
     'publish-review': () => publication(inputs.review),
-    correct: () => exact(['pr', 'url', 'head', 'previousHead', 'branch', 'draft', 'validation', 'validationState', 'summary']) &&
+    correct: () => exact(['pr', 'url', 'head', 'previousHead', 'branch', 'draft', 'validation', 'validationState', 'summary',
+      ...(inputs.correction?.groups ? ['focusedChecks'] : [])]) &&
       r.pr === inputs.implement.pr && r.url === inputs.implement.url &&
       sha(r.head) && r.head !== candidate(inputs).head && r.previousHead === candidate(inputs).head &&
       r.branch === scope.branch && r.draft === true && bounded(r.validation, 512) && r.validationState === validationState &&
+      (!inputs.correction?.groups || focusedCorrectionChecks(inputs.correction.groups, r.focusedChecks, r.previousHead, r.head)) &&
       (r.summary === undefined || bounded(r.summary, 500)),
     revalidate: () => validated() || defect(),
     're-review': () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel',
+      ...(reviewRepairProtocol ? ['findingEvidence'] : []),
       ...(attempt.coordination ? ['repairOptions'] : []), ...(attempt.priorFindings ? ['findingLinks'] : [])]) &&
       reviewResult() && validRepairOptions() && validFindingLinks(),
     'publish-re-review': () => publication(inputs['re-review']),
@@ -392,7 +401,8 @@ export const selectPinnedPhase = (profile, phase) => profile.profileSource
 
 function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol,
   panelProtocol, privateCritiqueProtocol, privateRecovery, checkpointAcceptanceSha256, baseMovement, movementRecovery,
-  phaseStartProtocol, implementRecovery, workerRecoveryProtocol, capabilityProtocol, checkpointSeedFingerprint, coordination, panelIntake, nativeAssessment },
+  phaseStartProtocol, implementRecovery, workerRecoveryProtocol, capabilityProtocol, checkpointSeedFingerprint, coordination, panelIntake, nativeAssessment,
+  reviewRepairProtocol },
   phase, inputs, select,
   id = phase.attemptName ?? phase.id) {
   const attempt = { attemptId: `${runId}:${id}`, phase: phase.id, scope, configFingerprint,
@@ -412,6 +422,7 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof, validationPr
     ...(implementRecovery ? { implementRecovery } : {}), ...(coordination ? { coordination } : {}) };
   if (phase.priorFindings?.length) attempt.priorFindings = phase.priorFindings;
   if (panelIntake && ['review', 're-review'].includes(phase.id)) attempt.panelIntake = panelIntake;
+  if (reviewRepairProtocol && ['review', 're-review', 'correct'].includes(phase.id)) attempt.reviewRepairProtocol = reviewRepairProtocol;
   attempt.binding = digest(attempt);
   return attempt;
 }
@@ -699,9 +710,9 @@ function* feedbackSequence(binding, config, inputs, privateState) {
   const groupOf = (finding) => findingGroups.get(repairIdentity(finding)) ?? finding.cause;
   const findings = new Set();
   const outstanding = new Map();
+  const repairAttempts = [];
   const separate = inputs.triage.validationMode === 'separate';
-  const groupGate = (finding) => {
-    const cause = groupOf(finding);
+  const groupGate = (finding, cause = groupOf(finding)) => {
     const plan = inputs.plan;
     const critique = inputs['draft-critique'];
     return evaluateFactoryProcess(config, {
@@ -756,7 +767,25 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       feedback = inputs[from].feedback;
     }
     if (!feedback) break;
-    if (binding.coordination && inputs[from].repairOptions?.length > 1) {
+    const assessment = binding.reviewRepairProtocol && inputs[from].findingEvidence
+      ? correctionAdmission(inputs[from].findingEvidence, repairAttempts, { candidate: candidate(inputs).head, remaining: maximum - consumed })
+      : null;
+    let admittedGroups;
+    if (assessment) {
+      const reason = assessment.holds.map((hold) => hold.reason).join(' | ');
+      if (!assessment.repairs.length) return yield loopHold(from, reason.slice(0, 1024) || 'No current source correction is eligible.');
+      admittedGroups = [];
+      for (const group of assessment.repairs) {
+        const gate = groupGate(feedback, group.invariant);
+        if (gate.action !== 'proceed') {
+          if (!admittedGroups.length) return yield loopHold(from, gate.action === 'replan'
+            ? `Replan required for ${group.invariant}. The published plan has no verified atomic update guard; no further source write was started.`
+            : gate.reason);
+          break;
+        }
+        admittedGroups.push(group);
+      }
+    } else if (binding.coordination && inputs[from].repairOptions?.length > 1) {
       const options = [...outstanding].filter(([id, item]) => !findings.has(id) && groupGate(item).action === 'proceed');
       if (consumed >= maximum || !options.length) {
         return yield loopHold(from, 'No current panel repair is eligible within the shared correction budget.');
@@ -779,10 +808,10 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       }
     }
     const finding = repairIdentity(feedback);
-    if (findings.has(finding) || consumed >= maximum) {
+    if ((!admittedGroups && findings.has(finding)) || consumed >= maximum) {
       return yield loopHold(from, 'Candidate feedback did not converge or the shared correction budget is exhausted.');
     }
-    const gate = groupGate(feedback);
+    const gate = admittedGroups ? { action: 'proceed' } : groupGate(feedback);
     if (gate.action !== 'proceed') {
       return yield loopHold(from, gate.action === 'replan'
         ? `Replan required for ${feedback.cause}. The published plan has no verified atomic update guard; no further source write was started.`
@@ -790,10 +819,16 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     }
     consumed++;
     findings.add(finding);
-    const group = groupOf(feedback);
-    groups.set(group, (groups.get(group) ?? 0) + 1);
-    inputs.correction = { feedback, from, cycle: consumed, maximum, candidate: candidate(inputs).head };
+    for (const group of admittedGroups?.map(({ invariant }) => invariant) ?? [groupOf(feedback)]) {
+      groups.set(group, (groups.get(group) ?? 0) + 1);
+    }
+    const sourceHead = candidate(inputs).head;
+    inputs.correction = admittedGroups
+      ? { from, cycle: consumed, maximum, candidate: sourceHead,
+        groups: admittedGroups.map(({ invariant, findings, evidence }) => ({ invariant, findings, evidence })) }
+      : { feedback, from, cycle: consumed, maximum, candidate: sourceHead };
     yield pass('correct', ordinal);
+    for (const { invariant, evidence } of admittedGroups ?? []) repairAttempts.push({ invariant, evidence, candidate: sourceHead, state: 'settled' });
     delete inputs.correction;
     for (const key of ['validate', 'revalidate', 'review', 're-review', 'publish-review', 'publish-re-review', 'proof']) delete inputs[key];
   }
@@ -1214,7 +1249,7 @@ async function correctWorker({ journal, attempt, packet, raw, observeWorker, inv
 }
 
 export async function runFactory({ binding, config, select, journal, checkDispatch, dispatch, observeWorker, decideAt,
-  checkCoordination, signal, progress = () => {},
+  checkCoordination, deferredIssueOwner, signal, progress = () => {},
   history = [], promotion }) {
   const { runId, scope, critiqueRecovery } = binding;
   const inputs = historyInputs(history, promotion);
@@ -1224,6 +1259,10 @@ export async function runFactory({ binding, config, select, journal, checkDispat
   const looping = binding.feedbackProtocol === 1;
   let checkedReadiness = false;
   let verifiedBeforeDispatch = false;
+  const tracking = new Map();
+  const reviewMetrics = { fullPanels: 0, sourceCorrections: 0, dispositions: {} };
+  const reviewOutcome = () => binding.reviewRepairProtocol
+    ? { reviewMetrics, deferredTracking: [...tracking.values()] } : {};
   const sequence = looping ? feedbackSequence(binding, config, inputs, privateState)
     : phasesFor(scope, binding.validationProtocol, critiqueRecovery, binding.panelProtocol).values();
   let selection;
@@ -1250,6 +1289,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     if (phase.holdReason) {
       if (phase.diagnostic) progress({ phase, attempt: phase.from, status: 'blocked', reason: phase.holdReason, diagnostic: phase.diagnostic });
       return { status: 'blocked', phase: phase.id, reason: phase.holdReason,
+        ...reviewOutcome(),
         ...(phase.diagnostic ? { diagnostic: projectDiagnostic(phase.diagnostic) } : {}) };
     }
     if (promotion && phases.indexOf(phase) <= finalDraftPhase) continue;
@@ -1530,11 +1570,28 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     }
     rememberVerifiedProducer(journal, producing, attempt, result, checked.receipt, mode);
     acceptReceipt(inputs, attempt, checked.receipt);
+    if (binding.reviewRepairProtocol && phase.id === 'correct' && attempt.inputs.correction?.groups) {
+      reviewMetrics.sourceCorrections++;
+    }
+    if (binding.reviewRepairProtocol && ['publish-review', 'publish-re-review'].includes(phase.id)) {
+      const current = inputs[phase.id === 'publish-review' ? 'review' : 're-review'];
+      const { dispatches, deferred } = correctionAdmission(current.findingEvidence);
+      reviewMetrics.fullPanels++;
+      for (const [disposition, count] of Object.entries(dispatches)) {
+        reviewMetrics.dispositions[disposition] = (reviewMetrics.dispositions[disposition] ?? 0) + count;
+      }
+      const links = await trackDeferredIssues({ findings: deferred, scope: privateState.scope,
+        reviewUrl: checked.receipt.publication.url, headSha: current.head, owner: deferredIssueOwner, signal,
+        read: (id) => journal.read(`${runId}:deferred-issue:${id}`),
+        claim: (id, receipt) => journal.claim(`${runId}:deferred-issue:${id}`, receipt),
+      });
+      for (const link of links) tracking.set(`${link.invariant}:${link.finding}`, link);
+    }
   }
   const merged = scope.endpoint === 'merge';
   return { status: `verified-${scope.endpoint}`, repository: scope.repository, issue: scope.issue,
     url: inputs.implement.url, head: inputs.assess.head, base: privateState.scope.baseSha,
-    plan: inputs.plan.url, proof: inputs.proof.url, ...(scope.host ? { host: scope.host } : {}),
+    plan: inputs.plan.url, proof: inputs.proof.url, ...reviewOutcome(), ...(scope.host ? { host: scope.host } : {}),
     ...(merged ? { mergeCommit: inputs['verify-merge'].mergeCommit,
       mergeUrl: `${githubRoot(scope)}/commit/${inputs['verify-merge'].mergeCommit}`,
       ...(inputs['verify-merge'].postMergeEvidence ? { postMergeEvidence: inputs['verify-merge'].postMergeEvidence } : {}) } : {}) };

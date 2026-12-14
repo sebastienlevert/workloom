@@ -758,6 +758,13 @@ export function formatFinish(items, labels, modelNames, startedAt, endedAt = Dat
         ? ['Ship recorded a merge; final acceptance is not verified.'] : []),
       ...(plan?.postMergeChecks ? [`Post-merge checks: ${result.status === 'verified-merge' ? 'Verified' : 'Not yet verified'} (${plan.postMergeChecks.length}).`] : []),
       ...(result.reason && holdInRow < 0 ? [`Why: ${displayedHold}`] : []),
+      ...(result.reviewMetrics ? [
+        `Review corrections: ${result.reviewMetrics.sourceCorrections} source batches, ${result.reviewMetrics.fullPanels} full panels.`,
+        `Council dispositions: ${Object.entries(result.reviewMetrics.dispositions)
+          .map(([kind, count]) => `${kind}: ${count}`).join(', ') || 'none'}.`,
+        ...(result.deferredTracking ?? []).map(({ finding, url, gap }) =>
+          `Deferred ${escapeProse(finding)}: ${url ? link('Issue', url) : `tracking unavailable (${escapeProse(gap)})`}.`),
+      ] : []),
       pr ? link(`PR #${pr.number}`, pr.url) : 'PR: No verified PR receipt',
       ...(guidance ? [guidance.checkout, `Next: ${holdInRow < 0 && callableDiagnostic ? escapeProse(callableDiagnostic.action) : guidance.next}${followUp ? ' ' + followUp : ''}`] : []),
     ];

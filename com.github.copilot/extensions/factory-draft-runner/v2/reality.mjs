@@ -7,6 +7,7 @@ import { lstat, open, readFile, readlink, realpath } from 'node:fs/promises';
 import { dirname, join, resolve, win32 } from 'node:path';
 import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
+import { bindDeferredIssueOwner } from '../../../../skills/issue/scripts/deferred-review-issue.mjs';
 import { parseFactoryRouting, validateValidationPolicy } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
@@ -1703,6 +1704,16 @@ export function createReality({
     };
   }
 
+  async function readReviewPrerequisite({ name, appId, headSha, signal }) {
+    const pages = await ghApi(`${repoRoot}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(name)}&filter=latest&per_page=100`,
+      { paginate: true, rawPages: true, signal });
+    if (pages.some((page) => !Array.isArray(page?.check_runs))) return null;
+    const runs = pages.flatMap(({ check_runs }) => check_runs).filter((run) =>
+      run.head_sha === headSha && run.name === name && run.app?.id === appId);
+    if (runs.length !== 1 || runs[0].status !== 'completed' || runs[0].conclusion !== 'success') return null;
+    return { name, appId, headSha, conclusion: 'success' };
+  }
+
   async function collaborator(login, signal) {
     if (typeof login !== 'string' || !/^[a-z0-9_-]+(?:\[bot\])?$/i.test(login)) throw new Error('Unverified GitHub login.');
     const data = await ghApi(repoRoot + '/collaborators/' + encodeURIComponent(login) + '/permission', { signal });
@@ -2417,6 +2428,8 @@ export function createReality({
     postCommentIdempotent,
     findPublishedProof,
     postReviewIdempotent,
+    deferredIssueOwner: bindDeferredIssueOwner(ghApi),
+    readReviewPrerequisite,
     findPublishedReview,
     verifyPublication,
     inspectCi,

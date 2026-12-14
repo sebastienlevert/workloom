@@ -49,6 +49,9 @@ do not relabel retries as investigation to avoid the cap.
    one bounded targeted diagnosis through the existing owner rather than another
    speculative patch. Missing input/access or a stable owner decision is a
    blocker, not a reason to spend more cycles.
+   For reviews that bind [evidence-led correction admission](review-repair.md),
+   require its exact-candidate Council packet before dispatch; neither another
+   replan nor a review summary substitutes for material progress.
 3. **Fix the cause in one batch.** Include necessary dependent callers, state
    paths and regressions together. Address all currently understood related
    findings before validating; do not interleave a commit/test loop per symptom.

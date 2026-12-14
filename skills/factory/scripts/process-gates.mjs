@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import {
   processSignals, readFactoryConfig, resolveCorrectionBudget, validateFactoryConfig,
 } from './phase-config.mjs';
+import { correctionAdmission } from './correction-evidence.mjs';
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = (value) => typeof value === 'string' && value.trim().length > 0;
@@ -29,6 +30,19 @@ function critiqueEvidence(facts) {
   return sameDigest(critique.planFingerprint, facts.planFingerprint) ? critique : null;
 }
 
+function reviewAdmission(packet, budget) {
+  if (packet === undefined) return undefined;
+  keys(packet, ['version', 'candidate', 'findings', 'attempts'], 'Correction evidence');
+  assert(packet.version === 1 && digest(packet.candidate) && Array.isArray(packet.findings) &&
+    packet.findings.every((finding) => object(finding) && digest(finding.candidate) &&
+      text(finding.text) && finding.text.length <= 400 && typeof finding.required === 'boolean') &&
+    Array.isArray(packet.attempts) && packet.attempts.every(({ invariant, state, evidence, candidate }) =>
+      text(invariant) && digest(candidate) && ['settled', 'unknown'].includes(state) &&
+      Array.isArray(evidence) && evidence.every(digest)),
+  'Correction evidence must bind the candidate, findings and prior writing attempts');
+  return correctionAdmission(packet.findings, packet.attempts, { candidate: packet.candidate, remaining: budget.remaining });
+}
+
 export function evaluateFactoryProcess(config, facts) {
   const normalized = validateFactoryConfig(config);
   if (!normalized.process) {
@@ -37,7 +51,7 @@ export function evaluateFactoryProcess(config, facts) {
   assert(object(facts) && ['plan', 'correction'].includes(facts.stage), 'Unknown process stage');
   keys(facts, [
     'stage', 'planFingerprint', 'plannerId', 'riskSignals', 'critique',
-    ...(facts.stage === 'correction' ? ['budget', 'invariants'] : []),
+    ...(facts.stage === 'correction' ? ['budget', 'invariants', 'findingEvidence'] : []),
   ], 'Process facts');
   assert(digest(facts.planFingerprint) && text(facts.plannerId), 'Current plan fingerprint and planner are required');
   assert(Array.isArray(facts.riskSignals) &&
@@ -45,12 +59,13 @@ export function evaluateFactoryProcess(config, facts) {
     new Set(facts.riskSignals).size === facts.riskSignals.length, 'Risk signals must be explicit, known and unique');
   const critique = critiqueEvidence(facts);
   const required = facts.riskSignals.some((signal) => normalized.process.planCritiqueSignals.includes(signal));
-  let budget;
+  let budget, correction;
   if (facts.stage === 'correction') {
     assert(object(facts.budget) && Object.hasOwn(facts.budget, 'maximum') &&
       Object.hasOwn(facts.budget, 'consumed'), 'Corrections require the recorded paired budget');
     budget = resolveCorrectionBudget(normalized, facts.budget);
-    if (budget.exhausted) return decision('stop', 'Correction budget exhausted', { budget });
+    correction = reviewAdmission(facts.findingEvidence, budget);
+    if (budget.exhausted) return decision('stop', 'Correction budget exhausted', { budget, ...(correction && { correction }) });
   }
   if (facts.critique && !critique && facts.critique.outcome !== 'accepted') {
     return decision('critique', 'A previously negative critique needs current resolution', { budget });
@@ -60,6 +75,8 @@ export function evaluateFactoryProcess(config, facts) {
 
   if (facts.stage === 'correction') {
     assert(Array.isArray(facts.invariants), 'Complete invariant groups are required');
+    if (correction && !correction.repairs.length) return decision(correction.holds.length ? 'blocked' : 'stop',
+      correction.holds[0]?.reason ?? 'No blocking source finding requires correction', { budget, correction });
     const ids = new Set(), pending = [];
     let unresolved = false;
     for (const group of facts.invariants) {
@@ -79,18 +96,23 @@ export function evaluateFactoryProcess(config, facts) {
           receipt.critiqueSource === critique.source) through = receipt.throughCorrections;
       }
       if (!group.unresolved) continue;
+      if (correction && !correction.repairs.some(({ invariant }) => invariant === group.id)) continue;
       unresolved = true;
       if (group.corrections - through >= normalized.process.replanAfterRelatedCorrections) pending.push(group.id);
     }
+    if (correction) assert(correction.repairs.every(({ invariant }) =>
+      facts.invariants.some((group) => group.id === invariant && group.unresolved)),
+    'Every admitted source invariant must appear in the retained invariant groups');
     if (!unresolved) return decision('stop', 'No unresolved invariant requires source correction', { budget });
     if (pending.length) return decision('replan', 'Related invariant corrections reached the configured threshold', {
-      invariants: pending, budget,
+      invariants: pending, budget, ...(correction && { correction }),
     });
   }
   if (required && critique?.outcome !== 'accepted') {
     return decision('critique', 'Risky work requires current accepted plan critique', { budget });
   }
-  return decision('proceed', 'Process metadata satisfies the configured gate; native authority/evidence remain separate', { budget });
+  return decision('proceed', 'Process metadata satisfies the configured gate; native authority/evidence remain separate',
+    { budget, ...(correction && { correction }) });
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

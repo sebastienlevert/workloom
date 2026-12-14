@@ -102,7 +102,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders, projectProfile = (profile) => profile,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
   agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens,
-  nativeAssessmentSupport, now } = {}) {
+  nativeAssessmentSupport, reviewRepairProtocol, onSettleError, now } = {}) {
   const path = mkdtempSync(join(process.cwd(), '.workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -163,6 +163,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     try {
       native = { runId: ctx.runId, attempt: native.attempt, status: 'completed', result: await workflow.run(ctx) };
     } catch (error) {
+      onSettleError?.(error);
       native = { runId: ctx.runId, attempt: native.attempt, status: error.code === 'paused' ? 'paused' : 'halted',
         ...(error.checkpoint && { terminal: { pauseInfo: { type: 'checkpoint', key: error.checkpoint } } }) };
     }
@@ -453,6 +454,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     });
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       schedulePanels: observePanelCapacity, coordinationEnabled: agentic,
+      reviewRepairProtocol,
       privateCritiqueProtocol: privateProtocol,
       phaseStartProtocol: phaseStart ? 1 : 0,
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,

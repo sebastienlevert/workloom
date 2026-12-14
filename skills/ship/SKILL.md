@@ -561,3 +561,14 @@ include needed edits in the task's existing plan/worktree/PR.
 <!-- workloom:github-target:v1 -->
 Pass the [verified GitHub target](../setup-repo/references/github-target.md)
 through every owner handoff and exact-revision receipt.
+
+<!-- workloom:review-repair:v1 -->
+For a Factory caller pinned to
+[evidence-led review correction](../factory/references/review-repair.md),
+recheck its current Council `findingEvidence` packet at the review-triggered
+Address boundary (including Watch feedback). Dispatch only the admitted
+source groups; a receipt refresh or external hold is read-only and does not
+schedule a new panel. Keep the parent's cause history, original budgets and
+unknown-write receipts. Require the focused before/after results before the
+next required exact-candidate panel. Record deferred P2 issue links or tracking
+gaps separately; do not change proof, readiness, or merge eligibility.

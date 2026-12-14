@@ -252,6 +252,12 @@ current evidence, consolidate related findings, establish the cause before
 editing, make one complete causal batch and reuse validation with unchanged
 inputs. The budget resolver keeps the configured default separate from an
 existing run's recorded maximum; neither owner handoffs nor file edits reset it.
+For fresh model-coordinated runs, pin
+[evidence-led review correction](references/review-repair.md) in the process
+packet. At each review-triggered Address start, pass the exact Council
+findings and retained attempts to the correction gate, then hand only its
+admitted groups to the writer. Pass the same pin and ledger to Ship. Record
+deferred Issue-owner tracking separately from the delivery decision.
 
 ### Execution mode and agent limit
 

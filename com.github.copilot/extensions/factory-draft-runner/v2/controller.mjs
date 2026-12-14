@@ -840,6 +840,7 @@ function reportRun(native, record, journal) {
 }
 
 export async function handleV2Action({ session, journal, workflowV2, args, invocation, models, realityFactory = createReality, boundedPlan = 2,
+  reviewRepairProtocol,
   observeRequest = observeV2Request,
   verifyActor = (scope, signal) => realityFactory(scope).readDeliveryActor({ signal }),
   batchAdmission, batchPolicyPin, batchRecovery, foreignOwner = () => false,
@@ -1074,11 +1075,17 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         batchPlanRecovery = { runId: prior.runId, rounds, outstanding };
       }
     }
+    const runnerDefaults = predecessor ? null : readFactoryConfig();
     const validationSettings = predecessor ? predecessor.validationSettings : {
-      version: 1, defaults: readFactoryConfig().validation ?? { timeoutMs: 1_800_000 },
+      ...(reviewRepairProtocol === 1 && { reviewRepairProtocol,
+        relatedCorrections: runnerDefaults.process.replanAfterRelatedCorrections }),
+      version: 1, defaults: runnerDefaults.validation ?? { timeoutMs: 1_800_000 },
     };
     if (validationSettings !== undefined) {
       assert(validationSettings?.version === 1, 'Unsupported admitted validation protocol.');
+      assert(validationSettings.reviewRepairProtocol === undefined || validationSettings.reviewRepairProtocol === 1 &&
+        Number.isSafeInteger(validationSettings.relatedCorrections) && validationSettings.relatedCorrections > 0,
+      'Unsupported admitted review repair settings.');
       validateValidationPolicy(validationSettings.defaults);
       assert(Number.isSafeInteger(validationSettings.defaults.timeoutMs), 'Admitted validation defaults require a finite deadline.');
     }

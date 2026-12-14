@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { correctionDetail, correctionFinding } from './correction-evidence.mjs';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -133,8 +134,9 @@ export function reviewPanelPolicy(baseSha, source) {
   return { version: panelVersion, baseSha, policySha256: source === null ? null : hash(source), lenses: normalizeLenses(overrides) };
 }
 
-export function reviewPanelAttempts({ panel, candidate, attempt, priorFindings, intakeVersion }) {
+export function reviewPanelAttempts({ panel, candidate, attempt, priorFindings, intakeVersion, repairProtocol }) {
   assert(intakeVersion === undefined || intakeVersion === panelIntakeVersion, 'Unknown panel intake version');
+  assert(repairProtocol === undefined || repairProtocol === 1, 'Unknown review repair protocol');
   assert(panel?.version === panelVersion && sha(candidate?.head) && sha(candidate?.baseSha) &&
     candidate.baseSha === panel.baseSha && Number.isSafeInteger(candidate.pr) && candidate.pr > 0 &&
     text(candidate.repository, 160) && (candidate.host === undefined || githubHost(candidate.host) === candidate.host) &&
@@ -148,6 +150,7 @@ export function reviewPanelAttempts({ panel, candidate, attempt, priorFindings, 
   return panel.lenses.map((lens) => {
     const scope = { version: panelVersion, candidate, attempt, lens, policySha256: panel.policySha256,
       ...(intakeVersion === panelIntakeVersion ? { intakeVersion } : {}),
+      ...(repairProtocol && { repairProtocol }),
       ...(priorFindings && { priorFindings }) };
     return { ...scope, binding: binding(scope) };
   });
@@ -162,6 +165,7 @@ export function verifyLens(attempt, receipt) {
     Object.keys(attempt.candidate).every((key) => Object.hasOwn(receipt.candidate, key) && receipt.candidate[key] === attempt.candidate[key])
       : binding(receipt.candidate) === binding(attempt.candidate)) &&
     Object.keys(receipt).every((key) => ['version', 'binding', 'lens', 'candidate', 'summary', 'finding'].includes(key) ||
+      key === 'assessments' && attempt.repairProtocol === 1 ||
       ['dispositions', 'replacesFindingId'].includes(key) && attempt.priorFindings), 'Stale, foreign or invalid lens receipt');
   if (modern) verifyProse(attempt, 'summary', receipt.summary, summaryLimit);
   else assert(text(receipt.summary, summaryLimit), 'Stale, foreign or invalid lens receipt');
@@ -192,6 +196,13 @@ export function verifyLens(attempt, receipt) {
   if (receipt.replacesFindingId !== undefined) assert(receipt.finding &&
     receipt.dispositions?.some(({ id, state }) => id === receipt.replacesFindingId && state === 'open'),
   'A replacement must explicitly disposition its prior finding as open');
+  if (attempt.repairProtocol === 1) {
+    const rows = receipt.assessments;
+    assert(Array.isArray(rows) && rows.length <= 4 && rows.every((row) => correctionFinding(row) &&
+      typeof row.text === 'string' && row.text.trim() && row.text.length <= 400) &&
+      Boolean(receipt.finding) === rows.some(({ severity }) => severity !== 'P2'),
+    'Every blocking lens result needs a bounded classification; P2 is advisory.');
+  }
   return receipt;
 }
 
@@ -233,7 +244,11 @@ export function consolidatePanel(attempts, receipts, ledger) {
     .map(({ id, state, evidence }) => `- ${attempt.lens.id}: ${id.slice(0, 12)} ${state} - ${evidence}`));
   const body = [`Workloom review panel v${panelVersion} on head ${candidate.head}, base ${candidate.baseSha}.`,
     ...summaries, '', ...(!findings.some(({ actionable }) => actionable) ? ['No actionable findings.'] : []), ...sections,
-    ...(dispositions.length ? ['', 'Prior finding dispositions:', ...dispositions] : [])].join('\n');
+    ...(dispositions.length ? ['', 'Prior finding dispositions:', ...dispositions] : []),
+    ...(attempts[0].repairProtocol ? ['', 'Finding dispositions:',
+      ...attempts.flatMap((attempt) => (byBinding.get(attempt.binding)?.assessments ?? [])
+        .map((row) => `- ${attempt.lens.id}: ${correctionDetail({ assessment: correctionFinding(row), text: row.text }, candidate.head)}`))] : []),
+  ].join('\n');
   if (attempts[0].intakeVersion === panelIntakeVersion) assert(Buffer.byteLength(body) <= panelBodyLimit, panelBodyHold);
   return { candidate, body, bodySha256: hash(body), findings };
 }
