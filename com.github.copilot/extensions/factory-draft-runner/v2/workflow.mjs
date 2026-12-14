@@ -27,7 +27,7 @@ import { assertIntegrationWitness, assertLiveIntegration, IntegrationTargetChang
 import { resetAttemptAbandoned, resetBatchFence, resetRunFence } from './reset-fence.mjs';
 import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.mjs';
 import { correctedInspectionKey, inspectClassifications, inspectionBinding, inspectionKey, inspectionLimit, inspectionRequest,
-  inspectionSelection, settledInspectionRecovery } from './correction-inspection.mjs';
+  inspectionSelection, repairableReviewSubset, settledInspectionRecovery } from './correction-inspection.mjs';
 import { verifiedTestExecution } from './evidence.mjs';
 import { historicalReview, preparedReview, reviewIntentKey, reviewIntentPrefix as candidateReviewIntentPrefix,
   reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
@@ -3782,6 +3782,14 @@ export function defineAutonomousWorkflow({
         const correctionOptions = { candidate: reviewedCandidate };
         let correctionGate = correctionAdmission(open, correctionHistory, correctionOptions);
         let inspectionFailure;
+        const mixedRepair = item && budgetAt(iter).remaining && !conflictSections.length && !blockedSections.length &&
+          correctionGate.action === 'inspect' && verifyDurableCoverage?.() &&
+          repairableReviewSubset(correctionGate, correctionHistory, reviewedCandidate);
+        if (mixedRepair) {
+          correctionGate = mixedRepair.repair;
+          reporter.logPhase('Review', 'observed',
+            `Routing verified source findings to Address; ${mixedRepair.deferred.length} other finding(s) remain open.`);
+        }
         if (item && reviewedDispatch?.evidenceVersion === candidateEvidenceVersion && correctionGate.action === 'inspect' &&
             budgetAt(iter).remaining && !conflictSections.length && !blockedSections.length) {
           const select = (evidence) => inspectionSelection({ findings: correctionGate.missing, candidate: reviewedCandidate,
@@ -3903,6 +3911,9 @@ export function defineAutonomousWorkflow({
             `### Invariant ${invariant}\n${findings.map(explainFinding).join('\n')}`).join('\n\n') : blockingSections
             .map((r) => `### ${r.lens} blocking findings\n${r.blockingFindings || r.summary}`)
             .join('\n\n');
+          if (mixedRepair) taskDetails += '\n\n### Findings still open (diagnostic context only)\n' +
+            'Do not make changes based on these alone. The next independent Review must still account for them.\n' +
+            mixedRepair.deferred.map(formatFinding).join('\n');
           if (decisiveChecks.length) taskDetails += `\n\nDecisive checks for reopened invariants:\n${decisiveChecks.join('\n')}`;
           lastBlocker = `Independent review found unresolved P0/P1 issues (${blockingSections.map((r) => r.lens).join(', ')}).`;
           consumeIteration('review-blocking-findings');
