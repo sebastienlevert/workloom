@@ -2412,6 +2412,7 @@ export function createController({ session, journal, workflow, workflowV2,
         } }),
   });
   let controlCalls = 0, resetting = false;
+  const inlineRescues = new Set();
   const recoverProvider = createV2ProviderRecovery({ session, journal, workflowV2, realityFactory: v2RealityFactory,
     observeRequest: v2RequestObserver, verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
     observeBatch: (input) => v2BatchObserver({ session, ...input }), signal: v2BatchSignal });
@@ -2435,7 +2436,31 @@ export function createController({ session, journal, workflow, workflowV2,
       throw new BatchHold('Factory reset is reconciling jobs; no new work can be dispatched.');
     }
     controlCalls++;
-    try { return await handle(args, invocation); }
+    try {
+      const result = await handle(args, invocation);
+      if (args.action !== 'resume' || args.continuationTarget === undefined ||
+          result?.recovery !== 'source-rescue-available' || !result.runId || inlineRescues.has(result.runId)) return result;
+      const { runId } = result;
+      const record = findV2Run(journal, runId);
+      if (record?.admission?.request.sessionId !== session.sessionId) return result;
+      const { repository, issue, host } = record.scope;
+      inlineRescues.add(runId);
+      try {
+        const adopted = await handleV2Action({ session, journal, workflowV2, invocation, prepareRescue: true,
+          args: { action: 'adopt-source', runId, repository, issue, host, engine: 'v2' }, foreignOwner: legacyOwner,
+          observeRequest: v2RequestObserver, verifyActor: v2VerifyActor, realityFactory: v2RealityFactory,
+          observeBatch: (input) => v2BatchObserver({ session, ...input }),
+        });
+        if (adopted?.status !== 'adopted') {
+          const reason = adopted?.reason ?? 'Factory could not verify recovery of the saved source. The original job remains held.';
+          return { ...result, recovery: adopted?.recovery ?? 'owner-adoption-held', reason,
+            report: result.report.replace(result.reason, reason) };
+        }
+        return await handle({ action: 'resume', runId }, invocation);
+      } finally {
+        inlineRescues.delete(runId);
+      }
+    }
     finally { controlCalls--; }
   };
   controller.recoverProvider = recoverProvider;

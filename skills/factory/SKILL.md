@@ -82,6 +82,12 @@ or ambiguous target without launching work. Explicit checkpoint adoption
 (`--runner --continue [--merge]`) and v2 decision requests with a request ID keep
 their existing routes.
 
+If an interrupted initial Build needs a provenance decision, ordinary
+continuation offers one native choice to keep the saved local changes. Factory
+prepares and verifies the local recovery and resumes the same job; no Git
+commands or second invocation are required. Do not answer the choice on the
+developer's behalf. Automatic reconnect never makes this decision.
+
 For exactly `adopt-source <run-id> <full-commit-sha>`, use
 `workloom_factory_runner` with `{ "action": "adopt-source", "runId": "<run-id>",
 "sourceHead": "<full-commit-sha>" }`. This is a separate explicit operation for a

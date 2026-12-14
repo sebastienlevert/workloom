@@ -3177,6 +3177,25 @@ function dependencyBatchFixture(t, selection, options = {}) {
         return { ...wt, parent: member.state.rescueParent ?? BASE_SHA, identity: digest('owned batch checkout') };
       },
     }),
+    ...(options.rescue?.inline && {
+      async inspectDirtyRescue({ baseSha }) {
+        const wt = await byIssue.get(scope.issue).io.worktreeState();
+        return { baseSha, paths: ['src/index.mjs'], fixture: null,
+          snapshot: { identity: digest('owned batch checkout'), checkout: checkoutFingerprint(wt),
+            headSha: wt.headSha, headTree: wt.headTree, baseTree: wt.baseTree } };
+      },
+      async withRescueCandidate({ apply }) {
+        const guard = await apply({ headSha: HEAD_SHA_1, tree: HEAD_SHA_1 });
+        guard();
+        const { state } = byIssue.get(scope.issue);
+        if (options.rescue.interrupt) throw new Error('Lost preparation before reaching the candidate');
+        buildHead(state);
+        state.dirtyFiles = [];
+      },
+      async verifyPreparedRescue({ intent }) {
+        return byIssue.get(scope.issue).state.headSha === intent.headSha;
+      },
+    }),
     async readHistoricalBatchDelivery({ issue, exact, base }) {
       const item = byIssue.get(issue), pr = item?.state.pr;
       if (item?.issue.state !== 'closed' || pr?.state !== 'merged' || pr.baseRef !== base) return null;
@@ -3820,6 +3839,61 @@ test('#302 explicit owner adoption and ordinary continue preserve the active bat
     return view.activeIssue === 228 && view;
   });
   assert.deepEqual(next.completed, [227]);
+});
+
+test('#304 inline recovery keeps the original batch slot and never replays uncertain preparation', async (t) => {
+  for (const interrupt of [false, true]) {
+    await t.test(interrupt ? 'uncertain write' : 'ordinary continue', async (t) => {
+      let builds = 0, prompts = 0;
+      const h = dependencyBatchFixture(t, '227 228', { disconnected: true, argumentless: true, recovery: true, rescue: {
+        inline: true, interrupt,
+        beforeBuild({ native, issue, label }) {
+          assert.equal(issue, 227);
+          assert.equal(++builds, 1);
+          const when = Date.now();
+          native.agents = [{ label, runId: native.runId, agentId: 'halted-build', status: 'cancelled',
+            startedAt: when, completedAt: when }];
+          h.byIssue.get(issue).state.dirtyFiles = [' M src/index.mjs'];
+          throw new DOMException('Provider disconnected', 'AbortError');
+        },
+        confirm({ message }) {
+          prompts++;
+          assert.match(message, /Continue #227 with these saved local changes/);
+          return { action: 'accept', content: { decision: 'adopt' } };
+        },
+      } });
+      const start = await h.start();
+      await assert.rejects(h.finish(start.runId), { name: 'AbortError' });
+      const native = h.runs.get(start.runId);
+      Object.assign(native, { status: 'halted', canResume: true, revision: 2,
+        failure: { type: 'workflow_provider_disconnected', runId: native.runId } });
+      const continueBatch = () => h.invoke({ action: 'resume', continuationTarget: '227' });
+      const resumed = await continueBatch();
+      assert.equal(resumed.runId, start.runId);
+      assert.equal(resumed.activeIssue, 227);
+      assert.deepEqual(resumed.pending, [228]);
+      assert.equal(prompts, 1);
+      assert.deepEqual(h.launches.map(([number]) => number), [227]);
+      if (interrupt) {
+        assert.match(resumed.reason, /Interrupted local recovery could not be verified/);
+        assert.match((await continueBatch()).reason, /Interrupted local recovery could not be verified/);
+        assert.equal(prompts, 1, 'Uncertain preparation is not prompted for or replayed');
+        assert.deepEqual(h.resumes, []);
+        assert.deepEqual(h.effects, []);
+        return;
+      }
+      assert.deepEqual(h.resumes, [start.runId], resumed.reason);
+      const verified = await h.finish(start.runId);
+      assert.equal(verified.status, 'merged', verified.blocker);
+      assert.equal(h.byIssue.get(227).state.validateCalls, 1);
+      assert.deepEqual(h.effects, [227]);
+      const next = await h.waitFor(async () => {
+        const view = await h.invoke({ action: 'status', batchId: start.batchId });
+        return view.activeIssue === 228 && view;
+      });
+      assert.deepEqual(next.completed, [227]);
+    });
+  }
 });
 
 function addForceCommand(h, request) {
@@ -6313,7 +6387,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     });
   });
 
-  async function planGitFixture(t, { policies = false, fault, sources = {} } = {}) {
+  async function planGitFixture(t, { policies = false, fault, sources = {}, linked = false } = {}) {
     const root = mkdtempSync(join(tmpdir(), 'workloom-v2-plan-'));
     t.after(() => rmSync(root, { force: true, recursive: true }));
     const journal = openJournal(join(root, 'session'));
@@ -6343,10 +6417,15 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     git(seed, 'add', '.');
     git(seed, 'commit', '--quiet', '-m', 'Initial fixture');
     git(seed, 'push', '--quiet', origin, 'main');
-    git(root, 'clone', '--quiet', '--config', 'core.autocrlf=false', origin, worktree);
-    configure(worktree);
-    git(worktree, 'remote', 'set-url', 'origin', 'https://github.com/octo/demo.git');
-    git(worktree, 'switch', '--quiet', '-c', branch);
+    if (linked) {
+      git(seed, 'remote', 'add', 'origin', 'https://github.com/octo/demo.git');
+      git(seed, 'worktree', 'add', '--quiet', '-b', branch, worktree);
+    } else {
+      git(root, 'clone', '--quiet', '--config', 'core.autocrlf=false', origin, worktree);
+      configure(worktree);
+      git(worktree, 'remote', 'set-url', 'origin', 'https://github.com/octo/demo.git');
+      git(worktree, 'switch', '--quiet', '-c', branch);
+    }
     const baseSha = git(worktree, 'rev-parse', 'HEAD');
     const nestedOid = policies && git(seed, 'rev-parse', 'HEAD:src/AGENTS.md');
     const liveBase = () => git(root, '--git-dir', origin, 'rev-parse', 'refs/heads/main');
@@ -6375,6 +6454,99 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     });
     return { journal, real, baseSha, moveBase, liveBase, worktree, git, scope: makeScope({ baseSha, worktree, branch, issue: 164 }) };
   }
+
+  test('#304 ordinary continue salvages local source and preserves a stranded fixture', async (t) => {
+    const fixture = await planGitFixture(t, { linked: true });
+    const { worktree, baseSha, real, journal } = fixture;
+    const git = (...args) => fixture.git(worktree, ...args);
+    const tracked = join(worktree, 'src', 'index.mjs');
+    const untracked = join(worktree, 'src', 'recovered.mjs');
+    const fixtureName = '.factory-204-tests-abcd12';
+    const artifact = join(fixtureName, 'session', 'files', 'review-record.json');
+    let prepares = 0;
+    const fx = beginRepairScenario({ fixtureJournal: journal, scope: { ...fixture.scope, issue: 304 },
+      initial: { baseSha, headSha: baseSha, baseTree: git('rev-parse', 'HEAD^{tree}') },
+      gitRuntime(io) {
+        return { ...io, worktreeState: real.worktreeState, verifyWorktree: real.verifyWorktree,
+          inspectRescueCommit: real.inspectRescueCommit, isAncestor: real.isAncestor, inspectDirtyRescue: real.inspectDirtyRescue,
+          verifyPreparedRescue: real.verifyPreparedRescue, async withRescueCandidate(options) {
+            prepares++;
+            await real.withRescueCandidate(options);
+            throw new Error('Lost the Git preparation acknowledgement after success');
+          } };
+      },
+    });
+    const start = await fx.start();
+    const native = fx.runs.get(start.runId);
+    const { key } = native.args.repairItem;
+    await assert.rejects(fx.run(start, (_prompt, { label }) => {
+      assert.match(label, /^v2:build:/);
+      writeFileSync(tracked, 'export const rescue = true;\n');
+      writeFileSync(untracked, 'export const newSource = true;\n');
+      mkdirSync(dirname(join(worktree, artifact)), { recursive: true });
+      writeFileSync(join(worktree, artifact), 'preserve this fixture verbatim');
+      const when = Date.now();
+      native.agents.push({ runId: native.runId, agentId: 'interrupted-build', label,
+        status: 'cancelled', startedAt: when, completedAt: when });
+      throw new DOMException('Provider disconnected', 'AbortError');
+    }), { name: 'AbortError' });
+    Object.assign(native, { status: 'halted', canResume: true, revision: 2,
+      failure: { type: 'workflow_provider_disconnected', runId: native.runId } });
+    let mode = 'decline', prompts = 0;
+    fx.session.capabilities = { ui: { elicitation: true } };
+    fx.session.ui = { async elicitation({ message }) {
+      prompts++;
+      assert.match(message, /Continue #304 with these saved local changes/);
+      assert.match(message, /src\/index\.mjs[\s\S]*src\/recovered\.mjs/);
+      assert.ok(message.includes(fixtureName));
+      assert.doesNotMatch(message, /review-record|preserve this fixture verbatim/);
+      if (mode === 'decline') return { action: 'decline' };
+      if (mode === 'stale') writeFileSync(tracked, 'export const unexpected = true;\n');
+      return { action: 'accept', content: { decision: 'adopt' } };
+    } };
+    const controller = createController({ journal, session: fx.session, v2RealityFactory: fx.realityFactory,
+      v2VerifyActor: async () => native.args.admission.actor,
+      v2RequestObserver: async ({ original }) => original });
+    const invocation = { sessionId: fx.session.sessionId };
+    const resume = () => controller({ action: 'resume', continuationTarget: start.runId }, invocation);
+    const automatic = await controller.recoverProvider();
+    assert.equal(prompts, 0, 'Automatic reconnect does not prompt or start source recovery');
+    assert.equal(native.attempt, 1);
+    assert.equal((await resume()).recovery, 'owner-adoption-held');
+    assert.equal(prompts, 1);
+    assert.equal(prepares, 0);
+    assert.equal(git('rev-parse', 'HEAD'), baseSha);
+    assert.equal(readFileSync(join(worktree, artifact), 'utf8'), 'preserve this fixture verbatim');
+    mode = 'stale';
+    assert.equal((await resume()).recovery, 'owner-adoption-held');
+    assert.equal(journal.read(`${key}:inline-source-rescue:v1`), undefined);
+    assert.equal(git('rev-parse', 'HEAD'), baseSha);
+    assert.equal(readFileSync(tracked, 'utf8'), 'export const unexpected = true;\n');
+    writeFileSync(tracked, 'export const rescue = true;\n');
+    mode = 'accept';
+    const resumed = await resume();
+    assert.equal(resumed.recovery, 'resumed', resumed.reason ?? JSON.stringify(automatic));
+    assert.equal(prompts, 3, 'The commit readback must not ask for consent again');
+    assert.equal(prepares, 2);
+    assert.equal(native.attempt, 2);
+    const rescue = journal.read(`${key}:inline-source-rescue:v1`);
+    assert.ok(rescue);
+    assert.equal(git('rev-parse', 'HEAD'), rescue.headSha);
+    assert.equal(git('rev-parse', 'HEAD^'), baseSha);
+    assert.deepEqual(git('diff', '--name-only', baseSha, 'HEAD').split(/\r?\n/), ['src/index.mjs', 'src/recovered.mjs']);
+    const archived = join(git('rev-parse', '--path-format=absolute', '--git-common-dir'), `workloom-rescue-${rescue.headSha}`, artifact);
+    assert.equal(readFileSync(archived, 'utf8'), 'preserve this fixture verbatim');
+    assert.equal(git('status', '--porcelain'), '');
+    fx.state.headSha = rescue.headSha;
+    const result = await fx.run(resumed, (_prompt, { label }) => {
+      assert.match(label, /^v2:review:/, 'Do not replay Build');
+      return cleanReview();
+    }, { planHandler: () => assert.fail('Do not rerun the historical Plan') });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(journal.read(`${key}:outcome:0`).status, 'owner-adopted');
+    assert.equal(fx.state.validateCalls, 1);
+    assert.equal(fx.runs.size, 1);
+  });
 
   test('#302 an exact reviewed rescue unlocks the original run without replaying Build', async (t) => {
     const fixture = await planGitFixture(t);
