@@ -156,7 +156,8 @@ async function observeCommentPublications({ journal, item, scope, io, pr, signal
   }
 }
 
-export async function verifyRecoveryEffects({ journal, record, native, reality, signal, automatic, requestedSourceHead, prepareRescue }) {
+export async function verifyRecoveryEffects({ journal, record, native, reality, signal, automatic, requestedSourceHead, prepareRescue,
+  requireSettledEffects }) {
   const { scope, repairItem: item, admission } = record;
   const observations = [];
   const settle = () => {
@@ -306,6 +307,8 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
     if (requestedSourceHead || prepareRescue) requireEvidence(
       (source?.checkpoint?.status === 'owner-adopted' || prepareRescue && source?.preview) && !observations.length,
       'The selected rescue or a competing effect requires reconciliation.');
+    if (requireSettledEffects) requireEvidence(!observations.length,
+      'Competing unsettled effects block conflict recovery.', 'unresolved-effect');
     return { settle, next: source?.next ?? (pr || evidence.outcomes.get(last?.ordinal)?.authored
       ? 'recheck Test and downstream gates' : 'verify Plan or resume its first missing gate, then Build'),
       plan, target, checkpoint, ...((requestedSourceHead || prepareRescue) && {

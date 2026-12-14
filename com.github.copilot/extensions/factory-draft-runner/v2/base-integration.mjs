@@ -6,6 +6,8 @@ const sha = /^[a-f0-9]{40}$/;
 const hash = /^[a-f0-9]{64}$/;
 export const integrationRefreshLimit = 3;
 export const integrationRefreshHold = 'Target or PR base projection did not settle within the integration refresh limit; no write was replayed.';
+export const conflictUnexpectedFiles = 'merge has no unmerged paths or has unexpected worktree files';
+export const conflictObservationHold = `Base integration write is uncertain; do not replay. Unattributable checkout: ${conflictUnexpectedFiles}.`;
 export class IntegrationTargetChanged extends Error {}
 export const unlaunchedIntegration = (effect) =>
   effect?.intent?.launchProtocol === 1 && !Object.hasOwn(effect, 'launched') && !Object.hasOwn(effect, 'result');
@@ -120,8 +122,7 @@ export async function assertLiveIntegration({ io, scope, intent, live, signal, a
   throw new Error('Unattributable checkout: the live target no longer matches the owned base integration.');
 }
 
-export async function assertIntegrationWitness({ effect, io, scope, signal }) {
-  const { intent, result } = effect;
+async function observeIntegrationWitness({ intent, io, scope, signal }) {
   let state;
   try {
     state = await io.conflictWitness({ worktree: scope.worktree, branch: scope.branch, intent, signal });
@@ -133,17 +134,39 @@ export async function assertIntegrationWitness({ effect, io, scope, signal }) {
     if (error.message.startsWith('Unattributable checkout:')) throw error;
     throw new Error('Unattributable checkout: the worktree, branch, origin or exact Git conflict evidence could not be verified.');
   }
-  if (state.hash !== result.witness) {
+  return state;
+}
+
+export async function assertIntegrationWitness({ effect, io, scope, signal }) {
+  const state = await observeIntegrationWitness({ intent: effect.intent, io, scope, signal });
+  if (state.hash !== effect.result.witness) {
     throw new Error('Unattributable checkout: index, merge state or worktree content differs from the original conflict witness.');
   }
   return state.conflictFiles;
 }
 
+export function settleObservedConflict(journal, itemKey, observed) {
+  const pending = readBaseIntegrations(journal, itemKey).pending;
+  const { key, intent, witness } = observed;
+  const result = { status: 'conflicts', intent, witness };
+  if (pending?.key !== key || pending.launched?.intent !== intent || digest(pending.intent) !== intent ||
+      !hash.test(witness) || !(journal.claim(`${key}:result`, result) ||
+        digest(journal.read(`${key}:result`) ?? null) === digest(result))) {
+    throw new Error('Observed base conflict no longer matches its owned launch; do not replay.');
+  }
+}
+
 export async function verifyOwnedIntegration({ effect, journal, item, predecessor, session,
-  io, scope, live, expected, after, signal }) {
+  io, scope, live, expected, after, signal, reobserve }) {
   const { intent, result } = effect;
   const unsent = unlaunchedIntegration(effect);
-  if (result?.status !== 'conflicts' && !unsent) {
+  const canObserve = reobserve?.status === 'completed' && reobserve.liveAgentCount === 0 &&
+    reobserve.runId === predecessor && reobserve.runId === intent.runId &&
+    reobserve.result?.status === 'blocked' && reobserve.result.blocker === conflictObservationHold &&
+    reobserve.result.pr === intent.pr && reobserve.result.headSha === intent.headSha &&
+    reobserve.result.baseSha === intent.baseSha && intent.launchProtocol === 1 &&
+    effect.launched?.intent === digest(intent);
+  if (reobserve && !canObserve || result?.status !== 'conflicts' && !unsent && !canObserve) {
     throw new Error('Base integration write is uncertain: the intent has no verified terminal Git outcome; do not replay.');
   }
   const attemptPrefix = item.key.replace(/:item-\d+$/, ':attempt-');
@@ -200,5 +223,15 @@ export async function verifyOwnedIntegration({ effect, journal, item, predecesso
     return null;
   }
   await assertLiveIntegration({ io, scope, intent, live, signal, allowAdvance: true });
+  if (canObserve) {
+    if (live.isDraft !== true || await io.readPublishedBranch({ worktree: scope.worktree, branch: scope.branch, signal }) !== intent.prHead) {
+      throw new Error('Unattributable checkout: the original published draft or branch changed before conflict observation.');
+    }
+    const state = await observeIntegrationWitness({ intent, io, scope, signal });
+    if (!hash.test(state.hash) || !state.conflictFiles?.length || result && result.witness !== state.hash) {
+      throw new Error('Unattributable checkout: conflict observation does not match the owned merge evidence.');
+    }
+    return { key: effect.key, intent: digest(intent), witness: state.hash };
+  }
   return assertIntegrationWitness({ effect, io, scope, signal });
 }

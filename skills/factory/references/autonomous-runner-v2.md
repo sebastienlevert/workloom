@@ -548,7 +548,12 @@ checkout and repository write preflights still apply where required.
   verified pre-launch retirement. Older intents without launch evidence are
   not assumed unsent. A normal Git conflict
   exit can retain an independent witness of the merge state, index and conflict
-  tree. If a later checkout read is unstable, no worker starts; reobserve
+  tree. The witness excludes only Git-ignored files under root `node_modules/`;
+  other unexpected files still hold. CRLF checkout bytes must match the pinned
+  blob after plain Git text conversion, with the raw bytes retained in the witness.
+  On startup, Factory can re-observe the specific settled conflict-witness hold,
+  record the exact already-launched conflict once, and resume the same batch
+  slot without rerunning Git. If checkout evidence is unstable, no worker starts; reobserve
   read-only after settlement. Only a settled owner with matching live PR,
   original authority, and an unchanged witness can resume directly in
   `Address(resolve-conflicts)`. Observation is free; the Address dispatch

@@ -11,7 +11,7 @@ import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-
 import { parseFactoryRouting, validateValidationPolicy } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
-import { matchesPrTarget } from './base-integration.mjs';
+import { conflictUnexpectedFiles, matchesPrTarget } from './base-integration.mjs';
 import { sourceSnapshot } from './source-recovery.mjs';
 import { byteHash, exactUtf8, issueAcceptance, reviewLimits, sectionPatch, validContextPath, validSourceSelector } from './evidence.mjs';
 
@@ -56,7 +56,7 @@ function classifyDependencyRead(error) {
 const gitBlobHash = (bytes) => createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 function lfBlobFromCrlf(bytes) {
   const raw = bytes.toString('latin1');
-  if (!raw.includes('\r\n') || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)|(?<!\r)\n/.test(raw)) return;
+  if (!raw.includes('\r\n') || /\x00|\r(?!\n)|(?<!\r)\n/.test(raw)) return;
   return gitBlobHash(Buffer.from(raw.replaceAll('\r\n', '\n'), 'latin1'));
 }
 const statKeys = ['dev', 'ino', 'mode', 'size', 'birthtimeNs', 'mtimeNs', 'ctimeNs'];
@@ -796,6 +796,14 @@ export function createReality({
     const { gitDir, id } = await worktreeIdentity({ worktree, branch, signal });
     mismatch(id === intent.identity, 'worktree identity differs from the integration intent');
     const options = { signal };
+    const onlyIgnoredDependencies = async () => {
+      const all = await git(worktree, ['ls-files', '--others', '-z'], options);
+      if (!all) return true;
+      if (!nulRecords(all, 'untracked merge paths').every((path) => path.startsWith('node_modules/'))) return false;
+      const root = await lstat(join(worktree, 'node_modules'));
+      return root.isDirectory() && !root.isSymbolicLink() &&
+        all === await git(worktree, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', 'node_modules/'], options);
+    };
     const snapshot = async () => {
       const [head, index, state] = await Promise.all([
         git(worktree, ['rev-parse', 'HEAD', 'HEAD^{tree}'], options),
@@ -845,8 +853,7 @@ export function createReality({
         conflictFiles.push(path);
       }
     }
-    mismatch(conflictFiles.length && !await git(worktree, ['ls-files', '--others', '-z'], options),
-      'merge has no unmerged paths or has unexpected worktree files');
+    mismatch(conflictFiles.length && await onlyIgnoredDependencies(), conflictUnexpectedFiles);
     const lfBlobs = new Map();
     const files = await dirtyContent(worktree, [...output.keys()].map((path) => ` M ${path}`), signal, true, lfBlobs);
     const fileMode = await git(worktree, ['config', '--bool', 'core.filemode'], options);
@@ -865,6 +872,10 @@ export function createReality({
       const config = await git(worktree, ['config', '--get', 'core.autocrlf'], options)
         .catch((error) => { if (error.code !== 1 || signal?.aborted) throw error; return ''; });
       mismatch(config.toLowerCase() === 'true', 'CRLF worktree bytes are not explained by the Git checkout configuration');
+      const textPaths = new Set(nulRecords(await git(worktree, ['ls-files', '--eol', '-z'], options), 'merge path line endings')
+        .filter((entry) => /^i\/\S*\s+w\/crlf\s+attr\//.test(entry))
+        .map((entry) => entry.slice(entry.indexOf('\t') + 1)));
+      mismatch(crlfPaths.every((path) => textPaths.has(path)), 'CRLF worktree bytes lack verified Git text classification');
       const attrs = ['text', 'eol', 'crlf', 'filter', 'working-tree-encoding', 'ident'];
       const observed = nulRecords(await git(worktree, ['check-attr', '-z', '--stdin', ...attrs],
         { ...options, input: `${crlfPaths.join('\0')}\0` }), 'merge path attributes');
@@ -876,7 +887,7 @@ export function createReality({
         })), 'CRLF worktree bytes require plain Git text checkout attributes');
     }
     const after = await snapshot();
-    if (digest(after) !== digest(before) || await git(worktree, ['ls-files', '--others', '-z'], options) ||
+    if (digest(after) !== digest(before) || !await onlyIgnoredDependencies() ||
         (await worktreeIdentity({ worktree, branch, signal })).id !== id) {
       throw new Error('Merge state changed while reading its contents.');
     }
