@@ -1234,6 +1234,233 @@ test('v2 happy path: private Plan, compact logs through a retry, and verified dr
   assert.ok(mismatchEvents.every(([pr]) => pr !== 'PR #999'));
 });
 
+const buildMinute = 60_000;
+const timedBuild = (line) => /\| Build \| [^|]+ \| [^|]+ \| [^|]+ \| [\d:]+ \| Pending AIC \|$/.test(line);
+
+async function deferredBuild({ disabled = false, startedDelay = 0, sinkError = false, terminalCursor = true } = {}) {
+  const { state, realityFactory } = makeFakeReality();
+  const scope = makeScope({ endpoint: 'draft', baseSha: INPUT_SHA });
+  const journal = memoryJournal();
+  const controller = new AbortController();
+  const dispatched = Promise.withResolvers();
+  const builder = Promise.withResolvers();
+  const timers = new Map();
+  const events = [], calls = [];
+  let clock = progressTime, reads = 0, onRead;
+  const { ctx, logs } = makeFakeContext({ scope, reviewLenses: ['architecture'] }, async (_prompt, { label }) => {
+    calls.push(label);
+    if (label.startsWith('v2:plan:')) return { plan: '## Plan\nEdit `src/index.mjs`.', blocked: false, reason: '' };
+    if (label.startsWith('v2:plan-review:') || label.startsWith('v2:review:')) return { verdict: 'clean', summary: 'Clear.' };
+    assert.match(label, /^v2:build:/);
+    native.agents.push({ runId: ctx.runId, label, agentId: 'builder-a', toolCallId: 'build-call-a',
+      status: 'running', startedAt: clock + startedDelay });
+    dispatched.resolve();
+    return builder.promise;
+  });
+  const native = { runId: ctx.runId, workflowName: workflowV2Name, status: 'running', attempt: 1, revision: 1,
+    liveAgentCount: 1, agents: [] };
+  ctx.signal = controller.signal;
+  ctx.phase = (title) => { native.currentPhase = { title }; };
+  ctx.session = {
+    workflow: {
+      async getRun(runId) { assert.equal(runId, ctx.runId); return native; },
+      async getRunDetail(runId) { assert.equal(runId, ctx.runId); return native; },
+      async resume() { assert.fail('Active resume must not start another attempt'); },
+    },
+    rpc: { eventLog: { async read(query) {
+      reads++;
+      assert.deepEqual(query.agentIds, ['builder-a']);
+      assert.equal(query.includeEphemeral, true);
+      await onRead?.();
+      const offset = Number(query.cursor ?? 0);
+      const end = Math.min(offset + 2, events.length);
+      const hasMore = end < events.length;
+      return { cursorStatus: 'ok', ...(hasMore || terminalCursor ? { cursor: String(end) } : {}),
+        hasMore, events: events.slice(offset, end) };
+    } } },
+  };
+  if (sinkError) {
+    const log = ctx.log;
+    ctx.log = (line) => {
+      log(line);
+      if (timedBuild(line)) return Promise.reject(new Error('Host sink unavailable.'));
+    };
+  }
+  const wf = defineAutonomousWorkflow({ now: () => clock, realityFactory, journal, sleep: async () => {},
+    buildProgressTimers: {
+      set(callback, ms) {
+        if (disabled) throw new Error('Timer unavailable.');
+        const key = Symbol();
+        timers.set(key, { callback, at: clock + ms });
+        return key;
+      },
+      clear(key) { timers.delete(key); },
+    } });
+  const key = v2IssueKey(scope);
+  journal.claim(`${key}:attempt-1:reserve`, { scope, attempt: 1 });
+  journal.claim(`${key}:attempt-1:native`, { scope, attempt: 1, runId: ctx.runId });
+  const result = wf.run(ctx);
+  await Promise.race([dispatched.promise, result.then(() => assert.fail('Build was not dispatched'))]);
+  return {
+    native, journal, controller, calls, logs, timers, state,
+    activity: () => logs.filter(timedBuild).map((line) => line.split(' | ').slice(2, 7)),
+    reads: () => reads,
+    eventRead(handler) { onRead = handler; },
+    tool(type, toolCallId, toolName, data = {}, agentId = 'builder-a') {
+      const privatePayload = 'ghp_1234567890abcdefghijklmnopqrstuvwx PRIVATE_PLAN E:\\private\\source\n|';
+      events.push({ agentId, type: `tool.execution_${type}`, timestamp: new Date(clock).toISOString(),
+        data: { toolCallId, toolName, arguments: privatePayload, result: privatePayload, ...data } });
+    },
+    async advance(ms) {
+      clock = progressTime + ms;
+      for (const [key, { callback, at }] of timers) if (clock >= at) {
+        timers.delete(key);
+        callback();
+      }
+      await new Promise(setImmediate);
+    },
+    resume: () => handleV2Action({ session: ctx.session, journal,
+      args: { action: 'resume', host: scope.host, repository: scope.repository, issue: scope.issue } }),
+    finish(success = true) {
+      if (success) Object.assign(state, { headSha: HEAD_SHA_1, commitsAhead: 1 });
+      builder.resolve({ done: success, blocked: !success, reason: success ? '' : 'Builder stopped.' });
+      return result;
+    },
+  };
+}
+
+test('#280 reports exact-attempt Build progress at five-minute boundaries without backfilling', async () => {
+  const build = await deferredBuild({ terminalCursor: false });
+  const expectations = [];
+  const expected = (status, elapsed) => {
+    expectations.push(['Build', status, 'Unknown', 'Unknown', elapsed]);
+    assert.deepEqual(build.activity(), expectations);
+  };
+  await build.advance(5 * buildMinute - 1);
+  build.tool('start', 'read', 'view');
+  build.tool('complete', 'read', null, { success: true });
+  build.tool('start', 'edit', 'apply_patch');
+  assert.deepEqual(build.activity(), []);
+  assert.equal(build.reads(), 0);
+  await build.advance(5 * buildMinute);
+  expected('Read; now editing files', '5:00');
+  assert.equal((await build.resume()).nativeStatus, 'running');
+  assert.equal((await build.resume()).runId, build.native.runId);
+  assert.equal(build.timers.size, 1);
+
+  await build.advance(10 * buildMinute - 1);
+  build.tool('complete', 'edit', null, { success: true });
+  build.tool('start', 'command', 'powershell');
+  assert.equal(build.activity().length, 1);
+  await build.advance(10 * buildMinute);
+  expected('Edited; now running command', '10:00');
+
+  await build.advance(15 * buildMinute - 1);
+  build.tool('complete', 'command', null, { success: false });
+  build.tool('complete', 'unmatched', null, { success: true });
+  await build.advance(15 * buildMinute);
+  expected('No new action verified; last: edit; waiting', '15:00');
+
+  await build.advance(19 * buildMinute);
+  build.tool('start', 'missed', 'view');
+  build.tool('complete', 'missed', null, { success: true });
+  await build.advance(26 * buildMinute);
+  assert.equal(build.activity().length, 3);
+  assert.equal((await build.resume()).nativeStatus, 'running');
+  build.tool('start', 'change', 'apply_patch');
+  build.tool('complete', 'change', null, { success: true });
+  build.tool('start', 'check', 'powershell');
+  build.tool('complete', 'check', null, { success: true });
+  build.tool('start', 'next-check', 'powershell');
+  await build.advance(30 * buildMinute);
+  expected('Read, edited, ran commands; now running command', '30:00');
+  assert.equal(build.state.pushCalls, 0, 'Reports precede the Builder result and delivery');
+  assert.doesNotMatch(build.logs.join('\n'), /PRIVATE_PLAN|ghp_123456|E:\\private\\source/);
+  const result = await build.finish();
+  assert.equal(result.status, 'verified-draft', result.blocker);
+  assert.doesNotMatch(result.report, /No new action verified|now editing files/);
+  assert.equal(build.timers.size, 0);
+  assert.equal(build.calls.filter((label) => label.startsWith('v2:build:')).length, 1);
+  assert.ok(liveEvents(build.logs, result.report).some(([, phase, status]) => phase === 'Build' && status === 'Implementing plan'));
+  assert.ok(liveEvents(build.logs, result.report).some(([, phase, status]) => phase === 'Build' && status === 'Build completed'));
+});
+
+test('#280 stops Build progress on early settlement, pause, reset, phase exit and replacement', async () => {
+  const early = await deferredBuild();
+  await early.advance(5 * buildMinute - 1);
+  assert.equal((await early.finish()).status, 'verified-draft');
+  await early.advance(5 * buildMinute);
+  assert.deepEqual(early.activity(), []);
+  assert.equal(early.reads(), 0);
+
+  const delayed = await deferredBuild({ startedDelay: 500 });
+  await delayed.advance(5 * buildMinute);
+  assert.deepEqual(delayed.activity(), []);
+  await delayed.advance(5 * buildMinute + 500);
+  assert.equal(delayed.activity()[0].at(-1), '5:00');
+  await delayed.finish();
+
+  for (const exit of ['settled', 'cancelled', 'paused', 'reset', 'phase exit', 'replacement', 'new attempt']) {
+    const build = await deferredBuild();
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    build.eventRead(() => { entered.resolve(); return release.promise; });
+    await build.advance(buildMinute);
+    build.tool('start', 'read', 'view');
+    build.tool('complete', 'read', null, { success: true });
+    await build.advance(5 * buildMinute);
+    await entered.promise;
+    switch (exit) {
+      case 'settled': await build.finish(); break;
+      case 'cancelled': build.controller.abort(); break;
+      case 'paused': build.native.status = 'paused'; break;
+      case 'reset': fenceResetRun(build.journal, build.native.runId, { reason: 'test' }); break;
+      case 'phase exit': build.native.currentPhase = { title: 'Test' }; break;
+      case 'replacement': build.native.agents[0].agentId = 'builder-b'; break;
+      case 'new attempt': build.native.attempt++; break;
+    }
+    release.resolve();
+    await build.advance(5 * buildMinute);
+    assert.equal(build.timers.size, 0, exit);
+    await build.advance(15 * buildMinute);
+    assert.deepEqual(build.activity(), [], exit);
+    if (exit !== 'settled') await build.finish(false);
+  }
+});
+
+test('#280 unavailable reporting and a rejected sink preserve successful and failed Build outcomes', async () => {
+  async function run(success, disabled) {
+    const build = await deferredBuild({ disabled, sinkError: !disabled });
+    build.eventRead(() => { throw new Error('Evidence unavailable'); });
+    await build.advance(5 * buildMinute);
+    assert.equal(build.activity().length, disabled ? 0 : 1);
+    if (!disabled) assert.equal(build.activity()[0][1], 'No new action verified; awaiting Builder result');
+    const result = await build.finish(success);
+    assert.equal(result.status, success ? 'verified-draft' : 'blocked');
+    return { result, calls: build.calls, logs: build.logs.filter((line) => !timedBuild(line)), state: build.state };
+  }
+  for (const success of [true, false]) assert.deepEqual(await run(success, false), await run(success, true));
+
+  const build = await deferredBuild();
+  await build.advance(buildMinute);
+  build.tool('start', 'old', 'apply_patch');
+  build.tool('complete', 'old', null, { success: true });
+  build.eventRead(() => { throw new Error('Evidence unavailable'); });
+  await build.advance(5 * buildMinute);
+  build.eventRead(undefined);
+  await build.advance(6 * buildMinute);
+  build.tool('start', 'current', 'powershell');
+  await build.advance(10 * buildMinute);
+  assert.deepEqual(build.activity().map(([, status]) => status), [
+    'No new action verified; awaiting Builder result',
+    'No new action verified; now running command',
+  ]);
+  build.tool('complete', 'current', null, { success: true }, 'another-builder');
+  await build.advance(15 * buildMinute);
+  assert.equal(build.activity().at(-1)[1], 'No new action verified; awaiting Builder result');
+  assert.equal((await build.finish()).status, 'verified-draft');
+});
+
 test('v2 happy path: publishPlan=true publishes plan comment and merge mode merges exact HEAD', async () => {
   const { state, realityFactory } = makeFakeReality();
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });

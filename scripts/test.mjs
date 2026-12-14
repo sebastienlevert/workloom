@@ -16,6 +16,9 @@ const contracts = ['factory-config.test.mjs', 'glossary.test.mjs', 'ship-consent
 const lifecycle = [
   'v2 happy path: private Plan, compact logs through a retry, and verified draft despite a throwing sink',
   'v2 happy path: publishPlan=true publishes plan comment and merge mode merges exact HEAD',
+  '#280 reports exact-attempt Build progress at five-minute boundaries without backfilling',
+  '#280 stops Build progress on early settlement, pause, reset, phase exit and replacement',
+  '#280 unavailable reporting and a rejected sink preserve successful and failed Build outcomes',
   'v2 hard merge gates: blocks without consent, on APPROVALS.yml denial, and on native rules without modal',
   'v2 controller only admits original human selections and preserves the exact endpoint',
   '#266 native blocked results survive pre-PR and published-candidate checkout holds',
