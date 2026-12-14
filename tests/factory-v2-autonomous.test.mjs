@@ -21,6 +21,7 @@ import { fenceResetBatch, fenceResetRun, resetRunFence, resetRunRetired } from '
 import { deliveryLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
 import { verifyRecoveryEffects } from '../com.github.copilot/extensions/factory-draft-runner/v2/recovery.mjs';
+import { IntegrationTargetChanged } from '../com.github.copilot/extensions/factory-draft-runner/v2/base-integration.mjs';
 import { byteHash, readItemEvidence, reviewLimits } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageWriter, writeCandidateIndex, writeCandidateOutcome }
   from '../com.github.copilot/extensions/factory-draft-runner/v2/candidate-store.mjs';
@@ -1872,12 +1873,14 @@ function deliveryReality(overrides = {}) {
   const pr = () => ({
     number: 101, node_id: 'PR_101', state: 'open', draft: state.isDraft, title: 'docs: change',
     html_url: PUBLIC_ROOT + '/pull/101', body: 'Closes #42\n', user: { login: 'alice', type: 'User' },
-    head: branch, base: { sha: BASE_SHA, ref: state.baseRef ?? 'main', repo: testRepo },
+    head: branch, base: { sha: state.projectedBase ?? BASE_SHA, ref: state.baseRef ?? 'main', repo: testRepo },
     mergeable: true, commits: 1, changed_files: 1, additions: 2, deletions: 2,
     ...(state.merged ? { merged: true, merge_commit_sha: MERGE_SHA } : {}),
   });
   const node = () => ({
-    id: 'PR_101', number: 101, headRefOid: HEAD_SHA_1, baseRefOid: BASE_SHA, isDraft: state.isDraft, state: state.merged ? 'MERGED' : 'OPEN',
+    id: 'PR_101', number: 101, headRefOid: HEAD_SHA_1, baseRefOid: state.nativeProjection ?? state.projectedBase ?? BASE_SHA,
+    baseRef: { name: 'main', target: { oid: state.nativeTarget ?? BASE_SHA } },
+    isDraft: state.isDraft, state: state.merged ? 'MERGED' : 'OPEN',
     headRefName: testBranch, baseRefName: 'main', headRepository: { nameWithOwner: 'octo/demo' }, baseRepository: { nameWithOwner: 'octo/demo' },
   });
   const candidate = { operation: 'merge', endpoint: 'merge', worktree: 'E:\\octo\\42', pr: 101,
@@ -1914,6 +1917,7 @@ function deliveryReality(overrides = {}) {
         if (find('rev-list')) return { stdout: HEAD_SHA_1 + '\n' };
         if (find('--is-ancestor')) {
           if (state.notAncestor) throw new Error('Not an ancestor');
+          if (state.diverged && args.at(-2) === state.projectedBase) throw Object.assign(new Error('Divergent projection'), { code: 1 });
           return { stdout: '' };
         }
       }
@@ -1995,6 +1999,28 @@ function deliveryReality(overrides = {}) {
   });
   return { reality, state, candidate, evaluate: (changes) => reality.evaluateMergeGate({ ...candidate, ...changes }) };
 }
+
+test('#316 native ready requires independent current target evidence when the PR projection is old', async () => {
+  const f = deliveryReality({ isDraft: true, projectedBase: BASE_SHA_2 });
+  const candidate = { ...f.candidate, beforeDispatch: async (operation) => assert.equal(operation, 'ready') };
+  const gate = await f.evaluate({ operation: 'ready' });
+  assert.equal(gate.eligible, true, gate.reason);
+  f.state.nativeTarget = BASE_SHA_2;
+  assert.equal((await f.evaluate({ operation: 'ready' })).eligible, false);
+  await assert.rejects(f.reality.markReady(candidate), /could not be verified/);
+  f.state.nativeTarget = BASE_SHA;
+  f.state.nativeProjection = INPUT_SHA;
+  assert.equal((await f.evaluate({ operation: 'ready' })).eligible, false);
+  delete f.state.nativeProjection;
+  f.state.diverged = true;
+  assert.equal((await f.evaluate({ operation: 'ready' })).eligible, false);
+  assert.deepEqual(f.state.effects, []);
+  f.state.diverged = false;
+  assert.equal((await f.reality.markReady(candidate)).isDraft, false);
+  f.state.rules = [{ type: 'merge_queue' }];
+  assert.match((await f.evaluate()).reason, /Native queue admission requires an exact current PR base projection/);
+  assert.deepEqual(f.state.effects, ['ready'], 'Do not submit queue admission on a stale projection');
+});
 
 test('createReality pins exact trusted policy presence, type and blob and evaluates supported policies', async (t) => {
   const realMarkdown = readFileSync(new URL('../APPROVALS.md', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -3335,14 +3361,32 @@ function dependencyBatchFixture(t, selection, options = {}) {
     230: 'Depends on #227 for shared storage and structured access.',
     231: 'Depends on #227. Capability discovery can land independently.',
   };
+  const candidateSource = options.finalReview && measuredReality(() => largeFile('runtime.mjs', 'export const candidate = true;'));
   for (const issue of [...issues, 999]) {
     const issueValue = { number: issue, url: `${PUBLIC_ROOT}/issues/${issue}`, state: 'open', title: `Issue ${issue}`,
       body: options.bodies?.[issue] ?? declarations[issue] ?? '' };
     const { state, realityFactory } = makeFakeReality({ initial: { issue: issueValue, pins: pin },
+      ...(candidateSource && { readDiff: (_state, params) => candidateSource.readDiff(params) }),
       ...(options.testRepair && { runValidation: (state, params) => options.testRepair.validate(issue, state, params) }) });
     const io = realityFactory();
     byIssue.set(issue, { issue: issueValue, state, io: {
       ...io,
+      ...(options.baseRefresh && {
+        async syncBase(params) {
+          if (tip === state.baseSha || !state.pr) return io.syncBase(params);
+          const intent = await params.integration.beforeMerge({ headSha: state.headSha, baseSha: tip,
+            identity: digest('base refresh fixture checkout'), launchProtocol: 1 });
+          if (options.baseRefresh.reject()) {
+            params.integration.recordNotStarted(intent);
+            throw new IntegrationTargetChanged('Legacy stale projection fixture');
+          }
+          await params.integration.beforeWrite(intent);
+          params.integration.recordLaunch(intent);
+          state.baseSha = tip;
+          state.headSha = HEAD_SHA_2;
+          return { status: 'merged', baseSha: tip, headSha: state.headSha, conflictFiles: [] };
+        },
+      }),
       async readRemoteRef() { return tip; },
       async findPrByBranch(branch) {
         if (state.pr?.headRef && state.pr.headRef !== branch) return null;
@@ -3574,6 +3618,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
       if (label.startsWith('v2:build:')) {
         options.rescue?.beforeBuild?.({ label, native, issue: native.args.scope.issue });
         options.testRepair?.built?.(native.args.scope.issue);
+        options.finalReview?.built?.(native.args.scope.issue);
         buildHead(state);
         return doneWriting;
       }
@@ -3583,11 +3628,12 @@ function dependencyBatchFixture(t, selection, options = {}) {
       if (label.startsWith('v2:review:')) return cleanReview({
         lensCoverage: native.args.reviewLenses, contextRanges: [], relatedSections: [], contextPage: pageId(prompt),
         risk: { value: 'moderate', recovery: 'Revert the candidate commit.' },
+        ...options.finalReview?.reply(prompt, { label }),
       });
       assert.fail(`Unexpected worker ${label}`);
     });
     Object.assign(ctx, { session, runId, signal: observation.signal });
-    const result = await currentWorkflow({ journal, legacyCandidateProtocol: true,
+    const result = await currentWorkflow({ journal, legacyCandidateProtocol: !options.finalReview,
       checkResetConflicts: ({ ctx, reality }) => checkFreshV2Admission({ session, journal, scope: ctx.args.scope,
         signal: ctx.signal, realityFactory: () => reality, onlyReset: true }),
       realityFactory: (scope) => ({
@@ -3620,6 +3666,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
   }
   return { invoke, reopen, finish, waitFor, launches, worktrees, effects, byIssue, events, actor, runs, resumes, forms, externalMerge,
     cleanup, retiredPulls,
+    moveTarget: (head) => { tip = head; },
     recoverProvider: () => controller.recoverProvider(),
     get journal() { return journal; },
     start: () => invoke({ action: 'start', batch: true }) };
@@ -4301,6 +4348,112 @@ test('#311 reconnect settles an unchanged interrupted test repair and keeps watc
       assert.deepEqual(h.effects, [227]);
     });
   }
+});
+
+test('#314 a settled invalid final verdict recovers once on provider ready without replaying Build or Test', async (t) => {
+  for (const scenario of ['recover', 'changed draft', 'persistent failure']) await t.test(scenario, async (t) => {
+    let builds = 0, retries = 0, allowReview = false;
+    const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true, finalReview: {
+      built(issue) { if (issue === 227) assert.equal(++builds, 1); },
+      reply(prompt, { label }) {
+        if (label.includes(':verdict-retry')) {
+          retries++;
+          assert.match(prompt, /Final verdict correction/);
+          assert.match(prompt, /Return dispositions: \[\]/);
+        }
+        return allowReview ? {} : { dispositions: [{ id: 'invented-observation', status: 'open', evidence: 'not a finding ID' }] };
+      },
+    } });
+    const start = await h.start();
+    const held = await h.finish(start.runId);
+    assert.equal(held.status, 'blocked', held.blocker);
+    assert.match(held.blocker, /final candidate response lacks valid coverage/);
+    assert.equal(retries, 1);
+    const { state } = h.byIssue.get(227);
+    assert.equal(state.validateCalls, 1);
+    if (scenario === 'changed draft') state.pr.headSha = HEAD_SHA_2;
+    h.reopen();
+    const [ready, duplicate] = await Promise.all([h.recoverProvider(), h.recoverProvider()]);
+    assert.deepEqual(ready, duplicate);
+    if (scenario === 'changed draft') {
+      assert.deepEqual(h.launches.map(([number]) => number), [227]);
+      assert.match(ready[0]?.reason ?? '', /changed before automatic Review recovery/);
+      return;
+    }
+    const next = await h.invoke({ action: 'status', batchId: start.batchId });
+    assert.equal(ready[0]?.recovery, 'review-successor', ready[0]?.reason);
+    assert.notEqual(next.runId, start.runId);
+    assert.equal(next.pr, held.pr);
+    assert.deepEqual(next.pending, [228]);
+    allowReview = scenario === 'recover';
+    const finished = await h.finish(next.runId);
+    assert.equal(state.validateCalls, 1, 'Unchanged Test evidence is reusable');
+    assert.equal(h.forms.length, 1, 'Startup must not ask for consent');
+    if (!allowReview) {
+      assert.equal(finished.status, 'blocked', finished.blocker);
+      h.reopen();
+      await h.recoverProvider();
+      assert.deepEqual(h.launches.map(([number]) => number), [227, 227], 'Failure cannot buy another automatic successor');
+      return;
+    }
+    assert.equal(finished.status, 'merged', finished.blocker);
+    const advanced = await h.waitFor(async () => {
+      const view = await h.invoke({ action: 'status', batchId: start.batchId });
+      return view.activeIssue === 228 && view;
+    });
+    assert.deepEqual(advanced.completed, [227]);
+  });
+});
+
+test('#316 provider ready recovers the same batch slot only after a settled base refresh', async (t) => {
+  for (const scenario of ['recover', 'unknown integration']) await t.test(scenario, async (t) => {
+    let builds = 0, holdReview = true, holdBase = true;
+    const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true,
+      baseRefresh: { reject: () => holdBase },
+      finalReview: {
+        built(issue) { if (issue === 227) assert.equal(++builds, 1); },
+        reply: () => holdReview ? { dispositions: [{ id: 'invented', status: 'open', evidence: 'not a finding' }] } : {},
+      },
+    });
+    const first = await h.start();
+    const reviewHold = await h.finish(first.runId);
+    assert.match(reviewHold.blocker, /final candidate response lacks valid coverage/);
+    h.moveTarget(BASE_SHA_2);
+    h.reopen();
+    const [reviewRestart] = await h.recoverProvider();
+    assert.equal(reviewRestart.recovery, 'review-successor', reviewRestart.reason);
+    const legacy = await h.finish(reviewRestart.successorRunId);
+    assert.match(legacy.blocker, /did not settle within the integration refresh limit/);
+    const { key } = h.runs.get(legacy.runId).args.repairItem;
+    const intentKey = `${key}:base-integration:3`;
+    assert.equal(h.journal.read(`${intentKey}:result`).status, 'not-started');
+    if (scenario === 'unknown integration') rmSync(h.journal.pathFor(`${intentKey}:result`));
+    h.reopen();
+    const [recovery] = await h.recoverProvider();
+    if (scenario === 'unknown integration') {
+      assert.notEqual(recovery.recovery, 'base-successor');
+      assert.equal(h.launches.length, 2);
+      assert.deepEqual(h.effects, []);
+      return;
+    }
+    assert.equal(recovery.recovery, 'base-successor', recovery.reason);
+    const active = await h.invoke({ action: 'status', batchId: first.batchId });
+    assert.equal(active.runId, recovery.successorRunId);
+    assert.equal(active.pr, legacy.pr);
+    assert.deepEqual(active.pending, [228]);
+    holdBase = holdReview = false;
+    const result = await h.finish(active.runId);
+    assert.equal(result.status, 'merged', result.blocker);
+    assert.equal(result.baseSha, BASE_SHA_2);
+    assert.deepEqual(result.repairs, legacy.repairs);
+    assert.equal(h.forms.length, 1, 'No new confirmation');
+    const advanced = await h.waitFor(async () => {
+      const status = await h.invoke({ action: 'status', batchId: first.batchId });
+      return status.activeIssue === 228 && status;
+    });
+    assert.deepEqual(advanced.completed, [227]);
+    assert.deepEqual(h.launches.map(([number]) => number), [227, 227, 227, 228]);
+  });
 });
 
 function addForceCommand(h, request) {
@@ -8043,7 +8196,8 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
 
   test('#298 candidate review recovers mixed missing source and stops cyclic rereads in the same panel', async (t) => {
     const repo = candidateGit224(t);
-    for (const mode of ['corrected', 'overlap cycle', 'repeated absent', 'synthesis coverage gap']) await t.test(mode, async () => {
+    for (const mode of ['corrected', 'overlap cycle', 'repeated absent', 'synthesis coverage gap',
+      'synthesis dispositions', 'correction omits finding']) await t.test(mode, async () => {
       const journal = openJournal(join(repo.root, `progress-${mode.replaceAll(' ', '-')}`));
       const requests = [];
       const fx = candidateScenario224(repo, { fixtureJournal: journal,
@@ -8056,15 +8210,28 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       const range = { revision: 'head', path: 'src/source-0.mjs', start: 30, end: 70 };
       const miss = { revision: 'head', path: 'src/unavailable[0].mjs' };
       const fix = { revision: 'head', path: 'src/source-1.mjs', start: 12, end: 15 };
-      const overlap = mode === 'overlap cycle' || mode === 'synthesis coverage gap';
+      const overlap = mode !== 'corrected' && mode !== 'repeated absent';
       let turns = 0, builds = 0;
+      let synthesisPage;
       const result = await fx.run(admission, (prompt, { label, schema }) => {
         if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state, repo.inline); }
         assert.match(label, /^v2:review:panel-1:/);
         const reply = (extra = {}) => sectionClean({ lensCoverage: dimensionsFor224, contextPage: pageId(prompt), ...extra });
         const ask = (...contextRanges) => reply({ contextRanges, contextNote: `Current observations from turn ${turns}.` });
         const synthesisTurn = 4;
+        if (label.includes(':verdict-retry')) {
+          turns++;
+          assert.match(prompt, /Final verdict correction/);
+          assert.match(prompt, /Return dispositions: \[\]/);
+          assert.equal(pageId(prompt), synthesisPage);
+          assert.equal(schema.properties.contextRanges.maxItems, 0);
+          assert.equal(schema.properties.relatedSections.maxItems, 0);
+          if (mode === 'synthesis dispositions' || mode === 'correction omits finding') return reply();
+          assert.equal(mode, 'synthesis coverage gap');
+          return reply({ lensCoverage: ['engineering'] });
+        }
         if (++turns === synthesisTurn && mode !== 'corrected') {
+          synthesisPage = pageId(prompt);
           assert.match(label, /:synthesis-/);
           assert.match(prompt, /Verdict-only synthesis/);
           assert.match(prompt, /Exact patch section 1/);
@@ -8078,6 +8245,11 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
             return ask(miss);
           }
           assert.match(prompt, /"src\/source-0\.mjs" lines 82–90/);
+          if (mode === 'synthesis dispositions') return reply({
+            dispositions: [{ id: 'verify-owner-before-progress', status: 'open', evidence: 'not a controller-issued finding' }],
+          });
+          if (mode === 'correction omits finding') return reply({ verdict: 'changes_requested', dispositions: undefined,
+            findings: [{ text: candidateFinding224, lenses: ['architecture'] }] });
           return mode === 'synthesis coverage gap' ? reply({ lensCoverage: ['engineering'] }) : reply();
         }
         switch (turns) {
@@ -8116,22 +8288,24 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       const key = fx.runs.get(admission.runId).args.repairItem.key;
       const evidence = readItemEvidence(journal, key);
       assert.equal(evidence.panels.length, 1);
-      if (mode === 'corrected' || mode === 'overlap cycle') {
+      if (['corrected', 'overlap cycle', 'synthesis dispositions'].includes(mode)) {
         assert.equal(result.status, 'verified-draft', result.blocker);
-        assert.equal(turns, mode === 'corrected' ? 3 : 4);
+        assert.equal(turns, mode === 'corrected' ? 3 : mode === 'synthesis dispositions' ? 5 : 4);
         if (mode === 'corrected') assert.deepEqual(requests.map(({ path }) => path), [range.path, range.path, miss.path, fix.path]);
         assert.ok(evidence.candidatePanels.get(1).coverage);
         assert.equal(evidence.reviews.length, 1);
       } else {
         assert.equal(result.status, 'blocked', result.blocker);
         assert.match(result.blocker, mode === 'repeated absent' ? /synthesis requested another lookup/ : /lacks valid coverage/);
-        assert.equal(turns, 4);
+        assert.equal(turns, mode === 'repeated absent' ? 4 : 5);
         assert.equal(evidence.candidatePanels.get(1).coverage, null);
         assert.deepEqual(fx.state.reviews, []);
         assert.deepEqual(fx.state.comments, []);
         if (mode === 'repeated absent') {
           assert.deepEqual(requests.map(({ path }) => path), [miss.path]);
-          assert.ok(evidence.candidatePanels.get(1).findings.some(({ text }) => text === candidateFinding224));
+        }
+        if (mode === 'repeated absent' || mode === 'correction omits finding') {
+          assert.equal(evidence.candidatePanels.get(1).findings.filter(({ text }) => text === candidateFinding224).length, 1);
         }
       }
     });
@@ -10144,6 +10318,8 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       gitRuntime(io, state) {
         observe = () => io.worktreeState();
         return { ...io, readRemoteRef: async () => liveTarget,
+          isAncestor: (params) => fault === 'persistent stale base' && params.fromSha === BASE_SHA && liveTarget !== BASE_SHA
+            ? false : io.isAncestor(params),
           async readPr(number) {
             const pr = await io.readPr(number);
             return fault === 'persistent stale base' && liveTarget !== BASE_SHA ? { ...pr, baseSha: BASE_SHA } : pr;
@@ -10196,7 +10372,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
   }
 
 describe('Isolated owned base integration', { concurrency: 2 }, () => {
-  test('#286 bounded stale metadata stops without a merge or a pending write', async (t) => {
+  test('#286 bounded unproved metadata stops without a merge or a pending write', async (t) => {
     const x = await ownedEvidenceFixture(t, { fault: 'persistent stale base' });
     const result = await x.fx.run(x.continuation, () => assert.fail('Stale metadata must not dispatch a worker'));
     assert.equal(result.status, 'blocked');
@@ -10208,6 +10384,32 @@ describe('Isolated owned base integration', { concurrency: 2 }, () => {
       assert.equal(x.fx.journal.read(`${x.item.key}:base-integration:${i}:result`).status, 'not-started');
       assert.equal(x.fx.journal.read(`${x.item.key}:base-integration:${i}:launched`), undefined);
     }
+  });
+
+  test('#316 a persistently stale PR projection permits only a verified forward Git integration', async (t) => {
+    for (const divergent of [false, true]) await t.test(divergent ? 'divergent' : 'ancestor', async (t) => {
+      const x = await ownedIntegrationFixture(t, { clean: true, fault: null, beforeWrite({ setProjection, intent, baseSha }) {
+        setProjection(divergent ? intent.headSha : baseSha, Infinity);
+      } });
+      const result = await x.fx.run(x.continuation, (_prompt, { label }) => {
+        assert.equal(divergent, false, 'An unproved projection cannot dispatch a worker');
+        assert.match(label, /^v2:review:/, 'No source worker is due for a clean integration');
+        return cleanReview();
+      });
+      if (divergent) {
+        assert.match(result.blocker, /did not settle within the integration refresh limit/);
+        assert.equal(x.counts().merges, 0);
+        assert.equal(x.fx.state.pushCalls, x.initialPush);
+      } else {
+        assert.equal(result.status, 'verified-ready', result.blocker);
+        assert.equal(result.baseSha, x.target);
+        assert.equal(result.pr, 306);
+        assert.equal(result.repairs.consumed, 0);
+        assert.equal(x.counts().merges, 1);
+        assert.equal(x.fx.state.pushCalls, x.initialPush + 1);
+        assert.equal(await x.git('show', '-s', '--format=%P'), `${x.published} ${x.target}`);
+      }
+    });
   });
 
   test('#206 a settled continuation adopts the exact owned merge without another fetch or merge before Address', async (t) => {

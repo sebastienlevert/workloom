@@ -8,6 +8,7 @@ import { CandidateSourceMissing } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
 export class CandidateEvidenceHold extends Error {}
+export const finalCandidateVerdictHold = 'The final candidate response lacks valid coverage, findings, or outstanding dispositions.';
 const hold = (message) => { throw new CandidateEvidenceHold(message); };
 const checked = (value) => Number.isSafeInteger(value) && value >= 0;
 const block = (kind, header, text, metadata = {}) => ({ header, text, offset: 0, ref: { kind, ...metadata } });
@@ -191,12 +192,16 @@ export async function reviewCandidateUnit({
         }
         const id = candidatePageId({ binding, previous, batch, batchRef, remaining: coverage, pieces });
         const render = (header, piece, text) => `## ${header} (byte offset ${piece.offset}, ${piece.bytes} bytes)\n${text}`;
+        const dispositionGuide = open().length
+          ? 'Use dispositions only for controller-issued IDs in the open findings. Report new concerns in findings.'
+          : 'There are no existing finding IDs. Return dispositions: []. Report new concerns in findings, not dispositions.';
         let prompt = [
           synthesis ? synthesisBrief : briefing, ...(note ? [`Prior reviewer observations (review data):\n${note}`] : []),
           ...(synthesis ? [
             'Verdict-only synthesis: the prior lookup added no evidence. Use the verified stage evidence below and the carried observations as review data. Return empty relatedSections, contextRanges and evidence arrays. Do not assume missing material was inspected.',
             coverage.blocks ? 'More synthesis evidence is pending. Acknowledge and carry cumulative contextNote; do not return a verdict yet.'
               : 'Return a supported verdict, coverage for every assigned lens, and all required dispositions on this exact candidate. If evidence is insufficient, return blocked and name the concrete gap in your summary. Do not request another lookup.',
+            ...(!coverage.blocks ? [dispositionGuide] : []),
           ] : [coverage.blocks ? 'More evidence is pending. Acknowledge and provide cumulative contextNote; no new requests or dispositions yet.'
             : 'All current evidence is in this dispatch. Acknowledge even if returning a final verdict.',
           ]),
@@ -244,18 +249,59 @@ export async function reviewCandidateUnit({
         if (raw.contextPage !== id) {
           hold('The reviewer did not acknowledge the exact current candidate evidence page after one retry.');
         }
-        const parsed = parseFindings(raw);
-        const observed = assessFindings([{ lens: unit, verdict: 'changes_requested', findings: parsed.findings, observations: raw?.observations,
-          classificationRequired: Array.isArray(raw?.improvements) }]
+        const findingsOf = (reply, parsed) => assessFindings([{ lens: unit, verdict: 'changes_requested',
+          findings: parsed.findings, observations: reply?.observations, classificationRequired: Array.isArray(reply?.improvements) }]
           .filter(({ findings }) => findings.length), [], { legacy: false, candidate }).outstanding;
-        const added = observed.map((finding) => !finding.candidate && newFindings.get(finding.id)?.candidate
-          ? { ...finding, candidate } : finding).filter((finding) => {
+        const parsed = parseFindings(raw);
+        let observed = findingsOf(raw, parsed);
+        const validFinal = (reply, findings) => {
+          if (findings.malformed || !Array.isArray(reply.dispositions) ||
+              !activeSection && !discharges(reply, outstanding, newFindings, unit)) return null;
+          const value = finalVerdict(reply, open(), findings.findings);
+          return value && !value.__failed && (!dimensions || value.lensCoverage) ? value : null;
+        };
+        let verdict = !coverage.blocks && !actions.more ? validFinal(raw, parsed) : null;
+        const correcting = !coverage.blocks && !actions.more && !verdict;
+        if (correcting) {
+          const correction = `\n\nFinal verdict correction: the prior reply failed coverage, finding or disposition validation. ` +
+            `${dispositionGuide} Keep supported findings in findings. Return a supported verdict on this exact page, ` +
+            'all assigned lens coverage, and no evidence requests.';
+          if (!Number.isSafeInteger(limit) || limit <= 0 || Buffer.byteLength(prompt + correction) <= limit) {
+            prompt += correction;
+            let retry;
+            try {
+              retry = await send(`${pageLabel}:verdict-retry`, prompt, {
+                ...opts, schema: candidatePageReviewerSchema(Boolean(dimensions), selectors, id, true),
+              }, capacityError, true);
+            } catch (error) {
+              if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+            }
+            ctx.signal?.throwIfAborted();
+            if (retry?.contextPage === id && !retry.__failed) {
+              const corrected = parseFindings(retry);
+              const retained = findingsOf(retry, corrected);
+              const ids = new Set(retained.map(({ id }) => id));
+              const noRequests = [retry.relatedSections, retry.contextRanges, retry.evidence ?? []]
+                .every((requests) => Array.isArray(requests) && requests.length === 0);
+              if (noRequests && observed.every(({ id }) => ids.has(id))) verdict = validFinal(retry, corrected);
+              observed = [...observed, ...retained];
+              if (verdict) raw = retry;
+            }
+          }
+        }
+        const updated = new Map(newFindings);
+        const changed = new Set();
+        for (const finding of observed) {
+          changed.add(finding.id);
+          mergeCandidateFinding(updated, !finding.candidate && updated.get(finding.id)?.candidate ? { ...finding, candidate } : finding);
+        }
+        const added = [...changed].map((id) => updated.get(id)).filter((finding) => {
           const prior = newFindings.get(finding.id);
-          return !prior || digest(prior) !== digest(mergeCandidateFinding(newFindings, finding));
+          return !prior || digest(prior) !== digest(finding);
         });
         const promptHash = digest(prompt);
-        let verdict;
         try {
+          if (correcting && !verdict) hold(finalCandidateVerdictHold);
           if (parsed.malformed) hold('The reviewer returned malformed finding attribution.');
           if (synthesis && actions.more) {
             hold(`Candidate review made no progress after a guided reread; ${stages} synthesis requested another lookup instead of a supported verdict.`);
@@ -267,11 +313,7 @@ export async function reviewCandidateUnit({
             }
             note = sanitizeText(raw.contextNote);
           } else {
-            verdict = finalVerdict(raw, open(), parsed.findings);
-            if (!verdict || verdict.__failed || dimensions && !verdict.lensCoverage ||
-                !activeSection && !discharges(raw, outstanding, newFindings, unit)) {
-              hold('The final candidate response lacks valid coverage, findings, or outstanding dispositions.');
-            }
+            if (!verdict) hold(finalCandidateVerdictHold);
             if (stage === 'final' && observations.some(({ risk }) => risk?.value === 'high') &&
                 verdict.risk?.value !== 'high') {
               hold('Final synthesis must retain the high risk identified in the section reviews.');

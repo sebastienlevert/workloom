@@ -15,7 +15,7 @@ import { formatDecisionStatus } from './progress.mjs';
 import { createReality } from './reality.mjs';
 import { canContinuePlanHold, planProgressText } from './plan.mjs';
 import { BatchHold, batchForMember, batchReplacementAuthority, checkBatchPrerequisites, issueSelector,
-  pendingBatchForce, readBatchPosition, verifyBatchMember } from './batch.mjs';
+  pendingBatchForce, readBatchPosition, settledRecoveryKind, verifyBatchMember } from './batch.mjs';
 import { resetAbandonments, resetAttemptAbandoned, resetBatchFence, resetRunFence, resetRunRetired } from './reset-fence.mjs';
 import { checkAbandonedAdmission } from './reset.mjs';
 import { pendingRestart } from './restart.mjs';
@@ -1649,20 +1649,31 @@ export function createV2ProviderRecovery(options) {
         owned.set(value.runId, owned.has(value.runId) ? null : value);
       }
     }
-    return Promise.all(page.runs.filter((row) =>
-      row.workflowName === workflowV2Name && row.status === 'halted' && owned.get(row.runId)?.admission?.request.sessionId === session.sessionId)
+    return (await Promise.all(page.runs.filter((row) => {
+      const request = owned.get(row.runId)?.admission?.request;
+      return row.workflowName === workflowV2Name && request?.sessionId === session.sessionId &&
+        (row.status === 'halted' || row.status === 'completed' && options.recoverSettled && request.batchId &&
+          (!row.result || settledRecoveryKind(row.result.blocker)));
+    })
       .slice(-limit)
-      .map(async ({ runId, revision }) => {
+      .map(async ({ runId, revision, status }) => {
         const selectedRun = owned.get(runId);
         const { repository, issue, host } = selectedRun.scope;
         try {
+          if (status === 'completed') {
+            const native = await readRecoveryAttempt(session.workflow, runId, workflowV2Name);
+            if (native.status !== 'completed' || revision !== undefined && native.revision !== revision || native.liveAgentCount !== 0 ||
+                native.result?.status !== 'blocked' || !settledRecoveryKind(native.result.blocker)) return;
+            const result = await options.recoverSettled(selectedRun, native, signal);
+            return result && { ...result, runId };
+          }
           const result = await handleV2Action({ ...options, automatic: true, selectedRun, listedRevision: revision,
             args: { action: 'resume', runId, repository, issue, host }, invocation: { sessionId: session.sessionId, signal } });
           return { runId, ...result };
         } catch {
           return { runId, status: 'blocked', reason: 'Exact native run or its Factory ownership is unavailable.' };
         }
-      }));
+      }))).filter(Boolean);
   })();
 }
 

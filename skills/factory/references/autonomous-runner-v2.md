@@ -73,9 +73,15 @@ gate, not at Plan or Build. Moved revisions invalidate only the affected
 evidence; unknown writes are reconciled, not repeated.
 
 After provider registration, Factory checks a bounded page of this session's
-own runs once. Only a provider-disconnected halt with native resume eligibility,
-verified zero live workers and current authority can resume automatically.
-Automatic recovery never prompts or starts a replacement. If only an earlier
+own runs once. A provider-disconnected halt needs native resume eligibility,
+verified zero live workers and current authority to resume automatically.
+For the exact final candidate verdict validation hold, Factory can also
+admit one same-item successor for the active batch member. The original
+attempt must be settled, the owned draft still open at the retained head,
+the review incomplete and verifiable, and no conflicting effects pending.
+The successor keeps the original draft, repair budget, batch slot and
+endpoint, and reuses still-valid Test evidence. Automatic recovery never
+prompts, starts a replacement batch, or replays completed members. If only an earlier
 native dialog was lost, explicit resume can ask once for the original job and
 endpoint. It cannot replace revoked authority or approve a different endpoint.
 Inspect the exact run's status for its phase, recovery state and any remaining
@@ -508,8 +514,11 @@ checkout and repository write preflights still apply where required.
   the reviewer gets one guided reread. If that still adds nothing, Factory
   requests one verdict-only synthesis on the same stage and pinned evidence.
   The reviewer must acknowledge the evidence, cover every assigned lens, and
-  account for outstanding findings. A further lookup or unusable verdict holds
-  Review instead of redispatching indefinitely. Overlapping ranges
+  account for outstanding findings using only controller-issued IDs. A final
+  verdict with invalid findings, coverage or dispositions gets one correction
+  on the same evidence page if it fits. The correction cannot request more
+  evidence or drop supported findings. A further lookup or still-invalid
+  verdict holds Review instead of redispatching indefinitely. Overlapping ranges
   only count as new evidence when they expose new bytes. Actual capacity
   paging and new review stages are not subject to this no-progress check.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`
@@ -527,9 +536,17 @@ checkout and repository write preflights still apply where required.
   integration on the existing open PR: before merging, Factory claims the exact
   clean revision, target, checkout and owning attempt. A separate durable
   launch fence distinguishes an unsent reservation from an uncertain Git write.
-  If the target moves or the PR base projection lags, Factory can retire a
-  proven unsent reservation and refresh within a finite bound. Older intents
-  without launch evidence are not assumed unsent. A normal Git conflict
+  If the PR still names the same target and Git proves its projected SHA is
+  an ancestor of the stable, independently verified target tip, Factory
+  integrates that tip without waiting for the projection to catch up.
+  Unverified or divergent projections and actual target movement still
+  require bounded refresh or a hold. Delivery evidence uses the current
+  target and, for a lagging projection, independently verifies GitHub's
+  named base ref without changing native queue receipt checks.
+  On provider ready, one same-item successor can recover the exact settled
+  base-refresh hold if every integration reserved by that attempt has a
+  verified pre-launch retirement. Older intents without launch evidence are
+  not assumed unsent. A normal Git conflict
   exit can retain an independent witness of the merge state, index and conflict
   tree. If a later checkout read is unstable, no worker starts; reobserve
   read-only after settlement. Only a settled owner with matching live PR,

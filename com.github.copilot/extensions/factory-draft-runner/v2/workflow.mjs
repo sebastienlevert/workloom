@@ -21,7 +21,7 @@ import {
 } from './prompts.mjs';
 import { createV2Reporter } from './progress.mjs';
 import { observeBuildProgress } from './build-progress.mjs';
-import { assertIntegrationWitness, assertLiveIntegration, IntegrationTargetChanged, integrationRefreshLimit,
+import { assertIntegrationWitness, assertLiveIntegration, IntegrationTargetChanged, integrationRefreshHold, integrationRefreshLimit, matchesPrTarget,
   integrationScope, readBaseIntegrations, settleUnlaunchedIntegration, unlaunchedIntegration,
   verifyOwnedIntegration } from './base-integration.mjs';
 import { resetAttemptAbandoned, resetBatchFence, resetRunFence } from './reset-fence.mjs';
@@ -966,6 +966,7 @@ export function defineAutonomousWorkflow({
         }
       };
       const readCheckout = (baseSha) => reality.worktreeState({ ...checkout, baseSha, includeDirtyContent: true });
+      const matchesTarget = (live, target) => matchesPrTarget({ io: reality, scope, live, target, signal: ctx.signal });
       const ensureCandidateIntentClear = async () => {
         const found = await reality.findPrByBranch(scope.branch, ctx.signal);
         if (found) await ensureNoIntent(await reality.readPr(found.number, ctx.signal));
@@ -1082,7 +1083,7 @@ export function defineAutonomousWorkflow({
           catch (error) {
             if (!(error instanceof IntegrationTargetChanged)) throw error;
             if (++targetRefreshes >= integrationRefreshLimit) {
-              throw new CandidateHold('Target or PR base projection did not settle within the integration refresh limit; no write was replayed.');
+              throw new CandidateHold(integrationRefreshHold);
             }
           }
         }
@@ -1491,8 +1492,8 @@ export function defineAutonomousWorkflow({
       }
 
       async function verifyDeliveryEvidence(live, receipt) {
-        if (live.headSha !== receipt.headSha || live.baseSha !== receipt.baseSha || live.nodeId !== receipt.nodeId ||
-            live.number !== receipt.pr || !ownsPr(live) || live.state !== 'open') {
+        if (live.headSha !== receipt.headSha || live.nodeId !== receipt.nodeId ||
+            live.number !== receipt.pr || !ownsPr(live) || live.state !== 'open' || !await matchesTarget(live, receipt.baseSha)) {
           throw new CandidateHold('Delivery evidence no longer identifies the exact admitted PR and revisions.');
         }
         const currentFeedback = await readFreshFeedback(live);
@@ -2188,7 +2189,7 @@ export function defineAutonomousWorkflow({
             await requireUnchangedCheckout(wt, baseSha, 'retaining hosted feedback assessment');
             const live = await reality.readPr(pr.number, ctx.signal);
             if (live?.number !== pr.number || live.state !== 'open' || live.headSha !== pr.headSha ||
-                live.baseRef !== scope.base || live.baseSha !== baseSha || (item || priorDecision) && !ownsCandidatePr(live) ||
+                live.baseRef !== scope.base || !await matchesTarget(live, baseSha) || (item || priorDecision) && !ownsCandidatePr(live) ||
                 await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha || await readInputs() !== candidate.inputs) {
               candidateHold('Candidate or review inputs changed while assessing hosted feedback.');
             }
@@ -2270,7 +2271,7 @@ export function defineAutonomousWorkflow({
         if (!/^[a-f0-9]{40}$/.test(target ?? '') || !/^[a-f0-9]{40}$/.test(live.baseSha ?? '')) {
           candidateHold('Live target base revision could not be verified.');
         }
-        if (target !== baseSha || live.baseSha !== baseSha) return { baseMoved: true };
+        if (target !== baseSha || !await matchesTarget(live, baseSha)) return { baseMoved: true };
         if (expected && expected !== inputs) candidateHold('Applicable candidate review inputs or policy changed; return to independent Review before renewing Prove or Deliver evidence.');
         return { inputs };
       });
@@ -3131,6 +3132,11 @@ export function defineAutonomousWorkflow({
             if (!ownsCandidatePr(live) || live.state !== 'open' || live.headSha !== pr.headSha) {
               candidateHold('Published candidate changed before pushing the validated revision.');
             }
+            if (await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha || !await matchesTarget(live, baseSha)) {
+              lastBlocker = 'Target changed before publishing the validated revision.';
+              consumeIteration('base-moved-before-publish');
+              continue;
+            }
             if (live.headSha === headSha) publishedCandidate = live;
           }
         }
@@ -3229,7 +3235,7 @@ export function defineAutonomousWorkflow({
           candidateClaim('batch-published-pr', { pr: livePr.number, nodeId: livePr.nodeId });
         }
         if (publicationKey) {
-          if (livePr?.headSha !== headSha || livePr.baseSha !== baseSha || livePr.state !== 'open' ||
+          if (livePr?.headSha !== headSha || !await matchesTarget(livePr, baseSha) || livePr.state !== 'open' ||
               !ownsCandidatePr(livePr) || await reality.readPublishedBranch(checkout) !== headSha) {
             candidateHold('Could not settle the exact decision successor publication.');
           }
