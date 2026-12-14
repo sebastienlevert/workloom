@@ -12,7 +12,8 @@ import { conflictObservationHold, integrationRefreshHold, integrationRefreshLimi
 import { DependencyReadError, publicationReadExhausted } from './reality.mjs';
 import { finalCandidateVerdictHold } from './candidate-review.mjs';
 import { correctionAdmission } from '../../../../skills/factory/scripts/correction-admission.mjs';
-import { inspectionHold, inspectionKey, inspectionSelection } from './correction-inspection.mjs';
+import { correctedInspectionKey, inspectionBinding, inspectionHold, inspectionKey, inspectionSelection,
+  settledInspectionRecovery } from './correction-inspection.mjs';
 import { resetBatchFence, resetBatchRetired, resetRunRetired } from './reset-fence.mjs';
 
 export class BatchHold extends Error {}
@@ -618,23 +619,32 @@ export function createBatchController({ session, journal, realityFactory, prepar
         const selection = gate?.action === 'inspect' && inspectionSelection({ findings: gate.missing, candidate,
           panel, evidence, read });
         const ids = selection?.ids;
-        if (selection?.pageSize) claimKind = 'paged-inspection';
-        else if (selection?.carried) claimKind = 'carried-inspection';
         const held = result.heldCorrections;
+        const key = ids && inspectionKey(candidate);
+        const binding = ids && inspectionBinding(candidate, panel, review.publication, selection);
+        const attempt = key && read(key);
+        const dispatches = result.correctionDispatches;
+        const settledAttempt = attempt && !selection.pageSize && !held?.inspectionFailure && result.repairs?.remaining > 0 &&
+          dispatches?.verification === 1 && ['source', 'receipt', 'external', 'issue', 'reconciliation'].every((name) => dispatches[name] === 0) &&
+          !read(`${key}:verified`) && !read(correctedInspectionKey(key)) && digest(attempt) === digest(binding);
+        if (settledAttempt) claimKind = 'settled-inspection';
+        else if (selection?.pageSize) claimKind = 'paged-inspection';
+        else if (selection?.carried) claimKind = 'carried-inspection';
         requireEvidence(panel?.pr === result.pr && panel.headSha === result.headSha && panel.baseSha === result.baseSha &&
           retained?.coverage && !retained.corrupt && chain && !chain.some(({ panel }) => evidence.rejectedReviews.has(panel.sequence)) &&
           review?.coverage === retained.coverage && review.publication?.url === result.reviewUrl &&
           candidate?.headSha === panel.headSha && candidate.baseSha === panel.baseSha &&
           candidate.inputs === panel.inputs && candidate.patchHash === panel.patchHash &&
           ids && held?.disposition === 'inspect' && Array.isArray(held.findings) &&
-          digest(ids) === digest(held.findings.map(({ id }) => id)) &&
+          digest(gate.groups.flatMap(({ findings }) => findings.map(({ id }) => id))) === digest(held.findings.map(({ id }) => id)) &&
           result.blocker === `Correction inspect: ${ids.map((id) => `${id}: missing verified classification.`).join(' ')}` &&
-          !journal.read(`${item}:${inspectionKey(candidate)}`) && !journal.read(automaticRecoveryKey(item, claimKind)),
-        'The legacy inspection hold does not match an unattempted sealed published review.');
+          (!attempt || settledAttempt) && !journal.read(automaticRecoveryKey(item, claimKind)),
+        'The legacy inspection hold does not match a safely recoverable sealed published review.');
         const io = realityFactory({ ...batch, ...active.scope });
         requireEvidence(await io.verifyPublication({ kind: 'review', number: result.pr, headSha: result.headSha,
           ref: review.publication, signal }), 'The original held review publication could not be verified.');
-        witness = { panel: digest(panel), review: digest(review.publication), ...selection };
+        witness = { panel: digest(panel), review: digest(review.publication), ...selection,
+          ...(settledAttempt && { inspection: digest(binding) }) };
       } else if (automaticKind === 'publication-read') {
         const io = realityFactory({ ...batch, ...active.scope });
         const local = await io.worktreeState({ ...active.scope, baseSha: result.baseSha, includeDirtyContent: true, signal });
@@ -667,7 +677,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
       `The exact held draft changed before automatic ${automaticKind === 'review' ? 'Review' : automaticKind} recovery.`);
       const checked = await verifyRecoveryEffects({ journal, record: { ...record, scope: active.scope }, native: current,
         reality: realityFactory, signal, automatic: !reobserveConflict,
-        requireSettledEffects: reobserveConflict || automaticKind === 'publication-read' });
+        requireSettledEffects: reobserveConflict || automaticKind === 'publication-read' || claimKind === 'settled-inspection' });
       requireEvidence(!checked.merged && !checked.checkpoint && !pendingBatchForce(journal, batch, active) &&
         !resetBatchFence(journal, batch.id) && readAdmission(active.scope, batch.request)?.runId === record.runId,
       'The original batch or its effects changed before automatic recovery.');
@@ -1061,7 +1071,8 @@ export function createBatchController({ session, journal, realityFactory, prepar
     if (!batch || resetBatchFence(journal, id) || batch.request.sessionId !== session.sessionId || record.releasedBatchMember ||
         !kind || !record.repairItem) return;
     const claimed = (type) => journal.read(automaticRecoveryKey(record.repairItem.key, type));
-    if (claimed(kind) && (kind !== 'inspection' || claimed('carried-inspection') && claimed('paged-inspection'))) return;
+    if (claimed(kind) && (kind !== 'inspection' || claimed('carried-inspection') && claimed('paged-inspection') &&
+        journal.read(`${record.repairItem.key}:${settledInspectionRecovery}`))) return;
     const { active } = readBatchPosition(journal, batch);
     if (!active?.scope || active.issue !== record.scope.issue || readAdmission(active.scope, batch.request)?.runId !== record.runId) return;
     const state = await drive(batch, signal, `recover-${kind}`, active.issue, { kind, runId: record.runId, revision: native.revision });

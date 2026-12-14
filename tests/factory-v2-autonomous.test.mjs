@@ -23,6 +23,7 @@ import { createReality, defaultExec, publicationReadExhausted } from '../com.git
 import { verifyRecoveryEffects } from '../com.github.copilot/extensions/factory-draft-runner/v2/recovery.mjs';
 import { conflictObservationHold, conflictUnexpectedFiles, IntegrationTargetChanged } from '../com.github.copilot/extensions/factory-draft-runner/v2/base-integration.mjs';
 import { byteHash, readItemEvidence, reviewLimits } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
+import { inspectClassifications, inspectionKey, inspectionRequest } from '../com.github.copilot/extensions/factory-draft-runner/v2/correction-inspection.mjs';
 import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageWriter, writeCandidateIndex, writeCandidateOutcome }
   from '../com.github.copilot/extensions/factory-draft-runner/v2/candidate-store.mjs';
 import { defineAutonomousWorkflow as currentWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
@@ -5115,6 +5116,123 @@ test('#334 Factory pages a large classification hold without replay or partial r
       assert.deepEqual(requested.map(({ length }) => length), [8, 12, 12, 1]);
     });
   }
+});
+
+test('#336 inspection accepts observed Windows Git anchors but still verifies exact pinned evidence', async (t) => {
+  const worktree = mkdtempSync(join(tmpdir(), 'workloom-inspection-anchor-'));
+  t.after(() => rmSync(worktree, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8' }).trim();
+  git('init', '--quiet');
+  mkdirSync(join(worktree, 'src'));
+  const excerpt = 'export const required = true;';
+  writeFileSync(join(worktree, 'src', 'runtime.mjs'), `${excerpt}\n`);
+  git('add', '--', 'src/runtime.mjs');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '--quiet', '-m', 'Pinned source');
+  const candidate = { headSha: git('rev-parse', 'HEAD'), baseSha: BASE_SHA, inputs: INPUT_SHA, patchHash: digest('patch') };
+  writeFileSync(join(worktree, 'src', 'runtime.mjs'), 'export const required = false;\n');
+  const finding = { id: '0123456789abcdef', text: 'P1: Evidence can be skipped', behavioral: { invariant: 'require-evidence' } };
+  const classification = { severity: 'P1', kind: 'source', evidenceKind: 'source', location: 'src/runtime.mjs:1',
+    impact: 'Required evidence can be skipped', untested: 'Alternate entry points', source: 'Pinned progress gate',
+    observation: 'Transition omits the evidence check', correction: 'Require evidence before transition',
+    check: 'Exercise a rejected transition' };
+  const { prompt, schema } = inspectionRequest({ candidate, checkout: worktree, findings: [finding], ids: [finding.id] });
+  assert.match(prompt, /evidenceKind to "observed" \(not "source"\)/);
+  assert.match(prompt, /repository-relative Git path with forward slashes even on Windows/);
+  assert.ok(schema.properties.entries.items.properties.classification.properties.evidenceKind.enum.includes('observed'));
+  const io = createReality({ repository: 'octo/demo' });
+  const anchor = { path: 'src\\runtime.mjs', start: 1, end: 1, excerpt };
+  const inspect = (fields = {}, selector = {}, echo = candidate) => inspectClassifications({ candidate, findings: [finding],
+    result: { candidate: echo, entries: [{ id: finding.id, classification: { ...classification, ...fields }, anchor: { ...anchor, ...selector } }] },
+    readSource: (selector) => io.readReviewContext({ ...selector, worktree, evidenceVersion: 1 }),
+  });
+  const accepted = await inspect();
+  assert.equal(accepted.entries[0].classification.evidenceKind, 'observed');
+  assert.deepEqual(accepted.entries[0].anchor, { path: 'src/runtime.mjs', start: 1, end: 1, rangeHash: byteHash(Buffer.from(`${excerpt}\n`)) });
+  for (const path of ['E:\\src\\runtime.mjs', '\\\\host\\src\\runtime.mjs', 'src\\..\\src\\runtime.mjs']) {
+    assert.equal((await inspect({}, { path })).failure.reason, 'invalid pinned source anchor');
+  }
+  assert.equal((await inspect({ evidenceKind: 'artifact' })).failure.reason, 'unsupported evidence kind');
+  assert.equal((await inspect({}, { excerpt: 'export const required = false;' })).failure.reason, 'source anchor did not match pinned Git evidence');
+  assert.equal((await inspect({}, {}, { ...candidate, headSha: HEAD_SHA_2 })).failure.reason, 'candidate echo does not match');
+});
+
+test('#336 startup corrects only the exact settled legacy inspection and preserves already classified findings', async (t) => {
+  for (const scenario of ['recover', 'already diagnosed', 'other effect', 'bad corrected reply']) await t.test(scenario, async (t) => {
+    const stop = new DOMException('Observed Address dispatch', 'AbortError');
+    const finding = 'P1: Progress can advance without required evidence.', known = 'P1: Dispatch can advance without required evidence.';
+    const excerpt = 'return evidenceRequired;', text = `${excerpt}\n`;
+    const classification = { severity: 'P1', kind: 'source', evidenceKind: 'observed', location: 'src/runtime.mjs:1',
+      impact: 'Required evidence can be skipped', untested: 'Alternate entry points', source: 'Pinned progress gate',
+      observation: 'Transition omits the evidence check', correction: 'Require evidence before transition',
+      check: 'Exercise a rejected transition' };
+    let calls = 0, builds = 0, addresses = 0;
+    const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true,
+      finalReview: {
+        built() { assert.equal(++builds, 1); },
+        reply() {
+          return { verdict: 'changes_requested', findings: [finding, known].map((text) => ({ text, lenses: ['engineering'] })), improvements: [],
+            observations: [finding, known].map((text, index) => ({ finding: text, invariant: `require-evidence-${index}`,
+              trigger: 'An update arrives without proof', expected: 'Keep the gate closed', observed: 'Transition advances',
+              evidence: 'Trace the evidence gate', ...(index && { classification }) })) };
+        },
+      },
+      testRepair: {
+        validate(_issue, _state, params) { return { ok: true, passed: params.suite.commands.map(({ label }) => label) }; },
+        address({ label }) { assert.equal(++addresses, 1); assert.match(label, /:fix-review$/); throw stop; },
+      },
+      correctionInspection: {
+        source(request) { assert.equal(request.path, 'src/runtime.mjs'); return { ...request, text, rangeHash: byteHash(Buffer.from(text)) }; },
+        classify(prompt) {
+          const ids = [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) => id);
+          assert.equal(ids.length, 1, 'Do not reclassify the already verified finding');
+          const candidate = JSON.parse(/Echo candidate (\{[^\n]+?\}) exactly\./.exec(prompt)[1]);
+          const evidenceKind = ++calls === 1 ? 'incorrect' : 'source';
+          return { candidate, entries: [{ id: ids[0], classification: { ...classification, evidenceKind }, anchor: {
+            path: 'src\\runtime.mjs', start: 1, end: 1,
+            excerpt: calls > 1 && scenario === 'bad corrected reply' ? 'return staleEvidence;' : excerpt,
+          } }] };
+        },
+      },
+    });
+    const first = await h.start();
+    const held = await h.finish(first.runId);
+    assert.match(held.blocker, /^Correction inspect:/);
+    assert.equal(held.heldCorrections.findings.length, 2);
+    assert.equal(held.heldCorrections.inspectionFailure?.reason, 'unsupported evidence kind');
+    const native = h.runs.get(first.runId), { key } = native.args.repairItem;
+    const e = readItemEvidence(h.journal, key), panel = e.panels.at(-1), review = e.candidateReviews.get(panel.sequence);
+    const root = `${key}:${inspectionKey(review.round.candidate)}`, original = h.journal.read(root);
+    // Older runs returned the same hold and an intent, but did not yet record the rejection reason.
+    if (scenario !== 'already diagnosed') delete native.result.heldCorrections.inspectionFailure;
+    if (scenario === 'other effect') native.result.correctionDispatches.source = 1;
+    h.reopen();
+    const [ready] = await h.recoverProvider();
+    if (['already diagnosed', 'other effect'].includes(scenario)) {
+      assert.equal(h.launches.length, 1, ready?.reason);
+      assert.equal(calls, 1);
+      return;
+    }
+    assert.equal(ready.recovery, 'inspection-successor', ready.reason);
+    assert.equal(ready.pr, held.pr);
+    assert.deepEqual(ready.pending, [228]);
+    assert.equal(h.forms.length, 1);
+    if (scenario === 'recover') {
+      await assert.rejects(h.finish(ready.successorRunId), (error) => error === stop);
+      assert.equal(addresses, 1);
+      assert.ok(h.journal.read(`${root}:corrected-contract:verified`));
+    } else {
+      const again = await h.finish(ready.successorRunId);
+      assert.equal(again.heldCorrections.inspectionFailure?.reason, 'source anchor did not match pinned Git evidence');
+      assert.deepEqual(again.repairs, held.repairs);
+      assert.equal(addresses, 0);
+      h.reopen();
+      await h.recoverProvider();
+      assert.equal(h.launches.length, 2);
+    }
+    assert.deepEqual(h.journal.read(root), original);
+    assert.equal(h.journal.read(`${root}:verified`), undefined);
+    assert.equal(calls, 2);
+  });
 });
 
 function addForceCommand(h, request) {
