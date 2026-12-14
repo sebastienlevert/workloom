@@ -3,13 +3,13 @@ import { digest, journalRecordFits } from '../journal.mjs';
 import { githubHost, githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { issueSelector, normalizeFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
-import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidence.mjs';
+import { deliveryLedger, outstandingDelivery, readItemEvidence, verifiedTestExecution } from './evidence.mjs';
 import { RecoveryHold, resumeNativeAttempt, resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
 import { interruptedBuildKey, needsSourceRecovery, ownerSourceAdoptionKey, pendingTestExecution, sourceCheckpointKey,
   validOwnerSourceOutcome } from './source-recovery.mjs';
 import { conflictObservationHold, integrationRefreshHold, integrationRefreshLimit, integrationScope, readBaseIntegrations,
   settleObservedConflict, verifyOwnedIntegration } from './base-integration.mjs';
-import { DependencyReadError } from './reality.mjs';
+import { DependencyReadError, publicationReadExhausted } from './reality.mjs';
 import { finalCandidateVerdictHold } from './candidate-review.mjs';
 import { correctionAdmission } from '../../../../skills/factory/scripts/correction-admission.mjs';
 import { inspectionFindingIds, inspectionHold, inspectionKey } from './correction-inspection.mjs';
@@ -21,7 +21,9 @@ const idPattern = /^[a-f0-9]{64}$/;
 const sha = /^[a-f0-9]{40}$/;
 export const settledRecoveryKind = (blocker) =>
   blocker === finalCandidateVerdictHold ? 'review' : blocker === integrationRefreshHold ? 'base' :
-    blocker === conflictObservationHold ? 'conflict' : inspectionHold.test(blocker ?? '') ? 'inspection' : null;
+    blocker === conflictObservationHold ? 'conflict' : inspectionHold.test(blocker ?? '') ? 'inspection' :
+      blocker === `Could not verify authorized inputs before publication: ${publicationReadExhausted}` ||
+      blocker === 'Could not verify authorized inputs before publication: Command timed out after 60000ms: gh' ? 'publication-read' : null;
 const automaticRecoveryKey = (item, kind) =>
   `${item}:automatic-${kind === 'review' ? 'final-review' : kind === 'base' ? 'base-refresh' : kind}-recovery:v1`;
 
@@ -625,6 +627,26 @@ export function createBatchController({ session, journal, realityFactory, prepar
         requireEvidence(await io.verifyPublication({ kind: 'review', number: result.pr, headSha: result.headSha,
           ref: review.publication, signal }), 'The original held review publication could not be verified.');
         witness = { panel: digest(panel), review: digest(review.publication), ids };
+      } else if (automaticKind === 'publication-read') {
+        const io = realityFactory({ ...batch, ...active.scope });
+        const local = await io.worktreeState({ ...active.scope, baseSha: result.baseSha, includeDirtyContent: true, signal });
+        const prefix = `${item}:test:v1:`;
+        const receipts = journal.keysWithPrefix(prefix).map((key) => ({ key, receipt: journal.read(key) }))
+          .filter(({ key, receipt }) => {
+            const binding = receipt?.binding;
+            return receipt?.status === 'passed' && receipt.runId === record.runId && receipt.attempt === record.repairItem.attempt &&
+              binding && key === `${prefix}${digest(binding)}` && binding.issue === active.issue &&
+              binding.worktree === active.scope.worktree && binding.branch === active.scope.branch &&
+              binding.headSha === local.headSha && binding.headTree === local.headTree &&
+              binding.baseSha === result.baseSha && binding.baseTree === local.baseTree &&
+              verifiedTestExecution(journal, item, receipt);
+          });
+        const publication = `${item}:candidate-publication:${digest([local.headSha, result.baseSha])}`;
+        requireEvidence(receipts.length === 1 && local.branch === active.scope.branch &&
+          !local.dirtyFiles.length && !local.conflictFiles.length && !local.mergeHead &&
+          !journal.read(`${publication}:intent`) && !journal.read(`${publication}:outcome`),
+        'The publication read hold lacks settled Test evidence or has a competing publication effect.');
+        witness = { test: digest(receipts[0].receipt), checkout: checkoutFingerprint(local) };
       } else {
         requireEvidence(checkpoint && integrations.pending?.key === checkpoint.key &&
           digest(integrations.pending.intent) === checkpoint.intent, 'Original launched conflict evidence changed.');
@@ -636,7 +658,8 @@ export function createBatchController({ session, journal, realityFactory, prepar
         live.nodeId === published.nodeId && live.headSha === result.headSha,
       `The exact held draft changed before automatic ${automaticKind === 'review' ? 'Review' : automaticKind} recovery.`);
       const checked = await verifyRecoveryEffects({ journal, record: { ...record, scope: active.scope }, native: current,
-        reality: realityFactory, signal, automatic: !reobserveConflict, requireSettledEffects: reobserveConflict });
+        reality: realityFactory, signal, automatic: !reobserveConflict,
+        requireSettledEffects: reobserveConflict || automaticKind === 'publication-read' });
       requireEvidence(!checked.merged && !checked.checkpoint && !pendingBatchForce(journal, batch, active) &&
         !resetBatchFence(journal, batch.id) && readAdmission(active.scope, batch.request)?.runId === record.runId,
       'The original batch or its effects changed before automatic recovery.');

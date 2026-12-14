@@ -338,7 +338,7 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
       (source?.checkpoint?.status === 'owner-adopted' || prepareRescue && source?.preview) && !observations.length,
       'The selected rescue or a competing effect requires reconciliation.');
     if (requireSettledEffects) requireEvidence(!observations.length,
-      'Competing unsettled effects block conflict recovery.', 'unresolved-effect');
+      'Competing unsettled effects block automatic recovery.', 'unresolved-effect');
     let contextRevision;
     if (changedAcceptance) {
       try {

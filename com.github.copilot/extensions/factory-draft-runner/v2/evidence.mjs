@@ -353,6 +353,17 @@ export function readItemEvidence(journal, itemKey) {
   };
 }
 
+export function verifiedTestExecution(journal, itemKey, receipt) {
+  if (!/^test-execution:v1:[a-f0-9]{64}:[1-9]\d*:result$/.test(receipt?.execution ?? '')) return false;
+  const result = journal.read(`${itemKey}:${receipt.execution}`);
+  const intent = journal.read(`${itemKey}:${receipt.execution.slice(0, -7)}:intent`);
+  return result?.ok === true && result.kind === 'passed' && result.executionSettled === true &&
+    intent?.binding && receipt.binding && intent.binding.item === itemKey &&
+    digest(intent.binding) === digest(receipt.binding) && intent.runId === receipt.runId &&
+    intent.attempt === receipt.attempt && Array.isArray(result.passed) && Array.isArray(receipt.passed) &&
+    result.passed.length === receipt.passed.length && result.passed.every((label, index) => label === receipt.passed[index]);
+}
+
 export function itemProgress(item, maximum) {
   const consumed = item.writes.filter((write) => write.ordinal > 0).length;
   const fullPanels = item.panels.filter((panel) => panel.mode === 'full').length;

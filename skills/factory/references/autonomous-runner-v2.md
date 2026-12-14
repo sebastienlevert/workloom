@@ -88,6 +88,11 @@ requires current pinned source evidence and the original correction gates;
 missing or contradictory evidence still holds. Provider-ready recovery can
 continue one matching legacy inspection hold on the original draft, without
 changing its budget. Moved targets still require current review evidence.
+Before publication, only the issue acceptance GET gets bounded transient
+transport retries. If that read exhausts its retries after Test, provider-ready
+recovery can start one same-slot successor with exact passing Test and clean
+checkout evidence, the original owned draft, and no competing publication.
+This does not retry publication writes or bypass current acceptance checks.
 For the exact final candidate verdict validation hold, Factory can also
 admit one same-item successor for the active batch member. The original
 attempt must be settled, the owned draft still open at the retained head,
