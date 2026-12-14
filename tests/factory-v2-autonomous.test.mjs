@@ -24,7 +24,8 @@ import { createReality, defaultExec, publicationReadExhausted } from '../com.git
 import { verifyRecoveryEffects } from '../com.github.copilot/extensions/factory-draft-runner/v2/recovery.mjs';
 import { conflictObservationHold, conflictUnexpectedFiles, IntegrationTargetChanged } from '../com.github.copilot/extensions/factory-draft-runner/v2/base-integration.mjs';
 import { byteHash, readItemEvidence, reviewLimits } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
-import { inspectClassifications, inspectionKey, inspectionRequest } from '../com.github.copilot/extensions/factory-draft-runner/v2/correction-inspection.mjs';
+import { inspectClassifications, inspectionKey, inspectionRequest, repairableReviewSubset } from '../com.github.copilot/extensions/factory-draft-runner/v2/correction-inspection.mjs';
+import { correctionAdmission } from '../skills/factory/scripts/correction-admission.mjs';
 import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageWriter, writeCandidateIndex, writeCandidateOutcome }
   from '../com.github.copilot/extensions/factory-draft-runner/v2/candidate-store.mjs';
 import { defineAutonomousWorkflow as currentWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
@@ -5312,10 +5313,10 @@ test('#336 inspection accepts observed Windows Git anchors but still verifies ex
   assert.equal((await inspect({}, {}, { ...candidate, headSha: HEAD_SHA_2 })).failure.reason, 'candidate echo does not match');
 });
 
-test('#336 startup corrects only the exact settled legacy inspection and preserves already classified findings', async (t) => {
+test('#336 startup corrects only the exact settled legacy inspection', async (t) => {
   for (const scenario of ['recover', 'already diagnosed', 'other effect', 'bad corrected reply']) await t.test(scenario, async (t) => {
     const stop = new DOMException('Observed Address dispatch', 'AbortError');
-    const finding = 'P1: Progress can advance without required evidence.', known = 'P1: Dispatch can advance without required evidence.';
+    const finding = 'P1: Progress can advance without required evidence.';
     const excerpt = 'return evidenceRequired;', text = `${excerpt}\n`;
     const classification = { severity: 'P1', kind: 'source', evidenceKind: 'observed', location: 'src/runtime.mjs:1',
       impact: 'Required evidence can be skipped', untested: 'Alternate entry points', source: 'Pinned progress gate',
@@ -5326,10 +5327,10 @@ test('#336 startup corrects only the exact settled legacy inspection and preserv
       finalReview: {
         built() { assert.equal(++builds, 1); },
         reply() {
-          return { verdict: 'changes_requested', findings: [finding, known].map((text) => ({ text, lenses: ['engineering'] })), improvements: [],
-            observations: [finding, known].map((text, index) => ({ finding: text, invariant: `require-evidence-${index}`,
+          return { verdict: 'changes_requested', findings: [{ text: finding, lenses: ['engineering'] }], improvements: [],
+            observations: [{ finding, invariant: 'require-evidence',
               trigger: 'An update arrives without proof', expected: 'Keep the gate closed', observed: 'Transition advances',
-              evidence: 'Trace the evidence gate', ...(index && { classification }) })) };
+              evidence: 'Trace the evidence gate' }] };
         },
       },
       testRepair: {
@@ -5340,7 +5341,7 @@ test('#336 startup corrects only the exact settled legacy inspection and preserv
         source(request) { assert.equal(request.path, 'src/runtime.mjs'); return { ...request, text, rangeHash: byteHash(Buffer.from(text)) }; },
         classify(prompt) {
           const ids = [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) => id);
-          assert.equal(ids.length, 1, 'Do not reclassify the already verified finding');
+          assert.equal(ids.length, 1);
           const candidate = JSON.parse(/Echo candidate (\{[^\n]+?\}) exactly\./.exec(prompt)[1]);
           const evidenceKind = ++calls === 1 ? 'incorrect' : 'source';
           return { candidate, entries: [{ id: ids[0], classification: { ...classification, evidenceKind }, anchor: {
@@ -5353,7 +5354,7 @@ test('#336 startup corrects only the exact settled legacy inspection and preserv
     const first = await h.start();
     const held = await h.finish(first.runId);
     assert.match(held.blocker, /^Correction inspect:/);
-    assert.equal(held.heldCorrections.findings.length, 2);
+    assert.equal(held.heldCorrections.findings.length, 1);
     assert.equal(held.heldCorrections.inspectionFailure?.reason, 'unsupported evidence kind');
     const native = h.runs.get(first.runId), { key } = native.args.repairItem;
     const e = readItemEvidence(h.journal, key), panel = e.panels.at(-1), review = e.candidateReviews.get(panel.sequence);
@@ -5389,6 +5390,108 @@ test('#336 startup corrects only the exact settled legacy inspection and preserv
     assert.equal(h.journal.read(`${root}:verified`), undefined);
     assert.equal(calls, 2);
   });
+});
+
+test('#338 the source subset does not admit stale, conflicting or repeated source work', () => {
+  const candidate = { headSha: HEAD_SHA_2, baseSha: BASE_SHA_2, inputs: INPUT_SHA, patchHash: digest('patch') };
+  const old = { ...candidate, headSha: HEAD_SHA_1 };
+  const source = { kind: 'source', severity: 'P1', evidenceKind: 'observed', source: 'pinned gate', observation: 'gate can skip' };
+  const row = (id, binding, classification, extra) => ({ id, behavioral: { invariant: `gate-${id}` },
+    text: 'P1: Evidence gate can be skipped', candidate: binding, classification, classificationRequired: true, ...extra });
+  const current = row('current', candidate, source);
+  const findings = [current, row('older', old, source), row('unclassified', old),
+    row('conflict', candidate, source, { classificationConflict: { kind: 'external' } })];
+  const gate = (rows) => correctionAdmission(rows, [], { candidate });
+  const selected = repairableReviewSubset(gate(findings), [], candidate);
+  assert.deepEqual(selected.repair.receipt.groups.flatMap(({ findings }) => findings), ['current']);
+  assert.deepEqual(selected.deferred.map(({ id }) => id), ['older', 'unclassified', 'conflict']);
+  assert.equal(repairableReviewSubset(gate(findings.slice(1)), [], candidate), undefined);
+  const prior = selected.repair.receipt;
+  for (const status of ['done', 'unknown']) {
+    assert.equal(repairableReviewSubset(gate(findings), [{ ...prior, status }], candidate), undefined);
+  }
+  for (const kind of ['receipt', 'external']) {
+    assert.equal(repairableReviewSubset(gate([...findings, row('prerequisite', candidate, { kind })]), [], candidate), undefined);
+  }
+});
+
+test('#338 provider recovers one settled mixed review and routes only current source to Address', async (t) => {
+  const beforeAddress = new DOMException('Stop before any source intent', 'AbortError');
+  const stop = new DOMException('Observed Address dispatch', 'AbortError');
+  const oldFinding = 'P1: An earlier gate still needs investigation.';
+  const sourceFinding = 'P1: Dispatch skips the current proof gate.';
+  const unclassified = 'P1: Progress can advance without required evidence.';
+  const classification = { severity: 'P1', kind: 'source', evidenceKind: 'observed', location: 'runtime.mjs:1',
+    impact: 'Required evidence can be skipped', untested: 'Alternate entry points', source: 'Pinned progress gate',
+    observation: 'Transition omits the evidence check', correction: 'Require evidence before transition',
+    check: 'Exercise a rejected transition' };
+  let builds = 0, addresses = 0, recovered = false;
+  const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true,
+    baseRefresh: { reject: () => false },
+    finalReview: {
+      built() { assert.equal(++builds, 1); },
+      reply(prompt) {
+        const rows = recovered ? [[sourceFinding, classification]] : [[oldFinding, classification], [sourceFinding, classification], [unclassified]];
+        return { verdict: 'changes_requested', improvements: [],
+          findings: rows.map(([text]) => ({ text, lenses: ['engineering'] })),
+          dispositions: [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) =>
+            ({ id, status: 'open', evidence: 'Still outstanding' })),
+          observations: rows.map(([finding, classification]) => ({ finding,
+            invariant: finding === sourceFinding ? 'source-proof-gate' : `diagnostic-${finding === oldFinding ? 'old' : 'other'}`,
+            trigger: 'A request arrives without proof', expected: 'Keep the gate closed', observed: 'Transition advances',
+            evidence: 'Trace the evidence gate', ...(classification && { classification }) })),
+        };
+      },
+    },
+    testRepair: {
+      validate(_issue, _state, params) { return { ok: true, passed: params.suite.commands.map(({ label }) => label) }; },
+      address({ label, native }) {
+        assert.equal(++addresses, 1);
+        assert.match(label, /:fix-review$/);
+        const evidence = readItemEvidence(h.journal, native.args.repairItem.key);
+        const review = evidence.candidateReviews.get(evidence.panels.at(-1).sequence);
+        const source = review.outstanding.find(({ text }) => text === sourceFinding);
+        assert.equal(review.outstanding.length, 3);
+        assert.deepEqual(evidence.writes.at(-1).correction.checks, [source.id]);
+        assert.notDeepEqual(review.outstanding.find(({ text }) => text === oldFinding).candidate, review.round.candidate);
+        assert.ok(review.outstanding.some(({ text }) => text === unclassified));
+        throw stop;
+      },
+    },
+    correctionInspection: { classify() { assert.fail('Do not dispatch a classifier for a usable source subset'); } },
+  });
+  const first = await h.start();
+  const native = h.runs.get(first.runId), { key } = native.args.repairItem;
+  const claim = h.journal.claim;
+  h.journal.claim = (name, value) => {
+    if (name === `${key}:write:1`) throw beforeAddress;
+    return claim(name, value);
+  };
+  await assert.rejects(h.finish(first.runId), (error) => error === beforeAddress);
+  const evidence = readItemEvidence(h.journal, key), panel = evidence.panels.at(-1);
+  const review = evidence.candidateReviews.get(panel.sequence);
+  const gate = correctionAdmission(review.outstanding, [], { candidate: review.round.candidate });
+  native.status = 'completed';
+  native.revision++;
+  native.result = { status: 'blocked', runId: first.runId, issue: 227, endpoint: 'merge', pr: panel.pr, headSha: panel.headSha, baseSha: panel.baseSha,
+    reviewUrl: review.publication.url, repairs: { maximum: 10, consumed: 0, remaining: 10 },
+    blocker: `Correction inspect: ${gate.missing.map(({ id }) => `${id}: missing verified classification.`).join(' ')}`,
+    heldCorrections: { disposition: 'inspect', findings: gate.groups.flatMap(({ findings }) => findings.map(({ id }) => ({ id }))) },
+    correctionDispatches: { source: 0, receipt: 0, external: 0, verification: 0, issue: 0, reconciliation: 0 },
+  };
+  for (const kind of ['inspection', 'carried-inspection', 'paged-inspection', 'settled-inspection']) {
+    claim(`${key}:automatic-${kind}-recovery:v1`, { runId: 'older-recovery' });
+  }
+  recovered = true;
+  h.moveTarget(BASE_SHA_2);
+  h.reopen();
+  const [ready] = await h.recoverProvider();
+  assert.equal(ready.recovery, 'inspection-successor', ready.reason);
+  assert.equal(ready.pr, panel.pr);
+  assert.deepEqual(ready.pending, [228]);
+  await assert.rejects(h.finish(ready.successorRunId), (error) => error === stop);
+  assert.equal(h.forms.length, 1);
+  assert.equal(h.launches.length, 2);
 });
 
 function addForceCommand(h, request) {

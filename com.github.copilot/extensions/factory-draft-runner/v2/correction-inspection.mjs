@@ -1,4 +1,4 @@
-import { correctionClassification } from '../../../../skills/factory/scripts/correction-admission.mjs';
+import { correctionAdmission, correctionClassification } from '../../../../skills/factory/scripts/correction-admission.mjs';
 import { digest } from '../journal.mjs';
 import { byteHash, explainFinding, retainedReviewChain, validSourceSelector } from './evidence.mjs';
 import { classificationSchema } from './prompts.mjs';
@@ -9,6 +9,18 @@ const pageSize = 12;
 export const inspectionLimit = 4 * pageSize;
 const same = (a, b) => a != null && b != null && digest(a) === digest(b);
 const evidenceKinds = ['observed', 'live', 'fixture', 'declared', 'supported'];
+
+export function repairableReviewSubset(gate, attempts, candidate) {
+  if (gate?.action !== 'inspect') return;
+  const findings = gate.groups.flatMap((group) => group.findings);
+  const source = findings.filter((finding) => finding.classification?.kind === 'source' &&
+    !finding.classificationConflict && same(finding.candidate, candidate));
+  const repair = correctionAdmission(source, attempts, { candidate });
+  if (repair.action === 'repair') {
+    const admitted = new Set(source.map(({ id }) => id));
+    return { repair, deferred: findings.filter(({ id }) => !admitted.has(id)) };
+  }
+}
 
 export function inspectionSelection({ findings, candidate, panel, evidence, read }) {
   const ids = findings.map(({ id }) => id);

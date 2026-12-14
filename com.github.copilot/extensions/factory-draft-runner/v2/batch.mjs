@@ -12,7 +12,7 @@ import { conflictObservationHold, integrationRefreshHold, integrationRefreshLimi
 import { DependencyReadError, publicationReadExhausted } from './reality.mjs';
 import { finalCandidateVerdictHold } from './candidate-review.mjs';
 import { correctionAdmission } from '../../../../skills/factory/scripts/correction-admission.mjs';
-import { correctedInspectionKey, inspectionBinding, inspectionHold, inspectionKey, inspectionSelection,
+import { correctedInspectionKey, inspectionBinding, inspectionHold, inspectionKey, inspectionSelection, repairableReviewSubset,
   settledInspectionRecovery } from './correction-inspection.mjs';
 import { resetBatchFence, resetBatchRetired, resetRunRetired } from './reset-fence.mjs';
 
@@ -616,18 +616,26 @@ export function createBatchController({ session, journal, realityFactory, prepar
         const gate = review && correctionAdmission(review.outstanding, [], { candidate });
         const read = (key) => journal.read(`${item}:${key}`);
         const chain = panel && retainedReviewChain(panel, read, evidence.panels, evidence);
-        const selection = gate?.action === 'inspect' && inspectionSelection({ findings: gate.missing, candidate,
-          panel, evidence, read });
+        const dispatches = result.correctionDispatches;
+        const attempts = evidence.writes.filter(({ correction }) => correction).map(({ ordinal, correction }) =>
+          ({ ...correction, status: evidence.outcomes.get(ordinal)?.status ?? 'unknown' }));
+        const mixed = result.repairs?.remaining > 0 &&
+          ['source', 'receipt', 'external', 'verification', 'issue', 'reconciliation'].every((name) => dispatches?.[name] === 0) &&
+          review?.round.lenses.every(({ verdict }) => !['conflict', 'blocked'].includes(verdict)) &&
+          repairableReviewSubset(gate, attempts, candidate);
+        const selection = mixed ? { ids: gate.missing.map(({ id }) => id),
+          source: mixed.repair.groups.flatMap(({ findings }) => findings.map(({ id }) => id)) }
+          : gate?.action === 'inspect' && inspectionSelection({ findings: gate.missing, candidate, panel, evidence, read });
         const ids = selection?.ids;
         const held = result.heldCorrections;
         const key = ids && inspectionKey(candidate);
         const binding = ids && inspectionBinding(candidate, panel, review.publication, selection);
         const attempt = key && read(key);
-        const dispatches = result.correctionDispatches;
-        const settledAttempt = attempt && !selection.pageSize && !held?.inspectionFailure && result.repairs?.remaining > 0 &&
+        const settledAttempt = attempt && !mixed && !selection.pageSize && !held?.inspectionFailure && result.repairs?.remaining > 0 &&
           dispatches?.verification === 1 && ['source', 'receipt', 'external', 'issue', 'reconciliation'].every((name) => dispatches[name] === 0) &&
           !read(`${key}:verified`) && !read(correctedInspectionKey(key)) && digest(attempt) === digest(binding);
-        if (settledAttempt) claimKind = 'settled-inspection';
+        if (mixed) claimKind = 'mixed-review-repair';
+        else if (settledAttempt) claimKind = 'settled-inspection';
         else if (selection?.pageSize) claimKind = 'paged-inspection';
         else if (selection?.carried) claimKind = 'carried-inspection';
         requireEvidence(panel?.pr === result.pr && panel.headSha === result.headSha && panel.baseSha === result.baseSha &&
@@ -1072,7 +1080,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
         !kind || !record.repairItem) return;
     const claimed = (type) => journal.read(automaticRecoveryKey(record.repairItem.key, type));
     if (claimed(kind) && (kind !== 'inspection' || claimed('carried-inspection') && claimed('paged-inspection') &&
-        journal.read(`${record.repairItem.key}:${settledInspectionRecovery}`))) return;
+        journal.read(`${record.repairItem.key}:${settledInspectionRecovery}`) && claimed('mixed-review-repair'))) return;
     const { active } = readBatchPosition(journal, batch);
     if (!active?.scope || active.issue !== record.scope.issue || readAdmission(active.scope, batch.request)?.runId !== record.runId) return;
     const state = await drive(batch, signal, `recover-${kind}`, active.issue, { kind, runId: record.runId, revision: native.revision });
