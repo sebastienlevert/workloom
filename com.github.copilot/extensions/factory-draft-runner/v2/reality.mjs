@@ -30,6 +30,7 @@ const sameStat = (a, b, opening = false) => a && b && statKeys.every((key) =>
 
 export class PlanDiscoveryError extends Error {}
 export class PlanSourceError extends Error {}
+export class PlanSourceMissing extends PlanSourceError {}
 
 async function loadApprovalRuntime(path) {
   try { return await import(path); }
@@ -1045,10 +1046,24 @@ export function createReality({
     }
     let blob;
     try {
-      blob = await exec('git', ['--no-pager', 'cat-file', 'blob', `${revision}:${path}`],
+      blob = await exec('git', ['--no-pager', '--no-replace-objects', 'cat-file', 'blob', `${revision}:${path}`],
         { cwd: worktree, signal, measureStdout: bufferLimits.MAX_STRING_LENGTH });
     } catch (error) {
       if (signal?.aborted || error?.name === 'AbortError') throw error;
+      if (['EACCES', 'EPERM', 'permission_denied'].includes(error?.data?.code ?? error?.code) ||
+          /\b(?:permission denied|access is denied)\b/i.test(error?.stderr ?? '')) {
+        throw new PlanSourceError('Access to the requested exact-base Plan source was denied.');
+      }
+      let absent = false;
+      try {
+        const tree = await exec('git', ['--no-pager', '--no-replace-objects', 'ls-tree', '-z', '--full-tree',
+          revision, '--', `:(literal)${path}`], { cwd: worktree, signal, measureStdout: reviewLimits.inventoryBytes });
+        assertMeasurement(tree, reviewLimits.inventoryBytes);
+        absent = tree.bytes === 0 && tree.buffer?.length === 0;
+      } catch (lookupError) {
+        if (signal?.aborted || lookupError?.name === 'AbortError') throw lookupError;
+      }
+      if (absent) throw new PlanSourceMissing('The requested path is absent at the exact Plan base.');
       throw new PlanSourceError('The requested source blob is unavailable at the exact Plan base.');
     }
     try { assertMeasurement(blob, bufferLimits.MAX_STRING_LENGTH); }
