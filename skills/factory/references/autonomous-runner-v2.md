@@ -94,6 +94,12 @@ Review on the same PR. The origin only proves continuity; repair still needs
 a fresh classification and pinned current source evidence. A settled legacy
 hold for this case gets one separate same-slot recovery, not a repeated
 inspection of a candidate with a retained attempt.
+An exact candidate can have up to four classification pages of 12 findings.
+Verified pages can be reused for that candidate after interruption; an attempted
+page without verified results is not replayed. No classifications are admitted
+until all pages verify. A larger set reports an explicit capacity hold. A legacy
+hold that never dispatched because it needed multiple pages has one separate
+same-slot startup recovery, even when the smaller recovery claims were used.
 Before publication, only the issue acceptance GET gets bounded transient
 transport retries. If that read exhausts its retries after Test, provider-ready
 recovery can start one same-slot successor with exact passing Test and clean
