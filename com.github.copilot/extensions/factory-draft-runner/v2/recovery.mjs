@@ -2,7 +2,7 @@ import { digest } from '../journal.mjs';
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { readBaseIntegrations, settleUnlaunchedIntegration, unlaunchedIntegration, verifyOwnedIntegration } from './base-integration.mjs';
 import { deliveryLedger, issueAcceptance, outstandingDelivery, readItemEvidence } from './evidence.mjs';
-import { inspectSourceRecovery, pendingTestExecution, sourcePlanState } from './source-recovery.mjs';
+import { inspectSourceRecovery, noEffectRepairKey, pendingTestExecution, sourcePlanState } from './source-recovery.mjs';
 
 export class RecoveryHold extends Error {
   constructor(message, kind = 'held') {
@@ -266,6 +266,11 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
       const pendingSync = readBaseIntegrations(journal, item.key).pending;
       requireEvidence(!(source.checkpoint || source.preview) || !count && !pendingSync,
         'Discover: source checkpoint conflicts with retained base integration evidence.', 'unresolved-effect');
+      if (source.checkpoint?.status === 'interrupted-no-effect') {
+        requireEvidence(!observations.length && !rows.length, 'Discover: competing publication or delivery effects prevent repair recovery.', 'unresolved-effect');
+        observations.push(() => settleReceipt(journal, `${item.key}:${noEffectRepairKey(source.write.ordinal)}`, source.checkpoint,
+          'The no-source-effect repair witness differs from a competing receipt.'));
+      }
       if (!source.checkpoint && !pendingSync && !local.mergeHead && !local.conflictFiles.length && !local.dirtyFiles.length) {
         await io.verifySourceIdle?.(checkout).catch((error) => {
           signal?.throwIfAborted();
