@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { reconcileCandidatePublication } from './recovery.mjs';
-import { inspectSourceRecovery, measureSourceCheckpoint, needsSourceRecovery, ownerSourceAdoptionKey,
+import { readRecoveryAttempt, reconcileCandidatePublication, resumeReceipt } from './recovery.mjs';
+import { inspectSourceRecovery, measureSourceCheckpoint, needsSourceRecovery, noEffectRepairKey, ownerSourceAdoptionKey,
   sourceCheckpointKey, sourceSnapshot, sourceWorker, validOwnerSourceOutcome } from './source-recovery.mjs';
 import { githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { correctionAdmission, correctionClassification, evidenceIdentity, prerequisiteChange } from '../../../../skills/factory/scripts/correction-admission.mjs';
@@ -1774,14 +1774,18 @@ export function defineAutonomousWorkflow({
         if (item && needsSourceRecovery(itemEvidence, candidateRead(ownerSourceAdoptionKey))) {
           const last = itemEvidence.writes.at(-1);
           const local = await readCheckout(last.protocol === 1 ? last.baseSha : undefined);
+          const noEffect = candidateRead(noEffectRepairKey(last.ordinal));
+          const native = noEffect && noEffect.write === digest(last) && last.runId === ctx.runId &&
+            resumeReceipt(journal, { runId: ctx.runId, attempt: noEffect.attempt })
+            ? await readRecoveryAttempt(ctx.session.workflow, ctx.runId, workflowV2Name) : undefined;
           const result = await inspectSourceRecovery({ journal, item, io: reality, scope, signal: ctx.signal, evidence: itemEvidence,
-            local, pr: existingPr, admission: args.admission, replayRunIds: [ctx.runId, item.predecessor].filter(Boolean) });
+            local, native, pr: existingPr, admission: args.admission, replayRunIds: [ctx.runId, item.predecessor].filter(Boolean) });
           if (result.reason) throw new CandidateHold(result.reason);
           if (result.checkpoint) {
             if (syncReceipts().count || readIntegrations().pending || !existingPr && (!sourcePlan || !candidateRead('starting-checkout'))) {
               throw new CandidateHold('Source checkpoint lacks its original Plan/checkout or conflicts with base integration.');
             }
-            if (!['done', 'owner-adopted'].includes(result.checkpoint.status)) {
+            if (!['done', 'owner-adopted', 'interrupted-no-effect'].includes(result.checkpoint.status)) {
               if (last.planRevision) {
                 acceptedPlan = planReview.verify(await planInputs(last.baseSha));
                 if (planReview.verifiedRevision !== last.planRevision) throw new PlanHold('stale', 'The source checkpoint Plan is no longer current.');
@@ -1797,7 +1801,9 @@ export function defineAutonomousWorkflow({
             refreshEvidence();
             if (result.checkpoint.status === 'partial') recoveredSource = result;
             const origin = result.checkpoint.status === 'owner-adopted' ? 'the reviewed owner commit' : 'a verified source checkpoint';
-            reporter.logPhase('Discover', 'passed', `Reused ${origin}; ${result.next}.`);
+            reporter.logPhase('Discover', 'passed', result.checkpoint.status === 'interrupted-no-effect'
+              ? `Verified the interrupted repair left source unchanged; ${result.next}.`
+              : `Reused ${origin}; ${result.next}.`);
           }
         }
         const current = recoveryCheckout = recoveredSource?.local ?? await requireCleanRecovery();

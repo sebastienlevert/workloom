@@ -1528,7 +1528,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       }
       if (current.liveAgentCount !== 0) throw new RecoveryHold('Native workers are live or their settlement is unknown.');
       if (automatic && current.canResume !== true) throw new RecoveryHold('Copilot reports that this exact native attempt is not resumable.');
-      const effects = () => verifyRecoveryEffects({ journal, record, native: current, reality: realityFactory, signal, automatic });
+      const effects = (native = current) => verifyRecoveryEffects({ journal, record, native, reality: realityFactory, signal, automatic });
       const observed = await effects();
       if (observed.merged) {
         verifyOwner();
@@ -1566,7 +1566,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
           throw new RecoveryHold('Native attempt activity or halt identity changed during recovery.');
         }
         if (detail.attempt === current.attempt && detail.revision === current.revision && detail.status === current.status) {
-          const final = await effects();
+          const final = await effects(detail);
           if (final.merged || final.stamp !== observed.stamp) {
             throw new RecoveryHold('Discover evidence changed before native recovery; inspect the exact current run.');
           }

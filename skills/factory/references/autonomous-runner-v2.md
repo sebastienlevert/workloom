@@ -86,6 +86,12 @@ name. Factory distinguishes a retained Plan, recorded independent acceptance
 and a bounded or consolidated handoff (not approval). It checks the original
 checkout and remote candidate, native worker settlement and pending effects
 before resuming. The workflow verifies the current gates again before writing.
+If a provider disconnect interrupted an unpublished Test repair and its
+settled worker left the exact clean starting checkout unchanged, Factory can
+reconcile that repair as having no source effect. It resumes the same run and
+batch slot at Test, without replaying Build or refunding the interrupted
+repair. A still-failing Test can authorize a new repair within the remaining
+budget. Changed source or ambiguous effects still hold.
 If the exact Plan draft survived but its first critique never reached the
 dispatch fence, Factory reviews that draft without rerunning the planner or
 charging another Plan round. A draft on stale inputs cannot close the gate.

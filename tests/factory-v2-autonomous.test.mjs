@@ -3111,7 +3111,8 @@ function dependencyBatchFixture(t, selection, options = {}) {
   for (const issue of [...issues, 999]) {
     const issueValue = { number: issue, url: `${PUBLIC_ROOT}/issues/${issue}`, state: 'open', title: `Issue ${issue}`,
       body: options.bodies?.[issue] ?? declarations[issue] ?? '' };
-    const { state, realityFactory } = makeFakeReality({ initial: { issue: issueValue, pins: pin } });
+    const { state, realityFactory } = makeFakeReality({ initial: { issue: issueValue, pins: pin },
+      ...(options.testRepair && { runValidation: (state, params) => options.testRepair.validate(issue, state, params) }) });
     const io = realityFactory();
     byIssue.set(issue, { issue: issueValue, state, io: {
       ...io,
@@ -3170,6 +3171,12 @@ function dependencyBatchFixture(t, selection, options = {}) {
     async readBatchActor() { return { ...actor }; },
     async readDeliveryActor() { return { ...actor }; },
     async readBatchPolicy() { return pin; },
+    ...(options.testRepair && {
+      async inspectSourceCheckout() {
+        const member = byIssue.get(scope.issue);
+        return { ...await member.io.worktreeState(), identity: digest('test repair checkout') };
+      },
+    }),
     ...(options.rescue && {
       async inspectRescueCommit({ headSha, branch }) {
         const member = byIssue.get(scope.issue);
@@ -3339,8 +3346,12 @@ function dependencyBatchFixture(t, selection, options = {}) {
       if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
       if (label.startsWith('v2:build:')) {
         options.rescue?.beforeBuild?.({ label, native, issue: native.args.scope.issue });
+        options.testRepair?.built?.(native.args.scope.issue);
         buildHead(state);
         return doneWriting;
+      }
+      if (options.testRepair && label.startsWith('v2:address:')) {
+        return options.testRepair.address({ label, native, state, issue: native.args.scope.issue });
       }
       if (label.startsWith('v2:review:')) return cleanReview({
         lensCoverage: native.args.reviewLenses, contextRanges: [], relatedSections: [], contextPage: pageId(prompt),
@@ -3989,6 +4000,78 @@ test('#304 inline recovery keeps the original batch slot and never replays uncer
         return view.activeIssue === 228 && view;
       });
       assert.deepEqual(next.completed, [227]);
+    });
+  }
+});
+
+test('#311 reconnect settles an unchanged interrupted test repair and keeps watching the original slot', async (t) => {
+  for (const scenario of ['still failing', 'passes Test', 'dirty checkout', 'missing Test', 'foreign worker', 'published branch']) {
+    await t.test(scenario, async (t) => {
+      let build = 0, repairs = 0;
+      const h = dependencyBatchFixture(t, '227 228', { disconnected: true, argumentless: true, recovery: true, testRepair: {
+        validate(issue, state, params) {
+          if (issue === 227 && (state.validateCalls === 1 ||
+              scenario === 'still failing' && state.validateCalls === 2)) {
+            return { ok: false, kind: 'test-failed', executionSettled: true, failedCommand: 'npm test', outputTail: 'Original test failure.' };
+          }
+          return { ok: true, executionSettled: true, passed: params.suite.commands.map(({ label }) => label) };
+        },
+        built(issue) { if (issue === 227) assert.equal(++build, 1, 'Build must not replay'); },
+        address({ label, native, state }) {
+          if (++repairs === 1) {
+            assert.equal(label, 'v2:address:batch-1:fix-tests');
+            const at = Date.now();
+            native.agents = [{ label, agentId: 'interrupted-repair', runId: native.runId,
+              status: 'cancelled', startedAt: at, completedAt: at }];
+            throw new DOMException('Provider disconnected', 'AbortError');
+          }
+          assert.equal(scenario, 'still failing');
+          assert.equal(label, 'v2:address:batch-2:fix-tests', 'Retest before allocating a fresh repair ordinal');
+          return buildHead(state, HEAD_SHA_2);
+        },
+      } });
+      const started = await h.start();
+      await assert.rejects(h.finish(started.runId), { name: 'AbortError' });
+      const native = h.runs.get(started.runId);
+      const { key } = native.args.repairItem;
+      assert.equal(h.journal.read(`${key}:outcome:1`), undefined);
+      assert.equal(h.journal.read(`${key}:outcome:0`).status, 'done');
+      const { state } = h.byIssue.get(227);
+      if (scenario === 'dirty checkout') state.dirtyFiles = [' M src/index.mjs'];
+      if (scenario === 'foreign worker') native.agents[0].runId = 'different-run';
+      if (scenario === 'published branch') state.publishedBranchHead = HEAD_SHA_1;
+      if (scenario === 'missing Test') {
+        for (const path of h.journal.keysWithPrefix(`${key}:test-execution:v1:`)) rmSync(h.journal.pathFor(path));
+      }
+      Object.assign(native, { status: 'halted', canResume: true, revision: 2,
+        failure: { type: 'workflow_provider_disconnected', runId: native.runId } });
+      h.reopen();
+      const pending = h.recoverProvider();
+      const raced = scenario === 'passes Test' ? h.invoke({ action: 'resume', continuationTarget: '227' }) : undefined;
+      const [recovered] = await pending;
+      await raced;
+      if (!['still failing', 'passes Test'].includes(scenario)) {
+        assert.equal(recovered.status, 'blocked', JSON.stringify(recovered));
+        assert.deepEqual(h.resumes, []);
+        assert.equal(h.journal.read(`${key}:source-no-effect:v1:1`), undefined);
+        assert.deepEqual(h.effects, []);
+        return;
+      }
+      assert.deepEqual(h.resumes, [started.runId], recovered.reason);
+      assert.equal(h.forms.length, 1, 'No new confirmation');
+      assert.equal(h.journal.read(`${key}:source-no-effect:v1:1`).status, 'interrupted-no-effect');
+      assert.equal(h.journal.read(`${key}:outcome:1`), undefined, 'Discovery is not a worker outcome');
+      const result = await h.finish(started.runId);
+      assert.equal(result.status, 'merged', result.blocker);
+      assert.equal(h.journal.read(`${key}:outcome:1`).status, 'interrupted-no-effect');
+      assert.equal(result.repairs.consumed, scenario === 'still failing' ? 2 : 1);
+      assert.equal(state.validateCalls, scenario === 'still failing' ? 3 : 2);
+      const next = await h.waitFor(async () => {
+        const current = await h.invoke({ action: 'status', batchId: started.batchId });
+        return current.activeIssue === 228 && current;
+      });
+      assert.deepEqual(next.completed, [227], 'The restarted observer advances after verified delivery, not before');
+      assert.deepEqual(h.effects, [227]);
     });
   }
 });

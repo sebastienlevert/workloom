@@ -439,7 +439,8 @@ export function createBatchController({ session, journal, realityFactory, prepar
     `Exact native run detail is unavailable for #${active.issue}.`);
     if (detail.status !== run.status || detail.attempt !== undefined && detail.attempt !== run.attempt) return null;
     return { ...run, agents: detail.agents, liveAgentCount: detail.liveAgentCount, canResume: detail.canResume ?? run.canResume,
-      revision: detail.revision ?? run.revision };
+      revision: detail.revision ?? run.revision, failure: run.failure ?? detail.terminal?.failure,
+      failureMismatch: run.failure && detail.terminal?.failure && digest(run.failure) !== digest(detail.terminal.failure) };
   };
   const terminal = (native) => native?.liveAgentCount === 0 && ['completed', 'cancelled'].includes(native.status);
   const claimTransition = (batch, active, record, kind, released) => {
@@ -886,6 +887,15 @@ export function createBatchController({ session, journal, realityFactory, prepar
         nativeStatus: native?.status ?? null, resultStatus: native?.result?.status ?? null } };
     }
     return result;
+  };
+  controller.observeRecovered = (scope, runId) => {
+    const id = batchForMember(journal, scope);
+    const batch = id && journal.read(batchKey(id));
+    if (!batch || resetBatchFence(journal, id) || batch.request.sessionId !== session.sessionId) return;
+    const { active } = readBatchPosition(journal, batch);
+    if (!active?.scope || active.issue !== scope.issue || readAdmission(active.scope, batch.request)?.runId !== runId) return;
+    blocking.set(id, {});
+    watch(batch);
   };
   controller.replace = async (batch, execute) => {
     if (transitions.has(batch.id)) await transitions.get(batch.id).promise;
