@@ -138,7 +138,7 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
       const modelCall = usage !== 'none' || Number.isFinite(aiCredits) && aiCredits >= 0;
       const effort = typeof reasoningEffort === 'string' && Object.hasOwn(thinkingLabels, reasoningEffort)
         ? thinkingLabels[reasoningEffort] : 'Unknown';
-      ctx.log([
+      void Promise.resolve(ctx.log([
         `[${stamp}] Issue #${liveCell(String(scope.issue), 'Unknown')}`,
         verifiedPr ? `PR #${verifiedPr}` : 'none',
         liveCell(phase, 'Unknown'),
@@ -148,7 +148,7 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
         liveDuration(elapsedMs),
         liveCredits(aiCredits, usage),
         '',
-      ].join(' | ').trimEnd());
+      ].join(' | ').trimEnd())).catch(() => {});
     } catch {
       /* Logging is strictly observational; never block workflow execution. */
     }

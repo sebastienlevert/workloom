@@ -20,6 +20,7 @@ import {
   sectionReviewerSchema,
 } from './prompts.mjs';
 import { createV2Reporter } from './progress.mjs';
+import { observeBuildProgress } from './build-progress.mjs';
 import { assertIntegrationWitness, assertLiveIntegration, IntegrationTargetChanged, integrationRefreshLimit,
   integrationScope, readBaseIntegrations, settleUnlaunchedIntegration, unlaunchedIntegration,
   verifyOwnedIntegration } from './base-integration.mjs';
@@ -489,6 +490,7 @@ export function defineAutonomousWorkflow({
   authorizeDelivery,
   checkResetConflicts,
   now = Date.now,
+  buildProgressTimers,
   legacyCandidateProtocol = false,
 } = {}) {
   return {
@@ -2715,9 +2717,18 @@ export function defineAutonomousWorkflow({
             if (!isBuild) correctionDispatches.source++;
             reporter.logDiagnostic(phaseName, isBuild ? 'Implementing plan' : 'Applying repairs', { ...cfg.modelOpts, usage: 'pending' });
             const workStart = now();
+            let stopProgress;
             try {
-              return await send();
+              const worker = send();
+              if (isBuild) stopProgress = observeBuildProgress({
+                ctx, label, startedAt: workStart, now, resetFenced, timers: buildProgressTimers,
+                report: (status, elapsedMs) => reporter.logDiagnostic('Build', status, {
+                  ...cfg.modelOpts, elapsedMs, usage: 'pending',
+                }),
+              });
+              return await worker;
             } finally {
+              stopProgress?.();
               workElapsed = now() - workStart;
             }
           };

@@ -550,6 +550,11 @@ checkout and repository write preflights still apply where required.
   measured for the event. Elapsed time uses `m:ss` or `h:mm:ss`. Credits are
   measured, not estimated: `Pending AIC`, `Unavailable AIC`, and `No model call`
   are distinct from measured `0 AIC`.
+  While Build is active, the host session also gets a live-only update every
+  five minutes of Builder time. Updates distinguish verified tool completions
+  from current activity; a finished command does not mean tests passed. If no
+  new work can be verified, the update says so. Updates stop when the attempt
+  leaves Build; resume does not replay missed intervals. Address is unchanged.
   Details and verified GitHub links remain in the final phase summary and the
   existing status surfaces. The summary links verified commits to exact
   revisions, using the fork repository for a verified fork head. Local or
