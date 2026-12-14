@@ -351,7 +351,7 @@ export function itemProgress(item, maximum) {
   };
 }
 
-function addFindings(open, result, text, lenses, candidate) {
+function addFindings(open, result, text, lenses, candidate, advisory = false) {
   const { lens } = result;
   const clean = sanitizeText(text);
   assert(clean && clean.length <= 4_000, 'Independent blocking findings are absent or exceed the evidence bound.');
@@ -367,8 +367,18 @@ function addFindings(open, result, text, lenses, candidate) {
     ? Object.fromEntries(fields.map((key) => [key, boundedText(row[key], 400).trim()])) : null;
   const retained = open.get(id);
   const bound = candidate && (behavioral || retained?.behavioral && digest(candidate) === digest(retained.candidate));
+  const classification = row?.classification;
+  const safeFields = (value, keys) => Object.fromEntries(keys.filter((key) => typeof value?.[key] === 'string')
+    .map((key) => [key, boundedText(value[key], 512)]));
   mergeCandidateFinding(open, { id, lens, text: clean, ...(lenses && { identity, lenses: [...lenses].sort() }),
-    ...(bound && { candidate }), ...(behavioral && { behavioral }) });
+    ...(bound && { candidate }), ...(behavioral && { behavioral }),
+    ...(classification !== undefined && { classification: behavioral && (advisory || classification?.severity !== 'P2')
+      ? safeFields(classification, ['severity', 'disposition', 'location', 'impact', 'rationale', 'untested', 'correction', 'check', 'needed', 'owner', 'checkName'])
+      : {} }),
+    ...(typeof row?.distinct === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(row.distinct) && row.distinct.length <= 120 &&
+      { distinct: row.distinct }),
+    ...(behavioral && row.progress && { progress: safeFields(row.progress, ['kind', 'proof', 'input', 'observation', 'check']) }),
+    ...(advisory && { advisory: true }) });
 }
 
 export function mergeCandidateFinding(open, finding) {
@@ -386,6 +396,7 @@ export function mergeCandidateFinding(open, finding) {
 
 export function assessFindings(results, previous, { legacy = true, candidate } = {}) {
   const open = new Map(previous.map((finding) => [finding.id, finding]));
+  const improvements = new Map();
   const resolved = [];
   for (const result of results) {
     for (const disposition of Array.isArray(result.dispositions) ? result.dispositions : []) {
@@ -399,20 +410,31 @@ export function assessFindings(results, previous, { legacy = true, candidate } =
           ...(finding.behavioral && candidate && { behavioral: finding.behavioral, candidate, failedOn: finding.candidate }) });
       }
     }
-    if (['changes_requested', 'conflict'].includes(result.verdict) || result.lens === consolidatedUnit && result.findings?.length) {
+    if (['changes_requested', 'conflict', 'blocked'].includes(result.verdict) || result.lens === consolidatedUnit && result.findings?.length) {
       const individual = Array.isArray(result.findings) ? result.findings : [];
       const findings = individual.length ? individual : result.verdict === 'conflict' || result.lens === consolidatedUnit
         ? [] : [result.blockingFindings || result.summary];
       for (const entry of findings) {
+        const text = result.lens === consolidatedUnit ? entry.text : entry;
+        if (result.verdict === 'blocked' && !result.observations?.some((row) => row.finding === text &&
+            ['external', 'receipt'].includes(row.classification?.disposition))) continue;
         if (result.lens === consolidatedUnit) addFindings(open, result, entry.text, entry.lenses, candidate);
         else addFindings(open, result, entry, undefined, candidate);
       }
     }
+    for (const row of ['clean', 'changes_requested', 'conflict'].includes(result.verdict) && Array.isArray(result.observations) ? result.observations : []) {
+      if (row?.classification?.severity === 'P2' && typeof row.finding === 'string' && row.finding.trim() &&
+          !(result.findings ?? []).some((entry) => (typeof entry === 'string' ? entry : entry.text) === row.finding) &&
+          result.blockingFindings !== row.finding) {
+        addFindings(improvements, result, row.finding, result.lens === consolidatedUnit ? result.lensCoverage : undefined, candidate, true);
+      }
+    }
   }
   const outstanding = [...open.values()];
-  assert(!legacy || Buffer.byteLength(JSON.stringify({ outstanding, resolved })) <= reviewLimits.findingBytes,
+  const advisories = [...improvements.values()].filter(({ id }) => !open.has(id));
+  assert(!legacy || Buffer.byteLength(JSON.stringify({ outstanding, resolved, advisories })) <= reviewLimits.findingBytes,
     'Independent findings exceed the bounded review evidence; manual reconciliation is required.');
-  return { outstanding, resolved: resolved.filter(({ id }) => !open.has(id)) };
+  return { outstanding, resolved: resolved.filter(({ id }) => !open.has(id)), ...(advisories.length && { advisories }) };
 }
 
 export function reopenedInvariants(outstanding, verifiedReviews, candidate) {

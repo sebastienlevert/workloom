@@ -1396,6 +1396,161 @@ test('v2 self-heals base merge conflicts, local test failures, long-prose review
   assert.ok(state.reviews.every((r) => !r.body.includes('ghp_123456')));
 });
 
+test('v2 classified correction checks both entry-point paths before a fresh required panel', async (t) => {
+  for (const variant of ['external', 'legacy-external', 'fixable', 'legacy-fixable', 'negative-only']) await t.test(variant, async () => {
+    const { state, realityFactory } = makeFakeReality();
+    const legacy = variant.startsWith('legacy-');
+    const external = variant.endsWith('external');
+    const events = [];
+    const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
+    const finding = ['Invalid transitions bypass the gate.', 'The alternate entry bypasses the same gate.'];
+    const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'ready' }), maxIterations: 5 }, async (prompt, { label }) => {
+      if (label.startsWith('v2:plan:')) return { plan: '## Plan\nBind the transition gate.', blocked: false, reason: '' };
+      if (label.startsWith('v2:plan-review:')) return cleanReview();
+      if (label.startsWith('v2:build:') || label.startsWith('v2:address:')) {
+        const repair = label.startsWith('v2:address:');
+        if (repair) {
+          events.push('repair');
+          assert.ok(finding.every((text) => prompt.includes(text)));
+          if (!legacy) assert.match(prompt, /Test both entry-point paths/);
+        }
+        state.headSha = repair ? HEAD_SHA_2 : HEAD_SHA_1;
+        state.commitsAhead++;
+        return { done: true, summary: 'Updated candidate', blocked: false, conflict: false, reason: '' };
+      }
+      if (label.startsWith('v2:review:focused:')) {
+        events.push('focused');
+        const ids = [...prompt.matchAll(/"id":"([a-f0-9]{16})"/g)].map((match) => match[1]);
+        return { before: HEAD_SHA_1, after: HEAD_SHA_2, checks: ids.map((id) => ({
+          id, originalFailure: true, negative: true, positive: variant === 'fixable', evidence: 'Entry-point fixture observed both paths.',
+        })) };
+      }
+      if (label.startsWith('v2:review:') && label.includes(':security:')) {
+        events.push('panel');
+        if (state.headSha === HEAD_SHA_1 || external) return cleanReview({
+          verdict: 'changes_requested', findings: finding, blockingFindings: finding.join('\n'),
+          observations: finding.map((text, index) => ({
+            finding: text, invariant: 'authorized-transition', trigger: `Entry ${index + 1}`,
+            expected: 'Deny unauthorized transition', observed: 'Transition allowed', evidence: 'Entry-point failure observed',
+            ...(!legacy && { classification: { severity: index ? 'P1' : 'P0', disposition: external ? 'external' : 'source',
+              location: 'src/entry.mjs:10', impact: 'Required authorization gate bypassed',
+              rationale: 'An unauthorized transition is possible', untested: 'Alternate provider',
+              correction: 'Share one verified gate', check: 'Test both entry-point paths', needed: 'Live effective host restrictions' } }),
+          })),
+        });
+        return cleanReview({ dispositions: resolveFindings(prompt, 'security') });
+      }
+      if (label.startsWith('v2:review:')) return cleanReview();
+      throw new Error(`Unexpected label: ${label}`);
+    });
+    const out = await wf.run(ctx);
+    assert.equal(out.status, variant.endsWith('fixable') ? 'verified-ready' : 'blocked', out.blocker);
+    const expected = { external: ['panel'], 'legacy-external': ['panel', 'repair', 'panel'],
+      'legacy-fixable': ['panel', 'repair', 'panel'], fixable: ['panel', 'repair', 'focused', 'panel'],
+      'negative-only': ['panel', 'repair', 'focused'] }[variant];
+    assert.deepEqual(events, expected);
+    assert.equal(state.reviews.length, expected.filter((event) => event === 'panel').length);
+    assert.equal(state.readyCalls, variant.endsWith('fixable') ? 1 : 0);
+  });
+});
+
+test('v2 external hold only reopens after an exact live prerequisite receipt without another source correction', async () => {
+  const { state, realityFactory } = makeFakeReality();
+  let proofKind = null;
+  let readyToDischarge = false;
+  let sourceWrites = 0;
+  const wf = defineAutonomousWorkflow({ sleep: async () => {}, realityFactory: () => ({
+    ...realityFactory(),
+    verifyCorrectionPrerequisite: async ({ candidate, requirement }) => {
+      assert.match(requirement.needed, /Live host attestation/);
+      if (!proofKind) return null;
+      return { kind: proofKind, verified: true, candidate, identity: 'provider-proof-2' };
+    },
+  }) });
+  const handler = async (prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: '## Plan\nBind the host proof.', blocked: false, reason: '' };
+    if (label.startsWith('v2:plan-review:')) return cleanReview();
+    if (label.startsWith('v2:build:') || label.startsWith('v2:address:')) {
+      sourceWrites++;
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead++;
+      return { done: true, summary: 'Updated candidate', blocked: false, conflict: false, reason: '' };
+    }
+    if (label.startsWith('v2:review:') && label.includes(':security:') && !readyToDischarge) {
+      const text = 'The required host attestation is unavailable.';
+      return cleanReview({
+        verdict: 'blocked', findings: [text], blockingFindings: text,
+        observations: [{ finding: text, invariant: 'live-host-attestation', trigger: 'Open candidate',
+          expected: 'Provider attestation', observed: 'Provider proof unavailable', evidence: 'Provider receipt not observed',
+          classification: { severity: 'P1', disposition: 'external', location: 'src/index.mjs:1',
+            impact: 'Required transition cannot proceed', rationale: 'Missing required provider proof',
+            untested: 'Other providers', needed: 'Live host attestation', owner: 'Host maintainer' } }],
+      });
+    }
+    if (label.startsWith('v2:review:')) return cleanReview({
+      dispositions: label.includes(':security:') ? resolveFindings(prompt, 'security') : [],
+    });
+    throw new Error(`Unexpected label: ${label}`);
+  };
+  const first = () => makeFakeContext({ scope: makeScope({ endpoint: 'ready' }), maxIterations: 5 }, handler).ctx;
+  const start = first();
+  const held = await wf.run(start);
+  assert.equal(held.status, 'blocked', held.blocker);
+  assert.equal(state.reviews.length, 1);
+  for (const kind of [null, 'fixture', 'live']) {
+    proofKind = kind;
+    readyToDischarge = kind === 'live';
+    const ctx = first();
+    ctx.runId = `continued-${kind}`;
+    ctx.args.predecessorRunIds = [start.runId];
+    const out = await wf.run(ctx);
+    assert.equal(out.status, readyToDischarge ? 'verified-ready' : 'blocked', out.blocker);
+    assert.equal(state.reviews.length, readyToDischarge ? 2 : 1);
+    assert.equal(sourceWrites, 1);
+  }
+});
+
+test('v2 files an independently sourced deferred P2 without a source repair or another panel', async () => {
+  const { state, realityFactory } = makeFakeReality();
+  const tracked = new Map();
+  let creates = 0;
+  const wf = defineAutonomousWorkflow({ sleep: async () => {}, realityFactory: () => ({
+    ...realityFactory(), findDeferredIssue: async ({ marker }) => tracked.get(marker),
+  }) });
+  const { ctx } = makeFakeContext({ scope: makeScope({ endpoint: 'ready' }), maxIterations: 1 }, async (prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: '## Plan\nBuild the path.', blocked: false, reason: '' };
+    if (label.startsWith('v2:plan-review:')) return cleanReview();
+    if (label.startsWith('v2:build:')) {
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead++;
+      return { done: true, summary: 'Built candidate', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:issue:deferred:')) {
+      creates++;
+      assert.doesNotMatch(prompt, /Private review wording/);
+      assert.match(prompt, /src\/index\.mjs:1/);
+      tracked.set(/<!-- workloom:deferred:[a-f0-9]{64} -->/.exec(prompt)[0], 'https://github.com/octo/demo/issues/99');
+      return { url: 'https://github.com/octo/demo/issues/99', reused: false };
+    }
+    if (label.startsWith('v2:review:')) {
+      return cleanReview({ observations: label.includes(':engineering:') ? [{
+        finding: 'Private review wording', invariant: 'readable-output', distinct: 'consistent-heading', trigger: 'Read the heading',
+        expected: 'Consistent headings', observed: 'Old heading style', evidence: 'Observed current output',
+        classification: { severity: 'P2', disposition: 'source', location: 'src/index.mjs:1',
+          impact: 'Less clear output', rationale: 'All required acceptance still passes', untested: 'Other headings',
+          correction: 'Align the heading', check: 'Inspect output' },
+      }] : [] });
+    }
+    throw new Error(`Unexpected label: ${label}`);
+  });
+  const out = await wf.run(ctx);
+  assert.equal(out.status, 'verified-ready', out.blocker);
+  assert.equal(creates, 1);
+  assert.equal(out.deferredFindings[0].url, 'https://github.com/octo/demo/issues/99');
+  assert.equal(state.reviews.length, 1);
+  assert.equal(state.readyCalls, 1);
+});
+
 test('v2 reality-first resume: already-merged Enterprise PR links the fork head and target merge', async () => {
   const { realityFactory } = makeFakeReality({
     initial: {

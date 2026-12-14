@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { isAbsolute, win32 } from 'node:path';
 import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-gates.mjs';
+import { correctionAdmission, validClassification } from '../../../skills/factory/scripts/correction-admission.mjs';
 import { githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { panelBodyLimit, reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
@@ -141,9 +142,10 @@ const postMergeChecks = (value) => Array.isArray(value) && value.length > 0 && v
   value.every((check) => bounded(check, 300)) && new Set(value).size === value.length;
 const bodyHash = (body) => createHash('sha256').update(body).digest('hex');
 const actionable = (value) => value && typeof value === 'object' && !Array.isArray(value) &&
-  keysAre(value, ['cause', 'observation', 'expected', 'correction', 'source']) &&
+  keysAre(value, ['cause', 'observation', 'expected', 'correction', 'source', 'classification', 'distinct', 'trigger', 'progress']) &&
   typeof value.cause === 'string' && /^[a-z0-9][a-z0-9.-]{0,79}$/.test(value.cause) &&
-  ['observation', 'expected', 'correction', 'source'].every((key) => bounded(value[key], 512));
+  ['observation', 'expected', 'correction', 'source'].every((key) => bounded(value[key], 512)) &&
+  (value.classification === undefined || validClassification(value.classification) && bounded(value.distinct, 256) && bounded(value.trigger, 256));
 
 function validateReceipt(attempt, result) {
   const { phase, scope, inputs, critiqueRecovery, feedbackProtocol, panelProtocol, privateRecovery, privateCritiqueProtocol,
@@ -240,8 +242,9 @@ function validateReceipt(attempt, result) {
   const matchesAssessment = () => validAssessment(assessment,
     { draft: true, acceptance: inputs.triage.capabilityAssessment.acceptanceSha256 }) &&
     !missingInventory(inputs.triage.capabilityAssessment, assessment) && r.capabilityCheck === digest(assessment);
-  const validRepairOptions = () => r.repairOptions === undefined || attempt.coordination && panelProtocol && !r.clean &&
+  const validRepairOptions = () => r.repairOptions === undefined || panelProtocol && !r.clean &&
     Array.isArray(r.repairOptions) && r.repairOptions.length > 0 && r.repairOptions.length <= 6 &&
+    (attempt.coordination || r.repairOptions.some(({ classification }) => classification)) &&
     r.repairOptions.every(actionable) && new Set(r.repairOptions.map(repairIdentity)).size === r.repairOptions.length &&
     digest(r.repairOptions[0]) === digest(r.feedback);
   const validFindingLinks = () => {
@@ -314,16 +317,19 @@ function validateReceipt(attempt, result) {
       r.draft === true && bounded(r.validation, 512) && r.validationState === validationState,
     validate: () => validated() || defect(),
     review: () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel',
-      ...(attempt.coordination ? ['repairOptions'] : [])]) && reviewResult() && validRepairOptions(),
+      ...(panelProtocol ? ['repairOptions'] : [])]) && reviewResult() && validRepairOptions(),
     'publish-review': () => publication(inputs.review),
-    correct: () => exact(['pr', 'url', 'head', 'previousHead', 'branch', 'draft', 'validation', 'validationState', 'summary']) &&
+    correct: () => exact(['pr', 'url', 'head', 'previousHead', 'branch', 'draft', 'validation', 'validationState', 'summary', 'checks']) &&
       r.pr === inputs.implement.pr && r.url === inputs.implement.url &&
       sha(r.head) && r.head !== candidate(inputs).head && r.previousHead === candidate(inputs).head &&
       r.branch === scope.branch && r.draft === true && bounded(r.validation, 512) && r.validationState === validationState &&
-      (r.summary === undefined || bounded(r.summary, 500)),
+      (r.summary === undefined || bounded(r.summary, 500)) &&
+      (!inputs.correction?.group || Array.isArray(r.checks) && r.checks.length === inputs.correction.group.length &&
+        inputs.correction.group.every(({ id }) => r.checks.filter((check) => check?.id === id && check.originalFailure === true && check.negative === true &&
+          check.positive === true && bounded(check.evidence, 512)).length === 1)),
     revalidate: () => validated() || defect(),
     're-review': () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel',
-      ...(attempt.coordination ? ['repairOptions'] : []), ...(attempt.priorFindings ? ['findingLinks'] : [])]) &&
+      ...(panelProtocol ? ['repairOptions'] : []), ...(attempt.priorFindings ? ['findingLinks'] : [])]) &&
       reviewResult() && validRepairOptions() && validFindingLinks(),
     'publish-re-review': () => publication(inputs['re-review']),
     proof: () => defect() || exact(['pr', 'head', 'commentId', 'url', 'result', 'postMergeChecks']) && current() &&
@@ -470,7 +476,8 @@ const loopPhase = (id) => phases.find((phase) => phase.id === id) ??
   feedbackPhases.find((phase) => phase.id === id) ?? (id === baseRevalidation.id ? baseRevalidation : undefined);
 const pass = (id, ordinal = 1) => ({ ...loopPhase(id), ...(ordinal > 1 ? { attemptName: `${id}-${ordinal}` } : {}) });
 const loopHold = (id, holdReason, diagnostic, from) => ({ ...loopPhase(id), holdReason, diagnostic, from });
-export const repairIdentity = (feedback) => digest([feedback.cause, feedback.observation, feedback.expected, feedback.correction]);
+export const repairIdentity = (feedback) => digest([feedback.cause, feedback.observation, feedback.expected, feedback.correction,
+  ...(feedback.distinct ? [feedback.distinct] : [])]);
 const blockedCapability = (diagnostic) => ({ status: 'blocked', reason: capabilityHold, diagnostic });
 
 function projectPrivateProducer(producing, name, receipt) {
@@ -699,6 +706,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
   const groupOf = (finding) => findingGroups.get(repairIdentity(finding)) ?? finding.cause;
   const findings = new Set();
   const outstanding = new Map();
+  const correctionAttempts = [];
   const separate = inputs.triage.validationMode === 'separate';
   const groupGate = (finding) => {
     const cause = groupOf(finding);
@@ -725,13 +733,14 @@ function* feedbackSequence(binding, config, inputs, privateState) {
 
     if (!feedback) {
       from = ordinal === 1 ? 'review' : 're-review';
-      const priorFindings = usesWorkflowCoordinator(binding.coordination?.version) && ordinal > 1
+      const trackedClassifications = [...outstanding.values()].some(({ classification }) => classification);
+      const priorFindings = (usesWorkflowCoordinator(binding.coordination?.version) || trackedClassifications) && ordinal > 1
         ? [...outstanding].map(([id, finding]) => ({ id, ...finding })) : [];
       yield { ...pass(from, ordinal), ...(priorFindings.length && { priorFindings }) };
       if (binding.panelProtocol) yield pass(ordinal === 1 ? 'publish-review' : 'publish-re-review', ordinal);
       feedback = inputs[from].feedback;
-      if (binding.coordination) {
-        const current = inputs[from].repairOptions ?? (feedback ? [feedback] : []);
+      const current = inputs[from].repairOptions ?? (feedback ? [feedback] : []);
+      if (binding.coordination || trackedClassifications || current.some(({ classification }) => classification)) {
         const links = Object.entries(inputs[from].findingLinks ?? {});
         const inherited = links.map(([next, prior]) => [next, groupOf(outstanding.get(prior))]);
         for (const [next, group] of inherited) {
@@ -756,7 +765,20 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       feedback = inputs[from].feedback;
     }
     if (!feedback) break;
-    if (binding.coordination && inputs[from].repairOptions?.length > 1) {
+    const optionsForCandidate = inputs[from].repairOptions ?? [feedback];
+    let admittedGroup;
+    if (optionsForCandidate.some(({ classification, cause }) => classification ||
+        correctionAttempts.some(({ invariant }) => invariant === cause))) {
+      const current = candidate(inputs);
+      const exact = { head: current.head, base: current.baseSha, policy: inputs.triage.panelPolicy?.policySha256 };
+      const admission = correctionAdmission({ candidate: exact, remaining: maximum - consumed, attempts: correctionAttempts,
+        findings: optionsForCandidate.map((item) => ({ ...item, id: repairIdentity(item), invariant: groupOf(item), candidate: exact,
+          ...(item.progress && { progress: { ...item.progress, candidate: exact } }) })) });
+      if (admission.action === 'pass') break;
+      if (admission.action !== 'repair') return yield loopHold(from, admission.reason);
+      [admittedGroup] = admission.groups;
+      feedback = optionsForCandidate.find((item) => repairIdentity(item) === admittedGroup.findings[0].id);
+    } else if (binding.coordination && inputs[from].repairOptions?.length > 1) {
       const options = [...outstanding].filter(([id, item]) => !findings.has(id) && groupGate(item).action === 'proceed');
       if (consumed >= maximum || !options.length) {
         return yield loopHold(from, 'No current panel repair is eligible within the shared correction budget.');
@@ -779,7 +801,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       }
     }
     const finding = repairIdentity(feedback);
-    if (findings.has(finding) || consumed >= maximum) {
+    if ((!admittedGroup && findings.has(finding)) || consumed >= maximum) {
       return yield loopHold(from, 'Candidate feedback did not converge or the shared correction budget is exhausted.');
     }
     const gate = groupGate(feedback);
@@ -792,7 +814,10 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     findings.add(finding);
     const group = groupOf(feedback);
     groups.set(group, (groups.get(group) ?? 0) + 1);
-    inputs.correction = { feedback, from, cycle: consumed, maximum, candidate: candidate(inputs).head };
+    if (admittedGroup) correctionAttempts.push({ ...admittedGroup.attempt, state: 'settled' });
+    inputs.correction = { feedback, from, cycle: consumed, maximum, candidate: candidate(inputs).head,
+      ...(admittedGroup && { group: admittedGroup.findings.filter(({ classification }) => classification).map(({ id }) =>
+        ({ id, ...optionsForCandidate.find((item) => repairIdentity(item) === id) })) }) };
     yield pass('correct', ordinal);
     delete inputs.correction;
     for (const key of ['validate', 'revalidate', 'review', 're-review', 'publish-review', 'publish-re-review', 'proof']) delete inputs[key];

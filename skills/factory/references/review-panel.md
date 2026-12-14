@@ -48,8 +48,14 @@ dispatching another, and do not share peers' verdicts. Workers return version,
 binding, lens ID, candidate, summary, and optional finding. Missing required
 and stale/foreign receipts hold. Retain unavailable advisory lenses as
 inspection gaps. Add `receipts` to the input and run `consolidate`. Only its
-actionable groups may route to Address. An advisory finding does not block or
-become a repair input; an independently established binding gate still applies.
+actionable groups may route to Address, and only after the shared
+[correction admission](correction-contract.md) on dispatch and resume. Record
+the exact candidate, severity rationale, expected and observed behaviors,
+location, support and untested paths for each distinct finding before grouping
+by invariant. Preserve disagreement and classify a missing receipt, external
+prerequisite or inspection gap separately from a source defect. An advisory
+does not block or become a repair input; an independently established binding
+gate still applies. Track deferred verified P2 separately through the issue owner.
 
 Reserve one Post attempt on the exact candidate and consolidated body hash.
 Pass the entire generated body unchanged as a summary-only native COMMENT,
@@ -60,7 +66,11 @@ publication read-only; never send a second write. Add `actor` and the verified
 `state`), then require `published` to pass before proof or delivery. Keep
 immutable receipts and reuse the publication at Ship without reposting it.
 
-On correction, revalidate and run the full panel on the corrected head.
+After a source correction, demonstrate the original failure and both behavior
+paths at the real entry point before dispatching the required fresh panel.
+Unchanged external or receipt evidence is a bounded hold or read-only refresh,
+not authorization to launch a new panel. Exact validation and publication
+remain mandatory when the endpoint requires them.
 Older pinned runs and standalone Review keep their original behavior. The
 portable proof-hold checkpoint format does not carry this panel; do not export
 a panel run into that legacy format. A verified draft can still be promoted

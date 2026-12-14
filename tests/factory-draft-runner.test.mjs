@@ -5666,6 +5666,7 @@ test('feedback cannot bypass the same-cause guard, shared budget, or external bl
           feedback: actionableFinding('same-invariant', `Observation on ${attempt.attemptId}`) } };
       },
     });
+
     await h.invoke({ action: 'start', scope });
     const { result } = await h.settle();
     assert.equal(result.status, 'blocked');
@@ -5679,6 +5680,48 @@ test('feedback cannot bypass the same-cause guard, shared budget, or external bl
     assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'plan').length, 1);
     assert(!h.calls.some(({ attempt }) => ['assess', 'ship'].includes(attempt.phase)));
   }
+});
+
+test('classified runner external prerequisite holds before Address and retained status does not rerun the panel', async (t) => {
+  const h = await harness(t, { loop: true, respond({ attempt, result }) {
+    if (attempt.phase !== 'review') return result;
+    return { ...result, receipt: { ...result.receipt, clean: false,
+      feedback: { ...actionableFinding('provider-proof'), distinct: 'provider-proof', trigger: 'Before source dispatch',
+        classification: { severity: 'P1', disposition: 'external', location: 'source.mjs:10', impact: 'Required gate',
+          rationale: 'No verified provider restrictions', untested: 'Other providers', needed: 'Live host attestation' } } } };
+  } });
+  await h.invoke({ action: 'start', scope });
+  const { result } = await h.settle();
+  assert.equal(result.status, 'blocked');
+  assert.match(result.reason, /Live host attestation; owner: unknown/);
+  h.connect();
+  assert.equal((await h.invoke({ action: 'status', ...select })).result.status, 'blocked');
+  assert.deepEqual(h.calls.filter(({ attempt }) => ['review', 're-review', 'correct', 'proof'].includes(attempt.phase))
+    .map(({ attempt }) => attempt.phase), ['review']);
+});
+
+test('classified runner admits a fresh panel only after exact correction behavior checks', async (t) => {
+  for (const positive of [false, true]) await t.test(positive ? 'both paths' : 'missing positive path', async (fixture) => {
+    const h = await harness(fixture, { loop: true, respond({ attempt, result }) {
+      if (attempt.phase === 'review') return { ...result, receipt: { ...result.receipt, clean: false,
+        feedback: { ...actionableFinding('transition-check'), distinct: 'transition-check', trigger: 'Before source dispatch',
+          classification: { severity: 'P1', disposition: 'source', location: 'source.mjs:10', impact: 'Required transition fails',
+            rationale: 'Verified against acceptance', untested: 'Other providers', correction: 'Share one gate',
+            check: 'Run the valid and invalid entry points' } } } };
+      if (attempt.phase === 'correct') {
+        assert.equal(attempt.inputs.correction.group.length, 1);
+        result.receipt.checks = attempt.inputs.correction.group.map(({ id }) => ({
+          id, originalFailure: true, negative: true, positive, evidence: 'Both paths checked at the affected entry point.',
+        }));
+      }
+      return result;
+    } });
+    await h.invoke({ action: 'start', scope });
+    const { result } = await h.settle();
+    assert.equal(result.status, positive ? 'verified-draft' : 'blocked', result.reason);
+    assert.deepEqual(h.calls.filter(({ attempt, mode }) => mode === 'execute' && ['review', 're-review', 'correct', 'proof'].includes(attempt.phase))
+      .map(({ attempt }) => attempt.phase), positive ? ['review', 'correct', 're-review', 'proof'] : ['review', 'correct']);
+  });
 });
 
 test('an interrupted correction reconciles once and stale proof on the old head cannot release delivery', async (t) => {

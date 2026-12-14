@@ -2399,6 +2399,31 @@ export function createReality({
     runValidation,
     pushBranch,
     ensureDraftPr,
+    async verifyCorrectionPrerequisite({ requirement, candidate, signal }) {
+      if (requirement.owner !== 'GitHub Actions' || !requirement.checkName ||
+          !/^[0-9a-f]{40}$/.test(candidate.head)) return null;
+      const data = await ghApi(`${repoRoot}/commits/${candidate.head}/check-runs?per_page=100`, { signal });
+      if (!Array.isArray(data?.check_runs) || data.total_count !== data.check_runs.length) return null;
+      const matching = data.check_runs.filter(({ name }) => name === requirement.checkName);
+      if (matching.length !== 1) return null;
+      const [check] = matching;
+      if (check.head_sha !== candidate.head || check.app?.slug !== 'github-actions' || check.status !== 'completed' ||
+          check.conclusion !== 'success' || !Number.isSafeInteger(check.id) || !check.completed_at) return null;
+      return { kind: 'live', verified: true, candidate, identity: `github-actions:${check.id}:${check.completed_at}` };
+    },
+    async findDeferredIssue({ marker, url, signal }) {
+      assert(/^<!-- workloom:deferred:[a-f0-9]{64} -->$/.test(marker), 'Invalid deferred issue marker');
+      const root = `${githubRoot({ host, repository })}/issues/`;
+      const exact = typeof url === 'string' && url.startsWith(root) && /^[1-9]\d*$/.test(url.slice(root.length));
+      if (exact) {
+        const issue = await ghApi(`${repoRoot}/issues/${url.slice(root.length)}`, { signal });
+        return !issue.pull_request && issue.html_url === url && ['open', 'closed'].includes(issue.state) ? url : null;
+      }
+      const issues = await ghApi(`${repoRoot}/issues?state=all&per_page=100`, { paginate: true, signal });
+      const matches = issues.filter((issue) => !issue.pull_request && issue.body?.split(/\r?\n/).includes(marker));
+      if (matches.length > 1) throw new Error('Competing deferred issue markers');
+      return matches[0]?.html_url ?? null;
+    },
     postCommentIdempotent,
     findPublishedProof,
     postReviewIdempotent,

@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { githubHost, githubRoot } from '../../setup-repo/scripts/github-target.mjs';
 import { modelPanelGrant, modelPanelGrants } from './panel-scheduling.mjs';
+import { validClassification } from './correction-admission.mjs';
 
 export const panelVersion = 1;
 export const panelIntakeVersion = 2;
@@ -18,7 +19,7 @@ export const panelBodyHold = 'The review panel exceeds its publication budget. U
 export const panelHistoryHold = 'Required reviewer ownership or native history could not be verified. Check the original read-only review evidence; no retry was authorized.';
 export const panelRecoveryHold = 'Required reviewer evidence did not qualify for bounded recovery. Check the original review evidence; no retry was authorized.';
 export const panelDispatchHold = 'A lens dispatch has unresolved native ownership or capacity. Verify the original settlement; no retry was authorized.';
-export const panelFindingGuidance = `Use one line per field; limits are UTF-16 code units. Summary: ${summaryLimit}; invariant, trigger, impact, correction and prior disposition evidence: ${dispositionLimit} each. Finding evidence: aim for ${evidenceTarget}, hard limit ${findingLimits.evidence}. Preserve the precise observation and source (repository-relative path/line or a same-repository HTTPS permalink without query); never include private paths, credentials, logs or unsafe markup.`;
+export const panelFindingGuidance = `Use one line per field; limits are UTF-16 code units. Summary: ${summaryLimit}; invariant, trigger, impact, correction and prior disposition evidence: ${dispositionLimit} each. Finding evidence: aim for ${evidenceTarget}, hard limit ${findingLimits.evidence}. Preserve the precise observation and source (repository-relative path/line or a same-repository HTTPS permalink without query); never include private paths, credentials, logs or unsafe markup. Include classification with severity (P0/P1/P2), disposition (source/receipt/external/inspection), location, impact, rationale, untested and for source the correction and decisive check or for receipt/external the needed evidence and owner if known. Include expected and observed behavior; use distinct for a stable finding key. Never label a fixture or declared capability live evidence.`;
 
 class LensFormatError extends Error {
   constructor(lens, field, problem) {
@@ -168,10 +169,27 @@ export function verifyLens(attempt, receipt) {
   if (receipt.finding !== undefined) {
     const f = receipt.finding;
     if (modern) {
-      if (!f || typeof f !== 'object' || Array.isArray(f) || Object.keys(f).some((key) => !Object.hasOwn(findingLimits, key))) {
+      if (!f || typeof f !== 'object' || Array.isArray(f) || Object.keys(f).some((key) => !Object.hasOwn(findingLimits, key) &&
+          !['classification', 'progress', 'distinct', 'expected', 'observed'].includes(key))) {
         throw new LensFormatError(attempt.lens.id, 'finding', 'unsafe');
       }
       for (const [field, limit] of Object.entries(findingLimits)) verifyProse(attempt, field, f[field], limit);
+      if (f.classification !== undefined) {
+        if (!validClassification(f.classification) ||
+            !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(f.distinct ?? '') ||
+            Object.keys(f.classification).some((key) => !['severity', 'disposition', 'location', 'impact', 'rationale', 'untested', 'correction', 'check', 'needed', 'owner'].includes(key))) {
+          throw new LensFormatError(attempt.lens.id, 'finding', 'unsafe');
+        }
+        for (const value of [...Object.values(f.classification), f.expected, f.observed, f.distinct]) verifyProse(attempt, 'finding', value, 256);
+      }
+      if (f.progress !== undefined) {
+        if (!f.classification || !['input', 'causal'].includes(f.progress?.kind) ||
+            !['live', 'behavior', 'fixture', 'declaration'].includes(f.progress?.proof) ||
+            Object.keys(f.progress).some((key) => !['kind', 'proof', 'input', 'observation', 'check'].includes(key))) {
+          throw new LensFormatError(attempt.lens.id, 'finding', 'unsafe');
+        }
+        for (const key of ['input', 'observation', 'check']) verifyProse(attempt, 'finding', f.progress[key], 256);
+      }
     } else {
       assert(f && typeof f === 'object' && Object.keys(f).length === 5 &&
         Object.keys(findingLimits).every((key) => text(f[key], 160)),
@@ -216,24 +234,35 @@ export function consolidatePanel(attempts, receipts, ledger) {
   for (const attempt of attempts) {
     const finding = byBinding.get(attempt.binding)?.finding;
     if (!finding) continue;
-    const key = binding([finding.invariant, finding.trigger, finding.evidence].map((item) => item.trim().toLowerCase()));
+    const key = binding([finding.invariant, finding.trigger, finding.evidence,
+      ...(finding.classification ? [finding.distinct, finding.classification.severity, finding.classification.disposition] : [])]
+      .map((item) => item.trim().toLowerCase()));
     const group = groups.get(key) ?? { reports: [], actionable: false };
     group.reports.push({ lens: attempt.lens.id, finding });
-    group.actionable ||= attempt.lens.required;
+    group.actionable ||= attempt.lens.required && finding.classification?.severity !== 'P2';
     groups.set(key, group);
   }
   const summaries = attempts.map(({ binding: key, lens }) => `- **${lens.id}** (${lens.required ? 'required' : 'advisory'}): ${byBinding.get(key)?.summary ?? 'unavailable'}`);
   const findings = [...groups.values()];
-  const sections = findings.map(({ reports, actionable }) => [
+  const render = ({ reports, actionable }) => [
     `- **${actionable ? 'Actionable' : 'Advisory'}** (${reports.map(({ lens }) => lens).join(', ')}): ${reports[0].finding.invariant}`,
-    ...reports.map(({ lens, finding: f }) => `  - ${lens}: ${f.trigger}; ${f.impact}. Correction: ${f.correction}. Evidence: ${f.evidence}.`),
-  ].join('\n'));
+    ...reports.map(({ lens, finding: f }) => `  - ${lens}: ${f.trigger}; ${f.impact}. Correction: ${f.correction}. Evidence: ${f.evidence}.` +
+      (f.classification ? ` ${f.classification.severity} (${f.classification.disposition}): ${f.classification.rationale}. ` +
+        `${f.classification.location}; expected ${f.expected}, observed ${f.observed}. Not tested: ${f.classification.untested}.` +
+        (f.classification.needed ? ` Needed: ${f.classification.needed}. Owner: ${f.classification.owner ?? 'unknown'}.` : '') : '')),
+  ].join('\n');
   const { candidate } = attempts[0];
   const dispositions = attempts.flatMap((attempt) => (byBinding.get(attempt.binding)?.dispositions ?? [])
     .map(({ id, state, evidence }) => `- ${attempt.lens.id}: ${id.slice(0, 12)} ${state} - ${evidence}`));
-  const body = [`Workloom review panel v${panelVersion} on head ${candidate.head}, base ${candidate.baseSha}.`,
+  const bodyParts = (sections) => [`Workloom review panel v${panelVersion} on head ${candidate.head}, base ${candidate.baseSha}.`,
     ...summaries, '', ...(!findings.some(({ actionable }) => actionable) ? ['No actionable findings.'] : []), ...sections,
     ...(dispositions.length ? ['', 'Prior finding dispositions:', ...dispositions] : [])].join('\n');
+  let body = bodyParts(findings.map(render));
+  const improvements = (group) => group.reports.every(({ finding }) => finding.classification?.severity === 'P2');
+  if (Buffer.byteLength(body) > panelBodyLimit && findings.some(improvements)) {
+    body = bodyParts(findings.filter((group) => !improvements(group)).map(render)
+      .concat('Verified P2 improvements are retained separately in the delivery handoff.'));
+  }
   if (attempts[0].intakeVersion === panelIntakeVersion) assert(Buffer.byteLength(body) <= panelBodyLimit, panelBodyHold);
   return { candidate, body, bodySha256: hash(body), findings };
 }

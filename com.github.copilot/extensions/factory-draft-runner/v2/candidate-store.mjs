@@ -259,12 +259,13 @@ export function readCandidatePanel(store, itemKey, panel) {
   }
 }
 
-export function writeCandidateOutcome(store, itemKey, panel, { round, outstanding, resolved }) {
+export function writeCandidateOutcome(store, itemKey, panel, { round, outstanding, resolved, advisories }) {
   const key = `${panelKey(itemKey, panel)}:outcome`;
   const { files, deltaFiles, lenses, ...rest } = round;
   assert(same(listRef(files), panel.files), 'Candidate outcome inventory differs from its dispatch.');
   const data = { round: rest, lenses: writeList(store, `${key}:lens`, lenses),
     outstanding: writeList(store, `${key}:open`, outstanding), resolved: writeList(store, `${key}:resolved`, resolved),
+    ...(advisories?.length && { advisories: writeList(store, `${key}:advisory`, advisories) }),
     ...(deltaFiles && { delta: writeList(store, `${key}:delta`, deltaFiles) }) };
   put(store, key, data);
   return digest(data);
@@ -279,6 +280,7 @@ export function readCandidateOutcome(store, itemKey, panel, reference, index) {
   assert(data && digest(data) === reference.outcome, 'Candidate outcome does not match its retained root.');
   return { ...reference, outstanding: readList(store, `${key}:open`, data.outstanding),
     resolved: readList(store, `${key}:resolved`, data.resolved),
+    ...(data.advisories && { advisories: readList(store, `${key}:advisory`, data.advisories) }),
     round: { ...data.round, files: index.files, lenses: readList(store, `${key}:lens`, data.lenses),
       ...(data.delta && { deltaFiles: readList(store, `${key}:delta`, data.delta) }) } };
 }

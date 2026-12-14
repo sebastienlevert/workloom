@@ -206,6 +206,16 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
         ...(outcome.reviewScope?.reason && outcome.reviewScope.reason !== outcome.reviewPanels.reason
           ? [`Review scope: ${outcome.reviewScope.mode} — ${outcome.reviewScope.reason}.`] : []),
       ] : []),
+      ...(!outcome.repairs && Number.isSafeInteger(outcome.fullPanels) && (outcome.fullPanels ||
+        Object.keys(outcome.correctionDispatches ?? {}).length) ? [
+        `Correction rounds: ${Object.values(outcome.correctionDispatches ?? {}).reduce((sum, count) => sum + count, 0)}; full candidate panels: ${outcome.fullPanels}.`,
+      ] : []),
+      ...(Object.keys(outcome.correctionDispatches ?? {}).length ? [
+        `Correction dispatches: ${Object.entries(outcome.correctionDispatches).map(([kind, count]) => `${kind} ${count}`).join(', ')}.`,
+      ] : []),
+      ...(outcome.deferredFindings?.map(({ id, url, trackingGap }) => url
+        ? `Deferred improvement: ${mdLink('Follow-up issue', url)}.`
+        : `Deferred improvement ${id.slice(0, 12)} tracking gap: ${trackingGap}`) ?? []),
       ...(outcome.prUrl ? [formatPrPart({ number: outcome.pr, url: outcome.prUrl }, outcome.headSha)] : []),
       ...(outcome.mergeCommit ? [`Merge commit: ${formatCommit(outcome.mergeCommit, mergeRepository)}`] : []),
       ...(outcome.planUrl ? [`Plan comment: ${mdLink('Plan', outcome.planUrl)}`] : []),

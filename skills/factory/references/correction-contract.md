@@ -78,12 +78,50 @@ cause remains independent of the total correction maximum. Keep the cause key
 stable across model/phase/commit changes; only actual resolution of its failed
 invariant clears that cause's failed streak.
 
-After repeated failure, require new causal evidence before another source
-attempt. In particular, diagnose after the second unsuccessful same-cause
-attempt instead of taking a blind third. Reuse the diagnosis if its inputs and
-cause are unchanged; do not repeatedly spawn diagnostic workers. At the existing
-stall threshold, pause repair with the concrete blocker rather than using the
-larger total budget to bypass it.
+Before any repeat correction, require a materially changed bounded input or a
+new independently observed cause that makes the next correction testable. Use
+the same invariant key across rewrites, models and candidate commits. Carry
+prior dispatches, candidate identities, causal evidence identities and
+settlement forward. Reconcile uncertain effects read-only; a lost reply is not
+a no-effect retry. The replan and stalled-attempt thresholds still apply even
+when new evidence is available. A valid replan, fresh SHA, unrelated green
+check, or supported capability path is not evidence of behavior or live access.
+
+At the Factory/Ship correction boundary, run
+`node <toolkit>\skills\factory\scripts\correction-admission.mjs <facts.json>`
+against the current Council packet and retained attempts (stdin is also
+supported). Bind `candidate` by `head`, `base` and `policy`; each `findings`
+entry has `id`, stable `invariant`, `candidate`, `trigger` and `classification`.
+The classification records `severity`, `disposition` (`source`, `receipt`,
+`external`, `inspection`), `location`, `impact`, severity `rationale` and
+`untested`; source findings also carry `correction` and `check`, while
+receipt/external findings carry the exact `needed` evidence and known `owner`.
+Retain expected/observed behavior and disagreements in the Council record.
+Only use `progress` for a verified `kind` (`input` or `causal`), matching
+candidate, `proof` (`live` or `behavior`), stable `input` identifier,
+`observation` and decisive `check`. Do not mint identifiers from candidate SHA,
+wording, model or plan text. Pass the recorded `remaining` allowance and
+`attempts` with `state` (`unknown`, `settled`, or independently `resolved`).
+The command classifies supplied evidence; it does not verify authority or
+attest to the truth of a receipt.
+
+Use `repair` only for the first eligible severity-ordered group within the
+original gates. Verify the original failure and both invalid and valid paths
+at the real entry point on the corrected candidate before another required
+panel. On `refresh`, refresh the stale receipt read-only. `hold`, `inspect`,
+`reconcile` and `exhausted` do not authorize a source worker or a speculative
+panel. Resume through the same decision after actual new evidence is verified;
+record external/provider proof separately from fixture coverage. Keep all
+other unresolved findings visible, and rerun required review and proof on the
+corrected candidate rather than carrying old receipts forward.
+
+For each distinct deferred verified P2, invoke the existing
+[issue owner](../../issue/SKILL.md) under the repository's issue policy. Verify
+and reuse equivalent existing work or create one same-repository issue with
+publishable evidence, impact, verification and canonical source review/PR.
+Deduplicate by the stable finding, retain the issue URL, and reconcile lost
+responses by readback before any retry. A precise tracking gap does not block
+delivery or authorize another repair, panel, or implementation of that issue.
 
 An exhausted correction budget can still allow read-only review, proof of an
 already-working candidate and eligible closure under existing gates; it does
@@ -93,3 +131,11 @@ existing separate allowance, never an endless test-until-green loop.
 Report actual cycles, outcomes, elapsed/native AIC and validation reuse through
 existing progress. This is a convergence strategy, not measured proof that
 future agents will complete every feature in fewer cycles.
+
+The offline native controller fixtures compare the same blocked and fixable
+inputs with and without classification. The external case reaches a hold with
+0 corrections and 1 full panel instead of 1 correction and 2 full panels.
+The fixable case still has 1 correction and 2 panels; the classified route
+checks both paths before the successor panel. Retained prerequisite evidence
+does not trigger another panel until a new live readback. These are synthetic
+dispatch counts, not live elapsed time or AI Credits.

@@ -336,6 +336,12 @@ broader authority to resolve.
 Watching makes one scoped batch per tick, never a nested polling loop.
 For Factory-bound repairs, first follow the correction preflight in
 [quality-first corrections](../../factory/references/correction-contract.md).
+Apply its classified admission to the current Council packet before dispatch
+and again on resume. Carry the original attempts through Ship; a base, head,
+policy or plan change cannot itself supply new causal evidence. A repeated
+external or inspection hold permits read-only reconciliation, not a fresh
+panel or speculative Address write. Track verified deferred P2 separately
+through the issue owner, without changing delivery eligibility.
 For pinned process policy, evaluate
 [convergence](../../factory/references/process-contract.md) across related
 unresolved groups, not just consecutive failures of the same test. A replan

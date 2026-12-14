@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile, validateFactoryConfig } from '../../../skills/factory/scripts/phase-config.mjs';
 import { normalizeFactoryStart, routeFactoryStart } from '../../../skills/factory/scripts/intake.mjs';
+import { deferredFindingKey, trackDeferredFinding } from '../../../skills/factory/scripts/correction-admission.mjs';
 import { githubHost, githubRepoArg, githubRoot, isCanonicalGitHubRepository, parseGitHubRemote, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyLens, consolidatePanel, isPanelHoldReason, lensFormatHold, panelBodyHold, panelBodyLimit, panelIntakeVersion,
   panelDispatchHold, panelFindingGuidance, panelHistoryHold, panelRecoveryHold } from '../../../skills/factory/scripts/review-panel.mjs';
@@ -502,7 +503,7 @@ async function recoverPanelGaps({ ctx, journal, attempt, subjects, gaps, receipt
   }
 }
 
-async function collectPanel(ctx, journal, attempt, instructions, checkSelection, scheduling, agentic) {
+async function collectPanel(ctx, journal, attempt, instructions, checkSelection, scheduling, agentic, trackP2) {
   const frozen = attempt.inputs.correct ?? attempt.inputs.implement;
   const { scope } = attempt;
   const candidate = { repository: scope.repository, pr: frozen.pr, head: frozen.head, baseSha: scope.baseSha,
@@ -556,14 +557,17 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection,
   if (Buffer.byteLength(panel.body) > panelBodyLimit) return block(panelBodyHold);
   const feedbackFor = (finding) => ({
     cause: `panel-${digest(finding.invariant.trim().toLowerCase()).slice(0, 24)}`,
-    observation: `${finding.trigger}; ${finding.impact}`, expected: finding.invariant,
+    observation: finding.observed ?? `${finding.trigger}; ${finding.impact}`, expected: finding.expected ?? finding.invariant,
     correction: finding.correction, source: finding.evidence,
+    ...(finding.classification && { classification: finding.classification, distinct: finding.distinct, trigger: finding.trigger,
+      ...(finding.progress && { progress: finding.progress }) }),
   });
   const requiredLenses = new Set(subjects.filter(({ lens }) => lens.required).map(({ lens }) => lens.id));
   const actionableFindings = panel.findings.filter(({ actionable }) => actionable).flatMap(({ reports }) => {
     const required = reports.filter(({ lens }) => requiredLenses.has(lens));
-    return (usesWorkflowCoordinator(agentic?.pin.version) ? required : required.slice(0, 1)).map(({ finding }) => finding);
-  });
+    return (usesWorkflowCoordinator(agentic?.pin.version) || required.some(({ finding }) => finding.classification)
+      ? required : required.slice(0, 1)).map(({ finding }) => finding);
+  }).sort((a, b) => (a.classification?.severity ?? 'P1').localeCompare(b.classification?.severity ?? 'P1'));
   const findingLinks = new Map();
   if (attempt.priorFindings?.length) {
     const requiredReceipts = receipts.filter(({ lens }) => requiredLenses.has(lens));
@@ -587,17 +591,20 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection,
   const [required] = actionableFindings;
   const feedback = required && feedbackFor(required);
   const repairOptions = new Map();
-  if (agentic) for (const finding of actionableFindings) {
+  if (agentic || actionableFindings.some(({ classification }) => classification)) for (const finding of actionableFindings) {
     const option = feedbackFor(finding);
     const id = repairIdentity(option);
     if (!repairOptions.has(id)) repairOptions.set(id, option);
   }
+  const improvements = panel.findings.flatMap(({ reports }) => reports.map(({ finding }) => finding))
+    .filter(({ classification }) => classification?.severity === 'P2' && classification.disposition === 'source');
+  if (improvements.length) await trackP2(improvements, candidate);
   return { attemptId: attempt.attemptId, binding: attempt.binding, status: 'passed', receipt: {
     baseSha: candidate.baseSha, pr: candidate.pr, head: candidate.head, clean: !required,
     source: `Factory panel ${panel.bodySha256}`,
     panel: { version: 1, candidate, body: panel.body, bodySha256: panel.bodySha256 },
     ...(required ? attempt.feedbackProtocol ? { feedback,
-      ...(agentic ? { repairOptions: [...repairOptions.values()] } : {}),
+      ...(repairOptions.size ? { repairOptions: [...repairOptions.values()] } : {}),
       ...(findingLinks.size ? { findingLinks: Object.fromEntries(findingLinks) } : {}),
     } : { finding: `${required.invariant}: ${required.trigger}; ${required.impact}. ${required.correction}. Evidence: ${required.evidence}.` } : {}),
   } };
@@ -748,7 +755,7 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff, pa
     plan: `Publish only the accepted exact body in inputs.draft-plan using ${planMarker ? `the stable marker <!-- workloom:plan:${planMarker} -->`
       : privateRecovery ? 'its original plan marker, not this successor attempt ID' : 'the stable attempt ID'}, and verify readback. Do not revise or PATCH a live comment. A different existing body, multiple matching markers, or uncertain effects require a hold.`,
     implement: `${phase.work} Re-read the exact original plan comment and compare its complete body hash to the accepted draft before any writes.`,
-    correct: 'Address only inputs.correction.feedback from the bound phase. Verify the existing accepted plan covers it. Bind previousHead to inputs.correction.candidate. Preserve the same PR, draft state, branch and base, validate and push normally. No unrelated edits, reply to a nonexistent thread, or further dispatch.',
+    correct: 'Address only inputs.correction.group (when present) or inputs.correction.feedback in one coherent batch. Verify the accepted plan covers it. Bind previousHead to inputs.correction.candidate. For a group, verify every decisive check at the actual entry point: reproduce the original failure, then verify rejection of the invalid path and success of the valid path on the corrected candidate before pushing. Return checks [{id,originalFailure,negative,positive,evidence}] with booleans true only when observed. Preserve the same PR, draft state, branch and base; validate normally. No unrelated edits, reply to a nonexistent thread, or further dispatch.',
     review: 'Review the current exact draft read-only. Return clean: true with optional advisory feedback, or clean: false with structured actionable feedback for Address. Do not post or edit. Hold for an external gate or material decision.',
     're-review': 'Review the new exact candidate after its required validation. Use the same disposition as Review; further actionable findings can be corrected within the pinned budget. No writes.',
   })[phase.id];
@@ -1090,7 +1097,20 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
           const delivered = await boundedReportRead(async () => { await ctx.session.log(report); return true; });
           if (!delivered) ctx.log(report);
         } catch { try { ctx.log(report); } catch { /* Return the report with the outcome. */ } }
-        return { report, ...result };
+        const convergence = items.map(({ scope: target, timeline }, ordinal) => {
+          const prefix = `${batch ? batchItemId(ctx.runId, ordinal) : ctx.runId}:deferred:`;
+          const deferred = new Map();
+          for (const key of journal.keysWithPrefix(prefix)) {
+            const tracked = journal.read(key);
+            if (tracked?.id && (tracked.url || !deferred.has(tracked.id))) deferred.set(tracked.id, tracked);
+          }
+          const deferredFindings = [...deferred.values()];
+          return { issue: target.issue,
+            correctionRounds: timeline.filter(({ phase, attempt }) => phase?.id === 'correct' && attempt).length,
+            fullPanels: timeline.filter(({ phase, attempt }) => ['review', 're-review'].includes(phase?.id) && attempt).length,
+            ...(deferredFindings.length && { deferredFindings }) };
+        });
+        return { report, ...result, convergence };
       };
       const controllerBlocked = (phase) => {
         const hold = { status: 'blocked', phase, reason: controllerHolds[phase].reason };
@@ -1345,6 +1365,38 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
           }
           if (!workerUnknown) return result;
         }) : ctx.agent(prompt, opts);
+        const trackP2 = async (findings, candidate) => {
+          const source = `${githubRoot(item)}/pull/${candidate.pr}`;
+          const reality = createReality(item);
+          for (const finding of new Map(findings.map((entry) => [deferredFindingKey(entry), entry])).values()) {
+            const id = deferredFindingKey(finding);
+            const key = `${itemRunId}:deferred:${id}`;
+            let tracked;
+            try {
+              tracked = await trackDeferredFinding({
+                finding, source, root: githubRoot(item), journal,
+                lookup: (query) => reality.findDeferredIssue({ ...query, signal: ctx.signal }),
+                create: async ({ marker }) => {
+                  const live = await reality.readPr(candidate.pr, ctx.signal);
+                  if (live?.state !== 'open' || live.headSha !== candidate.head || live.baseRef !== item.base) return;
+                  const selection = select('planning');
+                  if (await checkSelection(selection)) return;
+                  return nativeAgent([
+                    'Invoke /workloom:issue as the existing issue owner under the current repository policy. Search existing work first.',
+                    `Repository: ${item.repository}. Verify the authorized actor ${item.actor} on ${githubHost(item.host)} and exact source PR ${source} at ${candidate.head}.`,
+                    `Verify the publishable evidence. Create at most one same-repository follow-up including impact, verification and canonical source, with ${marker} on its own line. Do not publish private context, implement, or modify an existing issue/PR. Return url and reused=true only for existing equivalent work.`,
+                    JSON.stringify(finding),
+                  ].join('\n'), { label: `${itemRunId}:p2:${id}`, model: selection.model, reasoningEffort: selection.reasoningEffort,
+                    schema: { type: 'object', properties: { url: { type: 'string' }, reused: { type: 'boolean' } } } });
+                },
+              });
+            } catch (error) {
+              ctx.signal?.throwIfAborted();
+              tracked = { id, source, trackingGap: 'Could not verify issue owner or readback; reconcile before retrying.' };
+            }
+            journal.claim(`${key}${tracked.url ? ':linked' : ''}`, tracked);
+          }
+        };
         const candidateFence = async (scope, inputs) => {
           const key = `${itemRunId}:coordination-policy:${scope.baseSha}`;
           try {
@@ -1482,7 +1534,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             };
             const result = panelProtocol && ['review', 're-review'].includes(phase.id)
               ? await collectPanel(ctx, journal, attempt, instructions, checkSelection, scheduling,
-                coordination ? { itemRunId, decideAt, candidateFence, observeLens, pin: coordination } : undefined)
+                coordination ? { itemRunId, decideAt, candidateFence, observeLens, pin: coordination } : undefined, trackP2)
               : phase.id === 'draft-critique' && privateCritiqueProtocol
                 ? await dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, reviewOwner,
                   dispatch: (handoff, label) => nativeAgent(describeWorker(phase, attempt, mode, instructions, journal, handoff), {
