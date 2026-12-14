@@ -5,7 +5,7 @@ import { issueSelector, normalizeFactoryStart } from '../../../../skills/factory
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidence.mjs';
 import { RecoveryHold, resumeNativeAttempt, resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
-import { needsSourceRecovery } from './source-recovery.mjs';
+import { needsSourceRecovery, ownerSourceAdoptionKey, validOwnerSourceOutcome } from './source-recovery.mjs';
 import { readBaseIntegrations, verifyOwnedIntegration } from './base-integration.mjs';
 import { resetBatchFence, resetBatchRetired, resetRunRetired } from './reset-fence.mjs';
 
@@ -450,7 +450,8 @@ export function createBatchController({ session, journal, realityFactory, prepar
     const effect = readBaseIntegrations(journal, key).pending;
     requireEvidence(!effect || recovery, 'Unresolved base integration must be reconciled before release or historical delivery.');
     const evidence = readItemEvidence(journal, key);
-    if (recovery && native && !effect && needsSourceRecovery(evidence)) {
+    const adoption = journal.read(`${key}:${ownerSourceAdoptionKey}`);
+    if (recovery && native && !effect && needsSourceRecovery(evidence, adoption)) {
       const observed = await verifyRecoveryEffects({ journal, record: { ...record, scope: active.scope }, native,
         reality: realityFactory, signal });
       requireEvidence(!observed.merged && observed.checkpoint, 'No attributable source checkpoint for settled batch recovery.');
@@ -458,6 +459,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
     }
     requireEvidence(evidence.writes.every((write) => {
       const outcome = evidence.outcomes.get(write.ordinal);
+      if (outcome?.status === 'owner-adopted') return validOwnerSourceOutcome(write, outcome, adoption);
       return outcome && outcome.status !== 'reconciled' &&
         (outcome.status === 'done' || outcome.checkout === write.checkout);
     }), 'A source write has an uncertain outcome; reconcile it before recovery.');

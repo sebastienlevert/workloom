@@ -16,7 +16,7 @@
         "additionalProperties": false,
         "required": ["action"],
         "properties": {
-          "action": { "type": "string", "enum": ["preflight", "dispatch", "overview", "start", "status", "resume", "release", "resume-member", "retry", "checkpoint", "continue", "promote"] },
+          "action": { "type": "string", "enum": ["preflight", "dispatch", "overview", "start", "status", "resume", "adopt-source", "release", "resume-member", "retry", "checkpoint", "continue", "promote"] },
           "request": {
             "type": "string", "minLength": 1, "maxLength": 4096,
             "description": "Only with preflight or dispatch. Exact original Factory arguments without the slash command. Preflight performs no delivery effects; dispatch admits supported native work only after verifying the original request."
@@ -28,7 +28,8 @@
           "batch": { "const": true, "description": "Only with action start and engine v2. Verify the original explicit sequential merge selection from the host; supply no other scope or options." },
           "batchId": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Exact original Factory v2 merge batch. For release or resume-member, include only engine v2, this ID, and the exact member issue number." },
           "continuationTarget": { "type": "string", "maxLength": 4096, "description": "Only with action resume and no other fields. For <target> --continue or --resume, pass the original issue reference (any batch member is valid), exact v2 run ID, or exact batch ID as written." },
-          "runId": { "type": "string", "maxLength": 256, "description": "Only with action status or resume and no other fields. Use the exact original Factory v2 run ID." },
+          "runId": { "type": "string", "maxLength": 256, "description": "Exact original Factory v2 run ID, with action status, resume, or adopt-source (also requires sourceHead)." },
+          "sourceHead": { "type": "string", "pattern": "^[a-f0-9]{40}$", "description": "Only with adopt-source and the exact runId. The full SHA of the owner-reviewed local rescue commit. The host obtains confirmation; this tool does not resume the run." },
           "checkpoint": { "type": "object" },
           "requestId": {
             "type": "string",

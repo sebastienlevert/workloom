@@ -156,7 +156,7 @@ async function observeCommentPublications({ journal, item, scope, io, pr, signal
   }
 }
 
-export async function verifyRecoveryEffects({ journal, record, native, reality, signal, automatic }) {
+export async function verifyRecoveryEffects({ journal, record, native, reality, signal, automatic, requestedSourceHead }) {
   const { scope, repairItem: item, admission } = record;
   const observations = [];
   const settle = () => {
@@ -205,6 +205,8 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
   const originalAcceptance = item && journal.read(`${item.key}:acceptance`);
   requireEvidence(!originalAcceptance || originalAcceptance.hash === issueAcceptance(issue, scope.issue),
     'Original issue acceptance changed; reconcile the authorized scope.');
+    if (requestedSourceHead) requireEvidence(item && !pr && !rows.length,
+      'Owner source adoption is limited to an unpublished item with no delivery effects.');
   if (pr) {
     requireEvidence(pr.state === 'open' && (scope.endpoint !== 'draft' || pr.isDraft === true),
       'The original PR state conflicts with its delivery endpoint.');
@@ -244,7 +246,7 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
     const checkout = { worktree: scope.worktree, branch: scope.branch, signal };
     let source;
     let checkoutStamp;
-    if (starting || pr || last || journal.read(`${item.key}:batch-created-checkout`)) {
+    if (requestedSourceHead || starting || pr || last || journal.read(`${item.key}:batch-created-checkout`)) {
       let local;
       try {
         await io.verifyWorktree(checkout);
@@ -256,7 +258,7 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
         throw new RecoveryHold('Discover: original checkout identity or exact contents could not be verified; preserve it without replay.',
           'unresolved-effect');
       }
-      source = await inspectSourceRecovery({ journal, item, io, scope, signal, evidence, local, native, pr });
+      source = await inspectSourceRecovery({ journal, item, io, scope, signal, evidence, local, native, pr, admission, requestedSourceHead });
       requireEvidence(!source.reason, source.reason, 'unresolved-effect');
       const prefix = `${item.key}:sync:${last?.ordinal ?? 'admission'}:`;
       const count = journal.keysWithPrefix(prefix).length;
@@ -296,9 +298,12 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
     const target = await io.readRemoteRef(scope.base, signal);
     const plan = sourcePlanState(journal, item, last, target);
     const checkpoint = source?.checkpoint && digest(source.checkpoint);
+    if (requestedSourceHead) requireEvidence(source?.checkpoint?.status === 'owner-adopted' && !observations.length,
+      'The selected rescue or a competing effect requires reconciliation.');
     return { settle, next: source?.next ?? (pr || evidence.outcomes.get(last?.ordinal)?.authored
       ? 'recheck Test and downstream gates' : 'verify Plan or resume its first missing gate, then Build'),
-      plan, checkpoint, stamp: digest([target, checkoutStamp ?? null, plan, checkpoint ?? null, last ?? null,
+      plan, target, checkpoint, ...(requestedSourceHead && { ownerProposal: source.checkpoint }),
+      stamp: digest([target, checkoutStamp ?? null, plan, checkpoint ?? null, last ?? null,
         evidence.outcomes.get(last?.ordinal) ?? null, pr ? [pr.number, pr.nodeId, pr.headSha, pr.baseSha, pr.isDraft] : null]) };
   }
   return { settle };

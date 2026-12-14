@@ -5,6 +5,7 @@ const sha = (value) => /^[a-f0-9]{40}$/.test(value ?? '');
 const clean = (wt) => !wt.dirtyFiles.length && !wt.conflictFiles.length && !wt.mergeHead;
 const same = (a, b) => a != null && b != null && digest(a) === digest(b);
 export const sourceCheckpointKey = (ordinal) => `source-checkpoint:v1:${ordinal}`;
+export const ownerSourceAdoptionKey = 'owner-source-adoption:v1';
 
 export function sourcePlanState(journal, item, write, baseSha) {
   const root = `${item.key}:plan-v3`;
@@ -39,28 +40,96 @@ export function pendingTestExecution(journal, item) {
     key.endsWith(':result') && !journal.read(`${key.slice(0, -7)}:intent`));
 }
 
-function uncertainSourceWrites(evidence) {
+export function validOwnerSourceOutcome(write, outcome, adoption) {
+  return adoption?.version === 1 && adoption.status === 'owner-adopted' && adoption.confirmation === 'native-owner-consent' &&
+    adoption.write === digest(write) && outcome.adoption === digest(adoption) &&
+    adoption.snapshot?.headSha === outcome.headSha && adoption.snapshot.headTree === outcome.headTree &&
+    adoption.snapshot.checkout === outcome.checkout && adoption.snapshot.baseTree === outcome.baseTree;
+}
+
+function uncertainSourceWrites(evidence, adoption) {
   return evidence.writes.filter((write) => {
     const outcome = evidence.outcomes.get(write.ordinal);
+    if (outcome?.status === 'owner-adopted') return !validOwnerSourceOutcome(write, outcome, adoption);
     return !outcome || outcome.status === 'reconciled' ||
       !['done', 'partial'].includes(outcome.status) && outcome.checkout !== write.checkout;
   });
 }
 
-export function needsSourceRecovery(evidence) {
-  return uncertainSourceWrites(evidence).length > 0 ||
+export function needsSourceRecovery(evidence, adoption) {
+  return uncertainSourceWrites(evidence, adoption).length > 0 ||
     evidence.outcomes.get(evidence.writes.at(-1)?.ordinal)?.status === 'partial';
 }
 
 export function sourceWorker(detail, write) {
+  return readSourceWorker(detail, write, ['completed']);
+}
+
+function readSourceWorker(detail, write, settled) {
   if (detail?.runId !== write.runId || !Array.isArray(detail.agents) || detail.liveAgentCount !== 0) return;
   const workers = detail.agents.filter(({ label }) => label === write.label);
   if (workers.length !== 1) return;
   const { runId, agentId, toolCallId, status, startedAt, completedAt } = workers[0];
-  if (runId !== write.runId || status !== 'completed' || !agentId && !toolCallId ||
+  if (runId !== write.runId || !settled.includes(status) || !agentId && !toolCallId ||
       !Number.isSafeInteger(startedAt) || startedAt < write.claimedAt ||
       !Number.isSafeInteger(completedAt) || completedAt < startedAt) return;
   return { agentId: agentId ?? null, toolCallId: toolCallId ?? null, startedAt, completedAt };
+}
+
+async function inspectOwnerSource({ journal, item, evidence, io, scope, signal, native, pr, admission,
+  replayRunIds, local, target, requestedSourceHead, adoption }) {
+  const fail = (reason) => ({ reason: `Discover: owner source adoption held. ${reason}` });
+  const [write] = evidence.writes;
+  const start = journal.read(`${item.key}:starting-checkout`);
+  const acceptance = journal.read(`${item.key}:acceptance`);
+  const authority = admission?.request;
+  const created = authority?.batchId && journal.read(`${item.key}:batch-created-checkout`);
+  if (pr || evidence.writes.length !== 1 || evidence.outcomes.size || write?.ordinal !== 0 ||
+      write.label !== 'v2:build:batch-0:implement' || write.prHead !== null || write.integration || write.authored !== false ||
+      ![write.baseSha, write.headSha, write.headTree, write.baseTree].every(sha) ||
+      !/^[a-f0-9]{64}$/.test(write.planRevision ?? '') || !acceptance?.hash ||
+      !start || start.authored !== false || start.headSha !== write.headSha || start.headTree !== write.headTree || start.checkout !== write.checkout ||
+      authority?.batchId && (created?.worktree !== scope.worktree || created.branch !== scope.branch) ||
+      journal.read(`${item.key}:${sourceCheckpointKey(0)}`) ||
+      journal.keysWithPrefix(`${item.key}:`).some((key) => /^(?:sync:0:|base-integration:|candidate-publication:|batch-publication-intent$|batch-published-pr$|test(?:-execution)?:)/.test(key.slice(item.key.length + 1))) ||
+      !authority?.id || !authority.sessionId || !Number.isSafeInteger(admission.actor?.id) || !admission.actor?.login ||
+      !io.inspectRescueCommit) return fail('The original unpublished initial Build, Plan, and competing effects could not be reconciled.');
+  const plan = sourcePlanState(journal, item, write, write.baseSha);
+  if (!/^(?:independent Plan acceptance|consolidated Plan handoff|bounded Plan handoff) recorded/.test(plan)) {
+    return fail('The original source Plan gate could not be verified.');
+  }
+  const headSha = requestedSourceHead ?? adoption?.snapshot?.headSha;
+  if (!sha(headSha) || headSha !== local.headSha) return fail('The selected commit is not the exact local HEAD.');
+  const worker = replayRunIds ? adoption?.worker : readSourceWorker(native, write, ['cancelled', 'failed', 'completed']);
+  if (!worker || (replayRunIds ? !replayRunIds.includes(write.runId) :
+    native.runId !== write.runId || !Number.isSafeInteger(native.attempt) || !Number.isSafeInteger(native.revision))) {
+    return fail('The original worker and exact native attempt are not verified settled.');
+  }
+  const checkout = { worktree: scope.worktree, branch: scope.branch, signal };
+  const observed = await io.inspectRescueCommit({ ...checkout, baseSha: write.baseSha, headSha }).catch((error) => {
+    signal?.throwIfAborted();
+    if (error?.name === 'AbortError') throw error;
+  });
+  if (!observed || observed.branch !== scope.branch || observed.parent !== write.headSha ||
+      observed.headTree === write.headTree || observed.baseTree !== write.baseTree ||
+      write.identity && observed.identity !== write.identity ||
+      observed.headTree !== local.headTree || checkoutFingerprint(observed) !== checkoutFingerprint(local)) {
+    return fail('The rescue must be an exact clean, one-parent commit on the original checkout starting HEAD.');
+  }
+  const checkpoint = { version: 1, status: 'owner-adopted', write: digest(write), scope: digest(scope),
+    authority: digest(authority), actor: admission.actor.id, acceptance: acceptance.hash, runId: write.runId,
+    attempt: adoption?.attempt ?? native.attempt, revision: adoption?.revision ?? native.revision,
+    snapshot: sourceSnapshot(observed), worker };
+  if (adoption && (adoption.confirmation !== 'native-owner-consent' || !Number.isSafeInteger(checkpoint.attempt) ||
+      !Number.isSafeInteger(checkpoint.revision) || !replayRunIds && (native.attempt < checkpoint.attempt ||
+        native.attempt === checkpoint.attempt && native.revision !== checkpoint.revision) ||
+      !same(adoption, { ...checkpoint, confirmation: 'native-owner-consent' }))) {
+    return fail('The previously confirmed rescue does not match this checkout, actor or attempt.');
+  }
+  if (!sha(target)) return fail('The current target could not be verified.');
+  const readBranch = io.readResetPublishedBranch ?? io.readPublishedBranch;
+  if (await readBranch(checkout)) return fail('A remote branch exists; adoption is limited to unpublished source.');
+  return { write, checkpoint, local: observed, next: 'continue the reviewed owner commit at Test or the first stale gate' };
 }
 
 export function sourceSnapshot(wt) {
@@ -90,10 +159,16 @@ export async function measureSourceCheckpoint({ io, checkout, write, worker, res
   if (status) return { version: 1, write: digest(write), status, snapshot, worker };
 }
 
-export async function inspectSourceRecovery({ journal, item, io, scope, signal, evidence, local, native, replayRunIds, pr }) {
-  const uncertain = uncertainSourceWrites(evidence);
+export async function inspectSourceRecovery({ journal, item, io, scope, signal, evidence, local, native, replayRunIds, pr,
+  admission, requestedSourceHead }) {
+  const adoption = journal.read(`${item.key}:${ownerSourceAdoptionKey}`);
+  const uncertain = uncertainSourceWrites(evidence, adoption);
   const last = evidence.writes.at(-1);
   const write = uncertain[0] ?? last;
+  if (requestedSourceHead || adoption && uncertain.length) {
+    return inspectOwnerSource({ journal, item, evidence, io, scope, signal, native, pr, admission, replayRunIds, local,
+      target: await io.readRemoteRef(scope.base, signal), requestedSourceHead, adoption });
+  }
   if (!write) return {};
   const outcome = evidence.outcomes.get(write.ordinal);
   if (!uncertain.length && outcome.status !== 'partial') return {};
@@ -112,7 +187,9 @@ export async function inspectSourceRecovery({ journal, item, io, scope, signal, 
       !['done', 'partial', 'no-effect'].includes(checkpoint.status) || outcome && outcome.status !== checkpoint.status ||
       !(replayRunIds ? replayRunIds.includes(write.runId) :
         write.runId === native?.runId && same(sourceWorker(native, write), checkpoint.worker))) {
-    return hold('No attributable settled source checkpoint. Inspect the original worker and checkout; preserve the work and do not replay.');
+    return hold(write.ordinal === 0 && !pr
+      ? 'No attributable settled source checkpoint. Preserve the work and review a local rescue commit before explicit adopt-source; do not replay.'
+      : 'No attributable settled source checkpoint. Inspect the original worker and checkout; preserve the work and do not replay.');
   }
   if (write.prHead !== (pr?.headSha ?? null)) return hold('The published candidate changed; reconcile without replay.');
   if (checkpoint.status !== 'done' && target !== write.baseSha) {
