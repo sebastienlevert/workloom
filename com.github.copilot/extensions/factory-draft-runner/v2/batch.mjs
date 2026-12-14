@@ -10,6 +10,8 @@ import { conflictObservationHold, integrationRefreshHold, integrationRefreshLimi
   settleObservedConflict, verifyOwnedIntegration } from './base-integration.mjs';
 import { DependencyReadError } from './reality.mjs';
 import { finalCandidateVerdictHold } from './candidate-review.mjs';
+import { correctionAdmission } from '../../../../skills/factory/scripts/correction-admission.mjs';
+import { inspectionFindingIds, inspectionHold, inspectionKey } from './correction-inspection.mjs';
 import { resetBatchFence, resetBatchRetired, resetRunRetired } from './reset-fence.mjs';
 
 export class BatchHold extends Error {}
@@ -18,9 +20,9 @@ const idPattern = /^[a-f0-9]{64}$/;
 const sha = /^[a-f0-9]{40}$/;
 export const settledRecoveryKind = (blocker) =>
   blocker === finalCandidateVerdictHold ? 'review' : blocker === integrationRefreshHold ? 'base' :
-    blocker === conflictObservationHold ? 'conflict' : null;
+    blocker === conflictObservationHold ? 'conflict' : inspectionHold.test(blocker ?? '') ? 'inspection' : null;
 const automaticRecoveryKey = (item, kind) =>
-  `${item}:automatic-${kind === 'review' ? 'final-review' : kind === 'base' ? 'base-refresh' : 'conflict'}-recovery:v1`;
+  `${item}:automatic-${kind === 'review' ? 'final-review' : kind === 'base' ? 'base-refresh' : kind}-recovery:v1`;
 export const issueIdentity = ({ host, repository, issue }) => `${githubHost(host)}/${repository.toLowerCase()}#${issue}`;
 const label = ({ host, repository, issue }) => `${githubRoot({ host, repository })}/issues/${issue}`;
 const batchKey = (id) => `v2:batch:${id}`;
@@ -567,6 +569,25 @@ export function createBatchController({ session, journal, realityFactory, prepar
             intent.prHead === result.headSha && intent.headSha === result.headSha),
         'The held base refresh lacks exact settled pre-launch integration evidence.');
         witness = { integrations: digest(rows.map(({ intent, result }) => [intent, result])) };
+      } else if (automaticKind === 'inspection') {
+        const review = panel && evidence.candidateReviews.get(panel.sequence);
+        const candidate = review?.round?.candidate;
+        const gate = review && correctionAdmission(review.outstanding, [], { candidate });
+        const ids = gate?.action === 'inspect' && inspectionFindingIds(gate.missing, candidate);
+        const held = result.heldCorrections;
+        requireEvidence(panel?.pr === result.pr && panel.headSha === result.headSha && panel.baseSha === result.baseSha &&
+          retained?.coverage && !retained.corrupt && !evidence.rejectedReviews.has(panel.sequence) &&
+          review?.coverage === retained.coverage && review.publication?.url === result.reviewUrl &&
+          candidate?.headSha === panel.headSha && candidate.baseSha === panel.baseSha &&
+          candidate.inputs === panel.inputs && candidate.patchHash === panel.patchHash &&
+          ids && held?.disposition === 'inspect' && Array.isArray(held.findings) &&
+          digest(ids) === digest(held.findings.map(({ id }) => id)) &&
+          result.blocker === `Correction inspect: ${ids.map((id) => `${id}: missing verified classification.`).join(' ')}` &&
+          !journal.read(`${item}:${inspectionKey(candidate)}`), 'The legacy inspection hold does not match its sealed published review.');
+        const io = realityFactory({ ...batch, ...active.scope });
+        requireEvidence(await io.verifyPublication({ kind: 'review', number: result.pr, headSha: result.headSha,
+          ref: review.publication, signal }), 'The original held review publication could not be verified.');
+        witness = { panel: digest(panel), review: digest(review.publication), ids };
       } else {
         requireEvidence(checkpoint && integrations.pending?.key === checkpoint.key &&
           digest(integrations.pending.intent) === checkpoint.intent, 'Original launched conflict evidence changed.');

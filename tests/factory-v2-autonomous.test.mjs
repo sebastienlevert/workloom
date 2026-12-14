@@ -3375,6 +3375,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
     const { state, realityFactory } = makeFakeReality({ initial: { issue: issueValue, pins: pin },
       ...(candidateSource && { readDiff: (_state, params) => candidateSource.readDiff(params) }),
       ...options.reviewPublication,
+      ...(options.correctionInspection && { readReviewContext: (_state, request) => options.correctionInspection.source(request) }),
       ...(options.testRepair && { runValidation: (state, params) => options.testRepair.validate(issue, state, params) }) });
     const io = realityFactory();
     byIssue.set(issue, { issue: issueValue, state, io: {
@@ -3658,6 +3659,9 @@ function dependencyBatchFixture(t, selection, options = {}) {
       }
       if (options.testRepair && label.startsWith('v2:address:')) {
         return options.testRepair.address({ label, native, state, issue: native.args.scope.issue });
+      }
+      if (options.correctionInspection && label.startsWith('v2:correction-inspection:')) {
+        return options.correctionInspection.classify(prompt);
       }
       if (label.startsWith('v2:review:')) return cleanReview({
         lensCoverage: native.args.reviewLenses, contextRanges: [], relatedSections: [], contextPage: pageId(prompt),
@@ -4693,6 +4697,85 @@ test('#320 provider recovery resumes a prepared or historical review intent with
         return current.activeIssue === 228 && current;
       });
       assert.deepEqual(advanced.completed, [227]);
+    });
+  }
+});
+
+test('#326 Factory inspects missing classifications once and recovers only the exact legacy hold', async (t) => {
+  for (const scenario of ['source', 'bad anchor', 'stale candidate', 'external', 'legacy restart', 'changed draft']) {
+    await t.test(scenario, async (t) => {
+      const stop = new DOMException('Stop fixture after observed Address dispatch', 'AbortError');
+      const finding = 'P1: Progress can advance without required evidence.';
+      const excerpt = 'return evidenceRequired;';
+      const text = `${excerpt}\n`;
+      let calls = 0, builds = 0, addresses = 0, legacy = ['legacy restart', 'changed draft'].includes(scenario);
+      const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true,
+        finalReview: {
+          built() { assert.equal(++builds, 1); },
+          reply(prompt) {
+            assert.match(prompt, /classification: P0\/P1/);
+            return { verdict: 'changes_requested', findings: [{ text: finding, lenses: ['engineering'] }], improvements: [],
+              observations: [{ finding, invariant: 'require-progress-evidence', trigger: 'An update arrives without proof',
+                expected: 'Keep the gate closed', observed: 'Transition advances', evidence: 'Trace the progress gate' }] };
+          },
+        },
+        testRepair: {
+          validate(_issue, _state, params) { return { ok: true, passed: params.suite.commands.map(({ label }) => label) }; },
+          address({ label }) { assert.equal(++addresses, 1); assert.match(label, /:fix-review$/); throw stop; },
+        },
+        correctionInspection: {
+          source(request) { return { ...request, text, rangeHash: byteHash(Buffer.from(text)) }; },
+          classify(prompt) {
+            calls++;
+            const id = /\[([a-f0-9]{16})\]/.exec(prompt)?.[1];
+            assert.ok(id);
+            const candidate = JSON.parse(/Echo candidate (\{[^\n]+?\}) exactly\./.exec(prompt)[1]);
+            const kind = scenario === 'external' ? 'external' : 'source';
+            return { candidate: scenario === 'stale candidate' ? { ...candidate, headSha: HEAD_SHA_2 } : candidate,
+              entries: legacy ? [] : [{ id, classification: {
+                severity: 'P1', kind, location: 'runtime.mjs:1', impact: 'Required evidence can be skipped',
+                untested: 'Alternate entry points', evidenceKind: 'observed', source: 'progress gate at the pinned revision',
+                observation: 'The transition omits the evidence check',
+                ...(kind === 'source' ? { correction: 'Require evidence before transition', check: 'Exercise a rejected transition' } :
+                  { missing: 'Provider evidence', owner: 'provider', reopen: 'Provider publishes evidence' }),
+              }, anchor: { path: 'runtime.mjs', start: 1, end: 1, excerpt: scenario === 'bad anchor' ? 'return different;' : excerpt } }] };
+          },
+        },
+      });
+      const first = await h.start();
+      if (scenario === 'source') {
+        await assert.rejects(h.finish(first.runId), (e) => e === stop);
+        assert.equal(calls, 1);
+        assert.equal(addresses, 1);
+        return;
+      }
+      const held = await h.finish(first.runId);
+      assert.equal(held.status, 'blocked', held.blocker);
+      assert.equal(calls, 1);
+      assert.equal(addresses, 0);
+      assert.match(held.blocker, scenario === 'external' ? /^Correction hold/ : /^Correction inspect/);
+      if (legacy) {
+        const { key } = h.runs.get(first.runId).args.repairItem;
+        const [intent] = h.journal.keysWithPrefix(`${key}:correction-inspection:v1:`);
+        rmSync(h.journal.pathFor(intent));
+        if (scenario === 'changed draft') h.byIssue.get(227).state.pr.headSha = HEAD_SHA_2;
+      }
+      h.reopen();
+      const [ready, duplicate] = await Promise.all([h.recoverProvider(), h.recoverProvider()]);
+      assert.deepEqual(ready, duplicate);
+      if (scenario !== 'legacy restart') {
+        assert.equal(h.launches.length, 1, ready[0]?.reason);
+        return;
+      }
+      assert.equal(ready[0]?.recovery, 'inspection-successor', ready[0]?.reason);
+      const next = await h.invoke({ action: 'status', batchId: first.batchId });
+      assert.equal(next.pr, held.pr);
+      assert.deepEqual(next.pending, [228]);
+      legacy = false;
+      await assert.rejects(h.finish(next.runId), (e) => e === stop);
+      assert.equal(calls, 2);
+      assert.equal(addresses, 1);
+      assert.equal(h.forms.length, 1);
     });
   }
 });
