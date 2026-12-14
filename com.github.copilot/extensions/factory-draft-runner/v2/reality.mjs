@@ -31,6 +31,7 @@ const sameStat = (a, b, opening = false) => a && b && statKeys.every((key) =>
 export class PlanDiscoveryError extends Error {}
 export class PlanSourceError extends Error {}
 export class PlanSourceMissing extends PlanSourceError {}
+export class CandidateSourceMissing extends Error {}
 
 async function loadApprovalRuntime(path) {
   try { return await import(path); }
@@ -985,6 +986,8 @@ export function createReality({
         { cwd: worktree, signal, measureStdout, timeout: 0 });
       const tree = await get(['ls-tree', '-z', '--full-tree', revision, '--', `:(literal)${path}`], bufferLimits.MAX_LENGTH);
       assertMeasurement(tree, bufferLimits.MAX_LENGTH);
+      signal?.throwIfAborted();
+      if (tree.bytes === 0) throw new CandidateSourceMissing('The requested path is absent at the pinned candidate revision.');
       const entry = tree.buffer && /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t([^\0]+)\0$/u.exec(exactUtf8(tree.buffer));
       if (!entry || entry[3] !== path) throw new Error('Pinned regular source blob unavailable.');
       const object = entry[2];

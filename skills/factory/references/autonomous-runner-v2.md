@@ -430,6 +430,13 @@ checkout and repository write preflights still apply where required.
   completes. If an evidence selector is unavailable, the controller explains
   the lookup result, delivers the rest of the request, and continues the same
   panel. A lookup notice counts as neither source evidence nor final coverage.
+  This includes literal source paths verified absent at the pinned revision;
+  denied, malformed, or unverifiable source remains a hold. Exact rereads can
+  reuse verified bytes. If a completed lookup adds no evidence or findings,
+  the reviewer gets one guided reread. A further request without progress
+  holds Review instead of redispatching indefinitely. Overlapping ranges
+  only count as new evidence when they expose new bytes. Actual capacity
+  paging and new review stages are not subject to this no-progress check.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`
   limit (or the explicit `maxIterations` override). Each dispatched corrective
   source batch, including conflicts or failed attempts, consumes one repair.
