@@ -27,6 +27,7 @@ import { assertIntegrationWitness, assertLiveIntegration, IntegrationTargetChang
 import { resetAttemptAbandoned, resetBatchFence, resetRunFence } from './reset-fence.mjs';
 import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.mjs';
 import { inspectClassifications, inspectionFindingIds, inspectionKey, inspectionRequest } from './correction-inspection.mjs';
+import { verifiedTestExecution } from './evidence.mjs';
 import { historicalReview, preparedReview, reviewIntentKey, reviewIntentPrefix as candidateReviewIntentPrefix,
   reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
 import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
@@ -649,16 +650,6 @@ export function defineAutonomousWorkflow({
             : 'Execution settlement is unverified; reconcile the original command before any writer or replay.'}${
           detail.kind === 'configuration' && result.outputTail ? ` ${sanitizeText(boundedText(result.outputTail, 2_500))}` : ''}`);
       };
-      const verifiedTestExecution = (receipt) => {
-        if (!/^test-execution:v1:[a-f0-9]{64}:[1-9]\d*:result$/.test(receipt?.execution ?? '')) return false;
-        const result = journal.read(`${item.key}:${receipt.execution}`);
-        const intent = journal.read(`${item.key}:${receipt.execution.slice(0, -7)}:intent`);
-        return result?.ok === true && result.kind === 'passed' && result.executionSettled === true &&
-          intent?.binding && receipt.binding && intent.binding.item === item.key &&
-          digest(intent.binding) === digest(receipt.binding) && intent.runId === receipt.runId &&
-          intent.attempt === receipt.attempt && Array.isArray(result.passed) && Array.isArray(receipt.passed) &&
-          sameLenses(result.passed, receipt.passed);
-      };
       const assertValidationSettled = () => {
         if (!controllerValidation) return;
         if (!validationPrefix || !journal) holdValidation({ kind: 'configuration', executionSettled: true });
@@ -679,7 +670,7 @@ export function defineAutonomousWorkflow({
           }
         }
         for (const key of journal.keysWithPrefix(`${item.key}:test:v1:`)) {
-          if (!verifiedTestExecution(journal.read(key))) {
+          if (!verifiedTestExecution(journal, item.key, journal.read(key))) {
             holdValidation({ kind: 'receipt', failedCommand: 'Retained Test execution evidence', executionSettled: false });
           }
         }
@@ -876,13 +867,13 @@ export function defineAutonomousWorkflow({
       let currentPlanEvaluation;
       let planUrl = null;
       let planRef;
-      const ensureAcceptance = async () => {
-        const current = await reality.readIssue(scope.issue, ctx.signal);
+      const ensureAcceptance = async (options) => {
+        const current = await reality.readIssue(scope.issue, ctx.signal, false, options);
         if (current.state !== 'open' || issueAcceptance(current, scope.issue) !== acceptance) {
           throw new CandidateHold(`Original issue #${scope.issue} state or acceptance changed; reconcile the authorized scope before proceeding.`);
         }
       };
-      const readInputs = async () => {
+      const readInputs = async (options) => {
         const policy = await reality.readReviewPolicy({ base: scope.base, endpoint });
         if (typeof policy !== 'string' || !policy) throw new CandidateHold('Applicable review policy could not be read.');
         const inputs = digest({
@@ -896,7 +887,7 @@ export function defineAutonomousWorkflow({
           policy,
           ...(productChoice && { productChoice, chosenTradeoff }),
         });
-        await ensureAcceptance();
+        await ensureAcceptance(options);
         return inputs;
       };
       const observed = async (label, fn) => {
@@ -3138,7 +3129,7 @@ export function defineAutonomousWorkflow({
         // 3e. Push branch and ensure draft PR idempotently
         let publishedCandidate;
         if (item) {
-          await observed('Could not verify authorized inputs before publication', () => readInputs());
+          await observed('Could not verify authorized inputs before publication', () => readInputs({ retryPublicationRead: true }));
           const current = await reality.worktreeState({ worktree: scope.worktree, baseSha, signal: ctx.signal });
           if (!isCleanCheckout(current) || current.headSha !== headSha || current.branch !== scope.branch) {
             candidateHold('Checkout changed or became dirty after validation.');
