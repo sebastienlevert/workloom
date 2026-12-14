@@ -73,9 +73,15 @@ gate, not at Plan or Build. Moved revisions invalidate only the affected
 evidence; unknown writes are reconciled, not repeated.
 
 After provider registration, Factory checks a bounded page of this session's
-own runs once. Only a provider-disconnected halt with native resume eligibility,
-verified zero live workers and current authority can resume automatically.
-Automatic recovery never prompts or starts a replacement. If only an earlier
+own runs once. A provider-disconnected halt needs native resume eligibility,
+verified zero live workers and current authority to resume automatically.
+For the exact final candidate verdict validation hold, Factory can also
+admit one same-item successor for the active batch member. The original
+attempt must be settled, the owned draft still open at the retained head,
+the review incomplete and verifiable, and no conflicting effects pending.
+The successor keeps the original draft, repair budget, batch slot and
+endpoint, and reuses still-valid Test evidence. Automatic recovery never
+prompts, starts a replacement batch, or replays completed members. If only an earlier
 native dialog was lost, explicit resume can ask once for the original job and
 endpoint. It cannot replace revoked authority or approve a different endpoint.
 Inspect the exact run's status for its phase, recovery state and any remaining
@@ -508,8 +514,11 @@ checkout and repository write preflights still apply where required.
   the reviewer gets one guided reread. If that still adds nothing, Factory
   requests one verdict-only synthesis on the same stage and pinned evidence.
   The reviewer must acknowledge the evidence, cover every assigned lens, and
-  account for outstanding findings. A further lookup or unusable verdict holds
-  Review instead of redispatching indefinitely. Overlapping ranges
+  account for outstanding findings using only controller-issued IDs. A final
+  verdict with invalid findings, coverage or dispositions gets one correction
+  on the same evidence page if it fits. The correction cannot request more
+  evidence or drop supported findings. A further lookup or still-invalid
+  verdict holds Review instead of redispatching indefinitely. Overlapping ranges
   only count as new evidence when they expose new bytes. Actual capacity
   paging and new review stages are not subject to this no-progress check.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`

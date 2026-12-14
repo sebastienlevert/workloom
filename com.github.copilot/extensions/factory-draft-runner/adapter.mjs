@@ -2415,7 +2415,8 @@ export function createController({ session, journal, workflow, workflowV2,
   const inlineRescues = new Set();
   const recoverProvider = createV2ProviderRecovery({ session, journal, workflowV2, realityFactory: v2RealityFactory,
     observeRequest: v2RequestObserver, verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
-    observeBatch: (input) => v2BatchObserver({ session, ...input }), signal: v2BatchSignal });
+    observeBatch: (input) => v2BatchObserver({ session, ...input }), signal: v2BatchSignal,
+    recoverSettledReview: v2Batch.recoverSettledReview });
   const controller = async (args, invocation) => {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');
     const resetRequest = typeof args?.request === 'string' && /^--reset(?:[ \t]+--dry-run)?$/.test(args.request.trim());

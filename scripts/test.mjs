@@ -28,7 +28,10 @@ const lifecycle = [
   'an existing serial panel resumes under its original owner bytes and without a scheduling pin',
   'pre-rename public and Enterprise runs resume the original candidate with their pinned owners',
   'a pre-host kickoff resumes against its exact pinned owners, without loosening the digest',
-  ...(ci ? ['#212 Test resolves exact trusted obligations before executing or reusing a suite'] : []),
+  ...(ci ? [
+    '#212 Test resolves exact trusted obligations before executing or reusing a suite',
+    '#314 a settled invalid final verdict recovers once on provider ready without replaying Build or Test',
+  ] : []),
 ];
 
 async function check(files, names = []) {
