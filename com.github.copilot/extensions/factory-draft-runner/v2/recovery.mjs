@@ -3,7 +3,7 @@ import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { readBaseIntegrations, settleUnlaunchedIntegration, unlaunchedIntegration, verifyOwnedIntegration } from './base-integration.mjs';
 import { deliveryLedger, issueAcceptance, outstandingDelivery, readItemEvidence } from './evidence.mjs';
 import { ownerContext, OwnerContextHold } from '../owner-context.mjs';
-import { inspectSourceRecovery, noEffectRepairKey, pendingTestExecution, sourcePlanState } from './source-recovery.mjs';
+import { inspectSourceRecovery, interruptedBuildKey, noEffectRepairKey, pendingTestExecution, sourcePlanState } from './source-recovery.mjs';
 import { historicalReview, preparedReview, reviewIntentKey, reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
 
 export class RecoveryHold extends Error {
@@ -296,6 +296,11 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
         requireEvidence(!observations.length && !rows.length, 'Discover: competing publication or delivery effects prevent repair recovery.', 'unresolved-effect');
         observations.push(() => settleReceipt(journal, `${item.key}:${noEffectRepairKey(source.write.ordinal)}`, source.checkpoint,
           'The no-source-effect repair witness differs from a competing receipt.'));
+      }
+      if (source.checkpoint?.interruptedBuild) {
+        requireEvidence(!observations.length && !rows.length, 'Discover: competing publication or delivery effects prevent partial Build recovery.', 'unresolved-effect');
+        observations.push(() => settleReceipt(journal, `${item.key}:${interruptedBuildKey}`, source.checkpoint,
+          'The partial Build witness differs from a competing receipt.'));
       }
       if (!source.checkpoint && !pendingSync && !local.mergeHead && !local.conflictFiles.length && !local.dirtyFiles.length) {
         await io.verifySourceIdle?.(checkout).catch((error) => {

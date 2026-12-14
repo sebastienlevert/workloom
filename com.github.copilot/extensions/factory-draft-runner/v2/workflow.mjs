@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readRecoveryAttempt, reconcileCandidatePublication, resumeReceipt } from './recovery.mjs';
-import { inspectSourceRecovery, measureSourceCheckpoint, needsSourceRecovery, noEffectRepairKey, ownerSourceAdoptionKey,
+import { inspectSourceRecovery, interruptedBuildKey, measureSourceCheckpoint, needsSourceRecovery, noEffectRepairKey, ownerSourceAdoptionKey,
   sourceCheckpointKey, sourceSnapshot, sourceWorker, validOwnerSourceOutcome } from './source-recovery.mjs';
 import { githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { correctionAdmission, correctionClassification, evidenceIdentity, prerequisiteChange } from '../../../../skills/factory/scripts/correction-admission.mjs';
@@ -986,7 +986,8 @@ export function defineAutonomousWorkflow({
         readContext: (request) => reality.readReviewContext({ ...checkout, ...request }),
         readPlanContext: (request) => reality.readPlanContext({ ...checkout, ...request }),
         promptCapacity: (model) => advertisedCapacity(model, 'max_prompt_tokens') });
-      const planInputs = async (baseSha) => {
+      const planInputs = async (baseSha, interruptedBuild = false) => {
+        let observedTarget;
         const checkAcceptance = async () => {
           if (ownerInput) await ensureAcceptance();
           else {
@@ -995,9 +996,13 @@ export function defineAutonomousWorkflow({
               throw new PlanHold('acceptance', 'Issue acceptance changed outside this admission. Reconcile the original scope before another source dispatch.');
             }
           }
-          if (await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha) {
+          const target = await reality.readRemoteRef(scope.base, ctx.signal);
+          if (target !== (observedTarget ?? baseSha) &&
+              (!interruptedBuild || observedTarget || !exactTree(target) ||
+                !await reality.isAncestor({ ...checkout, fromSha: baseSha, toSha: target }))) {
             throw new PlanHold('stale', 'Target moved during Plan verification. Sync the exact current base and independently review it before dispatch.');
           }
+          observedTarget ??= target;
         };
         try {
           await checkAcceptance();
@@ -1911,9 +1916,9 @@ export function defineAutonomousWorkflow({
         if (item && needsSourceRecovery(itemEvidence, candidateRead(ownerSourceAdoptionKey))) {
           const last = itemEvidence.writes.at(-1);
           const local = await readCheckout(last.protocol === 1 ? last.baseSha : undefined);
-          const noEffect = candidateRead(noEffectRepairKey(last.ordinal));
-          const native = noEffect && noEffect.write === digest(last) && last.runId === ctx.runId &&
-            resumeReceipt(journal, { runId: ctx.runId, attempt: noEffect.attempt })
+          const interrupted = candidateRead(noEffectRepairKey(last.ordinal)) ?? candidateRead(interruptedBuildKey);
+          const native = interrupted && interrupted.write === digest(last) && last.runId === ctx.runId &&
+            resumeReceipt(journal, { runId: ctx.runId, attempt: interrupted.attempt })
             ? await readRecoveryAttempt(ctx.session.workflow, ctx.runId, workflowV2Name) : undefined;
           const result = await inspectSourceRecovery({ journal, item, io: reality, scope, signal: ctx.signal, evidence: itemEvidence,
             local, native, pr: existingPr, admission: args.admission, replayRunIds: [ctx.runId, item.predecessor].filter(Boolean) });
@@ -1924,7 +1929,7 @@ export function defineAutonomousWorkflow({
             }
             if (!['done', 'owner-adopted', 'interrupted-no-effect'].includes(result.checkpoint.status)) {
               if (last.planRevision) {
-                acceptedPlan = planReview.verify(await planInputs(last.baseSha));
+                acceptedPlan = planReview.verify(await planInputs(last.baseSha, result.checkpoint.interruptedBuild));
                 if (planReview.verifiedRevision !== last.planRevision) throw new PlanHold('stale', 'The source checkpoint Plan is no longer current.');
               } else if (await readInputs() !== last.inputs) {
                 throw new CandidateHold('The source checkpoint review inputs changed; preserve the checkout.');
@@ -2195,7 +2200,9 @@ export function defineAutonomousWorkflow({
       if (ownerInput && isCleanCheckout(initialWt)) await refreshContextPlan(initialSync.baseSha);
       if (!existingPr && !hasAuthoredCandidate(initialWt)) {
         lastCandidate = { issueUrl: issue.url, headSha: initialWt.headSha, baseSha: initialSync.baseSha };
-        acceptedPlan = await planReview.ensure(await planInputs(initialSync.baseSha));
+        if (!recoveredSource?.checkpoint.interruptedBuild) {
+          acceptedPlan = await planReview.ensure(await planInputs(initialSync.baseSha));
+        }
       } else if (!existingPr && !sourcePlan) {
         throw new PlanHold('evidence', 'Restore the source claim bound to the exact independently accepted Plan before candidate review.');
       }
@@ -2774,9 +2781,10 @@ export function defineAutonomousWorkflow({
             (item ? firstBuild || itemEvidence.outcomes.get(itemEvidence.writes.at(-1)?.ordinal)?.status === 'no-effect' : !legacyWrite);
           const needsPlan = Boolean(activeContext?.revision) || unpublished && (noCandidate || nextTask === 'implement' || nextTask === 'resume-source');
           if (needsPlan) {
-            acceptedPlan = await planReview.ensure(await planInputs(baseSha));
+            const interruptedBuild = nextTask === 'resume-source' && recoveredSource?.checkpoint.interruptedBuild;
+            if (!interruptedBuild) acceptedPlan = await planReview.ensure(await planInputs(baseSha));
             if (publishPlan && !planUrl) {
-              const verifyPlan = async () => planReview.verify(await planInputs(baseSha));
+              const verifyPlan = async () => planReview.verify(await planInputs(baseSha, interruptedBuild));
               const plan = await verifyPlan();
               const bounded = Boolean(planReview.handoff);
               const marker = `<!-- workloom:v2-plan:${scope.issue} -->`;
@@ -2912,7 +2920,8 @@ export function defineAutonomousWorkflow({
               }
             }
             if (await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha &&
-                !(nextTask === 'resolve-conflicts' && ownedConflict)) {
+                !(nextTask === 'resolve-conflicts' && ownedConflict) &&
+                !(nextTask === 'resume-source' && recoveredSource?.checkpoint.interruptedBuild)) {
               if (nextTask === 'resolve-conflicts') candidateHold('Target base changed during conflict resolution; reconcile the pending merge before a repair.');
               lastBlocker = 'Target base changed before source dispatch; syncing before deciding on corrections.';
               continue;
@@ -2920,10 +2929,14 @@ export function defineAutonomousWorkflow({
             const ordinal = isBuild && firstBuild ? 0 : repairs.consumed + 1;
             await reality.verifyWorktree(checkout);
             await requireUnchangedCheckout(wt, baseSha, 'source dispatch');
-            if (needsPlan) acceptedPlan = planReview.verify(await planInputs(baseSha));
+            if (needsPlan) acceptedPlan = planReview.verify(await planInputs(baseSha,
+              nextTask === 'resume-source' && recoveredSource?.checkpoint.interruptedBuild));
             if (nextTask === 'resume-source') {
+              const native = recoveredSource.checkpoint.interruptedBuild
+                ? await readRecoveryAttempt(ctx.session.workflow, ctx.runId, workflowV2Name) : undefined;
               const latest = await inspectSourceRecovery({ journal, item, io: reality, scope, signal: ctx.signal, evidence: itemEvidence,
-                local: await readCheckout(baseSha), pr, replayRunIds: [ctx.runId, item.predecessor].filter(Boolean) });
+                local: await readCheckout(baseSha), native, pr, admission: args.admission,
+                replayRunIds: [ctx.runId, item.predecessor].filter(Boolean) });
               if (latest.reason || !latest.checkpoint || digest(latest.checkpoint) !== digest(recoveredSource.checkpoint) ||
                   needsPlan && planReview.verifiedRevision !== latest.write.planRevision ||
                   !needsPlan && dispatchInputs !== latest.write.inputs) {
@@ -3207,7 +3220,7 @@ export function defineAutonomousWorkflow({
         if (!pr && !hasAuthoredCandidate(wt)) {
           throw new PlanHold('checkout', 'No attributable authored candidate exists to validate or publish.');
         }
-        if (item && pr && await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha) {
+        if (item && (pr || candidateRead(interruptedBuildKey)) && await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha) {
           if (++targetRefreshes >= integrationRefreshLimit) candidateHold('Target kept moving after integration; reconcile before another write.');
           continue;
         }
