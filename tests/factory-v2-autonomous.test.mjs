@@ -15,7 +15,7 @@ import { checkFreshV2Admission, createV2RequestAuthority, factoryCommandName, gu
 import { issueAcceptance } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { createFeedbackLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/feedback.mjs';
 import { integrationScope } from '../com.github.copilot/extensions/factory-draft-runner/v2/base-integration.mjs';
-import { batchForMember, issueIdentity } from '../com.github.copilot/extensions/factory-draft-runner/v2/batch.mjs';
+import { batchForMember, checkBatchPrerequisites, issueIdentity } from '../com.github.copilot/extensions/factory-draft-runner/v2/batch.mjs';
 import { checkoutFingerprint } from '../com.github.copilot/extensions/factory-draft-runner/v2/decision.mjs';
 import { fenceResetBatch, fenceResetRun, resetRunFence, resetRunRetired } from '../com.github.copilot/extensions/factory-draft-runner/v2/reset-fence.mjs';
 import { deliveryLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
@@ -3151,11 +3151,14 @@ function dependencyBatchFixture(t, selection, options = {}) {
       },
     } });
   }
+  const dependencyReader = options.dependencyExec && createReality({ host: 'github.com', repository: 'octo/demo',
+    exec: options.dependencyExec });
   const realityFactory = (scope) => ({
     ...byIssue.get(scope.issue)?.io,
     async readIssue(issue) { return { ...byIssue.get(issue)?.issue }; },
     async readBatchIssue(issue) { return { ...byIssue.get(issue)?.issue }; },
     async readBatchPrerequisites(issue) {
+      if (dependencyReader) return dependencyReader.readBatchPrerequisites(issue);
       if (options.unknown === issue) throw new Error('Blocked-by API unavailable');
       return options.dependencies?.[issue] ?? [];
     },
@@ -3653,6 +3656,100 @@ test('#232 batch preflight prevents invalid, cyclic, unavailable and externally 
     assert.deepEqual(h.launches, []);
     assert.deepEqual(h.effects, []);
     assert.deepEqual(h.worktrees, []);
+  });
+});
+
+test('#309 blocked-by retries require a complete fresh response before native admission', async (t) => {
+  const relation = { html_url: `${PUBLIC_ROOT}/issues/999`, number: 999,
+    repository_url: 'https://api.github.com/repos/octo/demo' };
+  const failure = (stderr, stdout = '') => Object.assign(new Error('private process error'), { code: 1, exited: true, stderr, stdout });
+  const dispatch = (file, args) => {
+    assert.equal(file, 'gh');
+    const endpoint = /^repos\/octo\/demo\/issues\/(\d+)\/dependencies\/blocked_by\?per_page=100$/.exec(args[3]);
+    assert.ok(endpoint);
+    assert.deepEqual(args, ['api', '--hostname', 'github.com', endpoint[0], '--method', 'GET', '--paginate', '--slurp']);
+    return Number(endpoint[1]);
+  };
+  const transient = failure('gh: private response text (HTTP 503)', '[[]]');
+  for (const [name, read, reason, count] of [
+    ['recovered', (call) => { if (call === 1) throw transient; return '[[]]'; }, null, 2],
+    ['recovered with a blocker', (call) => {
+      if (call === 1) throw transient;
+      return JSON.stringify([[relation]]);
+    }, /\/issues\/999/, 3],
+    ['exhausted', () => { throw transient; }, /after three read attempts/, 3],
+    ['denied', () => { throw failure('gh: private response text (HTTP 403)'); }, /denied access/, 1],
+    ['throttled', () => { throw failure('gh: API rate limit exceeded (HTTP 403)'); }, /rate-limited/, 1],
+    ['missing', () => { throw failure('gh: private response text (HTTP 404)'); }, /HTTP 404/, 1],
+    ['unknown', () => { throw failure('gh: private response text'); }, /unclassified reason/, 1],
+    ['malformed JSON', () => '[private response text', /malformed or incomplete/, 1],
+    ['incomplete pagination', () => '[[],[]]', /malformed or incomplete/, 1],
+    ['invalid identity', () => JSON.stringify([[{ ...relation, repository_url: 123 }]]), /inconsistent or duplicate/, 1],
+  ]) await t.test(name, async (t) => {
+    let calls = 0;
+    const h = dependencyBatchFixture(t, '227 228', { async dependencyExec(file, args) {
+      return { stdout: dispatch(file, args) === 227 ? read(++calls) : '[[]]' };
+    } });
+    if (!reason) {
+      const started = await h.start();
+      assert.equal(started.activeIssue, 227);
+      assert.deepEqual(h.launches.map(([issue]) => issue), [227]);
+      assert.ok(calls >= count);
+    } else if (name === 'recovered with a blocker') {
+      assert.match((await h.start()).reason, reason);
+    } else {
+      await assert.rejects(h.start(), (error) => {
+        assert.match(error.message, reason);
+        assert.doesNotMatch(error.message, /private|gh api/);
+        return true;
+      });
+    }
+    if (reason) {
+      assert.equal(calls, count);
+      assert.deepEqual(h.launches, []);
+      assert.deepEqual(h.worktrees, []);
+      assert.deepEqual(h.effects, []);
+    }
+  });
+  await t.test('cancellation during backoff prevents any further read', async () => {
+    const abort = new AbortController();
+    let calls = 0;
+    const io = createReality({ host: 'github.com', repository: 'octo/demo', async exec(file, args) {
+      assert.equal(dispatch(file, args), 227);
+      if (++calls === 1) setTimeout(() => abort.abort(), 10);
+      throw Object.assign(new Error('private process timeout'), { killed: true });
+    } });
+    const batch = { host: 'github.com', repository: 'octo/demo', base: 'main', issues: [{ issue: 227 }] };
+    await assert.rejects(checkBatchPrerequisites(batch, batch.issues[0], [], () => ({
+      ...io, async readBatchIssue() { return { number: 227, url: `${PUBLIC_ROOT}/issues/227`, body: '', state: 'open' }; },
+    }), abort.signal), { name: 'AbortError' });
+    assert.equal(calls, 1);
+  });
+  await t.test('a settled pre-Build hold recovers in the same batch slot', async (t) => {
+    let failRead = false, calls = 0;
+    const h = dependencyBatchFixture(t, '227 228', { async dependencyExec(file, args) {
+      if (dispatch(file, args) === 227) {
+        if (failRead) throw failure('gh: private response text (HTTP 403)');
+        if (++calls === 1) throw transient;
+      }
+      return { stdout: '[[]]' };
+    } });
+    const start = await h.start();
+    failRead = true;
+    const stopped = await h.finish(start.runId, () => assert.fail('No worker can run without dependency evidence'));
+    assert.equal(stopped.status, 'blocked', stopped.blocker);
+    assert.match(stopped.blocker, /execution authority.*#227: GitHub denied access/);
+    assert.deepEqual(h.worktrees, []);
+    assert.deepEqual(h.effects, []);
+    failRead = false;
+    calls = 0;
+    const resumed = await h.invoke({ action: 'resume', continuationTarget: '227' });
+    assert.equal(resumed.activeIssue, 227, resumed.reason);
+    assert.deepEqual(resumed.pending, [228]);
+    assert.equal(resumed.recoveredFrom, start.runId);
+    assert.deepEqual(h.launches.map(([issue]) => issue), [227, 227]);
+    assert.equal(h.runs.get(resumed.runId).args.repairItem.key, h.runs.get(start.runId).args.repairItem.key);
+    assert.equal(calls, 2);
   });
 });
 

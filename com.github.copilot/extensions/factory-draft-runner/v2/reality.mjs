@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rename, rmdir, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
 import { parseFactoryRouting, validateValidationPolicy } from '../../../../skills/factory/scripts/phase-config.mjs';
@@ -18,6 +19,39 @@ const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
 const validationsInFlight = new Set();
 const otherGitOperations = ['CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'MERGE_AUTOSTASH',
   'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_START', 'index.lock'];
+
+const dependencyReadReasons = {
+  transient: 'GitHub or its connection remained unavailable after three read attempts',
+  access: 'GitHub denied access; verify the current account and repository access',
+  throttled: 'GitHub rate-limited the request; wait for the limit to reset',
+  missing: 'GitHub returned HTTP 404; verify endpoint availability and issue access',
+  format: 'GitHub returned malformed or incomplete dependency pages',
+  identity: 'GitHub returned inconsistent or duplicate dependency identities',
+  cli: 'GitHub CLI could not be started',
+  unknown: 'the GitHub CLI read failed for an unclassified reason',
+};
+
+export class DependencyReadError extends Error {
+  constructor(kind) {
+    super(dependencyReadReasons[kind] ?? dependencyReadReasons.unknown);
+  }
+}
+
+function classifyDependencyRead(error) {
+  if (error?.killed === true) return 'transient';
+  if (['ENOENT', 'EACCES', 'EPERM'].includes(error?.code) && !error.exited) return 'cli';
+  if (!error?.exited || error.code !== 1 || typeof error.stderr !== 'string') return 'unknown';
+  const stderr = error.stderr.trim();
+  const http = /^gh: [^\r\n]* \(HTTP ([1-5]\d{2})\)$/m.exec(stderr)?.[1];
+  if (http === '429' || http === '403' && /\b(?:rate limit|abuse detection)\b/i.test(stderr)) return 'throttled';
+  if (http === '401' || http === '403' || /^To get started with GitHub CLI, (?:please )?run:\s*gh auth login\b/.test(stderr)) return 'access';
+  if (http === '404') return 'missing';
+  if (['408', '500', '502', '503', '504'].includes(http) ||
+      !http && /\b(?:connection reset by peer|connection timed out|TLS handshake timeout|temporary failure in name resolution|Client\.Timeout exceeded)\b|:\s*(?:unexpected )?EOF$/m.test(stderr)) {
+    return 'transient';
+  }
+  return 'unknown';
+}
 const gitBlobHash = (bytes) => createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 function lfBlobFromCrlf(bytes) {
   const raw = bytes.toString('latin1');
@@ -259,21 +293,36 @@ export function createReality({
   }
 
   async function readBatchPrerequisites(issue, signal) {
-    const pages = await ghApi(`${repoRoot}/issues/${issue}/dependencies/blocked_by?per_page=100`,
-      { paginate: true, rawPages: true, signal });
-    if (pages.some((page) => !Array.isArray(page) || pages.length > 1 && !page.length)) {
-      throw new Error('Incomplete paginated GitHub blocked-by relationships.');
+    const endpoint = `${repoRoot}/issues/${issue}/dependencies/blocked_by?per_page=100`;
+    let stdout;
+    for (const wait of [250, 750, null]) {
+      signal?.throwIfAborted();
+      try {
+        ({ stdout } = await exec('gh', ['api', '--hostname', host, endpoint, '--method', 'GET', '--paginate', '--slurp'],
+          { signal, timeout: 12_000 }));
+        break;
+      } catch (error) {
+        signal?.throwIfAborted();
+        const kind = classifyDependencyRead(error);
+        if (kind !== 'transient' || wait === null) throw new DependencyReadError(kind);
+        await delay(wait, undefined, { signal });
+      }
     }
+    signal?.throwIfAborted();
+    let pages;
+    try { pages = JSON.parse(stdout); } catch { throw new DependencyReadError('format'); }
+    if (!Array.isArray(pages) || !pages.length || pages.some((page) =>
+      !Array.isArray(page) || page.length > 100 || pages.length > 1 && !page.length)) throw new DependencyReadError('format');
     const seen = new Set();
     return pages.flat().map((item) => {
       const match = typeof item?.html_url === 'string' &&
         /^https:\/\/([^/]+)\/([^/]+\/[^/]+)\/issues\/([1-9]\d*)$/i.exec(item.html_url);
       const target = match && parseGitHubRemote(`https://${match[1]}/${match[2]}`);
       if (!target || target.host !== host || item.pull_request || !Number.isSafeInteger(item.number) ||
-          item.number !== Number(match[3]) || item.repository_url?.toLowerCase() !==
+          item.number !== Number(match[3]) || typeof item.repository_url !== 'string' || item.repository_url.toLowerCase() !==
             `${host === 'github.com' ? 'https://api.github.com' : `https://${host}/api/v3`}/repos/${target.repository}` ||
           seen.has(item.html_url.toLowerCase())) {
-        throw new Error('Inconsistent canonical GitHub blocked-by relationship.');
+        throw new DependencyReadError('identity');
       }
       seen.add(item.html_url.toLowerCase());
       return { ...target, issue: item.number };
