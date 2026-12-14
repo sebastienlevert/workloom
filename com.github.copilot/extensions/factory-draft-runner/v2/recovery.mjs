@@ -3,6 +3,7 @@ import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { readBaseIntegrations, settleUnlaunchedIntegration, unlaunchedIntegration, verifyOwnedIntegration } from './base-integration.mjs';
 import { deliveryLedger, issueAcceptance, outstandingDelivery, readItemEvidence } from './evidence.mjs';
 import { inspectSourceRecovery, noEffectRepairKey, pendingTestExecution, sourcePlanState } from './source-recovery.mjs';
+import { historicalReview, preparedReview, reviewIntentKey, reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
 
 export class RecoveryHold extends Error {
   constructor(message, kind = 'held') {
@@ -135,11 +136,12 @@ export async function reconcileCandidatePublication({ journal, item, scope, io, 
   }
 }
 
-async function observeCommentPublications({ journal, item, scope, io, pr, signal, observations }) {
+async function observeCommentPublications({ journal, item, scope, io, pr, native, evidence, signal, observations }) {
   const pattern = /^(plan-publication|review-intent|proof-intent):/;
   for (const key of journal.keysWithPrefix(`${item.key}:`)) {
     const kind = pattern.exec(key.slice(item.key.length + 1))?.[1]?.split('-')[0];
-    if (!kind || key.endsWith(':published') || journal.read(`${key}:published`)) continue;
+    if (!kind || key.endsWith(':published') || kind === 'review' && !reviewIntentKey.test(key.slice(item.key.length + 1)) ||
+        journal.read(`${key}:published`)) continue;
     const intent = journal.read(key);
     const number = kind === 'plan' ? scope.issue : pr?.number;
     const marker = kind === 'plan' ? `<!-- workloom:v2-plan:${number} -->` : intent?.marker;
@@ -148,8 +150,28 @@ async function observeCommentPublications({ journal, item, scope, io, pr, signal
     requireEvidence(number && /^[a-f0-9]{64}$/.test(bodyHash ?? '') &&
       (kind === 'plan' || new RegExp(`^<!-- workloom:v2-${kind}:[a-f0-9]{64} -->$`).test(marker ?? '')),
     unresolved, 'unresolved-effect');
-    const ref = kind === 'review' ? await io.findPublishedReview?.({ pr: number, headSha: pr.headSha, marker, bodyHash, signal }) :
+    if (kind === 'review' && historicalReview(journal, key, intent)) continue;
+    const panel = kind === 'review' && validateReviewIntent(key.slice(item.key.length + 1), intent, evidence.panels);
+    const index = panel && evidence.candidatePanels.get(panel.sequence);
+    const bound = panel && panel.pr === pr.number && pr.headSha === panel.headSha && ownsPr(scope, pr) &&
+      pr.state === 'open' && pr.isDraft === true && index?.coverage && !index.corrupt;
+    if (kind === 'review' && intent.prepared) requireEvidence(bound && preparedReview(journal, item.key, intent, panel, index),
+      unresolved, 'unresolved-effect');
+    const ref = kind === 'review' ? await io.findPublishedReview?.({ pr: number, headSha: pr.headSha, marker, bodyHash,
+      strict: Boolean(bound), signal }) :
       await io.findPublishedProof?.({ number, marker, bodyHash, signal });
+    if (kind === 'review' && ref === null && bound && native.status === 'halted' && native.liveAgentCount === 0 &&
+        !native.failureMismatch && providerDisconnected(native.failure, native.runId)) {
+      const target = await io.readRemoteRef(scope.base, signal);
+      if (target !== panel.baseSha && /^[a-f0-9]{40}$/.test(target ?? '') &&
+          await io.isAncestor({ worktree: scope.worktree, fromSha: panel.baseSha, toSha: target, signal }) &&
+          await io.readRemoteRef(scope.base, signal) === target) {
+        const receipt = { intent: digest(intent), panel: digest(panel), target };
+        observations.push(() => settleReceipt(journal, `${key}:historical`, receipt, unresolved));
+        continue;
+      }
+      if (target === panel.baseSha && intent.prepared && !reviewWasLaunched(journal, key, intent)) continue;
+    }
     requireEvidence(ref && (kind === 'review' || ref.hash === bodyHash) &&
       await io.verifyPublication({ kind, number, headSha: pr?.headSha, ref, signal }), unresolved, 'unresolved-effect');
     observations.push(() => settleReceipt(journal, `${key}:published`, ref, unresolved));
@@ -227,7 +249,7 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
       requireEvidence(!effect || unlaunchedIntegration(effect),
         'A base integration has an unresolved write; explicitly reconcile it.', 'unresolved-effect');
     }
-    await observeCommentPublications({ journal, item, scope, io, pr, signal, observations });
+    await observeCommentPublications({ journal, item, scope, io, pr, native, evidence, signal, observations });
     const firstPublication = journal.read(`${item.key}:batch-publication-intent`);
     if (firstPublication && !published) {
       const { headSha, baseSha } = firstPublication;

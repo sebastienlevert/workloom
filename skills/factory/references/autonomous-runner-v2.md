@@ -75,6 +75,13 @@ evidence; unknown writes are reconciled, not repeated.
 After provider registration, Factory checks a bounded page of this session's
 own runs once. A provider-disconnected halt needs native resume eligibility,
 verified zero live workers and current authority to resume automatically.
+For versioned candidate Review, Factory retains the exact prepared publication
+and panel, then records dispatch immediately before the GitHub write. An
+unlaunched publication can reuse the sealed review without rerunning the
+reviewer. A launched or legacy unknown write is never retried on the same
+candidate. When a verified target fast-forwards, an attributable prior advisory
+intent with complete readback may be recorded as historical (not as delivered).
+Factory then evaluates the new candidate without replaying the old review.
 For the exact final candidate verdict validation hold, Factory can also
 admit one same-item successor for the active batch member. The original
 attempt must be settled, the owned draft still open at the retained head,

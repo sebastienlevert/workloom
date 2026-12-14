@@ -1845,27 +1845,44 @@ export function createReality({
     return { id, url, hash: digest(body) };
   }
 
-  async function findPublishedReview({ pr, headSha, marker, bodyHash, signal }) {
+  function strictReviewMatch(reviews, marker, matchesReview) {
+    if (!Array.isArray(reviews) || reviews.some((row) => !Number.isSafeInteger(row?.id) ||
+      typeof row.state !== 'string' || row.body !== null && typeof row.body !== 'string') ||
+      new Set(reviews.map(({ id }) => id)).size !== reviews.length) {
+      throw new Error('Complete review publication readback could not be verified.');
+    }
+    const marked = reviews.filter(({ body }) => body?.includes(marker));
+    if (marked.length > 1 || marked.length === 1 && !matchesReview(marked[0])) {
+      throw new Error('Review publication readback is duplicate or contradictory.');
+    }
+    return marked;
+  }
+
+  async function findPublishedReview({ pr, headSha, marker, bodyHash, strict = false, signal }) {
     const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal });
-    const matching = reviews.filter((entry) => typeof entry.body === 'string' &&
+    const matchesReview = (entry) => typeof entry.body === 'string' &&
       entry.body.startsWith(`${marker}\n`) && digest(entry.body.slice(marker.length + 1)) === bodyHash &&
-      entry.commit_id === headSha && entry.state === 'COMMENTED' && matchesPublication(entry, entry.body));
+      entry.commit_id === headSha && entry.state === 'COMMENTED' && matchesPublication(entry, entry.body);
+    const matching = strict ? strictReviewMatch(reviews, marker, matchesReview) : reviews.filter(matchesReview);
     if (matching.length !== 1) return null;
     const { id, html_url: url, body } = matching[0];
     return { id, url, hash: digest(body) };
   }
 
-  async function postReviewIdempotent({ pr, headSha, marker, body, verify = false, reconcileOnly = false, signal }) {
+  async function postReviewIdempotent({ pr, headSha, marker, body, verify = false, reconcileOnly = false, beforeWrite, signal }) {
     const safeBody = `${marker}\n${sanitizeText(body)}`;
     const matchesReview = (review) => review?.commit_id === headSha &&
       review.state === 'COMMENTED' && matchesPublication(review, safeBody);
     const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal });
-    const existing = reviews.find((r) => verify ? matchesReview(r) : r.commit_id === headSha &&
-      r.state === 'COMMENTED' && typeof r.body === 'string' && r.body.includes(marker));
+    const existing = beforeWrite ? strictReviewMatch(reviews, marker, matchesReview)[0]
+      : reviews.find((r) => verify ? matchesReview(r) : r.commit_id === headSha &&
+        r.state === 'COMMENTED' && typeof r.body === 'string' && r.body.includes(marker));
     if (existing) {
       return { id: existing.id, url: existing.html_url, reused: true };
     }
     if (reconcileOnly) throw new Error('Review publication outcome is unverified; no write was replayed.');
+    await beforeWrite?.();
+    signal?.throwIfAborted();
     const posted = await ghApi(`${repoRoot}/pulls/${pr}/reviews`, {
       method: 'POST',
       body: { commit_id: headSha, event: 'COMMENT', body: safeBody },
