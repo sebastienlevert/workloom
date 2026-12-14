@@ -105,6 +105,13 @@ reconcile that repair as having no source effect. It resumes the same run and
 batch slot at Test, without replaying Build or refunding the interrupted
 repair. A still-failing Test can authorize a new repair within the remaining
 budget. Changed source or ambiguous effects still hold.
+
+If the initial Build was interrupted in an unpublished batch worktree, Factory
+can resume in Address without replaying Build. It verifies the exact settled
+worker, starting checkout, retained Plan and a bounded partial-source snapshot.
+The snapshot is not an acceptance or a commit. Factory rechecks the saved bytes
+before dispatch, and any forward target is integrated before Test and delivery.
+Staged, unsupported, changed or competing effects still hold.
 If the exact Plan draft survived but its first critique never reached the
 dispatch fence, Factory reviews that draft without rerunning the planner or
 charging another Plan round. A draft on stale inputs cannot close the gate.

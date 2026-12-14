@@ -6,6 +6,7 @@ const clean = (wt) => !wt.dirtyFiles.length && !wt.conflictFiles.length && !wt.m
 const same = (a, b) => a != null && b != null && digest(a) === digest(b);
 export const sourceCheckpointKey = (ordinal) => `source-checkpoint:v1:${ordinal}`;
 export const noEffectRepairKey = (ordinal) => `source-no-effect:v1:${ordinal}`;
+export const interruptedBuildKey = 'interrupted-build-partial:v1';
 export const ownerSourceAdoptionKey = 'owner-source-adoption:v1';
 export const inlineRescueKey = 'inline-source-rescue:v1';
 
@@ -161,6 +162,55 @@ export function sourceSnapshot(wt) {
     headTree: wt.headTree, baseTree: wt.baseTree };
 }
 
+async function inspectInterruptedBuild({ journal, item, evidence, write, io, scope, checkout, local, native, replayRunIds, admission, target }) {
+  const retained = journal.read(`${item.key}:${interruptedBuildKey}`);
+  const start = journal.read(`${item.key}:starting-checkout`);
+  const created = journal.read(`${item.key}:batch-created-checkout`);
+  const acceptance = journal.read(`${item.key}:acceptance`);
+  const authority = admission?.request;
+  if (!authority?.batchId || !authority.sessionId || !authority.id || !acceptance?.hash ||
+      created?.worktree !== scope.worktree || created.branch !== scope.branch ||
+      write.ordinal !== 0 || evidence.writes.length !== 1 || write.label !== 'v2:build:batch-0:implement' ||
+      write.protocol !== 1 || write.integration || write.prHead !== null || write.authored !== false ||
+      ![write.baseSha, write.headSha, write.headTree, write.baseTree].every(sha) ||
+      !/^[a-f0-9]{64}$/.test(write.identity ?? '') || !/^[a-f0-9]{64}$/.test(write.planRevision ?? '') ||
+      !same(journal.read(`${item.key}:source-intent:v1:0:${digest(write)}`), write) ||
+      start?.authored !== false || start.headSha !== write.headSha || start.headTree !== write.headTree ||
+      start.checkout !== write.checkout ||
+      !local.dirtyFiles.length || local.mergeHead || local.conflictFiles.length ||
+      local.headSha !== write.headSha || local.headTree !== write.headTree || local.baseTree !== write.baseTree ||
+      local.branch !== scope.branch || !local.dirtyFingerprint || !io.inspectDirtyRescue ||
+      journal.read(`${item.key}:${inlineRescueKey}`) ||
+      journal.keysWithPrefix(`${item.key}:`).some((key) =>
+        /^(?:sync:|base-integration:|candidate-publication:|batch-publication-intent$|batch-published-pr$|test(?:-execution)?:)/.test(key.slice(item.key.length + 1))) ||
+      !/^(?:independent Plan acceptance|consolidated Plan handoff|bounded Plan handoff) recorded/.test(
+        sourcePlanState(journal, item, write, write.baseSha))) return;
+  if (native?.runId !== write.runId || native.liveAgentCount !== 0 ||
+      !Number.isSafeInteger(native.attempt) || !Number.isSafeInteger(native.revision)) return;
+  const worker = replayRunIds ? retained?.worker : readSourceWorker(native, write, ['cancelled', 'failed']);
+  if (!worker || (replayRunIds
+    ? !replayRunIds.includes(write.runId) || native.status !== 'running' || native.attempt <= retained.attempt
+    : native.status !== 'halted' || native.failureMismatch || native.failure?.type !== 'workflow_provider_disconnected' ||
+      native.failure.runId !== write.runId || retained && (native.attempt !== retained.attempt || native.revision !== retained.revision))) return;
+  if (!sha(target) || target !== write.baseSha &&
+      !await io.isAncestor({ ...checkout, fromSha: write.baseSha, toSha: target })) return;
+  const readBranch = io.readResetPublishedBranch ?? io.readPublishedBranch;
+  if (await readBranch(checkout)) return;
+  const preview = await io.inspectDirtyRescue({ ...checkout, baseSha: write.baseSha }).catch((error) => {
+    checkout.signal?.throwIfAborted();
+    if (error?.name === 'AbortError') throw error;
+  });
+  if (!preview?.paths?.length || preview.fixture || preview.snapshot?.identity !== write.identity ||
+      !same(preview.snapshot, sourceSnapshot({ ...local, identity: write.identity })) ||
+      await io.readRemoteRef(scope.base, checkout.signal) !== target) return;
+  const witness = { version: 1, status: 'partial', interruptedBuild: true,
+    write: digest(write), scope: digest(scope), authority: digest(authority), acceptance: acceptance.hash,
+    attempt: retained?.attempt ?? native.attempt, revision: retained?.revision ?? native.revision,
+    worker, snapshot: preview.snapshot, inventory: digest(preview.paths) };
+  if (retained && !same(retained, witness)) return;
+  return witness;
+}
+
 async function inspectNoEffectRepair({ journal, item, evidence, write, io, checkout, local, native, replayRunIds }) {
   if (!/^v2:address:batch-[1-9]\d*:fix-tests$/.test(write.label ?? '') || write.protocol !== 1 ||
       write.ordinal < 1 || write.prHead !== null || write.integration || !write.authored ||
@@ -256,6 +306,11 @@ export async function inspectSourceRecovery({ journal, item, io, scope, signal, 
     local.headSha === write.headSha ? 'clean starting HEAD retained' : 'local commit retained';
   const hold = (reason) => ({ reason: `Discover: interrupted ${phase}, source batch ${write.ordinal}; ${plan}; ${state}. ${reason}` });
   const checkpoint = journal.read(`${item.key}:${sourceCheckpointKey(write.ordinal)}`);
+  if (!adoption && write === last && uncertain.length <= 1 && (!outcome || outcome.status === 'partial') && !pr && !checkpoint) {
+    const partial = await inspectInterruptedBuild({ journal, item, evidence, write, io, scope, checkout, local,
+      native, replayRunIds, admission, target });
+    if (partial) return { write, checkpoint: partial, local, next: 'continue the retained partial Build in Address' };
+  }
   if (write === last && uncertain.length === 1 && !outcome && !pr && !checkpoint) {
     const witness = await inspectNoEffectRepair({ journal, item, evidence, write, io, checkout, local, native, replayRunIds });
     if (witness) return { write, checkpoint: witness, local, next: 'rerun Test without replaying the interrupted repair' };

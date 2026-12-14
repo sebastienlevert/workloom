@@ -3379,6 +3379,26 @@ function dependencyBatchFixture(t, selection, options = {}) {
     const io = realityFactory();
     byIssue.set(issue, { issue: issueValue, state, io: {
       ...io,
+      ...(options.partialBuild && {
+        async isAncestor(params) {
+          return !options.partialBuild.diverged && io.isAncestor(params);
+        },
+        async syncBase(params) {
+          if (state.baseSha === tip) return io.syncBase(params);
+          assert.equal(state.dirtyFiles.length, 0, 'Integrate only after the recovered source has settled');
+          state.baseSha = tip;
+          state.headSha = HEAD_SHA_2;
+          return { status: 'merged', baseSha: tip, headSha: state.headSha, conflictFiles: [] };
+        },
+        async inspectDirtyRescue({ baseSha }) {
+          const wt = await io.worktreeState();
+          if (!wt.dirtyFiles.length || wt.dirtyFiles.some((entry) => !entry.startsWith(' M '))) throw new Error('Unsupported source');
+          return { baseSha, paths: wt.dirtyFiles.map((entry) => entry.slice(3)),
+            fixture: options.partialBuild.fixture,
+            snapshot: { identity: digest('test repair checkout'), checkout: checkoutFingerprint(wt),
+              headSha: wt.headSha, headTree: wt.headTree, baseTree: wt.baseTree } };
+        },
+      }),
       ...(options.baseRefresh && {
         async syncBase(params) {
           if (tip === state.baseSha || !state.pr) return io.syncBase(params);
@@ -3630,6 +3650,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
       if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
       if (label.startsWith('v2:build:')) {
         options.rescue?.beforeBuild?.({ label, native, issue: native.args.scope.issue });
+        options.partialBuild?.beforeBuild({ state, label, native, issue: native.args.scope.issue });
         options.testRepair?.built?.(native.args.scope.issue);
         options.finalReview?.built?.(native.args.scope.issue);
         buildHead(state);
@@ -4289,6 +4310,87 @@ test('#304 inline recovery keeps the original batch slot and never replays uncer
       assert.deepEqual(next.completed, [227]);
     });
   }
+});
+
+test('#322 provider ready recovers a stable partial initial Build in the same batch run', async (t) => {
+  for (const scenario of ['unchanged target', 'forward target', 'divergent target', 'source drift', 'staged change', 'fixture', 'foreign worker',
+    'live worker', 'published branch', 'missing intent']) await t.test(scenario, async (t) => {
+    const interruption = new DOMException('Provider disconnected', 'AbortError');
+    let builds = 0, addresses = 0, tests = 0;
+    const expectedBase = scenario === 'forward target' ? BASE_SHA_2 : BASE_SHA;
+    const h = dependencyBatchFixture(t, '227 228', { disconnected: true, argumentless: true, recovery: true,
+      partialBuild: {
+        diverged: scenario === 'divergent target',
+        fixture: scenario === 'fixture' ? { name: 'unverified-fixture' } : null,
+        beforeBuild({ state, label, native, issue }) {
+          if (issue !== 227) return;
+          assert.equal(++builds, 1);
+          const at = Date.now();
+          native.agents = [{ label, agentId: 'interrupted-build', runId: native.runId,
+            status: 'cancelled', startedAt: at, completedAt: at }];
+          state.dirtyFiles = [' M src/index.mjs'];
+          state.dirtyContent = 'preserved partial source';
+          throw interruption;
+        },
+      },
+      testRepair: {
+        validate(_issue, _state, params) {
+          tests++;
+          assert.equal(params.baseSha, expectedBase);
+          assert.equal(addresses, 1);
+          return { ok: true, passed: params.suite.commands.map(({ label }) => label) };
+        },
+        address({ label, state }) {
+          assert.equal(++addresses, 1);
+          assert.match(label, /:resume-source$/);
+          assert.equal(state.dirtyContent, 'preserved partial source');
+          state.dirtyFiles = [];
+          return { ...buildHead(state), sourceHead: HEAD_SHA_1 };
+        },
+      },
+    });
+    const run = await h.start();
+    await assert.rejects(h.finish(run.runId), (e) => e === interruption);
+    const native = h.runs.get(run.runId), { state } = h.byIssue.get(227), { key } = native.args.repairItem;
+    if (scenario === 'staged change') state.dirtyFiles = ['M  src/index.mjs'];
+    if (scenario === 'foreign worker') native.agents[0].runId = 'foreign';
+    if (scenario === 'published branch') state.publishedBranchHead = HEAD_SHA_1;
+    if (scenario === 'missing intent') rmSync(h.journal.pathFor(h.journal.keysWithPrefix(`${key}:source-intent:v1:`)[0]));
+    if (['forward target', 'divergent target'].includes(scenario)) h.moveTarget(BASE_SHA_2);
+    Object.assign(native, { status: 'halted', canResume: true, revision: 2, liveAgentCount: Number(scenario === 'live worker'),
+      failure: { type: 'workflow_provider_disconnected', runId: run.runId } });
+    h.reopen();
+    const [recovered, duplicate] = await Promise.all([h.recoverProvider(), h.recoverProvider()]);
+    assert.deepEqual(recovered, duplicate);
+    const witness = h.journal.read(`${key}:interrupted-build-partial:v1`);
+    if (!['unchanged target', 'forward target', 'source drift'].includes(scenario)) {
+      assert.deepEqual(h.resumes, [], JSON.stringify(recovered));
+      assert.equal(witness, undefined);
+      assert.deepEqual(h.effects, []);
+      return;
+    }
+    assert.deepEqual(h.resumes, [run.runId], recovered[0]?.reason);
+    assert.equal(witness.status, 'partial');
+    assert.equal(h.journal.read(`${key}:outcome:0`), undefined, 'Observation is not a Build outcome');
+    assert.equal(h.journal.read(`${key}:owner-source-adoption:v1`), undefined);
+    if (scenario === 'source drift') state.dirtyContent = 'changed after resume';
+    const result = await h.finish(run.runId);
+    if (scenario === 'source drift') {
+      assert.equal(result.status, 'blocked', result.blocker);
+      assert.equal(addresses + tests, 0, 'Reobservation must fail closed before another writer');
+      return;
+    }
+    assert.equal(result.status, 'merged', result.blocker);
+    assert.equal(result.repairs.consumed, 1, 'Only the new Address consumes a repair');
+    assert.equal(addresses, 1);
+    assert.equal(tests, 1);
+    assert.equal(h.forms.length, 1, 'Provider recovery did not ask for consent');
+    const next = await h.waitFor(async () => {
+      const current = await h.invoke({ action: 'status', batchId: run.batchId });
+      return current.activeIssue === 228 && current;
+    });
+    assert.deepEqual(next.completed, [227]);
+  });
 });
 
 test('#311 reconnect settles an unchanged interrupted test repair and keeps watching the original slot', async (t) => {
