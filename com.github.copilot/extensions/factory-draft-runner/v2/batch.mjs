@@ -3,7 +3,7 @@ import { digest, journalRecordFits } from '../journal.mjs';
 import { githubHost, githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { issueSelector, normalizeFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
-import { deliveryLedger, outstandingDelivery, readItemEvidence, verifiedTestExecution } from './evidence.mjs';
+import { deliveryLedger, outstandingDelivery, readItemEvidence, retainedReviewChain, verifiedTestExecution } from './evidence.mjs';
 import { RecoveryHold, resumeNativeAttempt, resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
 import { interruptedBuildKey, needsSourceRecovery, ownerSourceAdoptionKey, pendingTestExecution, sourceCheckpointKey,
   validOwnerSourceOutcome } from './source-recovery.mjs';
@@ -12,7 +12,7 @@ import { conflictObservationHold, integrationRefreshHold, integrationRefreshLimi
 import { DependencyReadError, publicationReadExhausted } from './reality.mjs';
 import { finalCandidateVerdictHold } from './candidate-review.mjs';
 import { correctionAdmission } from '../../../../skills/factory/scripts/correction-admission.mjs';
-import { inspectionFindingIds, inspectionHold, inspectionKey } from './correction-inspection.mjs';
+import { inspectionHold, inspectionKey, inspectionSelection } from './correction-inspection.mjs';
 import { resetBatchFence, resetBatchRetired, resetRunRetired } from './reset-fence.mjs';
 
 export class BatchHold extends Error {}
@@ -593,6 +593,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
         !outstandingDelivery(deliveryLedger(journal, active.scope).read()),
       'The settled hold has competing effects or does not identify the owned candidate.');
       let witness;
+      let claimKind = automaticKind;
       if (automaticKind === 'review') {
         requireEvidence(panel?.pr === result.pr && panel.headSha === result.headSha && panel.baseSha === result.baseSha &&
           retained && !retained.corrupt && !retained.coverage && !evidence.reviews.some(({ sequence }) => sequence === panel.sequence),
@@ -612,21 +613,27 @@ export function createBatchController({ session, journal, realityFactory, prepar
         const review = panel && evidence.candidateReviews.get(panel.sequence);
         const candidate = review?.round?.candidate;
         const gate = review && correctionAdmission(review.outstanding, [], { candidate });
-        const ids = gate?.action === 'inspect' && inspectionFindingIds(gate.missing, candidate);
+        const read = (key) => journal.read(`${item}:${key}`);
+        const chain = panel && retainedReviewChain(panel, read, evidence.panels, evidence);
+        const selection = gate?.action === 'inspect' && inspectionSelection({ findings: gate.missing, candidate,
+          panel, evidence, read });
+        const ids = selection?.ids;
+        if (selection?.carried) claimKind = 'carried-inspection';
         const held = result.heldCorrections;
         requireEvidence(panel?.pr === result.pr && panel.headSha === result.headSha && panel.baseSha === result.baseSha &&
-          retained?.coverage && !retained.corrupt && !evidence.rejectedReviews.has(panel.sequence) &&
+          retained?.coverage && !retained.corrupt && chain && !chain.some(({ panel }) => evidence.rejectedReviews.has(panel.sequence)) &&
           review?.coverage === retained.coverage && review.publication?.url === result.reviewUrl &&
           candidate?.headSha === panel.headSha && candidate.baseSha === panel.baseSha &&
           candidate.inputs === panel.inputs && candidate.patchHash === panel.patchHash &&
           ids && held?.disposition === 'inspect' && Array.isArray(held.findings) &&
           digest(ids) === digest(held.findings.map(({ id }) => id)) &&
           result.blocker === `Correction inspect: ${ids.map((id) => `${id}: missing verified classification.`).join(' ')}` &&
-          !journal.read(`${item}:${inspectionKey(candidate)}`), 'The legacy inspection hold does not match its sealed published review.');
+          !journal.read(`${item}:${inspectionKey(candidate)}`) && !journal.read(automaticRecoveryKey(item, claimKind)),
+        'The legacy inspection hold does not match an unattempted sealed published review.');
         const io = realityFactory({ ...batch, ...active.scope });
         requireEvidence(await io.verifyPublication({ kind: 'review', number: result.pr, headSha: result.headSha,
           ref: review.publication, signal }), 'The original held review publication could not be verified.');
-        witness = { panel: digest(panel), review: digest(review.publication), ids };
+        witness = { panel: digest(panel), review: digest(review.publication), ...selection };
       } else if (automaticKind === 'publication-read') {
         const io = realityFactory({ ...batch, ...active.scope });
         const local = await io.worktreeState({ ...active.scope, baseSha: result.baseSha, includeDirtyContent: true, signal });
@@ -677,7 +684,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
         readAdmission(active.scope, batch.request)?.runId === record.runId,
       'The original owner changed during automatic recovery.');
       if (reobserveConflict) settleObservedConflict(journal, item, checkpoint);
-      requireEvidence(journal.claim(automaticRecoveryKey(item, automaticKind),
+      requireEvidence(journal.claim(automaticRecoveryKey(item, claimKind),
         { runId: record.runId, attempt: current.attempt, ...witness }), 'Automatic recovery of this hold was already attempted.');
     }
     claimTransition(batch, active, record, 'successor', released);
@@ -1051,7 +1058,9 @@ export function createBatchController({ session, journal, realityFactory, prepar
     const batch = id && journal.read(batchKey(id));
     const kind = settledRecoveryKind(native.result?.blocker);
     if (!batch || resetBatchFence(journal, id) || batch.request.sessionId !== session.sessionId || record.releasedBatchMember ||
-        !kind || !record.repairItem || journal.read(automaticRecoveryKey(record.repairItem.key, kind))) return;
+        !kind || !record.repairItem) return;
+    const claimed = (type) => journal.read(automaticRecoveryKey(record.repairItem.key, type));
+    if (claimed(kind) && (kind !== 'inspection' || claimed('carried-inspection'))) return;
     const { active } = readBatchPosition(journal, batch);
     if (!active?.scope || active.issue !== record.scope.issue || readAdmission(active.scope, batch.request)?.runId !== record.runId) return;
     const state = await drive(batch, signal, `recover-${kind}`, active.issue, { kind, runId: record.runId, revision: native.revision });

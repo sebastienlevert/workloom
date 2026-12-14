@@ -1,23 +1,40 @@
 import { correctionClassification } from '../../../../skills/factory/scripts/correction-admission.mjs';
 import { digest } from '../journal.mjs';
-import { byteHash, explainFinding, validSourceSelector } from './evidence.mjs';
+import { byteHash, explainFinding, retainedReviewChain, validSourceSelector } from './evidence.mjs';
 import { classificationSchema } from './prompts.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
 export const inspectionHold = /^Correction inspect: [a-f0-9]{16}: missing verified classification\.(?: [a-f0-9]{16}: missing verified classification\.)*$/;
 const same = (a, b) => a != null && b != null && digest(a) === digest(b);
 
-export function inspectionFindingIds(findings, candidate) {
+export function inspectionSelection({ findings, candidate, panel, evidence, read }) {
   const ids = findings.map(({ id }) => id);
-  return ids.length > 0 && ids.length <= 12 && new Set(ids).size === ids.length &&
-    findings.every((finding) => /^[a-f0-9]{16}$/.test(finding.id) && finding.behavioral?.invariant &&
-      finding.classificationRequired && !finding.classification && !finding.classificationConflict && same(finding.candidate, candidate))
-    ? ids : null;
+  if (!ids.length || ids.length > 12 || new Set(ids).size !== ids.length || !findings.every((finding) =>
+    /^[a-f0-9]{16}$/.test(finding.id) && finding.behavioral?.invariant &&
+    finding.classificationRequired && !finding.classification && !finding.classificationConflict)) return;
+  const carried = [];
+  for (const finding of findings) {
+    if (same(finding.candidate, candidate)) continue;
+    const origin = evidence.panels.findLast((prior) => {
+      if (prior.sequence >= panel.sequence || prior.pr !== panel.pr) return false;
+      const review = evidence.candidateReviews.get(prior.sequence);
+      if (!review?.publication || !same(review.round?.candidate, finding.candidate) ||
+          !review.outstanding.some((old) => !old.classification && !old.classificationConflict &&
+            old.id === finding.id && old.identity === finding.identity && old.lens === finding.lens &&
+            old.text === finding.text && same(old.behavioral, finding.behavioral) && same(old.candidate, finding.candidate))) return false;
+      const chain = retainedReviewChain(prior, read, evidence.panels, evidence);
+      return chain && chain.every(({ panel: member }) => !evidence.rejectedReviews.has(member.sequence));
+    });
+    if (!origin) return;
+    const review = evidence.candidateReviews.get(origin.sequence);
+    carried.push({ id: finding.id, panel: digest(origin), outcome: review.outcome });
+  }
+  return { ids, ...(carried.length && { carried }) };
 }
 
 export const inspectionKey = (candidate) => `correction-inspection:v1:${digest(candidate)}`;
 
-export function inspectionRequest({ candidate, checkout, findings, ids }) {
+export function inspectionRequest({ candidate, checkout, findings, ids, carried = [] }) {
   const cp = Object.fromEntries(['headSha', 'baseSha', 'inputs', 'patchHash'].map((field) => [field, { type: 'string' }]));
   return {
     prompt: [
@@ -25,7 +42,8 @@ export function inspectionRequest({ candidate, checkout, findings, ids }) {
       `Echo candidate ${JSON.stringify(candidate)} exactly. Checkout for pinned Git reads: ${checkout}.`,
       'For each exact ID provide P0/P1 classification (source, receipt, or external), location, impact, untested, evidenceKind, source, and observation. Keep the existing severity and invariant. If evidence is insufficient, return an empty list.',
       'For source: use observed exact-head code evidence, a smallest correction and a decisive real-entry-point check. Include anchor {path,start,end,excerpt} for a range of at most 20 lines at the head; excerpt must be one exact line. For receipt/external: include missing, owner, and reopen. Do not infer a defect from absent evidence.',
-      ...findings.map(explainFinding),
+      ...(carried.length ? [`Carried IDs ${carried.map(({ id }) => id).join(', ')} are historical context only. Verify each on the current candidate; never reuse an old observation as current evidence.`] : []),
+      ...findings.map((finding) => `${explainFinding(finding)}\n  Review observation: ${JSON.stringify(finding.behavioral)}`),
     ].join('\n'),
     schema: { type: 'object', required: ['candidate', 'entries'], properties: {
       candidate: { type: 'object', required: Object.keys(cp), properties: cp },
@@ -40,8 +58,7 @@ export function inspectionRequest({ candidate, checkout, findings, ids }) {
 }
 
 export async function inspectClassifications({ result, candidate, findings, readSource }) {
-  const ids = inspectionFindingIds(findings, candidate);
-  if (!ids || !same(result?.candidate, candidate) || !Array.isArray(result.entries) || result.entries.length !== ids.length) return;
+  if (!same(result?.candidate, candidate) || !Array.isArray(result.entries) || result.entries.length !== findings.length) return;
   const verified = [];
   for (const finding of findings) {
     const matches = result.entries.filter((entry) => entry?.id === finding.id);

@@ -4901,6 +4901,105 @@ test('#326 Factory inspects missing classifications once and recovers only the e
   }
 });
 
+test('#332 provider ready recovers a mixed current and carried classification hold once', async (t) => {
+  for (const scenario of ['recover', 'rejected origin', 'missing origin', 'retained attempt', 'stale anchor']) {
+    await t.test(scenario, async (t) => {
+      const stop = new DOMException('Stop after observed Address dispatch', 'AbortError');
+      const excerpt = 'return evidenceRequired;';
+      const text = `${excerpt}\n`;
+      let builds = 0, calls = 0, addresses = 0, moved = false, recovering = false;
+      const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true,
+        baseRefresh: { reject: () => false },
+        finalReview: {
+          built() { assert.equal(++builds, 1); },
+          reply(prompt) {
+            const finding = moved ? 'P1: Dispatch can skip the evidence gate.' : 'P1: Progress can skip the evidence gate.';
+            const dispositions = [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) =>
+              ({ id, status: 'open', evidence: 'Still present on this candidate' }));
+            return { verdict: 'changes_requested', findings: [{ text: finding, lenses: ['engineering'] }], improvements: [],
+              dispositions,
+              observations: [{ finding, invariant: 'require-evidence', trigger: 'A request arrives without proof',
+                expected: 'Keep the gate closed', observed: 'Transition advances', evidence: 'Trace the evidence gate' }] };
+          },
+        },
+        testRepair: {
+          validate(_issue, _state, params) { return { ok: true, passed: params.suite.commands.map(({ label }) => label) }; },
+          address({ label }) { assert.equal(++addresses, 1); assert.match(label, /:fix-review$/); throw stop; },
+        },
+        correctionInspection: {
+          source(request) { return { ...request, text, rangeHash: byteHash(Buffer.from(text)) }; },
+          classify(prompt) {
+            calls++;
+            const candidate = JSON.parse(/Echo candidate (\{[^\n]+?\}) exactly\./.exec(prompt)[1]);
+            const ids = [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) => id);
+            assert.equal(ids.length, moved ? 2 : 1);
+            assert.equal(prompt.includes('are historical context only'), moved);
+            if (!recovering) return { candidate, entries: [] };
+            assert.equal(candidate.baseSha, BASE_SHA_2);
+            return { candidate, entries: ids.map((id, i) => ({ id, classification: {
+              severity: 'P1', kind: 'source', location: 'runtime.mjs:1', impact: 'Required evidence can be skipped',
+              untested: 'Alternate entry points', evidenceKind: 'observed', source: 'Gate at pinned head',
+              observation: 'Transition omits the evidence check', correction: 'Require evidence before transition',
+              check: 'Exercise a rejected transition',
+            }, anchor: { path: 'runtime.mjs', start: 1, end: 1,
+              excerpt: scenario === 'stale anchor' && i === 0 ? 'return oldEvidence;' : excerpt } })) };
+          },
+        },
+      });
+      const first = await h.start();
+      const initial = await h.finish(first.runId);
+      assert.match(initial.blocker, /^Correction inspect:/);
+      const { key } = h.runs.get(first.runId).args.repairItem;
+      const removeAttempt = (candidate) =>
+        rmSync(h.journal.pathFor(`${key}:correction-inspection:v1:${digest(candidate)}`));
+      const originalPanel = readItemEvidence(h.journal, key).panels.at(-1);
+      const original = readItemEvidence(h.journal, key).candidateReviews.get(originalPanel.sequence);
+      removeAttempt(original.round.candidate);
+      moved = true;
+      h.moveTarget(BASE_SHA_2);
+      h.reopen();
+      const [firstRecovery] = await h.recoverProvider();
+      assert.equal(firstRecovery.recovery, 'inspection-successor', firstRecovery.reason);
+      const mixed = await h.finish(firstRecovery.successorRunId);
+      assert.equal(mixed.status, 'blocked', mixed.blocker);
+      assert.equal(mixed.heldCorrections?.findings.length, 2, mixed.blocker);
+      const retained = readItemEvidence(h.journal, key);
+      const latest = retained.candidateReviews.get(retained.panels.at(-1).sequence);
+      assert.deepEqual(latest.outstanding[0], original.outstanding[0]);
+      assert.notDeepEqual(latest.round.candidate, original.round.candidate);
+      assert.equal(calls, 2);
+      if (scenario !== 'retained attempt') removeAttempt(latest.round.candidate);
+      if (scenario === 'rejected origin') h.journal.claim(`${key}:rejected-review:${original.sequence}`, { panelHash: digest(originalPanel) });
+      if (scenario === 'missing origin') rmSync(h.journal.pathFor(`${key}:review:${original.sequence}`));
+      h.reopen();
+      const [ready] = await h.recoverProvider();
+      if (!['recover', 'stale anchor'].includes(scenario)) {
+        assert.equal(h.launches.length, 2, ready?.reason);
+        assert.equal(addresses, 0);
+        return;
+      }
+      assert.equal(ready.recovery, 'inspection-successor', ready.reason);
+      assert.equal(ready.pr, mixed.pr);
+      assert.deepEqual(ready.pending, [228]);
+      assert.equal(h.forms.length, 1);
+      recovering = true;
+      if (scenario === 'recover') {
+        await assert.rejects(h.finish(ready.successorRunId), (e) => e === stop);
+        assert.equal(addresses, 1);
+      } else {
+        const held = await h.finish(ready.successorRunId);
+        assert.match(held.blocker, /^Correction inspect:/);
+        assert.deepEqual(held.repairs, mixed.repairs);
+        assert.equal(addresses, 0);
+        h.reopen();
+        await h.recoverProvider();
+        assert.equal(h.launches.length, 3);
+      }
+      assert.equal(calls, 3);
+    });
+  }
+});
+
 function addForceCommand(h, request) {
   h.events.push({ type: 'skill.invoked', id: `force-${h.events.length}`,
     data: { name: 'factory', pluginName: 'workloom', trigger: 'user-invoked', arguments: request } });

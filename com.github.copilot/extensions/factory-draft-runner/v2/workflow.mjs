@@ -26,7 +26,7 @@ import { assertIntegrationWitness, assertLiveIntegration, IntegrationTargetChang
   verifyOwnedIntegration } from './base-integration.mjs';
 import { resetAttemptAbandoned, resetBatchFence, resetRunFence } from './reset-fence.mjs';
 import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.mjs';
-import { inspectClassifications, inspectionFindingIds, inspectionKey, inspectionRequest } from './correction-inspection.mjs';
+import { inspectClassifications, inspectionKey, inspectionRequest, inspectionSelection } from './correction-inspection.mjs';
 import { verifiedTestExecution } from './evidence.mjs';
 import { historicalReview, preparedReview, reviewIntentKey, reviewIntentPrefix as candidateReviewIntentPrefix,
   reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
@@ -3778,8 +3778,10 @@ export function defineAutonomousWorkflow({
         let correctionGate = correctionAdmission(open, correctionHistory, correctionOptions);
         if (item && reviewedDispatch?.evidenceVersion === candidateEvidenceVersion && correctionGate.action === 'inspect' &&
             budgetAt(iter).remaining && !conflictSections.length && !blockedSections.length) {
-          const ids = inspectionFindingIds(correctionGate.missing, reviewedCandidate);
-          const key = ids && inspectionKey(reviewedCandidate);
+          const select = (evidence) => inspectionSelection({ findings: correctionGate.missing, candidate: reviewedCandidate,
+            panel: reviewedDispatch, evidence, read: candidateRead });
+          const selection = select(itemEvidence);
+          const key = selection && inspectionKey(reviewedCandidate);
           const attempt = key && candidateRead(key);
           const saved = attempt && candidateRead(`${key}:verified`);
           if (key && (!attempt || saved) && isCleanCheckout(wt) && verifyDurableCoverage?.() &&
@@ -3789,7 +3791,8 @@ export function defineAutonomousWorkflow({
             if (batchMember) await authorize('execute');
             verifyNotReset();
             ctx.signal?.throwIfAborted();
-            const binding = { candidate: reviewedCandidate, panel: digest(reviewedDispatch), review: digest(reviewRef), ids };
+            const { ids } = selection;
+            const binding = { candidate: reviewedCandidate, panel: digest(reviewedDispatch), review: digest(reviewRef), ...selection };
             let entries;
             if (saved) {
               if (saved.binding === digest(binding) && digest(attempt) === saved.binding &&
@@ -3797,7 +3800,7 @@ export function defineAutonomousWorkflow({
             } else {
               candidateClaim(key, binding);
               const { prompt, schema } = inspectionRequest({ candidate: reviewedCandidate, checkout: scope.worktree,
-                findings: correctionGate.missing, ids });
+                findings: correctionGate.missing, ...selection });
               const cfg = phaseCfg('review');
               reporter.logPhase('Review (classification)', 'started', `Inspecting ${ids.length} unclassified blocking finding(s), read-only.`,
                 { ...cfg.modelOpts, usage: 'pending', record: false });
@@ -3812,10 +3815,11 @@ export function defineAutonomousWorkflow({
               if ((await verifiedInputs(inputs, 'Could not verify candidate after correction inspection')).baseMoved) continue converge;
               if (entries) candidateClaim(`${key}:verified`, { binding: digest(binding), entries });
             }
-            if (entries) {
+            if (entries && verifyDurableCoverage?.() &&
+                digest(select(readItemEvidence(journal, item.key)) ?? null) === digest(selection)) {
               const classifications = new Map(entries.map(({ id, classification }) => [id, classification]));
               correctionGate = correctionAdmission(open.map((finding) => classifications.has(finding.id)
-                ? { ...finding, classification: classifications.get(finding.id) } : finding), correctionHistory, correctionOptions);
+                ? { ...finding, candidate: reviewedCandidate, classification: classifications.get(finding.id) } : finding), correctionHistory, correctionOptions);
             }
           }
         }
