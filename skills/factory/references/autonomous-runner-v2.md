@@ -100,6 +100,12 @@ page without verified results is not replayed. No classifications are admitted
 until all pages verify. A larger set reports an explicit capacity hold. A legacy
 hold that never dispatched because it needed multiple pages has one separate
 same-slot startup recovery, even when the smaller recovery claims were used.
+The inspection contract distinguishes source classification from observed
+evidence. A source alias and Windows separators are accepted only with an
+exact, repository-relative pinned Git anchor. Rejections report the first
+failed check without exposing the worker response. A settled legacy one-call
+rejection can use one separately recorded corrected-contract inspection;
+verified or unknown effects are not replayed.
 Before publication, only the issue acceptance GET gets bounded transient
 transport retries. If that read exhausts its retries after Test, provider-ready
 recovery can start one same-slot successor with exact passing Test and clean
