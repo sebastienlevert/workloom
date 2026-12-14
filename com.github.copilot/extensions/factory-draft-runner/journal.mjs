@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync,
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync,
   readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -111,6 +111,24 @@ function openRecords(workspacePath, name) {
       // A partially written entry is a hold, not an absent intent that can be replayed.
       try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
       return true;
+    },
+    claimAtomic(key, value) {
+      const bytes = encodedRecord(key, value);
+      assert(Buffer.byteLength(bytes) <= limit, 'Journal entry exceeds its bound');
+      checkDirectory(true);
+      const pending = join(directory, `${randomUUID()}.pending`);
+      const fd = openSync(pending, 'wx', 0o600);
+      try {
+        try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
+        // Publish only a complete record, without overwriting a competing claim.
+        linkSync(pending, file(key));
+        return true;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        return false;
+      } finally {
+        unlinkSync(pending);
+      }
     },
     checkpoint(key, value) {
       const bytes = encodedRecord(key, value);

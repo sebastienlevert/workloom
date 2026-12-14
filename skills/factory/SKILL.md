@@ -65,6 +65,9 @@ Report the exact session-scoped job and batch preview. For a non-dry-run reset,
 call `dispatch` once with the unchanged `request` and the returned
 `intakeFingerprint`; the runner obtains confirmation for that roster. Report
 which runs were retired, which pending entries were dropped, and any holds.
+Distinguish discarded tracking from verified cancellation and any preserved
+PRs or unresolved effects. A confirmed reset disowns the roster; it is not
+a recovery attempt or proof that old effects settled.
 Do not retry uncertain cancellation, change the issue queue elsewhere, remove
 project artifacts, or start replacement work.
 

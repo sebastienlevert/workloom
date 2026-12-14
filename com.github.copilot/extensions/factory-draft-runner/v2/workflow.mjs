@@ -19,7 +19,7 @@ import { createV2Reporter } from './progress.mjs';
 import { assertIntegrationWitness, assertLiveIntegration, IntegrationTargetChanged, integrationRefreshLimit,
   integrationScope, readBaseIntegrations, settleUnlaunchedIntegration, unlaunchedIntegration,
   verifyOwnedIntegration } from './base-integration.mjs';
-import { resetBatchFence, resetRunFence } from './reset-fence.mjs';
+import { resetAttemptAbandoned, resetBatchFence, resetRunFence } from './reset-fence.mjs';
 import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.mjs';
 import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
 import { createReality, PlanDiscoveryError } from './reality.mjs';
@@ -481,6 +481,7 @@ export function defineAutonomousWorkflow({
   sleep = defaultSleep,
   journal = null,
   authorizeDelivery,
+  checkResetConflicts,
   now = Date.now,
   legacyCandidateProtocol = false,
 } = {}) {
@@ -505,7 +506,11 @@ export function defineAutonomousWorkflow({
       const args = ctx.args ?? {};
       const scope = args.scope ?? {};
       const endpoint = scope.endpoint ?? 'draft';
-      const resetFenced = () => resetRunFence(journal, ctx.runId) || resetBatchFence(journal, args.admission?.request.batchId);
+      const admission = args.admission;
+      const reservation = admission && Number.isSafeInteger(admission.attempt)
+        ? `${v2IssueKey(scope)}:attempt-${admission.attempt}:reserve` : null;
+      const resetFenced = () => resetRunFence(journal, ctx.runId) || resetBatchFence(journal, admission?.request.batchId) ||
+        resetAttemptAbandoned(journal, reservation);
       if (resetFenced()) {
         return { engine: 'v2', runId: ctx.runId, issue: scope.issue, endpoint, status: 'blocked',
           blocker: 'Factory reset fenced this run; no source or delivery work may start.' };
@@ -2874,6 +2879,9 @@ export function defineAutonomousWorkflow({
         ].join('\n');
         if (batchMember && !publishedCandidate) {
           await observed('Factory batch PR authority could not be verified', () => authorize('execute'));
+        }
+        if (!publishedCandidate && checkResetConflicts) {
+          await observed('Could not verify abandoned candidate disposition', () => checkResetConflicts({ ctx, reality }));
         }
         verifyNotReset();
         pr = publishedCandidate ?? await reality.ensureDraftPr({

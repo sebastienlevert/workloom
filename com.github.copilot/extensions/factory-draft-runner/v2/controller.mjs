@@ -16,7 +16,8 @@ import { createReality } from './reality.mjs';
 import { canContinuePlanHold, planProgressText } from './plan.mjs';
 import { BatchHold, batchForMember, batchReplacementAuthority, checkBatchPrerequisites, issueSelector,
   readBatchPosition, verifyBatchMember } from './batch.mjs';
-import { resetBatchFence, resetRunFence, resetRunRetired } from './reset-fence.mjs';
+import { resetAbandonments, resetAttemptAbandoned, resetBatchFence, resetRunFence, resetRunRetired } from './reset-fence.mjs';
+import { checkAbandonedAdmission } from './reset.mjs';
 import { pendingRestart } from './restart.mjs';
 import { activeStatus, providerDisconnected, readRecoveryAttempt, RecoveryHold, resumableStatus, resumeNativeAttempt,
   resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
@@ -89,6 +90,28 @@ export function readV2Attempts(journal, baseKey) {
 
 function latestV2Attempt(attempts) {
   return attempts.at(-1) ?? { attempt: 0, reservation: null, record: null };
+}
+
+function retiredAttempt(journal, baseKey, { attempt, record }) {
+  return resetRunRetired(journal, record?.runId) ?? resetAttemptAbandoned(journal, attemptReservationKey(baseKey, attempt));
+}
+
+export function v2ResetGeneration(journal, target) {
+  const key = v2IssueKey(target);
+  const row = latestV2Attempt(readV2Attempts(journal, key));
+  return row.attempt && retiredAttempt(journal, key, row) ? row.record?.runId ?? attemptReservationKey(key, row.attempt) : null;
+}
+
+export async function checkFreshV2Admission({ session, journal, scope, realityFactory, repoDir, signal,
+  history, onlyReset = false }) {
+  if (onlyReset && resetAbandonments(journal).next().done) return;
+  const key = v2IssueKey(scope);
+  const retired = (history ?? readV2Attempts(journal, key)).filter((row) => onlyReset
+    ? resetAttemptAbandoned(journal, attemptReservationKey(key, row.attempt)) : retiredAttempt(journal, key, row));
+  if (!retired.length) return;
+  const reality = realityFactory({ ...scope, repoDir });
+  const branches = new Set();
+  for (const attempt of retired) await checkAbandonedAdmission({ session, journal, attempt, scope, signal, reality, branches });
 }
 
 const v2NativeEntry = /^v2:kickoff:.+#[1-9]\d*(?::attempt-[1-9]\d*:native)?$/;
@@ -625,7 +648,8 @@ export async function guardV2Delivery({ ctx, journal, observeRequest = observeV2
     'No verified owning session and original authority for this delivery.');
   const key = v2IssueKey(scope);
   const verifyReservation = () => {
-    assert(!resetRunFence(journal, ctx.runId) && !resetBatchFence(journal, admission.request.batchId),
+    assert(!resetRunFence(journal, ctx.runId) && !resetBatchFence(journal, admission.request.batchId) &&
+      !resetAttemptAbandoned(journal, attemptReservationKey(key, admission.attempt)),
       'Factory reset fenced this delivery owner.');
     const latest = latestV2Attempt(readV2Attempts(journal, key));
     assert(latest.attempt === admission.attempt && latest.record?.runId === ctx.runId &&
@@ -663,6 +687,9 @@ export async function guardV2Delivery({ ctx, journal, observeRequest = observeV2
       if (authority) await observeV2Request({ session, scope, action: authority.action, original: authority, batch });
     }
   } else if (!cleanup) await observeRequest({ session, scope, action: admission.request.action, original: admission.request });
+  if (!cleanup && ['ready', 'merge', 'enqueue'].includes(operation)) {
+    await checkFreshV2Admission({ session, journal, scope, signal: ctx.signal, realityFactory: () => reality, onlyReset: true });
+  }
   const after = await readNative();
   assert(after?.runId === ctx.runId && after.attempt === nativeAttempt && after.status === 'running',
     'Native Factory execution changed or stopped before delivery.');
@@ -841,7 +868,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const normalizedPhases = normalizePhaseOverrides(args.phases);
     const baseKey = v2IssueKey(scope);
     const history = readV2Attempts(journal, baseKey);
-    const attempts = history.filter(({ record }) => !resetRunRetired(journal, record?.runId));
+    const attempts = history.filter((row) => !retiredAttempt(journal, baseKey, row));
     const latest = latestV2Attempt(attempts);
     assert(!batchAdmission || !latest.attempt || batchRecovery?.runId === latest.record?.runId &&
       latest.record?.batchPolicyPin === batchPolicyPin &&
@@ -979,17 +1006,13 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       }
     } else {
       assert(!promoting, 'Promotion requires the original verified draft checkout, actor and branch.');
-      assert(history.every(({ record: { scope: prior } }) => prior.authorityRef !== scope.authorityRef &&
-        prior.branch !== scope.branch && pathKey(prior.worktree) !== pathKey(scope.worktree)),
+      assert(history.every(({ record, reservation }) => {
+        const prior = record?.scope ?? reservation?.scope;
+        return prior && prior.authorityRef !== scope.authorityRef && prior.branch !== scope.branch &&
+          pathKey(prior.worktree) !== pathKey(scope.worktree);
+      }),
       'Separate admission requires distinct authority, branch and worktree.');
-      const retired = history.filter(({ record }) => resetRunRetired(journal, record?.runId));
-      if (retired.length) {
-        const io = realityFactory({ ...scope, repoDir: args.repoDir });
-        for (const branch of new Set(retired.map(({ record }) => record.scope.branch))) {
-          const pr = await io.findPrByBranch(branch, invocation.signal);
-          if (pr?.state === 'open') throw new BatchHold(`Reset preserved existing PR #${pr.number}; reconcile it before starting again.`);
-        }
-      }
+      await checkFreshV2Admission({ session, journal, scope, realityFactory, repoDir: args.repoDir, signal: invocation?.signal, history });
     }
     const repairItem = previousItem
       ? { ...previousItem.repairItem, predecessor: previousItem.runId, attempt: nextAttempt }
@@ -1023,7 +1046,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       }
       assert(observed?.id && observed.sessionId === session.sessionId &&
         (!request || digest(observed) === digest(request)), 'Factory request does not match the owning session.');
-      if (!request) assert(!history.some(({ record }) => record.admission?.request?.id === observed.id),
+      if (!request) assert(!history.some(({ record, reservation }) => (record ?? reservation)?.admission?.request?.id === observed.id),
         'A distinct admission requires a new host-verified request.');
       request = observed;
       actor = await readActor();
@@ -1179,6 +1202,12 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   assert(!selected || baseKey === v2IssueKey(selected.scope), 'The selected native run belongs to a different issue or repository.');
   const attempts = readV2Attempts(journal, baseKey);
   const latest = latestV2Attempt(attempts);
+  const selectedAttempt = selected && attempts.find(({ record }) => record?.runId === selected.runId);
+  const addressed = selectedAttempt ?? latest;
+  if (addressed.attempt && retiredAttempt(journal, baseKey, addressed)) {
+    return { engine: 'v2', ...(addressed.record && { runId: addressed.record.runId }),
+      status: 'reset', reason: 'This Factory attempt was retired and cannot continue.' };
+  }
   if (!latest.record) return latest.reservation ? {
     engine: 'v2', status: 'admission-uncertain',
     report: `Factory v2 attempt ${latest.attempt} has no verified native receipt. Inspect session runs; do not retry an uncertain start.`,
@@ -1514,15 +1543,16 @@ export function findV2Record(journal, target) {
 }
 
 export function hasV2Admission(journal, target) {
+  const key = v2IssueKey(target);
   return !!pendingRestart(journal, target) ||
-    readV2Attempts(journal, v2IssueKey(target)).some(({ record }) => !resetRunRetired(journal, record?.runId));
+    readV2Attempts(journal, key).some((row) => !retiredAttempt(journal, key, row));
 }
 
 export function readV2BatchAdmission(journal, scope, request) {
   const attempts = readV2Attempts(journal, v2IssueKey(scope));
   const { attempt, record, reservation } = latestV2Attempt(attempts);
   if (!record || !reservation) return;
-  if (resetRunRetired(journal, record.runId) && digest(record.scope) !== digest(scope)) return;
+  if (retiredAttempt(journal, v2IssueKey(scope), { attempt, record }) && digest(record.scope) !== digest(scope)) return;
   assert(record.attempt === attempt && reservation.attempt === attempt &&
     [record, reservation].every((row) => digest(row.scope) === digest(scope) &&
       digest(row.admission.request) === digest(request)) && digest(record.admission) === digest(reservation.admission),
