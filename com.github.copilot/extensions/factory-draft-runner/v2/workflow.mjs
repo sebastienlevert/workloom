@@ -26,7 +26,8 @@ import { assertIntegrationWitness, assertLiveIntegration, IntegrationTargetChang
   verifyOwnedIntegration } from './base-integration.mjs';
 import { resetAttemptAbandoned, resetBatchFence, resetRunFence } from './reset-fence.mjs';
 import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.mjs';
-import { inspectClassifications, inspectionKey, inspectionLimit, inspectionRequest, inspectionSelection } from './correction-inspection.mjs';
+import { correctedInspectionKey, inspectClassifications, inspectionBinding, inspectionKey, inspectionLimit, inspectionRequest,
+  inspectionSelection, settledInspectionRecovery } from './correction-inspection.mjs';
 import { verifiedTestExecution } from './evidence.mjs';
 import { historicalReview, preparedReview, reviewIntentKey, reviewIntentPrefix as candidateReviewIntentPrefix,
   reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
@@ -2117,9 +2118,10 @@ export function defineAutonomousWorkflow({
       const candidateHold = (blocker) => {
         throw new CandidateHold(blocker);
       };
-      const holdCorrections = (gate) => {
+      const holdCorrections = (gate, inspectionFailure) => {
         heldCorrections = {
           disposition: gate.action,
+          ...(inspectionFailure && { inspectionFailure }),
           findings: gate.groups.flatMap(({ invariant, findings }) =>
             findings.map(({ id, classification }) => ({ id, invariant, ...(classification && {
               severity: classification.severity, kind: classification.kind,
@@ -3779,14 +3781,22 @@ export function defineAutonomousWorkflow({
         const open = findings?.outstanding ?? [];
         const correctionOptions = { candidate: reviewedCandidate };
         let correctionGate = correctionAdmission(open, correctionHistory, correctionOptions);
+        let inspectionFailure;
         if (item && reviewedDispatch?.evidenceVersion === candidateEvidenceVersion && correctionGate.action === 'inspect' &&
             budgetAt(iter).remaining && !conflictSections.length && !blockedSections.length) {
           const select = (evidence) => inspectionSelection({ findings: correctionGate.missing, candidate: reviewedCandidate,
             panel: reviewedDispatch, evidence, read: candidateRead });
           const selection = select(itemEvidence);
-          const key = selection && inspectionKey(reviewedCandidate);
+          const originalKey = selection && inspectionKey(reviewedCandidate);
+          const original = originalKey && inspectionBinding(reviewedCandidate, reviewedDispatch, reviewRef, selection);
+          const recovery = originalKey && batchMember && candidateRead(settledInspectionRecovery);
+          const correctedKey = originalKey && correctedInspectionKey(originalKey);
+          const corrected = recovery?.inspection === digest(original ?? null) &&
+            digest(candidateRead(originalKey) ?? null) === recovery.inspection && !candidateRead(`${originalKey}:verified`) &&
+            (item.predecessor === recovery.runId || candidateRead(correctedKey));
+          const key = corrected ? correctedKey : originalKey;
           const attempt = key && candidateRead(key);
-          const binding = key && { candidate: reviewedCandidate, panel: digest(reviewedDispatch), review: digest(reviewRef), ...selection };
+          const binding = corrected ? { ...original, recovery: digest(recovery) } : original;
           if (key && (!attempt || digest(attempt) === digest(binding) && (selection.pageSize || candidateRead(`${key}:verified`))) &&
               isCleanCheckout(wt) && verifyDurableCoverage?.() &&
               await matchesIndexedPatch(reviewedDispatch)) {
@@ -3832,13 +3842,21 @@ export function defineAutonomousWorkflow({
                     { ...cfg.modelOpts, usage: 'pending', record: false });
                   const report = await readAgent('Review (classification)', `v2:correction-inspection:${signature}`,
                     prompt, { ...cfg.modelOpts, schema }, { maxAttempts: 1, beforeAttempt: () => { correctionDispatches.verification++; } });
-                  verified = await inspectClassifications({ result: report, candidate: reviewedCandidate, findings,
+                  const checked = await inspectClassifications({ result: report, candidate: reviewedCandidate, findings,
                     readSource: (selector) => reality.readReviewContext({ ...checkout, ...selector, evidenceVersion: reviewedDispatch.evidenceVersion }),
                   }).catch((error) => {
                     if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+                    return { failure: { reason: 'could not read pinned Git evidence' } };
                   });
                   await requireUnchangedCheckout(wt, baseSha, 'retaining correction classifications');
                   if ((await verifiedInputs(inputs, 'Could not verify candidate after correction inspection')).baseMoved) continue converge;
+                  verified = checked.entries;
+                  if (checked.failure) {
+                    inspectionFailure = { page: page.page, ...checked.failure };
+                    const { reason, id } = checked.failure;
+                    reporter.logPhase('Review (classification)', 'blocked',
+                      `Inspection${label} rejected: ${reason}${id ? ` for ${id}` : ''}. No repair admitted.`);
+                  }
                   if (verified) candidateClaim(`${pageKey}:verified`, { binding: signature, entries: verified });
                 }
                 if (!verified) break;
@@ -3856,7 +3874,7 @@ export function defineAutonomousWorkflow({
         if (['refresh', 'hold', 'inspect', 'stalled', 'reconcile'].includes(correctionGate.action)) {
           if (correctionGate.action === 'refresh' &&
               await refreshPrerequisites(correctionGate, baseline ?? legacyReviews.at(-1), wt)) continue;
-          holdCorrections(correctionGate);
+          holdCorrections(correctionGate, inspectionFailure);
         }
         if (blockedSections.length) {
           return finish({
