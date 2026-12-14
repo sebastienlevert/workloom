@@ -2463,7 +2463,15 @@ export function createController({ session, journal, workflow, workflowV2,
     }
     finally { controlCalls--; }
   };
-  controller.recoverProvider = recoverProvider;
+  controller.recoverProvider = async () => {
+    const runs = await recoverProvider();
+    for (const { runId, recovery } of runs) {
+      if (!['resumed', 'attached'].includes(recovery)) continue;
+      const record = findV2Run(journal, runId);
+      if (record?.admission?.request.batchId && !record.releasedBatchMember) v2Batch.observeRecovered(record.scope, runId);
+    }
+    return runs;
+  };
   return controller;
   async function handle(args, invocation) {
     assert(invocation?.sessionId === session.sessionId && !invocation.agentId, 'Not the original root session');

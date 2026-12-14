@@ -5,6 +5,7 @@ const sha = (value) => /^[a-f0-9]{40}$/.test(value ?? '');
 const clean = (wt) => !wt.dirtyFiles.length && !wt.conflictFiles.length && !wt.mergeHead;
 const same = (a, b) => a != null && b != null && digest(a) === digest(b);
 export const sourceCheckpointKey = (ordinal) => `source-checkpoint:v1:${ordinal}`;
+export const noEffectRepairKey = (ordinal) => `source-no-effect:v1:${ordinal}`;
 export const ownerSourceAdoptionKey = 'owner-source-adoption:v1';
 export const inlineRescueKey = 'inline-source-rescue:v1';
 
@@ -160,6 +161,56 @@ export function sourceSnapshot(wt) {
     headTree: wt.headTree, baseTree: wt.baseTree };
 }
 
+async function inspectNoEffectRepair({ journal, item, evidence, write, io, checkout, local, native, replayRunIds }) {
+  if (!/^v2:address:batch-[1-9]\d*:fix-tests$/.test(write.label ?? '') || write.protocol !== 1 ||
+      write.ordinal < 1 || write.prHead !== null || write.integration || !write.authored ||
+      ![write.headSha, write.headTree, write.baseSha, write.baseTree].every(sha) ||
+      !/^[a-f0-9]{64}$/.test(write.identity ?? '') || !io.inspectSourceCheckout ||
+      !same(journal.read(`${item.key}:source-intent:v1:${write.ordinal}:${digest(write)}`), write) ||
+      !evidence.writes.some(({ ordinal }) => ordinal < write.ordinal && evidence.outcomes.get(ordinal)?.authored === true) ||
+      pendingTestExecution(journal, item) || !clean(local)) return;
+
+  const retained = journal.read(`${item.key}:${noEffectRepairKey(write.ordinal)}`);
+  if (retained && (retained.version !== 1 || retained.status !== 'interrupted-no-effect' ||
+      !Number.isSafeInteger(retained.attempt) || !Number.isSafeInteger(retained.revision))) return;
+  if (native?.runId !== write.runId || !Number.isSafeInteger(native.attempt) || !Number.isSafeInteger(native.revision)) return;
+  const worker = replayRunIds ? retained?.worker : readSourceWorker(native, write, ['cancelled', 'failed']);
+  if (!worker || (replayRunIds
+    ? !replayRunIds.includes(write.runId) || native.status !== 'running' || native.attempt <= retained.attempt
+    : native.status !== 'halted' || native.failureMismatch || native.failure?.type !== 'workflow_provider_disconnected' ||
+      native.failure.runId !== write.runId ||
+      retained && (native.attempt < retained.attempt || native.attempt === retained.attempt && native.revision !== retained.revision))) return;
+
+  const prefix = `${item.key}:test-execution:v1:`;
+  const failures = journal.keysWithPrefix(prefix).flatMap((key) => {
+    const match = /^([a-f0-9]{64}):([1-9]\d*):intent$/.exec(key.slice(prefix.length));
+    if (!match) return [];
+    const intent = journal.read(key);
+    const binding = intent?.binding;
+    if (intent?.runId !== write.runId || binding?.item !== item.key || digest(binding) !== match[1] ||
+        binding.headSha !== write.headSha || binding.baseSha !== write.baseSha ||
+        binding.headTree !== write.headTree || binding.baseTree !== write.baseTree) return [];
+    const result = journal.read(`${key.slice(0, -7)}:result`);
+    return [{ sequence: Number(match[2]), receipt: digest([key, intent, result]), result }];
+  });
+  const test = retained ? failures.find(({ receipt }) => receipt === retained.test) :
+    failures.sort((a, b) => b.sequence - a.sequence)[0];
+  if (test?.result?.ok !== false || test.result.kind !== 'test-failed' || test.result.executionSettled !== true) return;
+
+  const current = await io.inspectSourceCheckout({ ...checkout, baseSha: write.baseSha }).catch((error) => {
+    checkout.signal?.throwIfAborted();
+    if (error?.name === 'AbortError') throw error;
+  });
+  const expected = { identity: write.identity, checkout: write.checkout, headSha: write.headSha,
+    headTree: write.headTree, baseTree: write.baseTree };
+  if (!current || current.branch !== checkout.branch || !clean(current) ||
+      !same(sourceSnapshot(current), expected) || !same(sourceSnapshot({ ...local, identity: write.identity }), expected)) return;
+  const witness = { version: 1, status: 'interrupted-no-effect', write: digest(write), snapshot: expected,
+    attempt: retained?.attempt ?? native.attempt, revision: retained?.revision ?? native.revision, worker, test: test.receipt };
+  if (retained && !same(retained, witness)) return;
+  return witness;
+}
+
 export async function measureSourceCheckpoint({ io, checkout, write, worker, result, hasPr }) {
   if (write.protocol !== 1 || !worker || !io.inspectSourceCheckout || write.integration ||
       ![write.baseSha, write.headSha, write.baseTree, write.headTree, result.sourceHead].every(sha)) return;
@@ -188,7 +239,7 @@ export async function inspectSourceRecovery({ journal, item, io, scope, signal, 
   const uncertain = uncertainSourceWrites(evidence, adoption);
   const last = evidence.writes.at(-1);
   const write = uncertain[0] ?? last;
-  if (requestedSourceHead || prepareRescue || adoption && uncertain.length) {
+  if (requestedSourceHead || prepareRescue || adoption && uncertain.length && write?.ordinal === 0) {
     return inspectOwnerSource({ journal, item, evidence, io, scope, signal, native, pr, admission, replayRunIds, local,
       target: await io.readRemoteRef(scope.base, signal), requestedSourceHead, adoption, prepareRescue });
   }
@@ -205,6 +256,10 @@ export async function inspectSourceRecovery({ journal, item, io, scope, signal, 
     local.headSha === write.headSha ? 'clean starting HEAD retained' : 'local commit retained';
   const hold = (reason) => ({ reason: `Discover: interrupted ${phase}, source batch ${write.ordinal}; ${plan}; ${state}. ${reason}` });
   const checkpoint = journal.read(`${item.key}:${sourceCheckpointKey(write.ordinal)}`);
+  if (write === last && uncertain.length === 1 && !outcome && !pr && !checkpoint) {
+    const witness = await inspectNoEffectRepair({ journal, item, evidence, write, io, checkout, local, native, replayRunIds });
+    if (witness) return { write, checkpoint: witness, local, next: 'rerun Test without replaying the interrupted repair' };
+  }
   if (write !== last || uncertain.length > 1 || checkpoint?.version !== 1 || checkpoint.write !== digest(write) ||
       !same(journal.read(`${item.key}:source-intent:v1:${write.ordinal}:${checkpoint.write}`), write) ||
       !['done', 'partial', 'no-effect'].includes(checkpoint.status) || outcome && outcome.status !== checkpoint.status ||
