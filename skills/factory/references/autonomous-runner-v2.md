@@ -88,6 +88,12 @@ requires current pinned source evidence and the original correction gates;
 missing or contradictory evidence still holds. Provider-ready recovery can
 continue one matching legacy inspection hold on the original draft, without
 changing its budget. Moved targets still require current review evidence.
+An unresolved finding carried into a fresh sealed Review can be inspected
+alongside new findings when its exact origin is an earlier sealed, unrejected
+Review on the same PR. The origin only proves continuity; repair still needs
+a fresh classification and pinned current source evidence. A settled legacy
+hold for this case gets one separate same-slot recovery, not a repeated
+inspection of a candidate with a retained attempt.
 Before publication, only the issue acceptance GET gets bounded transient
 transport retries. If that read exhausts its retries after Test, provider-ready
 recovery can start one same-slot successor with exact passing Test and clean
