@@ -1918,8 +1918,9 @@ export function defineAutonomousWorkflow({
                   dimensions, reviewerRole, diff, ...index, requirements: render(undefined, []),
                   outstanding: reviewScope.outstanding, isHardAbort, requestInventory,
                   prUrl: `${githubRoot(scope)}/pull/${prObj.number}`,
-                  send: (turn, prompt, opts, onCapacity) =>
-                    sendReview(turn, prompt, { ...opts, ...cfg.modelOpts }, { capacityError: onCapacity }),
+                  send: (turn, prompt, opts, onCapacity, synthesis) =>
+                    sendReview(turn, prompt, { ...opts, ...cfg.modelOpts },
+                      { capacityError: onCapacity, ...(synthesis && { retryErrors: false }) }),
                   getCapacity: () => capacity ??= advertisedCapacity(cfg.modelOpts.model, 'max_prompt_bytes').catch((error) => {
                     if (isHardAbort(error) || ctx.signal?.aborted) throw error;
                     return undefined;

@@ -7401,7 +7401,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
 
   test('#298 candidate review recovers mixed missing source and stops cyclic rereads in the same panel', async (t) => {
     const repo = candidateGit224(t);
-    for (const mode of ['corrected', 'overlap cycle', 'repeated absent']) await t.test(mode, async () => {
+    for (const mode of ['corrected', 'overlap cycle', 'repeated absent', 'synthesis coverage gap']) await t.test(mode, async () => {
       const journal = openJournal(join(repo.root, `progress-${mode.replaceAll(' ', '-')}`));
       const requests = [];
       const fx = candidateScenario224(repo, { fixtureJournal: journal,
@@ -7414,19 +7414,39 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       const range = { revision: 'head', path: 'src/source-0.mjs', start: 30, end: 70 };
       const miss = { revision: 'head', path: 'src/unavailable[0].mjs' };
       const fix = { revision: 'head', path: 'src/source-1.mjs', start: 12, end: 15 };
+      const overlap = mode === 'overlap cycle' || mode === 'synthesis coverage gap';
       let turns = 0, builds = 0;
-      const result = await fx.run(admission, (prompt, { label }) => {
+      const result = await fx.run(admission, (prompt, { label, schema }) => {
         if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state, repo.inline); }
         assert.match(label, /^v2:review:panel-1:/);
         const reply = (extra = {}) => sectionClean({ lensCoverage: dimensionsFor224, contextPage: pageId(prompt), ...extra });
         const ask = (...contextRanges) => reply({ contextRanges, contextNote: `Current observations from turn ${turns}.` });
-        switch (++turns) {
+        const synthesisTurn = 4;
+        if (++turns === synthesisTurn && mode !== 'corrected') {
+          assert.match(label, /:synthesis-/);
+          assert.match(prompt, /Verdict-only synthesis/);
+          assert.match(prompt, /Exact patch section 1/);
+          assert.match(prompt, /Review requirements and history/);
+          assert.doesNotMatch(prompt, /^Use evidence selectors:/m);
+          assert.equal(schema.properties.contextRanges.maxItems, 0);
+          assert.equal(schema.properties.relatedSections.maxItems, 0);
+          if (mode === 'repeated absent') {
+            assert.match(prompt, /is absent at the pinned revision/);
+            assert.ok(prompt.includes(candidateFinding224), 'Provisional findings are not lost in synthesis');
+            return ask(miss);
+          }
+          assert.match(prompt, /"src\/source-0\.mjs" lines 82–90/);
+          return mode === 'synthesis coverage gap' ? reply({ lensCoverage: ['engineering'] }) : reply();
+        }
+        switch (turns) {
           case 1:
-            if (mode === 'repeated absent') return ask(miss);
+            if (mode === 'repeated absent') return reply({ contextRanges: [miss],
+              contextNote: 'The observed finding is still open.',
+              findings: [{ text: candidateFinding224, lenses: ['architecture'] }] });
             return ask(range, { ...range, start: 65, end: 95 }, ...(mode === 'corrected' ? [miss] : []));
           case 2:
             if (mode !== 'repeated absent') assert.match(prompt, /"src\/source-0\.mjs" lines 30–70/);
-            if (mode !== 'overlap cycle') {
+            if (!overlap) {
               assert.match(prompt, /head:"src\/unavailable\[0\]\.mjs" is absent at the pinned revision/);
               assert.doesNotMatch(prompt, /Pinned source [^\n]*"src\/unavailable/);
             }
@@ -7435,12 +7455,13 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
             // This range bridges two prior reads but adds no bytes.
             return ask({ ...range, start: 60, end: 80 });
           case 3:
+            if (mode === 'repeated absent') return ask(miss);
             if (mode === 'corrected') {
               assert.match(prompt, /"src\/source-0\.mjs" lines 30–70/);
               assert.match(prompt, /"src\/source-1\.mjs" lines 12–15/);
               return reply();
             }
-            assert.equal(mode, 'overlap cycle');
+            assert.ok(overlap);
             assert.match(prompt, /This lookup adds no new evidence or findings/);
             assert.match(prompt, /"src\/source-0\.mjs" lines 60–80/);
             return ask({ ...range, start: 82, end: 90 });
@@ -7453,19 +7474,23 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       const key = fx.runs.get(admission.runId).args.repairItem.key;
       const evidence = readItemEvidence(journal, key);
       assert.equal(evidence.panels.length, 1);
-      if (mode === 'corrected') {
+      if (mode === 'corrected' || mode === 'overlap cycle') {
         assert.equal(result.status, 'verified-draft', result.blocker);
-        assert.equal(turns, 3);
-        assert.deepEqual(requests.map(({ path }) => path), [range.path, range.path, miss.path, fix.path]);
+        assert.equal(turns, mode === 'corrected' ? 3 : 4);
+        if (mode === 'corrected') assert.deepEqual(requests.map(({ path }) => path), [range.path, range.path, miss.path, fix.path]);
         assert.ok(evidence.candidatePanels.get(1).coverage);
+        assert.equal(evidence.reviews.length, 1);
       } else {
         assert.equal(result.status, 'blocked', result.blocker);
-        assert.match(result.blocker, /no progress after a guided reread/);
-        assert.equal(turns, mode === 'overlap cycle' ? 3 : 2);
+        assert.match(result.blocker, mode === 'repeated absent' ? /synthesis requested another lookup/ : /lacks valid coverage/);
+        assert.equal(turns, 4);
         assert.equal(evidence.candidatePanels.get(1).coverage, null);
         assert.deepEqual(fx.state.reviews, []);
         assert.deepEqual(fx.state.comments, []);
-        if (mode === 'repeated absent') assert.deepEqual(requests.map(({ path }) => path), [miss.path]);
+        if (mode === 'repeated absent') {
+          assert.deepEqual(requests.map(({ path }) => path), [miss.path]);
+          assert.ok(evidence.candidatePanels.get(1).findings.some(({ text }) => text === candidateFinding224));
+        }
       }
     });
   });
