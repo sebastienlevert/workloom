@@ -4318,11 +4318,23 @@ test('#304 inline recovery keeps the original batch slot and never replays uncer
 
 test('#322 provider ready recovers a stable partial initial Build in the same batch run', async (t) => {
   for (const scenario of ['unchanged target', 'forward target', 'divergent target', 'source drift', 'staged change', 'fixture', 'foreign worker',
-    'live worker', 'published branch', 'missing intent']) await t.test(scenario, async (t) => {
+    'live worker', 'published branch', 'missing intent', '#328 later inspection', '#328 missing successor checkpoint']) await t.test(scenario, async (t) => {
     const interruption = new DOMException('Provider disconnected', 'AbortError');
+    const laterHold = scenario.startsWith('#328');
     let builds = 0, addresses = 0, tests = 0;
     const expectedBase = scenario === 'forward target' ? BASE_SHA_2 : BASE_SHA;
     const h = dependencyBatchFixture(t, '227 228', { disconnected: true, argumentless: true, recovery: true,
+      ...(laterHold && {
+        finalReview: {
+          reply() {
+            const finding = 'P1: Progress advances without evidence.';
+            return { verdict: 'changes_requested', findings: [{ text: finding, lenses: ['engineering'] }], improvements: [],
+              observations: [{ finding, invariant: 'require-progress-evidence', trigger: 'Update without proof',
+                expected: 'Keep the gate closed', observed: 'Transition advances', evidence: 'Trace the progress gate' }] };
+          },
+        },
+        correctionInspection: { classify: () => null },
+      }),
       partialBuild: {
         diverged: scenario === 'divergent target',
         fixture: scenario === 'fixture' ? { name: 'unverified-fixture' } : null,
@@ -4344,10 +4356,15 @@ test('#322 provider ready recovers a stable partial initial Build in the same ba
           assert.equal(addresses, 1);
           return { ok: true, passed: params.suite.commands.map(({ label }) => label) };
         },
-        address({ label, state }) {
+        address({ label, state, native }) {
           assert.equal(++addresses, 1);
           assert.match(label, /:resume-source$/);
           assert.equal(state.dirtyContent, 'preserved partial source');
+          if (laterHold) {
+            const now = Date.now();
+            native.agents.push({ label, agentId: 'settled-address', runId: native.runId,
+              status: 'completed', startedAt: now, completedAt: now });
+          }
           state.dirtyFiles = [];
           return { ...buildHead(state), sourceHead: HEAD_SHA_1 };
         },
@@ -4367,7 +4384,7 @@ test('#322 provider ready recovers a stable partial initial Build in the same ba
     const [recovered, duplicate] = await Promise.all([h.recoverProvider(), h.recoverProvider()]);
     assert.deepEqual(recovered, duplicate);
     const witness = h.journal.read(`${key}:interrupted-build-partial:v1`);
-    if (!['unchanged target', 'forward target', 'source drift'].includes(scenario)) {
+    if (!laterHold && !['unchanged target', 'forward target', 'source drift'].includes(scenario)) {
       assert.deepEqual(h.resumes, [], JSON.stringify(recovered));
       assert.equal(witness, undefined);
       assert.deepEqual(h.effects, []);
@@ -4379,6 +4396,29 @@ test('#322 provider ready recovers a stable partial initial Build in the same ba
     assert.equal(h.journal.read(`${key}:owner-source-adoption:v1`), undefined);
     if (scenario === 'source drift') state.dirtyContent = 'changed after resume';
     const result = await h.finish(run.runId);
+    if (laterHold) {
+      assert.match(result.blocker, /^Correction inspect/);
+      assert.equal(result.repairs.consumed, 1);
+      const checkpoint = `${key}:source-checkpoint:v1:1`;
+      assert.equal(h.journal.read(checkpoint).status, 'done');
+      const [intent] = h.journal.keysWithPrefix(`${key}:correction-inspection:v1:`);
+      rmSync(h.journal.pathFor(intent));
+      if (scenario.endsWith('missing successor checkpoint')) rmSync(h.journal.pathFor(checkpoint));
+      h.reopen();
+      const [recovery] = await h.recoverProvider();
+      if (scenario.endsWith('missing successor checkpoint')) {
+        assert.equal(h.launches.length, 1);
+        assert.match(recovery.reason, /source write has an uncertain outcome/);
+      } else {
+        assert.equal(recovery.recovery, 'inspection-successor', recovery.reason);
+        const next = await h.invoke({ action: 'status', batchId: run.batchId });
+        assert.equal(next.pr, result.pr);
+        assert.deepEqual(next.pending, [228]);
+        assert.equal(h.runs.get(next.runId).args.repairItem.maximum, 10);
+      }
+      assert.equal(addresses, 1);
+      return;
+    }
     if (scenario === 'source drift') {
       assert.equal(result.status, 'blocked', result.blocker);
       assert.equal(addresses + tests, 0, 'Reobservation must fail closed before another writer');

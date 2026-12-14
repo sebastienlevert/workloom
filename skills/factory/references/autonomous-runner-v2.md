@@ -118,6 +118,8 @@ worker, starting checkout, retained Plan and a bounded partial-source snapshot.
 The snapshot is not an acceptance or a commit. Factory rechecks the saved bytes
 before dispatch, and any forward target is integrated before Test and delivery.
 Staged, unsupported, changed or competing effects still hold.
+On later batch recovery, the partial stays historical only if its exact resumed
+Address source intent and completed-worker checkpoint verify that it was settled.
 If the exact Plan draft survived but its first critique never reached the
 dispatch fence, Factory reviews that draft without rerunning the planner or
 charging another Plan round. A draft on stale inputs cannot close the gate.
