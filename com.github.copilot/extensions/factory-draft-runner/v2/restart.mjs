@@ -110,7 +110,8 @@ export function createFactoryRestart({ session, journal, realityFactory, bindSco
       } else if (key.startsWith(prefix) && key.endsWith(':intent')) {
         check(journal.read(`${key.slice(0, -7)}:outcome`)?.intent === digest(journal.read(key)),
           'The prior candidate publication is unresolved.');
-      } else if ((/:(?:proof-intent:|review-intent:|plan-publication:)/.test(key) && !key.endsWith(':published'))) {
+      } else if (/:(?:proof-intent:|plan-publication:)/.test(key) && !key.endsWith(':published') ||
+          /:review-intent:[a-f0-9]{64}:[a-f0-9]{64}$/.test(key)) {
         check(journal.read(`${key}:published`), 'An old Plan, Review or Proof publication has no verified outcome.');
       }
     }

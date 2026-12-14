@@ -25,6 +25,8 @@ import { assertIntegrationWitness, assertLiveIntegration, IntegrationTargetChang
   verifyOwnedIntegration } from './base-integration.mjs';
 import { resetAttemptAbandoned, resetBatchFence, resetRunFence } from './reset-fence.mjs';
 import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.mjs';
+import { historicalReview, preparedReview, reviewIntentKey, reviewIntentPrefix as candidateReviewIntentPrefix,
+  reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
 import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
 import { createReality, PlanDiscoveryError } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
@@ -3259,21 +3261,65 @@ export function defineAutonomousWorkflow({
           await verifyFocusedRepair(latestRepair, wt, inputs);
         }
         if (decisionBoundary && pr?.headSha !== decisionBoundary.headSha) candidateHold('Published head changed before reassessing the decision.');
-        const reviewIntentPrefix = item && `review-intent:${digest([pr.number, headSha, baseSha, inputs])}:`;
+        const reviewIntentPrefix = item && candidateReviewIntentPrefix({ pr: pr.number, headSha, baseSha, inputs });
+        const beforeReviewWrite = (key, intent) => async () => {
+          verifyNotReset();
+          const live = await liveInputs(inputs, 'Could not verify candidate at review publication boundary');
+          if (live.baseMoved) candidateHold('Target moved before the independent review publication write.');
+          if (batchMember) await authorize('execute');
+          verifyNotReset();
+          ctx.signal?.throwIfAborted();
+          if (historicalReview(journal, key, intent) || journal.read(`${key}:published`) ||
+              !journal.claim(`${key}:launched`, { intent: digest(intent), runId: ctx.runId })) {
+            candidateHold('A competing review publication owns the prepared payload; no write replayed.');
+          }
+        };
+        let restoredSequence;
         if (item) {
-          for (const key of journal.keysWithPrefix(`${item.key}:${reviewIntentPrefix}`)) {
-            if (key.endsWith(':published') || journal.read(`${key}:published`)) continue;
+          const pending = journal.keysWithPrefix(`${item.key}:${reviewIntentPrefix}`).filter((key) =>
+            reviewIntentKey.test(key.slice(item.key.length + 1)) &&
+            (!journal.read(`${key}:published`) || journal.read(key)?.prepared && !journal.read(
+              `${item.key}:review:${journal.read(key).prepared.review?.sequence}`)));
+          if (pending.length > 1) candidateHold('Competing review publication intents exist for this candidate.');
+          for (const key of pending) {
             const intent = journal.read(key);
             if (!/^<!-- workloom:v2-review:[a-f0-9]{64} -->$/.test(intent?.marker ?? '') ||
-                !/^[a-f0-9]{64}$/.test(intent?.bodyHash ?? '')) {
+                !/^[a-f0-9]{64}$/.test(intent?.bodyHash ?? '') || historicalReview(journal, key, intent)) {
               candidateHold('An earlier review publication intent is invalid; no review write was replayed.');
             }
-            const ref = await observed('Could not reconcile an earlier review publication', () => reality.findPublishedReview({
-              pr: pr.number, headSha, marker: intent.marker, bodyHash: intent.bodyHash, signal: ctx.signal,
-            }));
-            if (!ref) candidateHold('An earlier review publication on this candidate is unverified; no review write was replayed.');
+            const panel = intent.prepared && validateReviewIntent(key.slice(item.key.length + 1), intent, itemEvidence.panels);
+            if (intent.prepared && (panel?.sequence !== itemEvidence.panels.at(-1)?.sequence ||
+                itemEvidence.rejectedReviews.has(panel?.sequence) ||
+                !preparedReview(journal, item.key, intent, panel, itemEvidence.candidatePanels.get(panel?.sequence)) ||
+                !await matchesIndexedPatch(panel))) {
+              candidateHold('Prepared review no longer matches complete candidate evidence.');
+            }
+            let ref = journal.read(`${key}:published`) ?? await observed('Could not reconcile an earlier review publication',
+              () => reality.findPublishedReview({ pr: pr.number, headSha, marker: intent.marker, bodyHash: intent.bodyHash,
+                strict: Boolean(panel), signal: ctx.signal }));
+            if (ref === null && panel && !reviewWasLaunched(journal, key, intent)) {
+              const posted = await observed('Prepared review publication could not be verified', () => reality.postReviewIdempotent({
+                pr: pr.number, headSha, marker: intent.marker, body: intent.prepared.body, verify: true,
+                beforeWrite: beforeReviewWrite(key, intent), signal: ctx.signal,
+              }));
+              ref = publicationRef(posted, intent.marker, intent.prepared.body);
+            }
+            if (!ref || panel && ref.hash !== digest(`${intent.marker}\n${sanitizeText(intent.prepared.body)}`)) {
+              candidateHold('An earlier review publication on this candidate is unverified; no review write was replayed.');
+            }
             await verifyPublication('review', ref);
-            claim(`${key.slice(item.key.length + 1)}:published`, ref);
+            if (!journal.read(`${key}:published`)) claim(`${key.slice(item.key.length + 1)}:published`, ref);
+            if (panel) {
+              const live = await liveInputs(inputs, 'Could not verify prepared review after publication');
+              if (live.baseMoved) {
+                lastBlocker = 'Target moved during prepared review publication; verdict is historical.';
+                continue converge;
+              }
+              claim(`review:${panel.sequence}`, { ...intent.prepared.review, publication: ref });
+              restoredSequence = panel.sequence;
+              refreshEvidence();
+              baseline = itemEvidence.candidateReviews.get(restoredSequence);
+            }
           }
         }
         let panelScope;
@@ -3295,7 +3341,7 @@ export function defineAutonomousWorkflow({
           baseline.pr === pr.number && baseline.round?.lenses &&
           sameLenses(baseline.round.lenses.map(({ lens }) => lens), candidateUnits) &&
           Array.isArray(baseline.outstanding);
-        const heldBaseline = sameReviewInputs && baseline.round.lenses.some(isReviewHold);
+        const heldBaseline = sameReviewInputs && restoredSequence !== baseline.sequence && baseline.round.lenses.some(isReviewHold);
         const chain = sameReviewInputs && !heldBaseline
           ? retainedReviewChain(savedPanel, (key) => journal.read(`${item.key}:${key}`), itemEvidence.panels, itemEvidence) : null;
         const inheritedRisk = chain?.flatMap(({ review }) => review.round.lenses) ?? [];
@@ -3305,7 +3351,7 @@ export function defineAutonomousWorkflow({
         let verifiedBaseline = Boolean(chain) &&
           !chain.some(({ panel }) => itemEvidence.rejectedReviews.has(panel.sequence));
         for (const { panel: retainedPanel, review: retainedReview } of (verifiedBaseline ? chain : [])) {
-          if (retainedReview.pr === pr.number && !retainedReview.round.lenses.some(isReviewHold) &&
+          if (retainedReview.pr === pr.number && (retainedPanel.sequence === restoredSequence || !retainedReview.round.lenses.some(isReviewHold)) &&
               await validateRetainedReview(retainedReview)) {
             try {
               if (!hasExactIndex(retainedPanel) || await matchesIndexedPatch(retainedPanel)) continue;
@@ -3614,6 +3660,7 @@ export function defineAutonomousWorkflow({
             ...(hasCoverageReceipt(currentPanel) && { coverage: panel.coverage }) };
           let reconcileOnly = false;
           let intentKey;
+          let publicationIntent;
           let reviewRecord = retained;
           if (item && versioned) {
             const { round, outstanding, resolved, ...binding } = retained;
@@ -3629,7 +3676,7 @@ export function defineAutonomousWorkflow({
             intentKey = `${reviewIntentPrefix}${digest(marker)}`;
             const prior = journal.read(`${item.key}:${intentKey}`);
             if (journal.keysWithPrefix(`${item.key}:${reviewIntentPrefix}`).some((key) =>
-              !key.endsWith(':published') && key !== `${item.key}:${intentKey}` && !journal.read(`${key}:published`))) {
+              reviewIntentKey.test(key.slice(item.key.length + 1)) && key !== `${item.key}:${intentKey}` && !journal.read(`${key}:published`))) {
               candidateHold('A different review publication on this candidate is unverified; reconcile before posting.');
             }
             if (prior) {
@@ -3638,7 +3685,12 @@ export function defineAutonomousWorkflow({
               }
               reconcileOnly = true;
             } else {
-              claim(intentKey, { marker, bodyHash: digest(sanitizeText(body)) });
+              publicationIntent = { marker, bodyHash: digest(sanitizeText(body)),
+                ...(versioned && { prepared: { version: 1, body, review: reviewRecord } }) };
+              if (!journalRecordFits(`${item.key}:${intentKey}`, publicationIntent)) {
+                candidateHold('Prepared review publication exceeds the journal limit; no review published.');
+              }
+              claim(intentKey, publicationIntent);
             }
           }
           if (versioned && rereadCoverage() !== panel.coverage) {
@@ -3650,6 +3702,7 @@ export function defineAutonomousWorkflow({
           verifyNotReset();
           const postedReview = await observed('Independent review publication could not be verified', () => reality.postReviewIdempotent({
             pr: pr.number, headSha, marker, body, verify: true, reconcileOnly, signal: ctx.signal,
+            ...(publicationIntent?.prepared && { beforeWrite: beforeReviewWrite(`${item.key}:${intentKey}`, publicationIntent) }),
           }));
           reviewUrl = postedReview.url;
           reviewRef = publicationRef(postedReview, marker, body);
