@@ -493,8 +493,11 @@ checkout and repository write preflights still apply where required.
   This includes literal source paths verified absent at the pinned revision;
   denied, malformed, or unverifiable source remains a hold. Exact rereads can
   reuse verified bytes. If a completed lookup adds no evidence or findings,
-  the reviewer gets one guided reread. A further request without progress
-  holds Review instead of redispatching indefinitely. Overlapping ranges
+  the reviewer gets one guided reread. If that still adds nothing, Factory
+  requests one verdict-only synthesis on the same stage and pinned evidence.
+  The reviewer must acknowledge the evidence, cover every assigned lens, and
+  account for outstanding findings. A further lookup or unusable verdict holds
+  Review instead of redispatching indefinitely. Overlapping ranges
   only count as new evidence when they expose new bytes. Actual capacity
   paging and new review stages are not subject to this no-progress check.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`

@@ -185,13 +185,19 @@ export const candidateEvidenceRequestSchema = {
   type: 'object', required: ['requestInventory', 'requestPatch'],
   properties: { requestInventory: { type: 'boolean' }, requestPatch: { type: 'boolean' } },
 };
-export function candidatePageReviewerSchema(consolidated, selectors, page) {
+export function candidatePageReviewerSchema(consolidated, selectors, page, synthesis = false, pending = false) {
   const schema = consolidated ? consolidatedSectionReviewerSchema : sectionReviewerSchema;
-  return { ...schema, required: ['relatedSections', 'contextRanges', 'contextPage'], properties: { ...schema.properties,
+  return { ...schema, required: synthesis && !pending ? [...schema.required, 'contextPage'] :
+    ['relatedSections', 'contextRanges', 'contextPage'], properties: { ...schema.properties,
     contextRanges: objectArray(sectionReviewerSchema.properties.contextRanges.items.properties, ['revision', 'path']),
     contextPage: { type: 'string', enum: [page] },
     contextNote: string,
     evidence: { type: 'array', items: string, description: `Supported evidence selectors: ${selectors}.` },
+    ...(synthesis && {
+      relatedSections: { ...schema.properties.relatedSections, maxItems: 0 },
+      contextRanges: { ...schema.properties.contextRanges, maxItems: 0 },
+      evidence: { type: 'array', items: string, maxItems: 0 },
+    }),
   } };
 }
 
