@@ -4,7 +4,7 @@ import { readBaseIntegrations } from './base-integration.mjs';
 import { checkoutFingerprint, ownsPr, readDecision, v2IssueKey } from './decision.mjs';
 import { deliveryLedger, issueAcceptance, readItemEvidence } from './evidence.mjs';
 import { readRecoveryAttempt } from './recovery.mjs';
-import { fenceResetRun, resetRunFence, resetRunRetired, retireResetRun } from './reset-fence.mjs';
+import { fenceResetRun, resetRestartAbandoned, resetRunFence, resetRunRetired, retireResetRun } from './reset-fence.mjs';
 
 const check = (ok, reason) => { if (!ok) throw new BatchHold(reason); };
 const workflowName = 'workloom-factory-v2';
@@ -14,7 +14,7 @@ const same = (a, b) => digest(a ?? null) === digest(b ?? null);
 export function pendingRestart(journal, target) {
   const prefix = keyFor(target);
   return journal.keysWithPrefix(prefix).find((key) => /^[a-f0-9]{64}$/.test(key.slice(prefix.length)) &&
-    !journal.read(`${key}:done`));
+    !journal.read(`${key}:done`) && !resetRestartAbandoned(journal, key));
 }
 
 export function readRestartReceipt(journal, target, fingerprint) {
@@ -160,6 +160,9 @@ export function createFactoryRestart({ session, journal, realityFactory, bindSco
     const existing = operationKey && journal.read(operationKey);
     const send = fingerprint !== undefined;
     if (send && request.dryRun) return { status: 'blocked', reason: 'A dry run never retires a Factory attempt.' };
+    if (resetRestartAbandoned(journal, operationKey)) {
+      return { status: 'reset', reason: 'Factory reset abandoned this restart; its effects will not be replayed.' };
+    }
     const pending = pendingRestart(journal, target);
     if (pending && pending !== operationKey) {
       const intent = journal.read(pending);
@@ -256,6 +259,7 @@ export function createFactoryRestart({ session, journal, realityFactory, bindSco
     }
     const original = operation.artifacts;
     const inspectCurrent = async () => {
+      check(!resetRestartAbandoned(journal, operationKey), 'Factory reset abandoned this restart.');
       await readAuthority(authority);
       await verifyBatchAuthority();
       const next = await read(operation);
@@ -277,6 +281,7 @@ export function createFactoryRestart({ session, journal, realityFactory, bindSco
       if (journal.read(key)) {
         check(isDone(before), `The ${name} outcome is uncertain. It will not be replayed; the replacement was not admitted.`);
       } else {
+        check(!resetRestartAbandoned(journal, operationKey), 'Factory reset abandoned this restart.');
         check(matches(before) && journal.claim(key, { original: originalValue }),
           `The ${name} changed or is already reserved; no blind cleanup is allowed.`);
         signal?.throwIfAborted();

@@ -29,8 +29,8 @@ import { observeHoldCheckout } from './hold-checkout.mjs';
 import { boundedReportRead } from './reporting-budget.mjs';
 import { currentBlockerInstructions, currentBlockerSchema } from './reported-hold.mjs';
 import { capabilityVersion, diagnosticInstructions, holdDiagnosticSchema } from './capability-holds.mjs';
-import { bindV2Scope, createV2ProviderRecovery, FactoryAuthorityHold, findV2Record, findV2Run, handleV2Action, hasV2Admission, observeV2BatchRequest, observeV2RestartRequest, readV2Attempts,
-  observeV2Request, readV2BatchAdmission } from './v2/controller.mjs';
+import { bindV2Scope, checkFreshV2Admission, createV2ProviderRecovery, FactoryAuthorityHold, findV2Record, findV2Run, handleV2Action, hasV2Admission, observeV2BatchRequest, observeV2RestartRequest, readV2Attempts,
+  observeV2Request, readV2BatchAdmission, v2ResetGeneration } from './v2/controller.mjs';
 import { BatchHold, batchForceMember, batchForMember, createBatchController, issueSelector } from './v2/batch.mjs';
 import { createFactoryReset } from './v2/reset.mjs';
 import { createFactoryRestart, readRestartReceipt } from './v2/restart.mjs';
@@ -2386,6 +2386,9 @@ export function createController({ session, journal, workflow, workflowV2,
     confirm: (input) => v2ConfirmBatch({ session, ...input }), checkMode: () => executionModeHold(session),
     ...(v2RecoverBatch && { recoverAuthority: (input) => v2RecoverBatch({ session, ...input }) }),
     foreignOwner: (target) => hasV2Admission(journal, target) || legacyOwner(target),
+    checkFreshAdmission: (batch, scope, signal) => checkFreshV2Admission({
+      session, journal, scope, realityFactory: v2RealityFactory, repoDir: batch.repoDir, signal, onlyReset: true,
+    }),
     readAdmission: (scope, request) => readV2BatchAdmission(journal, scope, request),
     startItem: (batch, scope, policyPin, signal, batchRecovery) => handleV2Action({
       session, journal, workflowV2, batchAdmission: batch, batchPolicyPin: policyPin, batchRecovery,
@@ -2395,7 +2398,7 @@ export function createController({ session, journal, workflow, workflowV2,
       observeRequest: () => v2BatchObserver({ session, batch, original: batch.request }),
     }),
   });
-  const reset = createFactoryReset({ session, journal, realityFactory: v2RealityFactory, confirm: confirmReset });
+  const reset = createFactoryReset({ session, journal, confirm: confirmReset });
   const restart = createFactoryRestart({ session, journal, realityFactory: v2RealityFactory, bindScope: bindV2Scope,
     confirm: confirmRestart, readAttempts: readV2Attempts, observeRequest: observeV2RestartRequest,
     observeBatch: (input) => v2BatchObserver({ session, ...input }),
@@ -2512,8 +2515,7 @@ export function createController({ session, journal, workflow, workflowV2,
         throw new BatchHold('Factory checkout changed after selecting the request; no delivery started.');
       }
       const [{ issue }] = issues;
-      const retiredOwner = findV2Record(journal, issues[0]);
-      const resetGeneration = resetRunRetired(journal, retiredOwner?.runId) && retiredOwner.runId;
+      const resetGeneration = v2ResetGeneration(journal, issues[0]);
       const authorityRef = digest([session.sessionId, target.host, target.repository, issue, expectedInvocation,
         ...(resetGeneration ? [resetGeneration] : [])]);
       const destination = prepared.destination(authorityRef, issue);

@@ -1,10 +1,10 @@
 import { digest } from '../journal.mjs';
-import { BatchHold, batchForMember, pendingBatchForce, readBatchPosition } from './batch.mjs';
+import { BatchHold, batchForMember, readBatchPosition } from './batch.mjs';
 import { readBaseIntegrations } from './base-integration.mjs';
-import { v2IssueKey, ownsPr, readDecision } from './decision.mjs';
+import { v2IssueKey, readDecision } from './decision.mjs';
 import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidence.mjs';
-import { claimResetCancellation, fenceResetBatch, fenceResetRun, resetBatchFence, resetBatchRetired,
-  resetRunFence, resetRunRetired, retireResetBatch, retireResetRun } from './reset-fence.mjs';
+import { claimResetCancellation, commitResetAbandonment, resetAbandonments, resetAttemptAbandoned,
+  resetBatchRetired, resetReceipt, resetRestartAbandoned, resetRunRetired } from './reset-fence.mjs';
 
 const v2 = 'workloom-factory-v2';
 const v1 = 'workloom-factory-draft-v1';
@@ -12,8 +12,10 @@ const settled = new Set(['completed', 'cancelled', 'halted', 'error', 'paused'])
 const active = new Set(['pending', 'running', 'waiting', 'waiting-for-input', 'awaiting-approval']);
 const hold = (condition, reason) => { if (!condition) throw new BatchHold(reason); };
 const batchKey = (id) => `v2:batch:${id}`;
+const resultKey = (fingerprint) => `v2:reset:result:${fingerprint}`;
 const reservationKey = /^(v2:kickoff:[^:#]+#[1-9]\d*):attempt-([1-9]\d*):reserve$/;
 const nativeKey = /^v2:kickoff:[^:#]+#[1-9]\d*(?::attempt-[1-9]\d*:native)?$/;
+const restartKey = /^v2:kickoff:[^:#]+#[1-9]\d*:start-over:[a-f0-9]{64}$/;
 const isV2Batch = (key) => /^v2:batch:[a-f0-9]{64}$/.test(key);
 
 async function nativeInventory(workflow, signal) {
@@ -39,26 +41,93 @@ async function nativeInventory(workflow, signal) {
 }
 
 function groupedJournal(journal) {
-  const scan = journal.scanEntries((key) => nativeKey.test(key) || reservationKey.test(key) || isV2Batch(key) ||
+  const scan = journal.scanEntries((key) => nativeKey.test(key) || reservationKey.test(key) || restartKey.test(key) || isV2Batch(key) ||
     /^(?:batch:)?kickoff:.*:native$/.test(key));
   hold(!scan.incomplete, 'Factory ownership records are incomplete. Reset has not released any reservations.');
   return new Map(scan.entries.sort((a, b) => a.key.localeCompare(b.key)).map(({ key, value }) => [key, value]));
 }
 
-export function createFactoryReset({ session, journal, realityFactory, confirm }) {
+async function observeRun(workflow, runId) {
+  const envelope = await workflow.getRun(runId);
+  const detail = await workflow.getRunDetail(runId);
+  hold(envelope?.runId === runId && detail?.runId === runId &&
+    (!envelope.workflowName || envelope.workflowName === v2) && (!detail.workflowName || detail.workflowName === v2) &&
+    envelope.status === detail.status && Number.isSafeInteger(envelope.attempt) &&
+    (detail.attempt === undefined || detail.attempt === envelope.attempt) &&
+    Number.isSafeInteger(detail.liveAgentCount) && detail.liveAgentCount >= 0,
+  `Exact native state or worker count is unavailable for Factory run ${runId}.`);
+  return { ...envelope, workers: detail.liveAgentCount, resumable: detail.canResume ?? envelope.canResume };
+}
+
+const quiescent = (native) => settled.has(native.status) && native.workers === 0;
+
+export async function checkAbandonedAdmission({ session, journal, attempt, scope, signal, reality, branches }) {
+  const { record, reservation } = attempt;
+  const prior = record?.scope ?? reservation.scope;
+  const abandoned = resetAttemptAbandoned(journal, `${v2IssueKey(prior)}:attempt-${attempt.attempt}:reserve`);
+  if (abandoned && !abandoned.quiescent) {
+    const runId = record?.runId ?? abandoned.runId;
+    if (runId) {
+      const native = await observeRun(session.workflow, runId);
+      hold(quiescent(native), `Issue #${scope.issue} still has a possible writer in Factory run ${runId}; stop that run before starting again.`);
+    } else {
+      const inventory = await nativeInventory(session.workflow, signal);
+      const owners = groupedJournal(journal);
+      const known = new Set([...owners].filter(([key]) => nativeKey.test(key)).map(([, row]) => row?.runId));
+      for (const row of inventory.values()) {
+        if (row.workflowName !== v2 || known.has(row.runId)) continue;
+        const native = await observeRun(session.workflow, row.runId);
+        const args = native.args ?? row.args;
+        if (args?.scope && digest(args.scope) !== digest(prior)) continue;
+        hold(quiescent(native), `Issue #${scope.issue} may still have a writer from an unacknowledged start (${row.runId}); inspect or stop that run before starting again.`);
+      }
+    }
+  }
+  if (branches.has(prior.branch)) return;
+  let pr;
+  try { pr = await reality.findPrByBranch(prior.branch, signal); }
+  catch (error) {
+    signal?.throwIfAborted();
+    throw new BatchHold(`Could not verify the preserved branch ${prior.branch} for issue #${scope.issue}; inspect its GitHub PR before starting again.`);
+  }
+  hold(pr?.state !== 'open', `Reset preserved existing PR #${pr?.number}; close or finish that PR explicitly before starting issue #${scope.issue} again.`);
+  hold(pr?.state !== 'merged', `Preserved PR #${pr?.number} already merged; reconcile delivery for issue #${scope.issue} before starting again.`);
+  branches.add(prior.branch);
+}
+
+function unresolvedEffect(journal, run) {
+  const item = run.record?.repairItem?.key;
+  if (!item) return 'Prior publication or source evidence is incomplete.';
+  if (readDecision(journal, run.runId)) return 'An old decision was abandoned.';
+  const evidence = readItemEvidence(journal, item);
+  if (readBaseIntegrations(journal, item).pending || evidence.writes.some((write) => {
+    const outcome = evidence.outcomes.get(write.ordinal);
+    return !outcome || outcome.status === 'reconciled' || outcome.status !== 'done' && outcome.checkout !== write.checkout;
+  })) return 'A source write or base integration is unresolved.';
+  const ledger = deliveryLedger(journal, run.scope).read();
+  if (outstandingDelivery(ledger) || ledger.some(({ intent, outcome, settlement }) => intent.operation === 'enqueue' &&
+      outcome?.status === 'queued' && !(settlement?.intent === digest(intent) && ['merged', 'ejected'].includes(settlement.status)))) {
+    return 'A delivery or queue effect is unresolved.';
+  }
+  if (journal.read(`${item}:batch-publication-intent`) && !journal.read(`${item}:batch-published-pr`)) {
+    return 'A draft publication has no verified outcome.';
+  }
+}
+
+export function createFactoryReset({ session, journal, confirm }) {
   const workflow = session.workflow;
   const sessionId = session.sessionId;
 
   async function inspect(signal) {
     const inventory = await nativeInventory(workflow, signal);
     const entries = groupedJournal(journal);
-    const runs = [], batches = [], held = [];
-    const replacing = new Set();
+    const runs = [], batches = [], restarts = [], held = [], effects = [];
     const attributed = new Set();
+    const ordinal = [...resetAbandonments(journal)].length + 1;
     for (const [key, pin] of entries) {
       const match = reservationKey.exec(key);
       if (!match) continue;
-      const [, issueKey, ordinal] = match;
+      const [, issueKey, attempt] = match;
       const record = entries.get(key.replace(/:reserve$/, ':native'));
       const { scope, admission } = pin ?? {};
       const runId = record?.runId;
@@ -66,19 +135,26 @@ export function createFactoryReset({ session, journal, realityFactory, confirm }
       const issue = scope?.issue ?? null;
       const native = inventory.get(runId);
       if (runId) attributed.add(runId);
-      if (runId && resetRunRetired(journal, runId)) continue;
+      if (resetAttemptAbandoned(journal, key) || resetRunRetired(journal, runId)) continue;
       if (!scope || !scope.repository || v2IssueKey(scope) !== issueKey ||
-          pin.version !== 2 || pin.attempt !== Number(ordinal) || record?.attempt !== pin.attempt ||
-          !runId || digest(record.scope) !== digest(scope) || digest(record.admission) !== digest(admission) ||
-          digest(record.repairItem ?? null) !== digest(pin.repairItem ?? null) ||
-          admission?.request?.sessionId !== sessionId || native?.workflowName !== v2 ||
-          ![...settled, ...active].includes(native.status)) {
+          pin.version !== 2 || pin.attempt !== Number(attempt) || admission?.request?.sessionId !== sessionId ||
+          (record && (!runId || record.attempt !== pin.attempt || digest(record.scope) !== digest(scope) ||
+            digest(record.admission ?? null) !== digest(admission ?? null) ||
+            digest(record.repairItem ?? null) !== digest(pin.repairItem ?? null))) ||
+          (native && native.workflowName !== v2)) {
         held.push({ issue, runId: runId ?? null, batchId: batchId ?? null,
           reason: 'Native admission or original owning session could not be verified.' });
         continue;
       }
-      if (native.status === 'completed' && native.result?.status === 'merged') continue;
-      runs.push({ key, runId, scope, record, batchId: batchId ?? null, status: native.status });
+      if (native?.status === 'completed' && native.result?.status === 'merged') continue;
+      const run = { key, runId: runId ?? null, scope, record, batchId: batchId ?? null, status: native?.status ?? 'unknown' };
+      runs.push(run);
+      let reason;
+      try { reason = unresolvedEffect(journal, run); }
+      catch { reason = 'Prior effect evidence could not be read.'; }
+      const pr = native?.result?.pr ?? (record?.repairItem && journal.read(`${record.repairItem.key}:batch-published-pr`)?.pr);
+      if (reason || pr || !native || !settled.has(native.status)) effects.push({ issue, runId: run.runId,
+        ...(pr && { pr }), reason: reason ?? (pr ? 'The existing PR is preserved.' : 'Native cancellation or settlement is not yet verified.') });
     }
     for (const [key, record] of entries) {
       if (!isV2Batch(key) || resetBatchRetired(journal, record?.id)) continue;
@@ -88,12 +164,6 @@ export function createFactoryReset({ session, journal, realityFactory, confirm }
           record.request.batchId === id && digest([sessionId, record.request.id]) === id &&
           record.issues.every((target) => batchForMember(journal, target) === id), 'Batch ownership or membership is incomplete.');
         const position = readBatchPosition(journal, record);
-        if (pendingBatchForce(journal, record, position.active)) {
-          replacing.add(id);
-          held.push({ batchId: id, issue: position.active.issue,
-            reason: 'A force replacement is unresolved; reset will not retire this batch or drop its queue.' });
-          continue;
-        }
         const members = runs.filter((run) => run.batchId === id);
         if (!position.order.length && !members.some((run) => active.has(run.status))) continue;
         const missingActive = position.active?.scope && ![...entries.values()].some((row) =>
@@ -101,7 +171,7 @@ export function createFactoryReset({ session, journal, realityFactory, confirm }
           digest(row.scope) === digest(position.active.scope));
         batches.push({ id, pending: position.order.filter((issue) => issue !== position.active?.issue),
           activeIssue: position.active?.issue ?? null });
-        if (missingActive) held.push({ batchId: id, reason: 'The active batch slot has an uncertain native admission.' });
+        if (missingActive) effects.push({ batchId: id, issue: position.active.issue, reason: 'The active slot has an uncertain native admission.' });
       } catch (error) {
         held.push({ batchId: id, reason: error instanceof BatchHold ? error.message : 'Batch cursor could not be verified.' });
       }
@@ -114,139 +184,101 @@ export function createFactoryReset({ session, journal, realityFactory, confirm }
           : 'Native Factory run has no verified reset owner in this session.' });
       }
     }
-    const eligible = runs.filter(({ batchId }) => !replacing.has(batchId));
-    const refs = eligible.map(({ scope, runId, batchId, status }) => ({
+    const owned = new Map([...entries].filter(([key, row]) => nativeKey.test(key) && row?.runId &&
+      row.admission?.request?.sessionId === sessionId).map(([, row]) => [row.runId, row]));
+    for (const [key, operation] of entries) {
+      if (!restartKey.test(key) || resetRestartAbandoned(journal, key) || journal.read(`${key}:done`)) continue;
+      const owners = operation.previous?.owners;
+      if (!Number.isSafeInteger(operation.target?.issue) || !owners?.length || !owners.every(({ runId }) => owned.has(runId) &&
+          (runs.some((row) => row.runId === runId) || resetRunRetired(journal, runId)))) continue;
+      restarts.push({ key, issue: operation.target.issue, batchId: operation.batch?.id ?? null });
+      effects.push({ issue: operation.target.issue, reason: 'An interrupted force or restart operation is abandoned without replaying its effects.' });
+    }
+    const refs = runs.map(({ scope, runId, batchId, status }) => ({
       repository: scope.repository, issue: scope.issue, runId, batchId, status,
     }));
-    const fingerprint = digest([sessionId, refs.map(({ status: _status, ...ref }) => ref), batches, held]);
-    return { fingerprint, runs: eligible, refs, batches, held };
-  }
-
-  async function observeRun(run) {
-    const envelope = await workflow.getRun(run.runId);
-    const detail = await workflow.getRunDetail(run.runId);
-    hold(envelope?.runId === run.runId && detail?.runId === run.runId &&
-      (!envelope.workflowName || envelope.workflowName === v2) && (!detail.workflowName || detail.workflowName === v2) &&
-      envelope.status === detail.status && Number.isSafeInteger(envelope.attempt) &&
-      (detail.attempt === undefined || detail.attempt === envelope.attempt) &&
-      Number.isSafeInteger(detail.liveAgentCount) && detail.liveAgentCount >= 0,
-    'Exact native run state or worker count is unavailable.');
-    return { ...envelope, workers: detail.liveAgentCount, resumable: detail.canResume ?? envelope.canResume };
-  }
-
-  async function verifyEffects(run, native, signal) {
-    const { scope, record } = run;
-    const item = record.repairItem?.key;
-    hold(item && !readDecision(journal, run.runId) && !native.result?.decision && native.result?.status !== 'queued',
-      'The job has legacy, decision, or pending delivery evidence that cannot be released.');
-    const evidence = readItemEvidence(journal, item);
-    hold(!readBaseIntegrations(journal, item).pending && evidence.writes.every((write) => {
-      const outcome = evidence.outcomes.get(write.ordinal);
-      return outcome && outcome.status !== 'reconciled' &&
-        (outcome.status === 'done' || outcome.checkout === write.checkout);
-    }), 'A source write or base integration is unresolved.');
-    const ledger = deliveryLedger(journal, scope).read();
-    hold(!outstandingDelivery(ledger) && ledger.every(({ intent, outcome, settlement }) => intent.operation !== 'enqueue' ||
-      outcome?.status !== 'queued' || settlement?.intent === digest(intent) && ['merged', 'ejected'].includes(settlement.status)),
-    'An exact delivery or queue effect is unresolved.');
-    const io = realityFactory({ ...scope, repoDir: record.workflowArgs?.repoDir });
-    const found = await io.findPrByBranch(scope.branch, signal);
-    const publication = journal.read(`${item}:batch-published-pr`);
-    const pendingPublication = journal.read(`${item}:batch-publication-intent`);
-    hold(!pendingPublication || publication, 'A draft publication has no verified outcome.');
-    const push = await io.readResetPublishedBranch({ worktree: scope.worktree, branch: scope.branch, signal });
-    if (!found) {
-      hold(!push && !publication && !native.result?.pr, 'The old branch or PR publication outcome is uncertain.');
-      hold(!evidence.writes.length || native.result || run.batchId,
-        'A standalone source attempt has no terminal publication result; reconcile possible remote writes.');
-      return;
-    }
-    const live = await io.readPr(found.number, signal);
-    hold(ownsPr(scope, live) && live.nodeId === found.nodeId &&
-      (publication?.pr === live.number && publication.nodeId === live.nodeId ||
-        native.result?.pr === live.number && native.result.headSha === live.headSha) &&
-      (push === live.headSha || push === null && live.state !== 'open'), 'A retained PR or published branch could not be attributed.');
-    const delivery = await io.readDeliveryIntent({ pr: live.number, nodeId: live.nodeId,
-      headSha: live.headSha, baseSha: live.baseSha, signal });
-    hold(delivery && !delivery.autoMerge && !delivery.entry, 'An existing GitHub delivery effect is still pending.');
+    const fingerprint = digest([sessionId, ordinal, runs.map(({ key }) => key), refs.map(({ status: _status, ...ref }) => ref),
+      batches, restarts, held]);
+    return { fingerprint, ordinal, runs, refs, batches, restarts, held, effects };
   }
 
   async function dispatch(preview, signal) {
-    const barrier = { sessionId };
-    for (const { id } of preview.batches) {
-      fenceResetBatch(journal, id, barrier);
-      hold(resetBatchFence(journal, id)?.sessionId === sessionId, 'Batch stop fence changed ownership.');
-    }
-    for (const { runId, scope } of preview.runs) {
-      fenceResetRun(journal, runId, { ...barrier, scope: digest(scope) });
-      const fence = resetRunFence(journal, runId);
-      hold(fence?.sessionId === sessionId && fence.scope === digest(scope), 'Run stop fence changed ownership.');
-    }
-    const retired = [], dropped = [], held = [...preview.held];
+    const natives = new Map();
     for (const run of preview.runs) {
-      signal?.throwIfAborted();
+      if (run.runId) {
+        try { natives.set(run.runId, await observeRun(workflow, run.runId)); }
+        catch { signal?.throwIfAborted(); }
+      }
+    }
+    const current = await inspect(signal);
+    hold(current.fingerprint === preview.fingerprint, 'The reset roster changed before abandonment. No jobs were changed.');
+    const attempts = Object.fromEntries(current.runs.map(({ key, runId, status }) => {
+      const native = natives.get(runId);
+      return [digest(key), { runId, quiescent: native?.status === status && quiescent(native) }];
+    }));
+    const runs = Object.fromEntries(current.runs.filter(({ runId }) => runId).map(({ runId, scope }) => [digest(runId),
+      { sessionId, scope: digest(scope) }]));
+    const batches = Object.fromEntries(current.batches.map(({ id, pending }) => [digest(id), { sessionId, pending }]));
+    const restarts = Object.fromEntries(current.restarts.map(({ key }) => [digest(key), true]));
+    const retired = current.runs.map(({ runId, scope, batchId }) => ({ runId, issue: scope.issue, batchId }));
+    const dropped = current.batches.map(({ id, pending }) => ({ batchId: id, pending }));
+    const result = { status: current.held.length ? 'partial' : 'reset', retired, dropped, held: current.held,
+      effects: current.effects, abandonedRestarts: current.restarts.map(({ issue, batchId }) => ({ issue, batchId })) };
+    signal?.throwIfAborted();
+    hold(commitResetAbandonment(journal, current.ordinal, {
+      sessionId, fingerprint: current.fingerprint, attempts, runs, batches, restarts, result,
+    }), 'Another reset changed active ownership; inspect the session before retrying.');
+    const cancellation = [];
+    for (const { runId, scope } of current.runs) {
+      if (!runId) continue;
+      let status = 'uncertain';
       try {
-        if (resetRunRetired(journal, run.runId)) continue;
-        let native = await observeRun(run);
+        signal?.throwIfAborted();
+        let native = await observeRun(workflow, runId);
         if (active.has(native.status) || native.resumable === true || native.workers > 0) {
           hold(typeof workflow.cancel === 'function', 'The host cannot cancel an exact Factory run.');
-          if (claimResetCancellation(journal, run.runId, native.attempt)) {
-            try { await workflow.cancel(run.runId); } catch { /* Verify the actual native outcome below. */ }
+          if (claimResetCancellation(journal, runId, native.attempt)) {
+            try { await workflow.cancel(runId); } catch { /* An unverified result is not a retry. */ }
           }
-          native = await observeRun(run);
+          native = await observeRun(workflow, runId);
         }
-        hold(settled.has(native.status) && native.workers === 0 &&
-          (['completed', 'cancelled'].includes(native.status) || native.resumable === false),
-        'Cancellation has not been verified; the attempt remains held and will not be replayed.');
-        await verifyEffects(run, native, signal);
-        const current = await observeRun(run);
-        hold(current.attempt === native.attempt && current.status === native.status && !current.workers &&
-          current.resumable === native.resumable, 'Native run changed during reset verification.');
-        retireResetRun(journal, run.runId, { sessionId, scope: digest(run.scope), status: current.status, attempt: current.attempt });
-        hold(resetRunRetired(journal, run.runId)?.sessionId === sessionId, 'Run retirement could not be verified.');
-        retired.push({ runId: run.runId, issue: run.scope.issue, batchId: run.batchId });
-      } catch (error) {
-        signal?.throwIfAborted();
-        held.push({ runId: run.runId, issue: run.scope.issue, batchId: run.batchId,
-          reason: error instanceof BatchHold ? error.message : 'Native run or outstanding effects could not be verified.' });
-      }
+        if (quiescent(native) && (['completed', 'cancelled'].includes(native.status) || native.resumable === false)) {
+          status = native.status === 'cancelled' ? 'cancelled' : 'settled';
+        }
+      } catch { /* Active tracking is already abandoned. */ }
+      cancellation.push({ runId, issue: scope.issue, status });
     }
-    for (const batch of preview.batches) {
-      if (held.some(({ batchId }) => batchId === batch.id)) continue;
-      const snapshot = journal.read(batchKey(batch.id));
-      const position = readBatchPosition(journal, snapshot);
-      const pending = position.order.filter((issue) => issue !== position.active?.issue);
-      if ((position.active?.issue ?? null) !== batch.activeIssue || digest(pending) !== digest(batch.pending)) {
-        held.push({ batchId: batch.id, reason: 'Batch position changed during reset; preview its remaining entries again.' });
-        continue;
-      }
-      retireResetBatch(journal, batch.id, { sessionId, pending });
-      hold(resetBatchRetired(journal, batch.id)?.sessionId === sessionId, 'Batch retirement could not be verified.');
-      dropped.push({ batchId: batch.id, pending });
-    }
-    return { status: held.length ? retired.length || dropped.length ? 'partial' : 'blocked' : 'reset', retired, dropped, held };
+    journal.claimAtomic(resultKey(current.fingerprint), cancellation);
+    return { ...result, cancellation };
   }
 
   return async ({ signal, fingerprint, dryRun = false }) => {
+    if (!dryRun && fingerprint) {
+      const committed = resetReceipt(journal, sessionId, fingerprint);
+      if (committed) {
+        const cancellation = journal.read(resultKey(fingerprint)) ?? committed.retired
+          .filter(({ runId }) => runId).map(({ runId, issue }) => ({ runId, issue, status: 'uncertain' }));
+        return { ...committed, cancellation };
+      }
+    }
     const preview = await inspect(signal);
     const result = { status: 'preview', intakeFingerprint: preview.fingerprint, jobs: preview.refs, batches: preview.batches,
-      held: preview.held, scope: 'Owned native Factory jobs in this session; no project artifacts are changed.' };
+      held: preview.held, effects: preview.effects, scope: 'Owned native Factory tracking in this session; no project artifacts are changed.' };
     if (fingerprint === undefined) return result;
     hold(!dryRun && fingerprint === preview.fingerprint, 'The reset roster changed after preview. No jobs were changed.');
-    if (!preview.refs.length && !preview.batches.length) {
+    if (!preview.refs.length && !preview.batches.length && !preview.restarts.length) {
       return { status: preview.held.length ? 'blocked' : 'empty', retired: [], dropped: [], held: preview.held };
     }
-    const names = [...preview.refs.map(({ repository, issue, runId }) => `${repository}#${issue} (${runId})`),
-      ...preview.batches.map(({ id, pending }) => `batch ${id}, pending: ${pending.map((issue) => `#${issue}`).join(', ') || 'none'}`)];
+    const names = [...preview.refs.map(({ repository, issue, runId }) => `${repository}#${issue} (${runId ?? 'unacknowledged start'})`),
+      ...preview.batches.map(({ id, pending }) => `batch ${id}, pending: ${pending.map((issue) => `#${issue}`).join(', ') || 'none'}`),
+      ...preview.restarts.map(({ issue }) => `interrupted restart for #${issue}`)];
     hold(names.length <= 16, 'Reset roster is too large for an exact native confirmation.');
     const answer = await confirm(session, `Reset only these Factory jobs in this session: ${names.join('; ')}? ` +
-      'Stop owned runs and release verified reservations. Keep PRs, branches, worktrees, and history.', [
+      'Abandon tracking and pending queues even if cancellation or past effects are uncertain. Keep PRs, branches, worktrees, and history.', [
       { id: 'reset', title: 'Stop and reset these Factory jobs' }, { id: 'hold', title: 'Keep the current jobs' },
     ]);
     hold(answer.state === 'answered' && answer.selection === 'reset', 'Factory reset was not confirmed. No jobs were changed.');
     signal?.throwIfAborted();
-    const current = await inspect(signal);
-    hold(current.fingerprint === preview.fingerprint, 'The reset roster changed during confirmation. No jobs were changed.');
-    return dispatch(current, signal);
+    return dispatch(preview, signal);
   };
 }

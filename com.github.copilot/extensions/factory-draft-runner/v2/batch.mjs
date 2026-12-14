@@ -402,7 +402,7 @@ async function settledDelivery({ journal, batch, active, record, native, io, sig
 }
 
 export function createBatchController({ session, journal, realityFactory, prepare, observe, observeMember = async () => {}, confirm, checkMode,
-  readAdmission, bindScope, startItem, foreignOwner, workflowName, observationSignal, recoverAuthority,
+  readAdmission, bindScope, startItem, foreignOwner, checkFreshAdmission, workflowName, observationSignal, recoverAuthority,
   sleep = (ms, signal) => delay(ms, undefined, { signal, ref: false }) }) {
   const observers = new Map();
   const blocking = new Map(), transitions = new Map();
@@ -651,6 +651,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
         requireEvidence(sha.test(scope.baseSha), `Could not verify the current target tip for #${issue}.`);
         await observed(`Destination is occupied or unavailable for #${issue}.`,
           () => realityFactory(batch).verifyBatchDestination(scope, signal), signal);
+        await checkFreshAdmission?.(batch, scope, signal);
         await checkActor(batch, signal);
       }
       const policyPin = scope && await observed(`Trusted target policy is unavailable for #${issue}.`,
