@@ -21,7 +21,7 @@ import { fenceResetBatch, fenceResetRun, resetRunFence, resetRunRetired } from '
 import { deliveryLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
 import { verifyRecoveryEffects } from '../com.github.copilot/extensions/factory-draft-runner/v2/recovery.mjs';
-import { IntegrationTargetChanged } from '../com.github.copilot/extensions/factory-draft-runner/v2/base-integration.mjs';
+import { conflictObservationHold, conflictUnexpectedFiles, IntegrationTargetChanged } from '../com.github.copilot/extensions/factory-draft-runner/v2/base-integration.mjs';
 import { byteHash, readItemEvidence, reviewLimits } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageWriter, writeCandidateIndex, writeCandidateOutcome }
   from '../com.github.copilot/extensions/factory-draft-runner/v2/candidate-store.mjs';
@@ -3382,10 +3382,15 @@ function dependencyBatchFixture(t, selection, options = {}) {
           }
           await params.integration.beforeWrite(intent);
           params.integration.recordLaunch(intent);
+          if (options.baseRefresh.conflict) {
+            options.baseRefresh.conflict(state, tip);
+            throw new Error(`Unattributable checkout: ${conflictUnexpectedFiles}.`);
+          }
           state.baseSha = tip;
           state.headSha = HEAD_SHA_2;
           return { status: 'merged', baseSha: tip, headSha: state.headSha, conflictFiles: [] };
         },
+        ...(options.baseRefresh.witness && { conflictWitness: () => options.baseRefresh.witness(state) }),
       }),
       async readRemoteRef() { return tip; },
       async findPrByBranch(branch) {
@@ -3909,7 +3914,7 @@ test('#206 batch recovery accepts an owned conflict but release never adopts it'
   assert.equal(observations.length, 0);
   const resumed = await h.invoke({ action: 'resume', batchId });
   assert.notEqual(resumed.runId, runId, resumed.reason);
-  assert.equal(observations.length, 1);
+  assert.equal(observations.length, 2, 'Verify the same conflict again after checking authority and native settlement');
   assert.deepEqual(h.runs.get(resumed.runId).args.scope, scope);
   assert.equal(h.runs.get(resumed.runId).args.repairItem.maximum, item.maximum);
   assert.deepEqual(h.effects, []);
@@ -4453,6 +4458,73 @@ test('#316 provider ready recovers the same batch slot only after a settled base
     });
     assert.deepEqual(advanced.completed, [227]);
     assert.deepEqual(h.launches.map(([number]) => number), [227, 227, 227, 228]);
+  });
+});
+
+test('#318 provider ready verifies and recovers exactly one already-launched batch conflict', async (t) => {
+  for (const scenario of ['recover', 'changed witness', 'missing launch']) await t.test(scenario, async (t) => {
+    const interrupted = new DOMException('Stop fixture after observed Address dispatch', 'AbortError');
+    let builds = 0, merges = 0, addresses = 0, observations = 0;
+    const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true,
+      baseRefresh: {
+        reject: () => false,
+        conflict(state, tip) {
+          assert.equal(++merges, 1, 'The original Git merge must not be repeated');
+          Object.assign(state, { mergeHead: tip, conflictFiles: ['left.txt'], dirtyFiles: ['UU left.txt'],
+            dirtyContent: 'original merge markers' });
+        },
+        witness(state) {
+          if (++observations === 2 && scenario === 'changed witness') state.dirtyContent = 'foreign change';
+          return { hash: digest(state.dirtyContent), conflictFiles: state.conflictFiles };
+        },
+      },
+      testRepair: {
+        validate(_issue, _state, params) { return { ok: true, passed: params.suite.commands.map(({ label }) => label) }; },
+        address({ label }) {
+          assert.equal(++addresses, 1);
+          assert.match(label, /:resolve-conflicts$/);
+          throw interrupted;
+        },
+      },
+      finalReview: {
+        built(issue) { if (issue === 227) assert.equal(++builds, 1); },
+        reply: () => ({ dispositions: [{ id: 'invented', status: 'open', evidence: 'not a finding' }] }),
+      },
+    });
+    const first = await h.start();
+    assert.match((await h.finish(first.runId)).blocker, /final candidate response lacks valid coverage/);
+    h.moveTarget(BASE_SHA_2);
+    h.reopen();
+    const [reviewRestart] = await h.recoverProvider();
+    const held = await h.finish(reviewRestart.successorRunId);
+    assert.equal(held.blocker, conflictObservationHold);
+    const { key } = h.runs.get(held.runId).args.repairItem;
+    const effect = `${key}:base-integration:1`;
+    assert.ok(h.journal.read(`${effect}:launched`));
+    assert.equal(h.journal.read(`${effect}:result`), undefined);
+    if (scenario === 'missing launch') rmSync(h.journal.pathFor(`${effect}:launched`));
+    h.reopen();
+    const [recover, duplicate] = await Promise.all([h.recoverProvider(), h.recoverProvider()]);
+    assert.deepEqual(recover, duplicate);
+    if (scenario !== 'recover') {
+      assert.notEqual(recover[0]?.recovery, 'conflict-successor');
+      assert.equal(h.journal.read(`${effect}:result`), undefined);
+      assert.equal(h.launches.length, 2);
+      return;
+    }
+    const [next] = recover;
+    assert.equal(next.recovery, 'conflict-successor', next.reason);
+    const after = await h.invoke({ action: 'status', batchId: first.batchId });
+    assert.equal(after.runId, next.successorRunId);
+    assert.equal(after.pr, held.pr);
+    assert.deepEqual(after.pending, [228]);
+    assert.equal(h.journal.read(`${effect}:result`).witness, digest('original merge markers'));
+    assert.equal(h.journal.read(`${key}:automatic-conflict-recovery:v1`).runId, held.runId);
+    await assert.rejects(h.finish(after.runId), (e) => e === interrupted);
+    assert.equal(addresses, 1);
+    assert.equal(merges, 1);
+    assert.equal(h.forms.length, 1);
+    assert.deepEqual(h.effects, []);
   });
 });
 
@@ -10143,7 +10215,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
   const handoffTestKeys = (fx, admission) =>
     fx.journal.keysWithPrefix(`${fx.runs.get(admission.runId).args.repairItem.key}:test:v1:`);
 
-  async function ownedIntegrationFixture(t, { maximum = 1, fault = 'unstable', clean = false, crlf = false, beforeWrite } = {}) {
+  async function ownedIntegrationFixture(t, { maximum = 1, fault = 'unstable', clean = false, crlf = false, beforeWrite, dependencyPaths } = {}) {
     const checkout = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
     const directory = mkdtempSync(join(dirname(checkout), '.factory-owned-sync-'));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -10161,6 +10233,10 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     await upstream('config', 'user.email', 'factory@example.invalid');
     await upstream('config', 'core.autocrlf', String(crlf));
     for (const name of ['left.txt', 'right.txt', 'auto.txt', 'deleted.txt']) writeFileSync(join(source, name), 'starting line\n');
+    if (dependencyPaths) {
+      writeFileSync(join(source, '.gitignore'), '/node_modules/installed.txt\n/private-cache.txt\n');
+      writeFileSync(join(source, 'policy-runtime.cjs'), `const fixture = "${'x'.repeat(512)}\x02";\n`);
+    }
     await upstream('add', '.');
     await upstream('commit', '-m', 'Initial commit');
     const baseSha = await upstream('rev-parse', 'HEAD');
@@ -10180,6 +10256,14 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       }
       if (args.includes('merge')) {
         merges++;
+        if (dependencyPaths) {
+          try { return await defaultExec(file, args, options); }
+          catch (error) {
+            mkdirSync(join(worktree, 'node_modules'), { recursive: true });
+            for (const path of dependencyPaths) writeFileSync(join(worktree, path), 'fixture only\n');
+            throw error;
+          }
+        }
         if (fault === 'abnormal') {
           try { await defaultExec(file, args, options); }
           catch { throw Object.assign(new Error('Native result lost'), { code: 1 }); }
@@ -10527,6 +10611,30 @@ describe('Isolated owned base integration', { concurrency: 2 }, () => {
       assert.equal(x.counts().merges, 1);
       assert.equal(x.fx.journal.read(`${x.firstEffect}:result`).status, 'not-started');
     });
+
+  test('#318 real Git conflict verifies ignored npm dependencies and exact CRLF checkout bytes', async (t) => {
+    for (const [name, paths] of [
+      ['ignored root dependencies', ['node_modules/installed.txt']],
+      ['visible dependency path', ['node_modules/unignored.txt']],
+      ['other ignored path', ['node_modules/installed.txt', 'private-cache.txt']],
+    ]) await t.test(name, async (t) => {
+      const x = await ownedIntegrationFixture(t, { crlf: true, fault: null, dependencyPaths: paths });
+      const result = await x.fx.run(x.continuation, x.resolve);
+      assert.equal(x.counts().merges, 1);
+      if (name === 'ignored root dependencies') {
+        assert.equal(result.status, 'verified-ready', result.blocker);
+        assert.equal(result.repairs.consumed, 1);
+        assert.equal(x.fx.journal.read(`${x.firstEffect}:result`).status, 'conflicts');
+        assert.match(readFileSync(join(x.worktree, 'policy-runtime.cjs'), 'utf8'), /\x02";\r\n/);
+        assert.equal(readFileSync(join(x.worktree, paths[0]), 'utf8'), 'fixture only\n');
+      } else {
+        assert.equal(result.blocker, conflictObservationHold);
+        assert.equal(result.repairs.consumed, 0);
+        assert.equal(x.fx.journal.read(`${x.firstEffect}:result`), undefined);
+        assert.equal(x.fx.state.pushCalls, x.initialPush);
+      }
+    });
+  });
 
   test('#206 changing only conflict line endings invalidates the retained witness', async (t) => {
     const x = await ownedIntegrationFixture(t, { crlf: true });

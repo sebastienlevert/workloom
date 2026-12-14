@@ -74,6 +74,7 @@ void handle.recoverProvider().then(async (runs) => {
       run.result?.status === 'merged' ? 'delivery reconciled as merged.' :
         run.recovery === 'review-successor' ? 'continued the same batch slot at Review.' :
         run.recovery === 'base-successor' ? 'continued the same batch slot to integrate the verified target.' :
+        run.recovery === 'conflict-successor' ? 'continued the same batch slot with the verified existing merge conflict.' :
         run.recovery === 'resumed' ? 'resumed the same native run.' : 'kept the current native state; no replacement was started.';
     await session.log(`Factory v2 recovery (${run.runId}): ${next}`);
   }
