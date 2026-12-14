@@ -618,7 +618,8 @@ export function createBatchController({ session, journal, realityFactory, prepar
         const selection = gate?.action === 'inspect' && inspectionSelection({ findings: gate.missing, candidate,
           panel, evidence, read });
         const ids = selection?.ids;
-        if (selection?.carried) claimKind = 'carried-inspection';
+        if (selection?.pageSize) claimKind = 'paged-inspection';
+        else if (selection?.carried) claimKind = 'carried-inspection';
         const held = result.heldCorrections;
         requireEvidence(panel?.pr === result.pr && panel.headSha === result.headSha && panel.baseSha === result.baseSha &&
           retained?.coverage && !retained.corrupt && chain && !chain.some(({ panel }) => evidence.rejectedReviews.has(panel.sequence)) &&
@@ -1060,7 +1061,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
     if (!batch || resetBatchFence(journal, id) || batch.request.sessionId !== session.sessionId || record.releasedBatchMember ||
         !kind || !record.repairItem) return;
     const claimed = (type) => journal.read(automaticRecoveryKey(record.repairItem.key, type));
-    if (claimed(kind) && (kind !== 'inspection' || claimed('carried-inspection'))) return;
+    if (claimed(kind) && (kind !== 'inspection' || claimed('carried-inspection') && claimed('paged-inspection'))) return;
     const { active } = readBatchPosition(journal, batch);
     if (!active?.scope || active.issue !== record.scope.issue || readAdmission(active.scope, batch.request)?.runId !== record.runId) return;
     const state = await drive(batch, signal, `recover-${kind}`, active.issue, { kind, runId: record.runId, revision: native.revision });

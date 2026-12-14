@@ -5,11 +5,13 @@ import { classificationSchema } from './prompts.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
 export const inspectionHold = /^Correction inspect: [a-f0-9]{16}: missing verified classification\.(?: [a-f0-9]{16}: missing verified classification\.)*$/;
+const pageSize = 12;
+export const inspectionLimit = 4 * pageSize;
 const same = (a, b) => a != null && b != null && digest(a) === digest(b);
 
 export function inspectionSelection({ findings, candidate, panel, evidence, read }) {
   const ids = findings.map(({ id }) => id);
-  if (!ids.length || ids.length > 12 || new Set(ids).size !== ids.length || !findings.every((finding) =>
+  if (!ids.length || ids.length > inspectionLimit || new Set(ids).size !== ids.length || !findings.every((finding) =>
     /^[a-f0-9]{16}$/.test(finding.id) && finding.behavioral?.invariant &&
     finding.classificationRequired && !finding.classification && !finding.classificationConflict)) return;
   const carried = [];
@@ -29,7 +31,7 @@ export function inspectionSelection({ findings, candidate, panel, evidence, read
     const review = evidence.candidateReviews.get(origin.sequence);
     carried.push({ id: finding.id, panel: digest(origin), outcome: review.outcome });
   }
-  return { ids, ...(carried.length && { carried }) };
+  return { ids, ...(carried.length && { carried }), ...(ids.length > pageSize && { pageSize }) };
 }
 
 export const inspectionKey = (candidate) => `correction-inspection:v1:${digest(candidate)}`;

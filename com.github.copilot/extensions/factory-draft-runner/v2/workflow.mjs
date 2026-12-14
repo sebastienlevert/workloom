@@ -26,7 +26,7 @@ import { assertIntegrationWitness, assertLiveIntegration, IntegrationTargetChang
   verifyOwnedIntegration } from './base-integration.mjs';
 import { resetAttemptAbandoned, resetBatchFence, resetRunFence } from './reset-fence.mjs';
 import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.mjs';
-import { inspectClassifications, inspectionKey, inspectionRequest, inspectionSelection } from './correction-inspection.mjs';
+import { inspectClassifications, inspectionKey, inspectionLimit, inspectionRequest, inspectionSelection } from './correction-inspection.mjs';
 import { verifiedTestExecution } from './evidence.mjs';
 import { historicalReview, preparedReview, reviewIntentKey, reviewIntentPrefix as candidateReviewIntentPrefix,
   reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
@@ -2128,6 +2128,9 @@ export function defineAutonomousWorkflow({
         };
         const missing = gate.missing?.map(({ id, classification: row }) => row?.missing
           ? `${id}: ${row.missing}; owner: ${row.owner}; reopen when ${row.reopen}.` : `${id}: missing verified classification.`);
+        if (gate.action === 'inspect' && missing?.length > inspectionLimit) {
+          candidateHold(`Correction inspection capacity: ${missing.length} findings exceed the ${inspectionLimit}-finding limit; no inspection dispatched.`);
+        }
         candidateHold(gate.action === 'stalled' ? `Correction held for ${gate.invariant}: no materially changed causal evidence.`
           : gate.action === 'reconcile' ? 'A corrective effect is uncertain; reconcile it read-only before another dispatch.'
             : `Correction ${gate.action}: ${missing?.join(' ') ?? 'no verified correction is eligible.'}`);
@@ -3783,39 +3786,66 @@ export function defineAutonomousWorkflow({
           const selection = select(itemEvidence);
           const key = selection && inspectionKey(reviewedCandidate);
           const attempt = key && candidateRead(key);
-          const saved = attempt && candidateRead(`${key}:verified`);
-          if (key && (!attempt || saved) && isCleanCheckout(wt) && verifyDurableCoverage?.() &&
+          const binding = key && { candidate: reviewedCandidate, panel: digest(reviewedDispatch), review: digest(reviewRef), ...selection };
+          if (key && (!attempt || digest(attempt) === digest(binding) && (selection.pageSize || candidateRead(`${key}:verified`))) &&
+              isCleanCheckout(wt) && verifyDurableCoverage?.() &&
               await matchesIndexedPatch(reviewedDispatch)) {
             await requireUnchangedCheckout(wt, baseSha, 'correction inspection');
             if ((await verifiedInputs(inputs, 'Could not verify candidate before correction inspection')).baseMoved) continue converge;
             if (batchMember) await authorize('execute');
             verifyNotReset();
             ctx.signal?.throwIfAborted();
-            const { ids } = selection;
-            const binding = { candidate: reviewedCandidate, panel: digest(reviewedDispatch), review: digest(reviewRef), ...selection };
-            let entries;
-            if (saved) {
-              if (saved.binding === digest(binding) && digest(attempt) === saved.binding &&
-                  Array.isArray(saved.entries) && digest(saved.entries.map(({ id }) => id)) === digest(ids)) entries = saved.entries;
-            } else {
-              candidateClaim(key, binding);
-              const { prompt, schema } = inspectionRequest({ candidate: reviewedCandidate, checkout: scope.worktree,
-                findings: correctionGate.missing, ...selection });
-              const cfg = phaseCfg('review');
-              reporter.logPhase('Review (classification)', 'started', `Inspecting ${ids.length} unclassified blocking finding(s), read-only.`,
-                { ...cfg.modelOpts, usage: 'pending', record: false });
-              const report = await readAgent('Review (classification)', `v2:correction-inspection:${digest(binding)}`,
-                prompt, { ...cfg.modelOpts, schema }, { maxAttempts: 1, beforeAttempt: () => { correctionDispatches.verification++; } });
-              entries = await inspectClassifications({ result: report, candidate: reviewedCandidate, findings: correctionGate.missing,
-                readSource: (selector) => reality.readReviewContext({ ...checkout, ...selector, evidenceVersion: reviewedDispatch.evidenceVersion }),
-              }).catch((error) => {
-                if (isHardAbort(error) || ctx.signal?.aborted) throw error;
-              });
-              await requireUnchangedCheckout(wt, baseSha, 'retaining correction classifications');
-              if ((await verifiedInputs(inputs, 'Could not verify candidate after correction inspection')).baseMoved) continue converge;
-              if (entries) candidateClaim(`${key}:verified`, { binding: digest(binding), entries });
+            const { ids, carried, pageSize } = selection;
+            const size = pageSize ?? ids.length;
+            const pages = Array.from({ length: Math.ceil(ids.length / size) }, (_, index) => {
+              const start = index * size, page = index + 1;
+              const pageKey = pageSize ? `${key}:page:${page}` : key;
+              const pageIds = ids.slice(start, start + size);
+              return { page, pageKey, ids: pageIds, findings: correctionGate.missing.slice(start, start + size),
+                binding: pageSize ? { inspection: digest(binding), page, ids: pageIds } : binding,
+                attempt: candidateRead(pageKey), saved: candidateRead(`${pageKey}:verified`) };
+            });
+            const ordered = pages.every((page, index) => (!page.saved || page.attempt) &&
+              (!page.attempt || pages.slice(0, index).every(({ saved }) => saved)) &&
+              (!pageSize || attempt || !page.attempt));
+            const entries = [];
+            if (ordered) {
+              if (pageSize && !attempt) candidateClaim(key, binding);
+              for (const page of pages) {
+                const { pageKey, findings } = page;
+                const signature = digest(page.binding);
+                let verified;
+                if (page.attempt) {
+                  if (page.saved?.binding === signature && digest(page.attempt) === signature &&
+                      Array.isArray(page.saved.entries) && digest(page.saved.entries.map(({ id }) => id)) === digest(page.ids)) {
+                    verified = page.saved.entries;
+                  }
+                } else {
+                  verifyNotReset();
+                  ctx.signal?.throwIfAborted();
+                  candidateClaim(pageKey, page.binding);
+                  const { prompt, schema } = inspectionRequest({ candidate: reviewedCandidate, checkout: scope.worktree,
+                    findings, ids: page.ids, carried: carried?.filter(({ id }) => page.ids.includes(id)) });
+                  const cfg = phaseCfg('review');
+                  const label = pageSize ? ` page ${page.page}/${pages.length}` : '';
+                  reporter.logPhase('Review (classification)', 'started', `Inspecting${label}: ${page.ids.length} unclassified blocking finding(s), read-only.`,
+                    { ...cfg.modelOpts, usage: 'pending', record: false });
+                  const report = await readAgent('Review (classification)', `v2:correction-inspection:${signature}`,
+                    prompt, { ...cfg.modelOpts, schema }, { maxAttempts: 1, beforeAttempt: () => { correctionDispatches.verification++; } });
+                  verified = await inspectClassifications({ result: report, candidate: reviewedCandidate, findings,
+                    readSource: (selector) => reality.readReviewContext({ ...checkout, ...selector, evidenceVersion: reviewedDispatch.evidenceVersion }),
+                  }).catch((error) => {
+                    if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+                  });
+                  await requireUnchangedCheckout(wt, baseSha, 'retaining correction classifications');
+                  if ((await verifiedInputs(inputs, 'Could not verify candidate after correction inspection')).baseMoved) continue converge;
+                  if (verified) candidateClaim(`${pageKey}:verified`, { binding: signature, entries: verified });
+                }
+                if (!verified) break;
+                entries.push(...verified);
+              }
             }
-            if (entries && verifyDurableCoverage?.() &&
+            if (entries.length === ids.length && verifyDurableCoverage?.() &&
                 digest(select(readItemEvidence(journal, item.key)) ?? null) === digest(selection)) {
               const classifications = new Map(entries.map(({ id, classification }) => [id, classification]));
               correctionGate = correctionAdmission(open.map((finding) => classifications.has(finding.id)
