@@ -4206,6 +4206,241 @@ test('#201 a low-risk repair does not downgrade the verified full candidate risk
   assert.equal(result.status, 'merged', result.blocker);
 });
 
+const classifiedObservation = (finding, severity, kind, invariant, overrides = {}) => ({
+  finding, invariant, trigger: 'Resume a settled review', expected: 'Observe current owner evidence',
+  observed: 'An old receipt was treated as current', evidence: 'Observed at the real review entry',
+  classification: { severity, kind, location: 'src/index.mjs:4', impact: 'A required acceptance gate can pass stale evidence',
+    untested: 'A different hosting provider', evidenceKind: kind === 'external' ? 'supported' : 'observed',
+    source: 'gate-reproduction-v1', observation: 'Observed stale receipt at the review entry',
+    ...(kind === 'source' ? { correction: 'Bind the receipt to the active review', check: 'Exercise reject and resume at the review entry' }
+      : { missing: 'An attested effective restriction', owner: 'Phase host', reopen: 'The provider returns a live applicable attestation' }),
+    ...overrides },
+});
+
+test('#140 mixed findings use one focused repair before required review, proof and merge; P2s are tracked once', async (t) => {
+  const issues = new Map(), trace = [];
+  const path = 'src/index.mjs';
+  const real = measuredReality(() => largeFile(path, 'export const candidate = true;'), { files: [path] });
+  const fx = beginRepairScenario({ maximum: 1, modern: true, fixtureJournal: localJournal(t).journal,
+    scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }),
+    readDiff: (_, params) => real.readDiff(params),
+    gitRuntime(io) {
+      return { ...io, readIssue: (number, ...args) => issues.get(number) ?? io.readIssue(number, ...args),
+        async inspectSourceCheckout(options) {
+          return { ...await io.worktreeState(options), identity: digest('mixed-findings worktree') };
+        },
+      };
+    },
+  });
+  const order = ['P0: Reject an unauthorized candidate', 'P1: Preserve the authorized resume path'];
+  const improvements = ['report-input-source', 'clarify-metric-units'].map((findingKey) => ({
+    ...classifiedObservation('P1: Existing diagnostic is unclear', 'P1', 'source', findingKey).classification,
+    severity: 'P2', kind: 'improvement', findingKey, impact: 'Readers might misread optional diagnostics',
+  }));
+  const started = await fx.start();
+  const native = fx.runs.get(started.runId);
+  const { key } = native.args.repairItem;
+  const result = await fx.run(started, (prompt, { label, schema }) => {
+    if (label.startsWith('v2:build:')) return buildHead(fx.state);
+    if (label.startsWith('v2:p2:')) {
+      trace.push(label);
+      const number = issues.size + 700;
+      const marker = /<!-- workloom:p2:[a-f0-9]+ -->/.exec(prompt)[0];
+      const source = /https:\/\/github\.com\/octo\/demo\/pull\/\d+#pullrequestreview-\d+/.exec(prompt)[0];
+      issues.set(number, { url: `${PUBLIC_ROOT}/issues/${number}`, body: `${marker}\n${source}` });
+      return { status: number === 700 ? 'created' : 'reused', number, evidence: 'Exact underlying finding' };
+    }
+    if (label.startsWith('v2:address:')) {
+      trace.push('repair');
+      assert.ok(prompt.indexOf(order[0]) < prompt.indexOf(order[1]), prompt);
+      assert.equal(prompt.match(/^### Invariant review-authority$/gm).length, 1);
+      assert.match(prompt, /report sourceHead as the exact commit/);
+      assert.ok(['sourceHead', 'partial', 'focusedChecks'].every((field) => Object.hasOwn(schema.properties, field)));
+      const repaired = buildHead(fx.state, HEAD_SHA_2);
+      const when = Date.now();
+      native.agents.push({ runId: native.runId, agentId: 'coherent-repair', label,
+        status: 'completed', startedAt: when, completedAt: when });
+      return { ...repaired, sourceHead: HEAD_SHA_2, partial: false,
+        focusedChecks: order.map((text) => ({ finding: architectureFindingId(text),
+          before: HEAD_SHA_1, after: HEAD_SHA_2, entryPoint: 'resume', command: 'node --test resume.test.mjs',
+          failure: 'Unauthorized resume was accepted on the parent', rejection: 'Unauthorized resume rejected',
+          success: 'Authorized resume accepted' })) };
+    }
+    if (label.startsWith('v2:focused-repair:')) {
+      trace.push('focused');
+      assert.match(prompt, /real entry point/);
+      return { verified: true, headSha: HEAD_SHA_2, baseSha: BASE_SHA,
+        checks: order.map((text) => ({ finding: architectureFindingId(text), rejection: 'Readback denied stale receipt',
+          success: 'Readback accepted the current receipt' })) };
+    }
+    const first = label.includes(':panel-1:');
+    const owner = label.includes(':architecture:');
+    if (owner) trace.push(first ? 'panel-1' : 'panel-2');
+    return cleanReview({
+      relatedSections: [], contextRanges: [], contextPage: pageId(prompt),
+      risk: { value: 'moderate', recovery: 'Revert the candidate commit.' },
+      improvements: owner ? [...improvements, improvements[0]] : [],
+      ...(owner && (first ? { verdict: 'changes_requested', findings: [...order].reverse(),
+        observations: order.map((text, index) => classifiedObservation(text, index ? 'P1' : 'P0', 'source', 'review-authority')) }
+        : { dispositions: order.map((text) => disposition(architectureFindingId(text))) })),
+    });
+  });
+  assert.equal(result.status, 'merged', result.blocker);
+  const write = fx.journal.read(`${key}:write:1`);
+  const checkpoint = fx.journal.read(`${key}:source-checkpoint:v1:1`);
+  assert.equal(checkpoint.write, digest(write));
+  assert.deepEqual(write.correction.checks, order.map(architectureFindingId));
+  assert.equal(checkpoint.snapshot.headSha, HEAD_SHA_2);
+  assert.equal(fx.journal.read(`${key}:outcome:1`).focused.headSha, HEAD_SHA_2);
+  assert.deepEqual(trace.filter((step) => !step.startsWith('v2:p2:')), ['panel-1', 'repair', 'focused', 'panel-2']);
+  assert.deepEqual(result.correctionDispatches, { source: 1, receipt: 0, external: 0, verification: 1, issue: 2, reconciliation: 0 });
+  assert.equal(result.repairs.remaining, 0);
+  assert.equal(result.improvementTracking.length, 2);
+  assert.ok(result.improvementTracking.every(({ url }) => url?.startsWith(`${PUBLIC_ROOT}/issues/`)));
+  assert.equal(fx.state.comments.length, 1);
+  assert.equal(fx.state.mergeCalls, 1);
+});
+
+test('#140 an unchanged external prerequisite stops further corrections and panels, even after tracking acknowledgement is lost', async (t) => {
+  const issues = new Map(), dispatched = [];
+  const fx = beginRepairScenario({ maximum: 2, fixtureJournal: localJournal(t).journal, gitRuntime: (io) =>
+    ({ ...io, readIssue: (number, ...args) => issues.get(number) ?? io.readIssue(number, ...args) }) });
+  const finding = 'P1: The native phase restriction cannot be verified';
+  const improvement = { ...classifiedObservation(finding, 'P1', 'source', 'metrics').classification,
+    severity: 'P2', kind: 'improvement', findingKey: 'label-metrics' };
+  const handler = (prompt, { label }) => {
+    dispatched.push(label);
+    if (label.startsWith('v2:build:')) return buildHead(fx.state);
+    if (label.endsWith(':track')) {
+      issues.set(850, { url: `${PUBLIC_ROOT}/issues/850`, body: 'Existing evidence-backed issue' });
+      throw new Error('Issue creation acknowledgement lost');
+    }
+    if (label.endsWith(':reconcile')) {
+      assert.match(prompt, /Never retry a create/);
+      return { status: 'reused', number: 850, evidence: 'Original issue creation confirmed' };
+    }
+    if (label.startsWith('v2:prerequisite:')) return { receipts: [] };
+    if (!label.startsWith('v2:review:')) assert.fail(`Unexpected dispatch: ${label}`);
+    return cleanReview(label.includes(':architecture:') ? { verdict: 'changes_requested', findings: [finding],
+      observations: [classifiedObservation(finding, 'P1', 'external', 'native-restrictions')], improvements: [improvement] } : {});
+  };
+  const initial = await fx.start();
+  const held = await fx.run(initial, handler);
+  assert.equal(held.status, 'blocked', held.blocker);
+  assert.match(held.blocker, /attested effective restriction.*Phase host/);
+  assert.equal(held.repairs.consumed, 0);
+  assert.equal(held.reviewPanels.full, 1);
+  assert.equal(held.improvementTracking[0].url, undefined);
+  const before = dispatched.length;
+  const resume = await fx.action({ action: 'resume', repository: 'octo/demo', issue: 164, runId: initial.runId });
+  const again = await fx.run(resume, handler);
+  assert.equal(again.status, 'blocked', again.blocker);
+  assert.equal(again.reviewPanels.full, 1);
+  assert.equal(again.repairs.consumed, 0);
+  assert.ok(dispatched.slice(before).every((label) => label.startsWith('v2:prerequisite:') || label.endsWith(':reconcile')));
+  assert.equal(again.improvementTracking[0].url, `${PUBLIC_ROOT}/issues/850`);
+  assert.equal(issues.size, 1);
+  assert.equal(fx.state.comments.length, 0);
+});
+
+test('#140 compare identical blocked candidate fixtures with legacy and classified Council routing', async (t) => {
+  const counts = new Map();
+  for (const classified of [false, true]) await t.test(classified ? 'classified' : 'legacy feedback shape', async () => {
+    const fx = beginRepairScenario({ maximum: 2, scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }),
+      readDiff: () => ({ files: ['.github/workflows/worker.yml'], patch: '+  focused-check: true\n', truncated: false }) });
+    const finding = 'P1: No attestation of effective source worker restrictions';
+    let correction = 0;
+    const result = await fx.run(await fx.start(), (_, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) return buildHead(fx.state, [HEAD_SHA_2, INPUT_SHA][correction++]);
+      assert.match(label, /^v2:review:/);
+      return cleanReview(label.includes(':architecture:') ? { verdict: 'changes_requested', findings: [finding],
+        ...(classified && { observations: [classifiedObservation(finding, 'P1', 'external', 'effective-restrictions')] }) } : {});
+    });
+    assert.equal(result.status, 'blocked', result.blocker);
+    assert.deepEqual(fx.state.effects, []);
+    counts.set(classified, [correction, result.reviewPanels.full, result.reviewPanels.delta]);
+  });
+  assert.deepEqual(counts.get(false), [2, 3, 0]);
+  assert.deepEqual(counts.get(true), [0, 1, 0]);
+});
+
+test('#140 compare identical fixable candidates without dropping the fresh required panel', async (t) => {
+  for (const mode of ['legacy feedback shape', 'classified', 'failed focused check']) await t.test(mode, async () => {
+    const classified = mode !== 'legacy feedback shape', verified = mode !== 'failed focused check';
+    const fx = beginRepairScenario({ maximum: 1, scope: makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' }),
+      readDiff: () => ({ files: ['.github/workflows/worker.yml'], patch: '+  focused-check: true\n', truncated: false }) });
+    const finding = 'P1: Resume advances before verifying the candidate';
+    const id = architectureFindingId(finding);
+    const corrected = { finding: id, rejection: 'Reject an outdated candidate', success: 'Accept the current candidate' };
+    const trace = [];
+    const result = await fx.run(await fx.start(), (_, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:address:')) {
+        trace.push('correction');
+        const done = buildHead(fx.state, HEAD_SHA_2);
+        return { ...done, ...(classified && { focusedChecks: [{ ...corrected, before: HEAD_SHA_1, after: HEAD_SHA_2,
+          entryPoint: 'resume', command: 'node --test candidate-resume.test.mjs', failure: 'Old candidate was accepted' }] }) };
+      }
+      if (label.startsWith('v2:focused-repair:')) {
+        trace.push('verification');
+        return { verified, headSha: HEAD_SHA_2, baseSha: BASE_SHA, checks: [corrected] };
+      }
+      if (!label.includes(':architecture:')) return cleanReview();
+      if (label.includes('panel-1:')) {
+        trace.push('initial-panel');
+        return cleanReview({ verdict: 'changes_requested', findings: [finding], ...(classified && {
+          observations: [classifiedObservation(finding, 'P1', 'source', 'verify-before-resume')],
+        }) });
+      }
+      trace.push('fresh-panel');
+      return cleanReview({ dispositions: [disposition(id)] });
+    });
+    assert.equal(result.status, verified ? 'merged' : 'blocked', result.blocker);
+    assert.deepEqual(trace, ['initial-panel', 'correction', ...(classified ? ['verification'] : []),
+      ...(verified ? ['fresh-panel'] : [])]);
+    assert.deepEqual([result.repairs.consumed, result.reviewPanels.full], [1, verified ? 2 : 1]);
+    assert.deepEqual(fx.state.effects, verified ? ['ready', 'merge'] : []);
+  });
+});
+
+test('#140 a verified live prerequisite can reopen one panel, but unsupported paths and unknown owners cannot', async (t) => {
+  for (const source of ['unknown', 'supported', 'live']) await t.test(source, async (t) => {
+    const fx = beginRepairScenario({ maximum: 2, fixtureJournal: localJournal(t).journal });
+    const finding = 'P1: Effective restrictions need an attested live receipt';
+    const observation = classifiedObservation(finding, 'P1', 'external', 'native-restrictions',
+      { owner: source === 'unknown' ? 'unknown' : 'Phase host' });
+    let refreshed = 0;
+    const handler = (prompt, { label }) => {
+      if (label.startsWith('v2:build:')) return buildHead(fx.state);
+      if (label.startsWith('v2:prerequisite:')) {
+        refreshed++;
+        const [, headSha, baseSha, inputs] = /Candidate ([a-f0-9]+), base ([a-f0-9]+), review inputs ([a-f0-9]+)/.exec(prompt);
+        const [, previous] = /Evidence \(supported\)[^\n]*\[([a-f0-9]{64})\]/.exec(prompt);
+        return { headSha, baseSha, inputs, receipts: [{ id: architectureFindingId(finding), classification: {
+          ...observation.classification, previous, evidenceKind: source,
+          source: 'live-provider-readback', observation: 'Independent provider confirms the effective restrictions',
+        } }] };
+      }
+      assert.match(label, /^v2:review:/);
+      if (!label.includes(':architecture:')) return cleanReview();
+      if (label.includes('panel-1:')) return cleanReview({ verdict: 'changes_requested', findings: [finding], observations: [observation] });
+      assert.match(prompt, /Independent provider confirms the effective restrictions/);
+      return cleanReview({ dispositions: [disposition(architectureFindingId(finding))] });
+    };
+    const start = await fx.start();
+    const held = await fx.run(start, handler);
+    assert.equal(held.status, 'blocked', held.blocker);
+    const admitted = await fx.action({ action: 'resume', repository: 'octo/demo', issue: 164, runId: start.runId });
+    const result = await fx.run(admitted, handler);
+    assert.equal(result.status, source === 'live' ? 'verified-draft' : 'blocked', result.blocker);
+    assert.equal(result.reviewPanels.full, source === 'live' ? 2 : 1);
+    assert.equal(result.repairs.consumed, 0);
+    assert.equal(refreshed, source === 'unknown' ? 0 : 1);
+    assert.equal(fx.state.comments.length, source === 'live' ? 1 : 0);
+  });
+});
+
 test('v2 controller only admits original human selections and preserves the exact endpoint', async () => {
   const h = deliveryHarness({ endpoint: 'draft' });
   h.hostRequest({ endpoint: 'draft', trigger: 'agent-invoked' });
