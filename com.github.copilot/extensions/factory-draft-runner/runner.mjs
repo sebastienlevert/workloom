@@ -5,6 +5,7 @@ import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-
 import { githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { panelBodyLimit, reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
+import { OwnerContextHold } from './owner-context.mjs';
 import { coordinationSnapshot, coordinationStale, decisionBalance, decisionRecord, developerPending, isCoordinatorRejection,
   usesWorkflowCoordinator, verifyCoordinationPin } from './coordination.mjs';
 import { handoffFailure, privateRetryKey, verifyPrivateOutcome } from './private-critique.mjs';
@@ -290,6 +291,7 @@ function validateReceipt(attempt, result) {
         : r.accepted === true && r.feedback === undefined || r.accepted === false && actionable(r.feedback)),
     plan: () => exact(['commentId', 'url', 'fingerprint', 'riskSignals', 'postMergeChecks', 'acceptanceSha256',
       ...withCapabilities('capabilityCheck'), ...withCapabilities('capabilityAssessment')]) &&
+      (!attempt.ownerPreviousPlan || r.commentId === attempt.ownerPreviousPlan.commentId && r.url === attempt.ownerPreviousPlan.url) &&
       (!capabilityProtocol || matchesAssessment() && (r.capabilityAssessment === undefined ||
         validAssessment(r.capabilityAssessment, { draft: true }) && digest(r.capabilityAssessment) === r.capabilityCheck)) &&
       (critiqueRecovery
@@ -411,6 +413,8 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof, validationPr
     ...(capabilityProtocol && checkpointSeedFingerprint && phase.id === 'plan' ? { seededCapability: true } : {}),
     ...(implementRecovery ? { implementRecovery } : {}), ...(coordination ? { coordination } : {}) };
   if (phase.priorFindings?.length) attempt.priorFindings = phase.priorFindings;
+  if (phase.ownerContext) attempt.ownerContext = phase.ownerContext;
+  if (phase.ownerPreviousPlan) attempt.ownerPreviousPlan = phase.ownerPreviousPlan;
   if (panelIntake && ['review', 're-review'].includes(phase.id)) attempt.panelIntake = panelIntake;
   attempt.binding = digest(attempt);
   return attempt;
@@ -608,6 +612,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     planInputs();
     if (!(yield* advance())) return;
   } else if (!binding.implementRecovery) yield pass('triage');
+  function* planLoop() {
   while (!binding.implementRecovery) {
     planInputs();
     if (revision !== recovery?.revision) {
@@ -629,7 +634,8 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       const source = privateState.lastAttempt;
       return yield loopHold('draft-plan', capabilityHold, inventoryDiagnostic(source, omitted.capability), source);
     }
-    if (recovery || revision > 1 || assessment?.prerequisites.length || planGate(binding, config, { plan: draft }).action !== 'proceed') {
+    if (privateState.ownerDraft?.revision || recovery || revision > 1 || assessment?.prerequisites.length ||
+        planGate(binding, config, { plan: draft }).action !== 'proceed') {
       yield pass('draft-critique', revision);
       if (privateState.failed) {
         yield { ...pass('draft-critique', revision), attemptName: `draft-critique-retry-${revision}`, privateRetry: true };
@@ -680,7 +686,19 @@ function* feedbackSequence(binding, config, inputs, privateState) {
         inputs['draft-critique'] = receipt;
       }
     }
-    yield pass('plan', ++publications);
+    const contextDecision = yield { ...pass('plan', ++publications),
+      ...(privateState.ownerPreviousPlan && { ownerPreviousPlan: privateState.ownerPreviousPlan }) };
+    if (contextDecision === 'owner-context-replan') {
+      if (consumed >= maximum) return yield loopHold('plan', 'The original correction budget cannot accommodate another owner-context Plan.');
+      consumed++;
+      revision++;
+      delete inputs['draft-plan'];
+      delete inputs['draft-critique'];
+      privateState.producing.delete('draft-plan');
+      privateState.producing.delete('draft-critique');
+      yield pass('triage', revision);
+      continue;
+    }
     if (!privateState.movement) break;
     if (privateDraft) {
       inputs['draft-plan'] = privateDraft;
@@ -688,10 +706,37 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     }
     if (!(yield* advance())) return;
   }
+  return true;
+  }
 
-  delete inputs['draft-plan'];
-  delete inputs.privatePlanning;
-  yield pass('implement');
+  function* replanPublished() {
+    if (consumed >= maximum) return yield loopHold('plan', 'The original correction budget cannot accommodate another owner-context Plan.');
+    const priorTriage = inputs.triage;
+    privateState.ownerPreviousPlan = inputs.plan;
+    consumed++;
+    revision++;
+    for (const key of ['draft-plan', 'draft-critique']) {
+      delete inputs[key];
+      privateState.producing.delete(key);
+    }
+    yield pass('triage', revision);
+    const gates = ({ validationMode, validationInvocation, validationPolicySha256, deliveryPolicy, panelPolicy, privateBase }) =>
+      [validationMode, validationInvocation, validationPolicySha256, deliveryPolicy, panelPolicy,
+        privateBase?.access, privateBase?.destination, privateBase?.policy, privateBase?.dependencies];
+    if (digest(gates(inputs.triage)) !== digest(gates(priorTriage))) {
+      return yield loopHold('triage', 'Owner context cannot change the admitted validation, review, delivery policy, or base.');
+    }
+    return yield* planLoop();
+  }
+
+  if (!(yield* planLoop())) return;
+  let implementOrdinal = 1;
+  while (true) {
+    delete inputs['draft-plan'];
+    delete inputs.privatePlanning;
+    if ((yield pass('implement', implementOrdinal++)) !== 'owner-context-replan') break;
+    if (!(yield* replanPublished())) return;
+  }
 
   // The same iterator drives execution and status; only journaled outcomes advance it.
   const groups = new Map();
@@ -715,11 +760,22 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       })),
     });
   };
-  for (let ordinal = 1; ; ordinal++) {
+  let contextReplan = false, assessOrdinal = 1;
+  candidateLoop: for (let ordinal = 1; ; ordinal++) {
+    if (contextReplan) {
+      if (!separate) return yield loopHold('validate', 'Owner context needs the deterministic runner’s separate fresh validation gate.');
+      if (!(yield* replanPublished())) return;
+      contextReplan = false;
+      for (const key of ['draft-plan', 'privatePlanning', 'validate', 'revalidate', 'review', 're-review',
+        'publish-review', 'publish-re-review', 'proof', 'correction']) delete inputs[key];
+    }
     let feedback, from;
     if (separate) {
       from = ordinal === 1 ? 'validate' : 'revalidate';
-      yield pass(from, ordinal);
+      if ((yield pass(from, ordinal)) === 'owner-context-replan') {
+        contextReplan = true;
+        continue;
+      }
       feedback = inputs[from].feedback;
     }
 
@@ -727,8 +783,11 @@ function* feedbackSequence(binding, config, inputs, privateState) {
       from = ordinal === 1 ? 'review' : 're-review';
       const priorFindings = usesWorkflowCoordinator(binding.coordination?.version) && ordinal > 1
         ? [...outstanding].map(([id, finding]) => ({ id, ...finding })) : [];
-      yield { ...pass(from, ordinal), ...(priorFindings.length && { priorFindings }) };
-      if (binding.panelProtocol) yield pass(ordinal === 1 ? 'publish-review' : 'publish-re-review', ordinal);
+      if ((yield { ...pass(from, ordinal), ...(priorFindings.length && { priorFindings }) }) === 'owner-context-replan' ||
+          binding.panelProtocol && (yield pass(ordinal === 1 ? 'publish-review' : 'publish-re-review', ordinal)) === 'owner-context-replan') {
+        contextReplan = true;
+        continue;
+      }
       feedback = inputs[from].feedback;
       if (binding.coordination) {
         const current = inputs[from].repairOptions ?? (feedback ? [feedback] : []);
@@ -752,10 +811,20 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     }
     if (!feedback) {
       from = 'proof';
-      yield pass(from, ordinal);
+      if ((yield pass(from, ordinal)) === 'owner-context-replan') {
+        contextReplan = true;
+        continue;
+      }
       feedback = inputs[from].feedback;
     }
-    if (!feedback) break;
+    if (!feedback) {
+      const assess = pass('assess', assessOrdinal++);
+      if ((yield assess) === 'owner-context-replan' || (yield { ...assess, ownerContextBoundary: true }) === 'owner-context-replan') {
+        contextReplan = true;
+        continue;
+      }
+      break;
+    }
     if (binding.coordination && inputs[from].repairOptions?.length > 1) {
       const options = [...outstanding].filter(([id, item]) => !findings.has(id) && groupGate(item).action === 'proceed');
       if (consumed >= maximum || !options.length) {
@@ -788,16 +857,19 @@ function* feedbackSequence(binding, config, inputs, privateState) {
         ? `Replan required for ${feedback.cause}. The published plan has no verified atomic update guard; no further source write was started.`
         : gate.reason);
     }
+    const group = groupOf(feedback);
+    inputs.correction = { feedback, from, cycle: consumed + 1, maximum, candidate: candidate(inputs).head };
+    if ((yield pass('correct', ordinal)) === 'owner-context-replan') {
+      contextReplan = true;
+      continue candidateLoop;
+    }
     consumed++;
     findings.add(finding);
-    const group = groupOf(feedback);
     groups.set(group, (groups.get(group) ?? 0) + 1);
-    inputs.correction = { feedback, from, cycle: consumed, maximum, candidate: candidate(inputs).head };
-    yield pass('correct', ordinal);
     delete inputs.correction;
     for (const key of ['validate', 'revalidate', 'review', 're-review', 'publish-review', 'publish-re-review', 'proof']) delete inputs[key];
   }
-  yield* phasesFor(binding.scope, binding.validationProtocol).filter((phase) => phases.indexOf(phase) >= finalDraftPhase);
+  yield* phasesFor(binding.scope, binding.validationProtocol).filter((phase) => phases.indexOf(phase) > finalDraftPhase);
 }
 
 function privateSequenceState(binding, inputs, history, journal, write, producing) {
@@ -1213,9 +1285,20 @@ async function correctWorker({ journal, attempt, packet, raw, observeWorker, inv
   return { stop: recoveryHold };
 }
 
+const contextAttemptId = (runId, phase) => `${runId}:${phase.attemptName ?? phase.id}`;
+const contextFrameKey = (runId, phase) => `owner-draft-context:${contextAttemptId(runId, phase)}`;
+const contextTransitionKey = (runId, phase) => `owner-replan:${contextAttemptId(runId, phase)}`;
+const observesNewContext = new Set(['plan', 'implement', 'validate', 'revalidate', 'review', 're-review', 'publish-review',
+  'publish-re-review', 'proof', 'assess', 'correct']);
+function bindOwnerDraft(journal, runId, phase, state) {
+  if (phase.id === 'draft-plan') state.ownerDraft = journal.read(contextFrameKey(runId, phase));
+  return ['draft-plan', 'draft-critique'].includes(phase.id) && state.ownerDraft?.revision
+    ? { ...phase, ownerContext: state.ownerDraft } : phase;
+}
+
 export async function runFactory({ binding, config, select, journal, checkDispatch, dispatch, observeWorker, decideAt,
   checkCoordination, signal, progress = () => {},
-  history = [], promotion }) {
+  history = [], promotion, ownerContext, ownerContextIo }) {
   const { runId, scope, critiqueRecovery } = binding;
   const inputs = historyInputs(history, promotion);
   const producing = phaseProducers(history, journal, binding, promotion);
@@ -1228,8 +1311,28 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     : phasesFor(scope, binding.validationProtocol, critiqueRecovery, binding.panelProtocol).values();
   let selection;
   for (let step; !(step = sequence.next(selection)).done;) {
-    const phase = step.value;
+    let phase = step.value;
     selection = undefined;
+    if (phase.ownerContextBoundary) {
+      if (!ownerContext) continue;
+      const key = `${contextTransitionKey(runId, phase)}:settled`;
+      if (journal.read(key)) {
+        selection = 'owner-context-replan';
+        continue;
+      }
+      try {
+        const current = await ownerContext.observe(ownerContextIo, signal, { planCommentId: inputs.plan.commentId });
+        if (current.revision !== (privateState.ownerDraft?.revision ?? null)) {
+          assert(journal.claim(key, { revision: current.revision }), 'Final owner-context transition already recorded.');
+          selection = 'owner-context-replan';
+        }
+      } catch (error) {
+        signal?.throwIfAborted();
+        return { status: 'owner-context-hold', phase: phase.id,
+          reason: error instanceof OwnerContextHold ? error.message : 'Could not verify final owner context; delivery remains pending.' };
+      }
+      continue;
+    }
     if (phase.coordinationBoundary) {
       const { key, snapshot } = frontier(phase.coordinationBoundary);
       const check = () => checkCoordination?.(snapshot, privateState.scope, inputs);
@@ -1269,6 +1372,60 @@ export async function runFactory({ binding, config, select, journal, checkDispat
         return { status: 'blocked', phase: phase.id, reason: gate.reason };
       }
     }
+    const phaseId = contextAttemptId(runId, phase);
+    const isNewPhase = !journal.read(`${phaseId}:intent`);
+    const contextTransition = observesNewContext.has(phase.id) && journal.read(contextTransitionKey(runId, phase));
+    if (contextTransition) {
+      assert(isNewPhase, 'An owner-context transition cannot replay a worker.');
+      selection = 'owner-context-replan';
+      continue;
+    }
+    if (ownerContext && isNewPhase) {
+      try {
+        const projection = await ownerContext.observe(ownerContextIo, signal, { planCommentId: inputs.plan?.commentId });
+        if (!looping && projection.revision) throw new OwnerContextHold('This legacy Plan route cannot safely revise the original published Plan.');
+        if (looping && observesNewContext.has(phase.id) && projection.revision !== (privateState.ownerDraft?.revision ?? null)) {
+          assert(journal.claim(contextTransitionKey(runId, phase), { revision: projection.revision }),
+            'An owner-context Plan transition already exists.');
+          selection = 'owner-context-replan';
+          continue;
+        }
+        if (looping && phase.id === 'draft-plan') {
+          const key = contextFrameKey(runId, phase);
+          const retained = journal.read(key);
+          if (retained && retained.revision !== projection.revision) {
+            throw new OwnerContextHold('Owner context changed after reserving this private Plan. Reconcile the saved draft before dispatch.');
+          }
+          if (!retained && projection.revision) {
+            const { revision, acceptance, ids, text } = projection;
+            assert(journal.claim(key, { revision, acceptance, ids, text }), 'Owner context draft binding already exists.');
+          }
+        }
+        if (phase.ownerPreviousPlan) {
+          const original = phase.ownerPreviousPlan;
+          const draft = inputs['draft-plan'];
+          const id = original.commentId;
+          const expected = { id, url: original.url, hash: digest(draft.body) };
+          const comment = projection.comments.find(({ databaseId }) => databaseId === id);
+          if (comment?.revisionAuthor?.toLowerCase() !== scope.actor.toLowerCase() || comment.body !== draft.body) {
+            ownerContext.requirePlanEdit(projection, expected, draft.body);
+            throw new OwnerContextHold('The original published Plan requires the exact owner edit before dependent work; no Plan writer was replayed.');
+          }
+        }
+        if (inputs.plan && observesNewContext.has(phase.id) && phase.id !== 'plan' && privateState.ownerDraft?.revision) {
+          const comment = projection.comments.find(({ databaseId }) => databaseId === inputs.plan.commentId);
+          if (!comment || bodyHash(comment.body) !== inputs.plan.fingerprint ||
+              comment.revisionAuthor?.toLowerCase() !== scope.actor.toLowerCase()) {
+            throw new OwnerContextHold('The verified original Plan changed; restore and verify it before dependent work.');
+          }
+        }
+      } catch (error) {
+        signal?.throwIfAborted();
+        return { status: 'owner-context-hold', phase: phase.id,
+          reason: error instanceof OwnerContextHold ? error.message : 'Could not verify original issue context; no dependent worker was launched.' };
+      }
+    }
+    phase = bindOwnerDraft(journal, runId, phase, privateState);
     let attempt;
     try { attempt = phaseAttempt({ ...binding, scope: privateState.scope }, phase, inputs, select, journal, producing, true); }
     catch (error) {
@@ -1530,6 +1687,18 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     }
     rememberVerifiedProducer(journal, producing, attempt, result, checked.receipt, mode);
     acceptReceipt(inputs, attempt, checked.receipt);
+    if (ownerContext && phase.id === 'plan' && !privateState.movement && privateState.ownerDraft) {
+      try {
+        await ownerContext.apply(privateState.ownerDraft, { revision: checked.receipt.fingerprint,
+          publication: { id: checked.receipt.commentId, url: checked.receipt.url,
+            hash: digest(attempt.inputs['draft-plan'].body) } },
+          ownerContextIo, signal, { planCommentId: checked.receipt.commentId });
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (!(error instanceof OwnerContextHold)) return { status: 'owner-context-hold', phase: phase.id,
+          reason: 'Published Plan context readback failed; no dependent worker was launched.' };
+      }
+    }
   }
   const merged = scope.endpoint === 'merge';
   return { status: `verified-${scope.endpoint}`, repository: scope.repository, issue: scope.issue,
@@ -1552,9 +1721,13 @@ export function readTimeline({ binding, config, select, journal, history = [], p
     : phasesFor(binding.scope, binding.validationProtocol, binding.critiqueRecovery, binding.panelProtocol).values();
   let selection;
   for (let step; !(step = sequence.next(selection)).done;) {
-    const phase = step.value;
+    let phase = step.value;
     selection = undefined;
     if (looping && pastFrontier) break;
+    if (phase.ownerContextBoundary) {
+      if (journal.read(`${contextTransitionKey(binding.runId, phase)}:settled`)) selection = 'owner-context-replan';
+      continue;
+    }
     if (phase.coordinationBoundary) {
       const { key, snapshot } = nextDecision(phase.coordinationBoundary);
       const verdict = decisionRecord(journal, key, snapshot);
@@ -1599,6 +1772,12 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       timeline.push({ phase, status: 'skipped' });
       continue;
     }
+    if (observesNewContext.has(phase.id) && journal.read(contextTransitionKey(binding.runId, phase))) {
+      assert(!journal.read(`${contextAttemptId(binding.runId, phase)}:intent`), 'Owner-context transition conflicts with a recorded phase intent.');
+      selection = 'owner-context-replan';
+      continue;
+    }
+    phase = bindOwnerDraft(journal, binding.runId, phase, privateState);
     const attempt = phaseAttempt({ ...binding, scope: privateState.scope }, phase, inputs, select, journal, producing);
     const key = attempt.attemptId;
     const intent = journal.read(`${key}:intent`);

@@ -3,6 +3,7 @@ import { openJournal } from './journal.mjs';
 import { createController, defineDraftWorkflow } from './adapter.mjs';
 import { nativeAssessmentVersion } from './phase-start.mjs';
 import { defineAutonomousWorkflow } from './v2/workflow.mjs';
+import { createReality } from './v2/reality.mjs';
 import { checkFreshV2Admission, createV2RequestAuthority, FactoryAuthorityHold, guardV2Delivery } from './v2/controller.mjs';
 import { BatchHold } from './v2/batch.mjs';
 import manifest from './extension.json' with { type: 'json' };
@@ -23,7 +24,9 @@ const journalAccess = {
 };
 const nativeAssessmentSupport = nativeAssessmentVersion;
 const authority = createV2RequestAuthority(journalAccess);
-const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model, { nativeAssessmentSupport }));
+const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model, {
+  nativeAssessmentSupport, ownerContextReality: createReality,
+}));
 const workflowV2 = defineWorkflow(defineAutonomousWorkflow({
   journal: journalAccess,
   checkResetConflicts: ({ ctx, reality }) => checkFreshV2Admission({ session, journal: journalAccess, scope: ctx.args.scope,

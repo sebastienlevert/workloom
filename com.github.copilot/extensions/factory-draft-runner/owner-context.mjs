@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict';
+import { digest, journalRecordFits } from './journal.mjs';
+import { byteHash, issueAcceptance } from './v2/evidence.mjs';
+import { sanitizeText } from './v2/sanitize.mjs';
+
+const hash = /^[a-f0-9]{64}$/;
+const sameActor = (left, right) => typeof left === 'string' && left.toLowerCase() === right?.toLowerCase();
+const directive = /^Factory context:[ \t]*(?:\r?\n)?/i;
+const contextLimit = 12_000;
+
+export class OwnerContextHold extends Error {}
+export class OwnerContextChanged extends Error {}
+
+export function ownerContext({ journal, scope, item, runId, startedAt }) {
+  const target = { host: scope.host ?? 'github.com', repository: scope.repository, issue: scope.issue, actor: scope.actor };
+  const prefix = `owner-context:v1:${digest([item, target])}:`;
+  const read = (key) => journal.read(prefix + key);
+  const record = (key, value) => {
+    if (!journalRecordFits(prefix + key, value)) throw new OwnerContextHold('Owner context evidence exceeds the durable record limit.');
+    assert(journal.claim(prefix + key, value) || digest(read(key)) === digest(value), 'Owner context receipt conflicts.');
+  };
+  const entries = () => journal.keysWithPrefix(`${prefix}observation:`).map((key) => {
+    const row = journal.read(key);
+    assert(key === `${prefix}observation:${digest(row)}` && digest(row.target) === digest(target),
+      'Owner context observation does not match its target.');
+    return { id: digest(row), ...row };
+  });
+  const retain = (evidence) => {
+    const observation = { target, ...evidence };
+    const id = digest(observation);
+    if (!read(`observation:${id}`)) record(`observation:${id}`, observation);
+    return id;
+  };
+  const resolution = (id) => read(`decision:${id}`)?.selection;
+  const disposition = (row) => {
+    if (row.kind === 'evidence' || resolution(row.id) === 'reject' || read(`superseded:${row.id}`)) return 'rejected';
+    return read(`applied:${row.id}`) ? 'applied' : 'pending';
+  };
+  const hasRevision = (id) => hash.test(id) && read(`observation:${id}`);
+  const api = {
+    receive(text, issueBodyHash, actorId) {
+      assert(typeof text === 'string' && text.trim() && Buffer.byteLength(text) <= 4000,
+        'Submit bounded supplemental context in the native owner form.');
+      assert(issueBodyHash === undefined || hash.test(issueBodyHash), 'Invalid requested issue body fingerprint.');
+      const id = retain({ source: 'session', artifact: runId, revision: digest([text, issueBodyHash ?? null]),
+        fingerprint: digest(text), author: scope.actor, runId, kind: 'supplement', text,
+        ...(issueBodyHash && { issueBodyHash }), ...(Number.isSafeInteger(actorId) && { actorId }) });
+      return { id, receipt: 'received', disposition: disposition({ id, kind: 'supplement' }) };
+    },
+    decisionInfo(id) {
+      const row = hasRevision(id);
+      if (!row || row.kind === 'evidence') throw new OwnerContextHold('No eligible exact context revision in this run.');
+      return { source: row.source, artifact: row.artifact, revision: row.revision, fingerprint: row.fingerprint, author: row.author };
+    },
+    decide(id, selection) {
+      const row = hasRevision(id);
+      if (!row || row.kind === 'evidence' || !['accept', 'reject'].includes(selection) ||
+          read(`applied:${id}`) || read(`superseded:${id}`)) {
+        throw new OwnerContextHold('Context decision is not eligible for that exact revision.');
+      }
+      const previous = resolution(id);
+      if (previous && previous !== selection) throw new OwnerContextHold('A conflicting disposition was already recorded for this revision.');
+      if (!previous) record(`decision:${id}`, { selection, actor: scope.actor, runId });
+      return { id, receipt: 'received', disposition: disposition({ id, ...row }) };
+    },
+    status() {
+      return entries().map((row) => ({
+        id: row.id, source: row.source, revision: row.revision, fingerprint: row.fingerprint, author: row.author,
+        ...(row.source !== 'session' && { artifact: row.artifact }),
+        disposition: disposition(row),
+      }));
+    },
+    async observe(io, signal, { initialAcceptance, planCommentId } = {}) {
+      const snapshot = await io.readOwnerContext({ issue: scope.issue, signal });
+      const { issue, comments } = snapshot;
+      const acceptance = issueAcceptance(issue, scope.issue);
+      assert(Array.isArray(comments) && issue.state === 'open', 'Cannot reassess context on a closed or unverified source issue.');
+      const commentKeys = comments.map(({ id, revision, body }) => digest([id, revision, digest(body)]));
+      if (!read('baseline')) {
+        // GitHub timestamps are second-resolution. An observation in the start second is not demonstrably new.
+        const cutoff = Number.isSafeInteger(startedAt) ? Math.floor(startedAt / 1_000) * 1_000 : undefined;
+        record('baseline', { acceptance: initialAcceptance ?? acceptance, comments: commentKeys.filter((_, i) => {
+          const revision = Date.parse(comments[i].revision);
+          return cutoff === undefined || !Number.isFinite(revision) || revision <= cutoff;
+        }) });
+      }
+      const baseline = read('baseline');
+      const active = new Set();
+      if (acceptance !== baseline.acceptance) {
+        active.add(retain({ source: 'issue', artifact: issue.nodeId, revision: issue.revision, fingerprint: acceptance,
+          author: issue.revisionAuthor, kind: 'issue', runId: read(`issue-origin:${acceptance}:${issue.revision}`)?.runId ??
+            observeOrigin(`issue-origin:${acceptance}:${issue.revision}`) }));
+      }
+      for (const [index, comment] of comments.entries()) {
+        if (baseline.comments.includes(commentKeys[index]) || comment.databaseId === planCommentId) continue;
+        const marked = directive.test(comment.body);
+        const owner = sameActor(comment.author, scope.actor) && sameActor(comment.revisionAuthor, scope.actor);
+        const text = marked ? comment.body.replace(directive, '').trim() : '';
+        const kind = marked && owner && text ? 'supplement'
+          : marked && sameActor(comment.author, scope.actor) && !comment.revisionAuthor ? 'unattributed' : 'evidence';
+        const seen = `comment-origin:${commentKeys[index]}`;
+        active.add(retain({ source: 'comment', artifact: comment.id, revision: comment.revision, fingerprint: digest(comment.body),
+          author: comment.revisionAuthor, kind, runId: read(seen)?.runId ?? observeOrigin(seen),
+          ...(kind !== 'evidence' && text && Buffer.byteLength(text) <= contextLimit && { text }) }));
+      }
+      const rows = entries();
+      const included = [];
+      const pending = [];
+      for (const row of rows) {
+        const decision = resolution(row.id);
+        if (row.kind === 'evidence' || decision === 'reject' || read(`superseded:${row.id}`)) continue;
+        if (row.source !== 'session' && !active.has(row.id)) {
+          if (!read(`applied:${row.id}`)) record(`superseded:${row.id}`, { reason: 'Not in the live issue projection.' });
+          continue;
+        }
+        if (row.kind !== 'supplement' && decision !== 'accept' || row.kind !== 'issue' && !row.text ||
+            row.issueBodyHash && row.issueBodyHash !== byteHash(Buffer.from(issue.body))) pending.push(row);
+        else included.push(row);
+      }
+      if (pending.length) throw new OwnerContextHold('Owner context is pending: verify the exact source issue revision or requested owner edit, then accept or reject the named observation.');
+      if (acceptance !== baseline.acceptance && !included.some((row) => row.kind === 'issue')) {
+        throw new OwnerContextHold('The current issue differs from the admitted acceptance; restore it or explicitly reconcile the exact current revision.');
+      }
+      const ids = included.map(({ id }) => id).sort();
+      const text = included.filter((row) => row.text).sort((a, b) => a.id.localeCompare(b.id))
+        .map((row) => `Context ${row.id} (${row.source}):\n${sanitizeText(row.text)}`).join('\n\n');
+      if (Buffer.byteLength(text) > contextLimit) throw new OwnerContextHold('Owner context exceeds the bounded reassessment; reject or consolidate observations first.');
+      const revision = ids.length || read('reassessment-started') ? digest([acceptance, issue.revision, ids]) : null;
+      for (const { ref, context } of api.planEdits()) {
+        if (context !== revision) record(`plan-superseded:${context}:${ref.hash}`, true);
+      }
+      return { issue, comments, acceptance, ids, text, revision };
+    },
+    requirePlanEdit(projection, ref, body) {
+      record('reassessment-started', true);
+      record(`plan-edit:${projection.revision}:${ref.hash}`, { ref, body, context: projection.revision });
+    },
+    planEdits() {
+      return journal.keysWithPrefix(`${prefix}plan-edit:`).map((key) => journal.read(key))
+        .filter(({ ref, context }) => !read(`plan-synced:${context}:${ref.hash}`) &&
+          !read(`plan-superseded:${context}:${ref.hash}`));
+    },
+    appliedPlan(context, revision) {
+      return read(`applied-epoch:${context}:${revision}`)?.plan;
+    },
+    async apply(projection, plan, io, signal, options) {
+      if (!projection.revision) return;
+      const current = await api.observe(io, signal, options);
+      if (current.revision !== projection.revision) {
+        throw new OwnerContextHold('A newer context revision arrived before Plan acknowledgement; the older projection was not applied.');
+      }
+      if (plan.publication && !current.comments.some((comment) => comment.databaseId === plan.publication.id &&
+          sameActor(comment.author, scope.actor) && sameActor(comment.revisionAuthor, scope.actor) &&
+          digest(comment.body) === plan.publication.hash)) {
+        throw new OwnerContextHold('The original published Plan changed before acknowledgement; verify the exact owner edit.');
+      }
+      record('reassessment-started', true);
+      record(`applied-epoch:${projection.revision}:${plan.revision}`, {
+        acceptance: projection.acceptance, ids: projection.ids, plan,
+      });
+      if (plan.publication) record(`plan-synced:${projection.revision}:${plan.publication.hash}`, true);
+      for (const id of projection.ids) {
+        if (!read(`applied:${id}`)) record(`applied:${id}`, { revision: projection.revision, plan });
+      }
+    },
+  };
+  return api;
+
+  function observeOrigin(key) {
+    const receipt = { runId };
+    if (!journal.claim(prefix + key, receipt)) return read(key).runId;
+    return runId;
+  }
+}

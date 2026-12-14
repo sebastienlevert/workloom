@@ -96,6 +96,29 @@ Never infer it from `--continue`, a plan, a report, or a user asking how to
 recover. The host confirms and records the exact commit; adoption starts no
 worker. Follow the [owner rescue procedure](references/autonomous-runner-v2.md#recover-an-unattributed-initial-build).
 
+### Add context to an active run
+
+From the controlling session, use `workloom_factory_runner` with `action:
+"context"`, the exact `runId`, and the source issue number as `issue`. The
+native form records supplemental context without interrupting a worker. Use
+`action: "context-status"` with the same selectors to distinguish receipt,
+rejection, pending decisions, and application. To decide an exact pending
+revision, use `context` with its `contextId`; never select for the owner.
+
+On GitHub, the admitted actor can add or edit a source-issue comment starting
+with `Factory context:`. Factory checks the author of that exact revision and
+treats other comments as evidence only. Direct changes to the source issue
+require a decision on the observed revision. If you need to change the original
+issue, edit it there; the form can bind a requested change to `issueBodyHash`
+(SHA-256 of the exact UTF-8 body). Factory reads it back, not overwrites it.
+
+A pending Plan edit includes the exact original comment and proposed content.
+Edit that same comment and resume the run; do not create a new Plan. Factory
+verifies the edit before dispatching dependent work. The deterministic draft
+runner needs its feedback loop and, once a candidate exists, its separate
+validation gate. Context cannot grant additional scope, policy, budget, or
+delivery authority.
+
 ### Shared start intake
 
 For one exact issue with `--restart` or `--force`, use the shared native

@@ -33,6 +33,7 @@ import { createReality, PlanDiscoveryError } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
 import { createPlanReview, PlanHold } from './plan.mjs';
 import { digest, journalRecordFits } from '../journal.mjs';
+import { ownerContext, OwnerContextChanged, OwnerContextHold } from '../owner-context.mjs';
 import {
   assessFindings, boundedText, byteHash, completeDiff, deliveryLedger, defaultReviewLenses, exactLensCoverage, findingLensLabel,
   explainFinding, formatFinding, inlineReviewReceiptKey, issueAcceptance, itemProgress, mergeCandidateFinding, outstandingDelivery, reopenedInvariants, patchManifest,
@@ -701,6 +702,15 @@ export function defineAutonomousWorkflow({
         actor: scope.actor,
         repoDir: args.repoDir,
       });
+      let contextStart;
+      if (journal && typeof reality.readOwnerContext === 'function') {
+        const detail = await ctx.session?.workflow?.getRunDetail?.(ctx.runId).catch(() => null);
+        if (detail?.runId === ctx.runId && detail.workflowName === workflowV2Name && Number.isSafeInteger(detail.startedAt)) {
+          contextStart = detail.startedAt;
+        }
+      }
+      const ownerInput = journal && typeof reality.readOwnerContext === 'function' &&
+        ownerContext({ journal, scope, item: candidateItemKey, runId: ctx.runId, startedAt: contextStart });
       const authorize = (operation, cleanup = false) => {
         if (typeof authorizeDelivery !== 'function') throw new CandidateHold('No supported source of current scoped delivery authority.');
         return authorizeDelivery({ ctx, reality, operation, cleanup });
@@ -725,6 +735,7 @@ export function defineAutonomousWorkflow({
           } }),
           ...(fields.blocker ? { blocker: sanitizeText(fields.blocker) } : {}),
           correctionDispatches,
+          ...(ownerInput && { ownerContext: ownerInput.status() }),
           ...(heldCorrections && { heldCorrections }),
           ...(tracking.size && { improvementTracking: [...tracking.values()] }),
         }));
@@ -739,7 +750,8 @@ export function defineAutonomousWorkflow({
           reporter.logPhase('Plan', 'blocked', error.message);
           return finish({ ...lastCandidate, status: 'blocked', planHold: error.details, blocker: error.message });
         }
-        if (!item && !args.decisionSuccessor && !(error instanceof CandidateHold)) throw error;
+        if (!(error instanceof CandidateHold || error instanceof OwnerContextHold || error instanceof OwnerContextChanged) &&
+            !item && !args.decisionSuccessor) throw error;
         return finish({ ...lastCandidate, status: 'blocked', blocker: error.message ?? String(error) });
       });
 
@@ -870,14 +882,41 @@ export function defineAutonomousWorkflow({
       const discoverStart = now();
       const issue = { ...await reality.readIssue(scope.issue, ctx.signal) };
       lastCandidate = { issueUrl: issue.url };
-      const acceptance = issueAcceptance(issue, scope.issue);
+      const liveAcceptance = issueAcceptance(issue, scope.issue);
+      const originalAcceptance = item && journal.read(`${item.key}:acceptance`);
+      const acceptance = ownerInput && originalAcceptance ? originalAcceptance.hash : liveAcceptance;
       let acceptedPlan = '';
       let currentPlanEvaluation;
       let planUrl = null;
       let planRef;
+      let contextPlan;
+      let activeContext = null;
+      const readOwnerContext = async () => {
+        try {
+          return await ownerInput.observe(reality, ctx.signal, {
+            initialAcceptance: acceptance, planCommentId: planRef?.publication.id ??
+              candidateRead(`plan-publication:${scope.issue}:published`)?.id,
+          });
+        } catch (error) {
+          if (isHardAbort(error) || ctx.signal?.aborted || error instanceof OwnerContextHold) throw error;
+          throw new OwnerContextHold('Could not verify the complete owner context projection; no dependent work may start.');
+        }
+      };
       const ensureAcceptance = async () => {
+        if (ownerInput) {
+          const current = await readOwnerContext();
+          if (current.revision !== activeContext?.revision && (current.revision || activeContext?.revision)) {
+            throw new OwnerContextChanged('Owner context changed after its last verified Plan; reassess before dependent work.');
+          }
+          const ref = contextPlan?.publication;
+          if (ref && !current.comments.some((comment) => comment.databaseId === ref.id &&
+              comment.author?.toLowerCase() === scope.actor.toLowerCase() &&
+              comment.revisionAuthor?.toLowerCase() === scope.actor.toLowerCase() && digest(comment.body) === ref.hash)) {
+            throw new OwnerContextHold('The synchronized published Plan changed; verify the original comment before dependent work.');
+          }
+        }
         const current = await reality.readIssue(scope.issue, ctx.signal);
-        if (current.state !== 'open' || issueAcceptance(current, scope.issue) !== acceptance) {
+        if (current.state !== 'open' || issueAcceptance(current, scope.issue) !== (activeContext?.acceptance ?? acceptance)) {
           throw new CandidateHold(`Original issue #${scope.issue} state or acceptance changed; reconcile the authorized scope before proceeding.`);
         }
       };
@@ -891,6 +930,7 @@ export function defineAutonomousWorkflow({
           review: phaseCfg('review'),
           implementationPlan: item ? acceptedPlan : '',
           ...(currentPlanEvaluation && { targetPlanInputs: currentPlanEvaluation.inputs }),
+          ...(activeContext?.revision && { ownerContext: activeContext.revision, contextPlan: contextPlan?.planRevision }),
           ...(planReview?.handoff && { planHandoff: planReview.handoff.assessment }),
           policy,
           ...(productChoice && { productChoice, chosenTradeoff }),
@@ -901,7 +941,8 @@ export function defineAutonomousWorkflow({
       const observed = async (label, fn) => {
         try { return await fn(); }
         catch (error) {
-          if (isHardAbort(error) || error instanceof CandidateHold) throw error;
+          if (isHardAbort(error) || error instanceof CandidateHold || error instanceof OwnerContextChanged ||
+              error instanceof OwnerContextHold) throw error;
           throw new CandidateHold(`${label}: ${boundedText(error.message ?? String(error), 450)}`);
         }
       };
@@ -938,14 +979,21 @@ export function defineAutonomousWorkflow({
         maximum: maxPlanRounds - (planRecovery?.rounds ?? 0), carriedFindings: planRecovery?.outstanding, priorRounds: planRecovery?.rounds,
         planner: phaseCfg('plan'), reviewer: phaseCfg('review'), reporter, readAgent, now, reviewTopology, reviewerRole,
         contextProtocol, handoffProtocol: planRecovery ? 1 : handoffProtocol,
+        ownerContextText: (revision) => {
+          assert(activeContext?.revision === revision, 'Plan context does not match its verified projection.');
+          return activeContext.text;
+        },
         readContext: (request) => reality.readReviewContext({ ...checkout, ...request }),
         readPlanContext: (request) => reality.readPlanContext({ ...checkout, ...request }),
         promptCapacity: (model) => advertisedCapacity(model, 'max_prompt_tokens') });
       const planInputs = async (baseSha) => {
         const checkAcceptance = async () => {
-          const current = await reality.readIssue(scope.issue, ctx.signal);
-          if (current.state !== 'open' || issueAcceptance(current, scope.issue) !== acceptance) {
-            throw new PlanHold('acceptance', 'Issue acceptance changed outside this admission. Reconcile the original scope before another source dispatch.');
+          if (ownerInput) await ensureAcceptance();
+          else {
+            const current = await reality.readIssue(scope.issue, ctx.signal);
+            if (current.state !== 'open' || issueAcceptance(current, scope.issue) !== acceptance) {
+              throw new PlanHold('acceptance', 'Issue acceptance changed outside this admission. Reconcile the original scope before another source dispatch.');
+            }
           }
           if (await reality.readRemoteRef(scope.base, ctx.signal) !== baseSha) {
             throw new PlanHold('stale', 'Target moved during Plan verification. Sync the exact current base and independently review it before dispatch.');
@@ -960,14 +1008,82 @@ export function defineAutonomousWorkflow({
           if (discovery.complete === true && discovery.revision === baseSha && discovery.endpoint === endpoint) {
             discoveries.set(baseSha, discovery);
           }
-          return { baseSha, discovery, policy };
+          return { baseSha, discovery, policy, ...(activeContext?.revision && { ownerContext: activeContext }) };
         } catch (error) {
-          if (isHardAbort(error) || ctx.signal?.aborted || error instanceof PlanHold) throw error;
+          if (isHardAbort(error) || ctx.signal?.aborted || error instanceof PlanHold ||
+              error instanceof OwnerContextChanged || error instanceof OwnerContextHold) throw error;
           if (error instanceof PlanDiscoveryError) throw new PlanHold('discovery', error.message);
           throw new PlanHold('discovery', 'Could not verify exact-base Plan prerequisites. Restore complete Git inventory, listed blob reads, and native review-policy access.');
         }
       };
       const readCheckout = (baseSha) => reality.worktreeState({ ...checkout, baseSha, includeDirtyContent: true });
+      const refreshContextPlan = async (baseSha) => {
+        if (!ownerInput) return false;
+        const next = await readOwnerContext();
+        const changed = next.revision !== activeContext?.revision;
+        const policyKey = 'owner-context-review-policy';
+        let originalPolicy = candidateRead(policyKey);
+        if (!originalPolicy) {
+          if (next.revision && (existingPr || sourcePlan)) {
+            throw new OwnerContextHold('The original review policy was not pinned. Verify the original policy before revising a published or built candidate.');
+          }
+          const policy = await reality.readReviewPolicy({ base: scope.base, endpoint });
+          candidateClaim(policyKey, digest(policy));
+          originalPolicy = candidateRead(policyKey);
+        }
+        if (!next.revision) return false;
+        if (!changed && contextPlan?.baseSha === baseSha) return false;
+        if (ledger && outstandingDelivery(ledger.read())) {
+          throw new OwnerContextHold('Native delivery remains uncertain; reconcile before applying owner context.');
+        }
+        await ensureCandidateIntentClear();
+        if (batchMember) await authorize('execute');
+        else if (typeof reality.readDeliveryActor === 'function') await reality.readDeliveryActor({ signal: ctx.signal });
+        const policy = await reality.readReviewPolicy({ base: scope.base, endpoint });
+        if (originalPolicy && originalPolicy !== digest(policy)) {
+          throw new OwnerContextHold('Review policy changed; context cannot accept new policy or delivery authority.');
+        }
+        activeContext = next;
+        Object.assign(issue, next.issue);
+        const previousPlan = acceptedPlan;
+        try {
+          await planReview.ensure(await planInputs(baseSha));
+          const inputs = await planInputs(baseSha);
+          acceptedPlan = planReview.verify(inputs);
+          if (planReview.handoff) throw new OwnerContextHold('The revised Plan requires fresh independent acceptance.');
+          const revision = planReview.verifiedRevision;
+          const key = `plan-publication:${scope.issue}`;
+          const intent = candidateRead(key);
+          const marker = `<!-- workloom:v2-plan:${scope.issue} -->`;
+          const original = planRef?.publication ?? candidateRead(`${key}:published`) ?? (intent &&
+            await reality.findPublishedProof({ number: scope.issue, marker, bodyHash: intent.hash, signal: ctx.signal }));
+          if (intent && !original) throw new OwnerContextHold('Original Plan publication is uncertain; do not replay or replace it.');
+          if (original) {
+            const body = `## Implementation plan\n\n${acceptedPlan}`;
+            const ref = publicationRef(original, marker, body);
+            const comment = next.comments.find(({ databaseId }) => databaseId === ref.id);
+            if (comment?.author?.toLowerCase() !== scope.actor.toLowerCase() ||
+                comment.revisionAuthor?.toLowerCase() !== scope.actor.toLowerCase() ||
+                digest(comment.body) !== ref.hash ||
+                !await reality.verifyPublication({ kind: 'plan', number: scope.issue, ref, signal: ctx.signal })) {
+              ownerInput.requirePlanEdit(next, ref, `${marker}\n${sanitizeText(body)}`);
+              throw new OwnerContextHold('Issue context is verified but the original published Plan is not synchronized. Apply the exact owner edit to that comment and resume.');
+            }
+            planRef = { revision, publication: ref };
+            planUrl = ref.url;
+          }
+          await ownerInput.apply(next, { revision, ...(planRef && { publication: planRef.publication }) },
+            reality, ctx.signal, { initialAcceptance: acceptance, planCommentId: planRef?.publication.id });
+          contextPlan = { plan: acceptedPlan, planRevision: revision, baseSha,
+            ...(planRef && { publication: planRef.publication }) };
+          reporter.logPhase('Plan', 'passed', 'Owner context applied to the verified issue and independently accepted Plan.');
+          return changed;
+        } catch (error) {
+          acceptedPlan = previousPlan;
+          activeContext = null;
+          throw error;
+        }
+      };
       const matchesTarget = (live, target) => matchesPrTarget({ io: reality, scope, live, target, signal: ctx.signal });
       const ensureCandidateIntentClear = async () => {
         const found = await reality.findPrByBranch(scope.branch, ctx.signal);
@@ -1152,6 +1268,7 @@ export function defineAutonomousWorkflow({
         base: scope.base, branch: scope.branch, worktree: scope.worktree,
       };
       const testCandidate = async (wt, headSha, baseSha) => {
+        if (ownerInput) await ensureAcceptance();
         const current = await requireUnchangedCheckout(wt, baseSha, 'Test');
         if (!isCleanCheckout(current) || current.headSha !== headSha || !exactTree(current.headTree) || !exactTree(current.baseTree)) {
           throw new CandidateHold('Test requires an owned clean checkout with exact candidate and base tree identities.');
@@ -1168,6 +1285,7 @@ export function defineAutonomousWorkflow({
         }
         const labels = suite.commands.map(({ label }) => label);
         const binding = { ...handoffIdentity, headSha, baseSha, headTree: current.headTree, baseTree: current.baseTree,
+          ...(activeContext?.revision && { ownerContext: activeContext.revision, planRevision: contextPlan?.planRevision }),
           suite: digest(suite) };
         const key = `test:v1:${digest(binding)}`;
         const retained = candidateRead(key);
@@ -1342,6 +1460,7 @@ export function defineAutonomousWorkflow({
       if (legacyWrites) legacyWrite = legacyWrites.at(-1);
       const sourcePlan = (itemEvidence?.writes ?? legacyWrites)?.findLast(({ planRevision }) => planRevision);
       function sourcePlanBinding() {
+        if (contextPlan) return contextPlan;
         if (!item) return null;
         const source = readItemEvidence(journal, item.key).writes.findLast(({ planRevision }) => planRevision);
         if (!source) return null;
@@ -1502,6 +1621,17 @@ export function defineAutonomousWorkflow({
         if (receipt.feedback !== undefined ? feedbackFingerprint(currentFeedback) !== receipt.feedback : currentFeedback.length) {
           throw new CandidateHold('Trusted hosted feedback changed after review; reassess before delivery.');
         }
+        if (receipt.ownerContext && !activeContext) {
+          const context = ownerInput && await readOwnerContext();
+          const verified = context?.revision === receipt.ownerContext.revision &&
+            ownerInput.appliedPlan(context.revision, receipt.ownerContext.planRevision);
+          if (!verified) throw new OwnerContextHold('Queued evidence no longer matches the verified owner context.');
+          const plan = planReview.restore(verified.revision, receipt.baseSha);
+          activeContext = context;
+          Object.assign(issue, context.issue);
+          contextPlan = { plan, planRevision: verified.revision, baseSha: receipt.baseSha,
+            ...(verified.publication && { publication: verified.publication }) };
+        }
         for (const [kind, ref] of [['review', receipt.review], ['proof', receipt.proof], ['plan', receipt.plan]]) {
           if (kind === 'plan' && !ref) continue;
           if (!ref || !await reality.verifyPublication({ kind, number: kind === 'plan' ? scope.issue : live.number,
@@ -1511,7 +1641,8 @@ export function defineAutonomousWorkflow({
         }
         const plan = sourcePlanBinding();
         if (plan) acceptedPlan = plan.plan;
-        if (await readInputs() !== receipt.inputs || receipt.planHash !== digest(plan)) {
+        if (await readInputs() !== receipt.inputs || receipt.planHash !== digest(plan) ||
+            receipt.acceptance !== (activeContext?.acceptance ?? acceptance)) {
           throw new CandidateHold('Issue acceptance, plan or applicable review inputs changed; delivery evidence is historical.');
         }
         if (item) {
@@ -1521,7 +1652,7 @@ export function defineAutonomousWorkflow({
               review.pr !== live.number || review.headSha !== receipt.headSha || review.baseSha !== receipt.baseSha ||
               panel.headSha !== receipt.headSha || panel.baseSha !== receipt.baseSha || panel.inputs !== receipt.inputs ||
               review.inputs !== receipt.inputs || digest(review.publication) !== digest(receipt.review) ||
-              journal.read(item.key + ':acceptance')?.hash !== receipt.acceptance ||
+              journal.read(item.key + ':acceptance')?.hash !== (receipt.admittedAcceptance ?? receipt.acceptance) ||
               retained.assessments.at(-1)?.sequence !== review.sequence || retained.assessments.at(-1)?.outstanding?.length ||
               review.outstanding.length || review.round.lenses.some(({ verdict }) => verdict !== 'clean')) {
             throw new CandidateHold('Substantive independent review or dispositions cannot be verified for this candidate.');
@@ -1729,7 +1860,8 @@ export function defineAutonomousWorkflow({
       } else if (item && existingPr?.state === 'open') {
         acceptedPlan = candidateRead('candidate-plan-input')?.plan ?? candidateRead('accepted-plan')?.plan ?? '';
       }
-      if (item && existingPr) await observed('Could not verify admitted actor and review policy', readInputs);
+      if (ownerInput) await readOwnerContext();
+      if (item && existingPr && !ownerInput) await observed('Could not verify admitted actor and review policy', readInputs);
 
       if (existingPr?.state === 'open') await readFreshFeedback(existingPr);
       if (batchMember) {
@@ -1836,6 +1968,10 @@ export function defineAutonomousWorkflow({
         authored = retained?.authored === true;
         if (allowedStart) candidateClaim('starting-checkout', { headSha: current.headSha, checkout: fingerprint,
           headTree: current.headTree, authored: false });
+      }
+      if (ownerInput && !recoveredSource && !recoveredConflict) {
+        const target = await reality.readRemoteRef(scope.base, ctx.signal);
+        if (isCleanCheckout(recoveryCheckout ?? await readCheckout(target))) await refreshContextPlan(target);
       }
       const initialSync = recoveredConflict ?? (recoveredSource
         ? { status: 'up-to-date', baseSha: recoveredSource.write.baseSha, headSha: recoveryCheckout.headSha }
@@ -2053,6 +2189,10 @@ export function defineAutonomousWorkflow({
       }
 
       // Initial Plan review, before a fresh sync can expose a changed target.
+      if (ownerInput && !isCleanCheckout(initialWt) && (await readOwnerContext()).revision) {
+        throw new OwnerContextHold('Reconcile the existing partial checkout before applying new owner context; no writer was dispatched.');
+      }
+      if (ownerInput && isCleanCheckout(initialWt)) await refreshContextPlan(initialSync.baseSha);
       if (!existingPr && !hasAuthoredCandidate(initialWt)) {
         lastCandidate = { issueUrl: issue.url, headSha: initialWt.headSha, baseSha: initialSync.baseSha };
         acceptedPlan = await planReview.ensure(await planInputs(initialSync.baseSha));
@@ -2225,12 +2365,6 @@ export function defineAutonomousWorkflow({
             (c.evidence ? `  Independent assessment: ${c.evidence}\n` : '') + `  Review text: ${c.body || '(no review body)'}`;
         })
         .join('\n');
-      const publicationRef = (posted, marker, body) => {
-        if (!Number.isSafeInteger(posted?.id) || typeof posted.url !== 'string' || !posted.url) {
-          candidateHold('Publication has no verified reference.');
-        }
-        return { id: posted.id, url: posted.url, hash: digest(`${marker}\n${sanitizeText(body)}`) };
-      };
       const verifyPublication = async (kind, ref) => {
         if (!ref || !await observed(`Could not verify ${kind} publication`, () => reality.verifyPublication({
           kind, number: pr.number, headSha, ref, signal: ctx.signal,
@@ -2494,6 +2628,15 @@ export function defineAutonomousWorkflow({
       const transitionLimit = item ? maxTransitions : maxIterations;
       converge: for (let iter = priorIters + 1; iter <= transitionLimit; iter++) {
         ctx.signal?.throwIfAborted();
+        try {
+        if (ownerInput && await refreshContextPlan(baseSha)) {
+          nextTask = null;
+          taskDetails = '';
+          repairAdmission = null;
+          repairInputs = undefined;
+          reviewRef = undefined;
+          reviewUrl = proofUrl = null;
+        }
         const retainedCouncil = baseline ?? legacyReviews.at(-1);
         const priorRepairs = repairsSoFar();
         const retainedGate = correctionAdmission(retainedCouncil?.outstanding ?? [], priorRepairs);
@@ -2505,7 +2648,7 @@ export function defineAutonomousWorkflow({
         const prerequisiteGate = ['hold', 'refresh'].includes(retainedGate.action) ||
           reviewedAfterRepair && retainedGate.action === 'stalled';
         let reopenedPrerequisite;
-        if (prerequisiteGate) {
+        if (prerequisiteGate && (!activeContext?.revision || retainedCouncil.inputs === await readInputs())) {
           if (retainedGate.action === 'stalled') retainedGate.missing = retainedGate.groups
             .find(({ invariant }) => invariant === retainedGate.invariant).findings;
           lastCandidate = { issueUrl: issue.url, pr: pr?.number, prUrl: pr?.url, headSha, baseSha,
@@ -2573,6 +2716,7 @@ export function defineAutonomousWorkflow({
 
         // 3c. Determine whether Build (initial implementation) or Address (repairs/comments/conflicts) is due
         let wt = item || !existingPr ? observedCheckout : await readCheckout(baseSha);
+        if (activeContext?.revision && contextPlan?.baseSha !== baseSha) await refreshContextPlan(baseSha);
         if (isCleanCheckout(wt)) await reevaluateIntegratedPlan(baseSha, pr);
         const feedback = await assessCurrentFeedback(observedFeedback, wt);
         if (nextTask === 'fix-comments') {
@@ -2628,7 +2772,7 @@ export function defineAutonomousWorkflow({
           const firstBuild = item && !itemEvidence.writes.some(({ ordinal }) => ordinal === 0);
           const isBuild = nextTask === 'implement' && !pr &&
             (item ? firstBuild || itemEvidence.outcomes.get(itemEvidence.writes.at(-1)?.ordinal)?.status === 'no-effect' : !legacyWrite);
-          const needsPlan = unpublished && (noCandidate || nextTask === 'implement' || nextTask === 'resume-source');
+          const needsPlan = Boolean(activeContext?.revision) || unpublished && (noCandidate || nextTask === 'implement' || nextTask === 'resume-source');
           if (needsPlan) {
             acceptedPlan = await planReview.ensure(await planInputs(baseSha));
             if (publishPlan && !planUrl) {
@@ -2638,7 +2782,8 @@ export function defineAutonomousWorkflow({
               const marker = `<!-- workloom:v2-plan:${scope.issue} -->`;
               const body = `## Implementation plan\n\n${bounded ? 'Plan reached its iteration limit without independent acceptance.\n\n' : ''}${plan}`;
               const key = `plan-publication:${scope.issue}`;
-              const intent = item && candidateRead(key);
+              const durable = item || ownerInput;
+              const intent = durable && candidateRead(key);
               verifyNotReset();
               const posted = intent ? {
                 ...(candidateRead(`${key}:published`) ?? await reality.findPublishedProof({
@@ -2650,10 +2795,10 @@ export function defineAutonomousWorkflow({
                   if (await verifyPlan() !== plan || Boolean(planReview.handoff) !== bounded) {
                     throw new PlanHold('stale', 'The verified Plan changed before optional publication. Reconcile before publishing.');
                   }
-                  if (item) candidateClaim(key, { hash: digest(`${marker}\n${sanitizeText(body)}`) });
+                  if (durable) candidateClaim(key, { hash: digest(`${marker}\n${sanitizeText(body)}`) });
                 },
               });
-              if (item && candidateRead(key) && !candidateRead(`${key}:published`)) {
+              if (durable && candidateRead(key) && !candidateRead(`${key}:published`)) {
                 if (!posted.id) candidateHold('Plan publication has no verified outcome. No comment was replayed.');
                 const receipt = intent ? posted : publicationRef(posted, marker, body);
                 if (receipt.hash !== candidateRead(key).hash ||
@@ -2805,6 +2950,7 @@ export function defineAutonomousWorkflow({
                 start.headTree !== wt.headTree || checkoutFingerprint(start) !== checkoutFingerprint(wt))) {
               candidateHold('Source checkout changed before the dispatch fence.');
             }
+            if (ownerInput) await ensureAcceptance();
             verifyNotReset();
             ctx.signal?.throwIfAborted();
             const sourceClaim = { ordinal, label, runId: ctx.runId, claimedAt: now(), headSha: wt.headSha, baseSha,
@@ -3081,6 +3227,7 @@ export function defineAutonomousWorkflow({
           continue;
         }
         // 3d. Recheck target freshness right before pushing
+        if (ownerInput) await ensureAcceptance();
         const validatedHead = headSha;
         const validatedBase = baseSha;
         if (item || !existingPr) await requireUnchangedCheckout(wt, baseSha, 'pre-push sync');
@@ -3104,6 +3251,7 @@ export function defineAutonomousWorkflow({
         }
         if (prePushSync.status === 'merged' || headSha !== validatedHead || baseSha !== validatedBase) {
           if (prePushSync.status === 'merged') logIntegratedBase();
+          if (activeContext?.revision && contextPlan?.baseSha !== baseSha) await refreshContextPlan(baseSha);
           await reevaluateIntegratedPlan(baseSha, pr);
           const postMergeVal = await testCandidate(item || !existingPr ? observedCheckout : await readCheckout(baseSha), headSha, baseSha);
           if (!postMergeVal.ok) {
@@ -3143,6 +3291,7 @@ export function defineAutonomousWorkflow({
           }
         }
         await ensureCandidateIntentClear();
+        if (ownerInput) await ensureAcceptance();
         const publicationKey = successorKey && !publishedCandidate &&
           `${successorKey}:decision-publication:candidate:${digest([headSha, baseSha])}`;
         if (publicationKey) {
@@ -3868,13 +4017,19 @@ export function defineAutonomousWorkflow({
           if (batchMember) {
             await observed('Factory batch proof publication authority could not be verified', () => authorize('execute'));
           }
-          candidateClaim(proofKey, { marker: proofMarker, hash: proofHash });
+          const recordProofIntent = () => candidateClaim(proofKey, { marker: proofMarker, hash: proofHash });
+          if (!ownerInput) recordProofIntent();
           verifyNotReset();
           const postedProof = await observed('Delivery proof publication could not be verified', () => reality.postCommentIdempotent({
             number: pr.number, marker: proofMarker, body: proofBody, verify: true, signal: ctx.signal,
+            ...(ownerInput && { beforeWrite: async () => {
+              await ensureAcceptance();
+              recordProofIntent();
+            } }),
           }));
           proofRef = publicationRef(postedProof, proofMarker, proofBody);
           await verifyPublication('proof', proofRef);
+          if (ownerInput && !candidateRead(proofKey)) recordProofIntent();
           candidateClaim(`${proofKey}:published`, proofRef);
         }
         proofUrl = proofRef.url;
@@ -3893,7 +4048,12 @@ export function defineAutonomousWorkflow({
         const saved = item && readItemEvidence(journal, item.key);
         const plan = sourcePlanBinding();
         const delivery = {
-          pr: pr.number, nodeId: pr.nodeId, headSha, baseSha, inputs, acceptance, feedback: currentFeedback,
+          pr: pr.number, nodeId: pr.nodeId, headSha, baseSha, inputs,
+          acceptance: activeContext?.acceptance ?? acceptance, feedback: currentFeedback,
+          ...(activeContext?.revision && contextPlan && {
+            admittedAcceptance: acceptance,
+            ownerContext: { revision: activeContext.revision, planRevision: contextPlan.planRevision },
+          }),
           review: reviewRef, proof: proofRef, ...(planRef && planRef.revision === (plan?.planRevision ?? planReview.verifiedRevision)
             ? { plan: planRef.publication } : {}),
           planHash: digest(plan),
@@ -4015,6 +4175,12 @@ export function defineAutonomousWorkflow({
         lastBlocker = delivered.reason;
         consumeIteration('base-moved-delivery-gate');
         continue;
+        } catch (error) {
+          if (!(error instanceof OwnerContextChanged)) throw error;
+          lastBlocker = error.message;
+          if (ledger && outstandingDelivery(ledger.read())) throw new OwnerContextHold('Native delivery remains uncertain; reconcile before applying owner context.');
+          if (pr) await ensureNoIntent(await reality.readPr(pr.number, ctx.signal));
+        }
       }
 
       if (!item && nextTask && isCleanCheckout(await readCheckout(baseSha))) {
