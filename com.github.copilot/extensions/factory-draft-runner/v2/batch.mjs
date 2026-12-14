@@ -5,6 +5,7 @@ import { issueSelector, normalizeFactoryStart } from '../../../../skills/factory
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidence.mjs';
 import { RecoveryHold, resumeNativeAttempt, resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
+import { needsSourceRecovery } from './source-recovery.mjs';
 import { readBaseIntegrations, verifyOwnedIntegration } from './base-integration.mjs';
 import { resetBatchFence, resetBatchRetired, resetRunRetired } from './reset-fence.mjs';
 
@@ -433,7 +434,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
       Number.isSafeInteger(run.attempt) && (!run.workflowName || run.workflowName === workflowName),
     `Exact native run detail is unavailable for #${active.issue}.`);
     if (detail.status !== run.status || detail.attempt !== undefined && detail.attempt !== run.attempt) return null;
-    return { ...run, liveAgentCount: detail.liveAgentCount, canResume: detail.canResume ?? run.canResume,
+    return { ...run, agents: detail.agents, liveAgentCount: detail.liveAgentCount, canResume: detail.canResume ?? run.canResume,
       revision: detail.revision ?? run.revision };
   };
   const terminal = (native) => native?.liveAgentCount === 0 && ['completed', 'cancelled'].includes(native.status);
@@ -443,12 +444,18 @@ export function createBatchController({ session, journal, realityFactory, prepar
     requireEvidence(journal.claim(key, value) || digest(journal.read(key)) === digest(value),
       'A competing transition owns this attempt; reconcile it before recovery.');
   };
-  const verifyEffects = async (batch, active, record, signal, { historical, recovery = false } = {}) => {
+  const verifyEffects = async (batch, active, record, signal, { historical, recovery = false, native } = {}) => {
     const key = record.repairItem?.key;
     requireEvidence(key, 'Same-item recovery requires the original repair journal.');
     const effect = readBaseIntegrations(journal, key).pending;
     requireEvidence(!effect || recovery, 'Unresolved base integration must be reconciled before release or historical delivery.');
     const evidence = readItemEvidence(journal, key);
+    if (recovery && native && !effect && needsSourceRecovery(evidence)) {
+      const observed = await verifyRecoveryEffects({ journal, record: { ...record, scope: active.scope }, native,
+        reality: realityFactory, signal });
+      requireEvidence(!observed.merged && observed.checkpoint, 'No attributable source checkpoint for settled batch recovery.');
+      return observed.stamp;
+    }
     requireEvidence(evidence.writes.every((write) => {
       const outcome = evidence.outcomes.get(write.ordinal);
       return outcome && outcome.status !== 'reconciled' &&
@@ -500,7 +507,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
     requireEvidence(native.result?.status !== 'pending-ci' ||
       journal.read(`${record.repairItem.key}:batch-published-pr`)?.pr === native.result.pr,
     'Pending CI has no exact verified PR receipt.');
-    await verifyEffects(batch, active, record, signal, { recovery: true });
+    const checkpoint = await verifyEffects(batch, active, record, signal, { recovery: true, native });
     await checkBatchPrerequisites(batch, active.scope, completed, realityFactory, signal);
     const currentBase = await realityFactory(batch).readRemoteRef(batch.base, signal);
     const policy = await realityFactory(batch).readBatchPolicy({ base: batch.base, baseSha: currentBase }, signal);
@@ -513,6 +520,8 @@ export function createBatchController({ session, journal, realityFactory, prepar
     const current = await readNative(active, record);
     requireEvidence(terminal(current) && current.attempt === native.attempt && current.revision === native.revision,
       'The native attempt changed while verifying recovery.');
+    if (checkpoint) requireEvidence(checkpoint === await verifyEffects(batch, active, record, signal, { recovery: true, native: current }),
+      'The source checkpoint changed while verifying recovery.');
     claimTransition(batch, active, record, 'successor', released);
     const result = await startItem(batch, active.scope, policy, signal, { runId: record.runId, released });
     const next = readAdmission(active.scope, batch.request);
@@ -618,6 +627,14 @@ export function createBatchController({ session, journal, realityFactory, prepar
             'The native attempt or its original batch ownership changed before resume.');
             await observe({ batch, original: batch.request });
             await observeMember(batch, active);
+            if (latest.attempt === native.attempt && latest.revision === native.revision && latest.status === native.status) {
+              const final = await verifyRecoveryEffects({ journal, record: { ...record, scope: active.scope }, native: latest,
+                reality: realityFactory, signal });
+              requireEvidence(!final.merged && final.stamp === before.stamp,
+                'Discover evidence changed before native recovery.');
+              requireEvidence(!resetBatchFence(journal, batch.id), 'Factory reset fenced this resume.');
+              final.settle();
+            }
             return latest;
           } });
           requireEvidence(!result.reason, result.reason);

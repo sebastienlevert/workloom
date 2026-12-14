@@ -518,7 +518,19 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         revision === digest(draft) && snapshot.sections.map(({ text }) => text).join('') === snapshot.plan,
       'Exact Plan snapshot is missing, stale, or mismatched.');
       if (!read(`panel:${round}:initial`)) {
-        return { prior, open, consumed, stopped: { kind: 'evidence' }, lastBinding: intent.binding };
+        const hold = read(`hold:${round}`);
+        assert(!read(`assessment:${round}`) && !read(`panel:${round}:wide`) &&
+          !journal?.keysWithPrefix(`${key}:lens:${round}:`).length &&
+          !journal?.keysWithPrefix(`${key}:review-launch:`).some((name) =>
+            journal.read(name)?.label?.startsWith(`v2:plan-review:r${round}:`)),
+        'Plan critique receipts exist without their dispatch fence.');
+        if (hold?.kind === 'stale-draft') {
+          if (round < maximum && read(`round:${round + 1}`)) continue;
+          return { prior, open, consumed, stopped: hold, lastBinding: intent.binding, lastRunId: intent.runId };
+        }
+        assert(!hold && !Array.from({ length: maximum - round }, (_, i) => read(`round:${round + i + 1}`)).some(Boolean),
+          'Unlaunched Plan critique has competing evidence.');
+        return { prior, open, consumed, stopped: { kind: 'evidence' }, lastBinding: intent.binding, pendingReview: snapshot };
       }
       const review = reviewScope(snapshot, prior, open, handoffProtocol);
       const stage = readStage(round, 'initial', snapshot, review, open, binding);
@@ -631,14 +643,22 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     return compactReceipt(inputs, prior);
   }
 
-  async function runStage({ round, stage, snapshot, review, open, binding }) {
+  async function runStage({ round, stage, snapshot, review, open, binding, resuming }) {
     const dispatch = panelDispatch(snapshot, review, lenses, open, true, dimensions);
     const dispatchHash = digest(dispatch);
     const params = { issue, repository: scope.repository, endpoint: scope.endpoint ?? 'draft', baseSha: binding.baseSha,
       discovery: binding.discovery, revision: snapshot.revision, review, snapshot, open, guidance: reviewer.guidance, dimensions,
       contextProtocol, handoffProtocol };
     if (!contextProtocol) for (const lens of units) checkPrompt(planReviewPrompt({ ...params, lens }));
-    store(`panel:${round}:${stage}`, dispatch);
+    const panelKey = `panel:${round}:${stage}`;
+    if (resuming && journal) {
+      if (!journalRecordFits(`${key}:${panelKey}`, dispatch)) {
+        stop('overflow', 'The retained Plan critique dispatch exceeds the evidence bound.');
+      }
+      if (!journal.claim(`${key}:${panelKey}`, dispatch)) {
+        stop('evidence', 'A competing claim already fenced this Plan critique; do not replay it.');
+      }
+    } else store(panelKey, dispatch);
     ctx.phase('Review');
     reporter.logPhase('Review (plan)', 'started', '', {
       ...reviewer.modelOpts, statusLabel: review.mode === 'full' ? 'Launching full Plan review' : 'Launching delta Plan review',
@@ -863,6 +883,33 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     return readStage(round, stage, snapshot, review, open, binding);
   }
 
+  async function reviewSnapshot({ round, snapshot, prior, open, binding, resuming }) {
+    const review = reviewScope(snapshot, prior, open, handoffProtocol);
+    let { assessment, diagnostic } = await runStage({ round, stage: 'initial', snapshot, review, open, binding, resuming });
+    if (review.mode === 'delta' && assessment.complete && assessment.broader) {
+      if (compact) {
+        assessment = boundedDelta(assessment);
+        diagnostic = 'The delta could not be bounded within the independent review.';
+      } else {
+        const widened = reviewScope(snapshot, prior, assessment.outstanding, handoffProtocol, 'an independent lens could not bound the delta');
+        const full = await runStage({ round, stage: 'wide', snapshot, review: widened, open: assessment.outstanding, binding });
+        assessment = widenedAssessment(assessment, full.assessment);
+        diagnostic = full.diagnostic;
+      }
+    }
+    store(`assessment:${round}`, assessment);
+    progress = progressOf(round, assessment, diagnostic);
+    reporter.logPhase('Plan', 'observed', planProgressText(progress), { statusLabel: `Round ${round + priorRounds} assessed` });
+    const terminal = buildBarrier(assessment);
+    if (terminal) stop(terminal.kind, terminal.kind === 'decision'
+      ? 'Use Clarify in the originating session to resolve the two sourced constraints before continuing.'
+      : 'Supply the named external prerequisite through its owner before continuing.', terminal, round);
+    if (!handoffProtocol && !assessment.complete) stop('incomplete', diagnostic ??
+      'Restore the missing or invalid independent Plan receipts. Returned blockers remain open.', null, round);
+    if (!handoffProtocol && assessment.unchanged) stop('unchanged', 'The same blockers remain without a verified correction. Supply new evidence or a substantive correction.', assessment.outstanding[0], round);
+    return { assessment, diagnostic };
+  }
+
   return {
     get progress() { return progress; },
     get verifiedRevision() { return verifiedRevision; },
@@ -909,7 +956,18 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     async ensure(inputs) {
       const binding = bind(inputs);
       const bindingHash = digest(binding);
-      const recovered = recoverVerified();
+      let recovered = recoverVerified();
+      if (recovered.pendingReview) {
+        const { pendingReview: snapshot, consumed: round, prior, open } = recovered;
+        ctx.signal?.throwIfAborted();
+        if (snapshot.binding === bindingHash) {
+          reporter.logDiagnostic('Discover', 'Reusing the exact retained draft for its unlaunched Plan critique.');
+          await reviewSnapshot({ round, snapshot, prior, open, binding, resuming: true });
+        } else {
+          store(`hold:${round}`, { kind: 'stale-draft', next: 'The retained draft predates the current Plan inputs.' });
+        }
+        recovered = recoverVerified();
+      }
       let { prior, open, consumed, stopped, lastBinding, lastRunId, preflightCorrection, feedback } = recovered;
       const retainedFinal = compactInputs(bindingHash, recovered);
       if (retainedFinal) {
@@ -1025,33 +1083,11 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
         }
         const snapshot = { ...value, revision: digest(value) };
         store(`snapshot:${round}`, snapshot);
-        const review = reviewScope(snapshot, prior, open, handoffProtocol);
-        let { assessment, diagnostic } = await runStage({ round, stage: 'initial', snapshot, review, open, binding });
-        if (review.mode === 'delta' && assessment.complete && assessment.broader) {
-          if (compact) {
-            assessment = boundedDelta(assessment);
-            diagnostic = 'The delta could not be bounded within the independent review.';
-          } else {
-            const widened = reviewScope(snapshot, prior, assessment.outstanding, handoffProtocol, 'an independent lens could not bound the delta');
-            const full = await runStage({ round, stage: 'wide', snapshot, review: widened, open: assessment.outstanding, binding });
-            assessment = widenedAssessment(assessment, full.assessment);
-            diagnostic = full.diagnostic;
-          }
-        }
-        store(`assessment:${round}`, assessment);
-        progress = progressOf(round, assessment, diagnostic);
-        reporter.logPhase('Plan', 'observed', planProgressText(progress), { statusLabel: `Round ${round + priorRounds} assessed` });
-        const terminal = buildBarrier(assessment);
-        if (terminal) stop(terminal.kind, terminal.kind === 'decision'
-          ? 'Use Clarify in the originating session to resolve the two sourced constraints before continuing.'
-          : 'Supply the named external prerequisite through its owner before continuing.', terminal, round);
-        if (!handoffProtocol && !assessment.complete) stop('incomplete', diagnostic ??
-          'Restore the missing or invalid independent Plan receipts. Returned blockers remain open.', null, round);
+        const { assessment, diagnostic } = await reviewSnapshot({ round, snapshot, prior, open, binding });
         if (assessment.accepted && (!compact || round === 1)) {
           reporter.logPhase('Plan', 'passed', 'Every configured lens is accounted for on the exact accepted revision.', { statusLabel: 'Plan accepted' });
           return snapshot.plan;
         }
-        if (!handoffProtocol && assessment.unchanged) stop('unchanged', 'The same blockers remain without a verified correction. Supply new evidence or a substantive correction.', assessment.outstanding[0], round);
         prior = { snapshot, assessment };
         open = assessment.outstanding;
         feedback = !assessment.complete ? diagnostic ?? 'Return complete coverage and keep unresolved concerns visible.' : undefined;

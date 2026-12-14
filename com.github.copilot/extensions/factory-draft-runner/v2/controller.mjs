@@ -1409,6 +1409,8 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       const effects = () => verifyRecoveryEffects({ journal, record, native: current, reality: realityFactory, signal, automatic });
       const observed = await effects();
       if (observed.merged) {
+        verifyOwner();
+        observed.settle();
         journal.claim(`${recoveryKey}:merged`, observed.merged);
         return reportRun({ ...current, status: 'completed', result: observed.merged }, record, journal);
       }
@@ -1441,13 +1443,23 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
             automatic && detail.status === 'halted' && (detail.failureMismatch || !providerDisconnected(detail.failure, detail.runId))) {
           throw new RecoveryHold('Native attempt activity or halt identity changed during recovery.');
         }
+        if (detail.attempt === current.attempt && detail.revision === current.revision && detail.status === current.status) {
+          const final = await effects();
+          if (final.merged || final.stamp !== observed.stamp) {
+            throw new RecoveryHold('Discover evidence changed before native recovery; inspect the exact current run.');
+          }
+          verifyOwner();
+          final.settle();
+        }
         return detail;
       };
       if (!settledHold) {
         const outcome = await resumeNativeAttempt({ session, journal, native: current,
           batchId: batch?.id, automatic, signal, verifyCurrent });
         if (outcome.reason) return rememberHold(outcome.reason, outcome.status);
-        return { ...reportRun({ ...current, ...outcome.native }, record, journal), recovery: outcome.status };
+        const view = reportRun({ ...current, ...outcome.native }, record, journal);
+        return { ...view, recovery: outcome.status,
+          ...(observed.next && { report: `${view.report}\n\nDiscover: ${observed.plan}; ${observed.next}.` }) };
       }
       const previousArgs = record.workflowArgs;
       if (automatic || !record.repairItem || !previousArgs || record.reconcileOnly ||

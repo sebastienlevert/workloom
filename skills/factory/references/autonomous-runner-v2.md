@@ -77,6 +77,31 @@ endpoint. It cannot replace revoked authority or approve a different endpoint.
 Inspect the exact run's status for its phase, recovery state and any remaining
 hold. An uncertain resume receipt refers to the same run; do not start again.
 
+Recovery starts with a read-only Discover pass, not the last recorded phase
+name. Factory distinguishes a retained Plan, recorded independent acceptance
+and a bounded or consolidated handoff (not approval). It checks the original
+checkout and remote candidate, native worker settlement and pending effects
+before resuming. The workflow verifies the current gates again before writing.
+If the exact Plan draft survived but its first critique never reached the
+dispatch fence, Factory reviews that draft without rerunning the planner or
+charging another Plan round. A draft on stale inputs cannot close the gate.
+
+For new source writes, Factory distinguishes a reservation from the durable
+dispatch fence. A reservation without a fence is not a dispatched worker.
+After a settled worker reports its exact HEAD, Factory can record a checkpoint
+for an attributable commit, a proven unchanged checkout, or explicitly
+reported partial work on the same HEAD. A complete commit goes to Test or
+the next due gate; a verified partial checkpoint goes to Address on the same
+checkout and uses the original repair budget. A checkpoint never replaces
+Plan acceptance, Test, or delivery evidence.
+
+If a write crossed its dispatch fence without a verifiable outcome, Factory
+preserves any changes and reports the missing evidence. An unchanged HEAD,
+a clean checkout or a stopped worker alone does not permit another write.
+This includes older dirty checkouts without an attributable checkpoint; inspect
+the original worker and checkout before deciding what to keep. Do not clean
+the checkout or start a replacement just to clear the hold.
+
 `/workloom:factory release <batch-id> #<issue>` explicitly removes a settled
 active member after confirming its identity and effects. This keeps its
 history and checkout and does not mark it delivered. Eligible independent
