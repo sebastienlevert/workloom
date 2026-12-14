@@ -5000,6 +5000,123 @@ test('#332 provider ready recovers a mixed current and carried classification ho
   }
 });
 
+test('#334 Factory pages a large classification hold without replay or partial repair', async (t) => {
+  for (const scenario of ['recover', 'bad second page', 'interrupted second page', 'resume verified first page', 'capacity']) {
+    await t.test(scenario, async (t) => {
+      const interrupt = new DOMException('Interrupted test inspection', 'AbortError');
+      const stop = new DOMException('Observed Address dispatch', 'AbortError');
+      const excerpt = 'return evidenceRequired;';
+      const text = `${excerpt}\n`;
+      let builds = 0, addresses = 0, moved = false, recovering = false;
+      const requested = [];
+      const promptIds = (prompt) => [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) => id);
+      const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true,
+        baseRefresh: { reject: () => false },
+        finalReview: {
+          built() { assert.equal(++builds, 1); },
+          reply(prompt) {
+            const count = scenario === 'capacity' ? 49 : moved ? 5 : 8;
+            const findings = Array.from({ length: count }, (_, i) =>
+              ({ text: `P1: ${moved ? 'New' : 'Original'} gate ${i + 1} can advance without proof.`, lenses: ['engineering'] }));
+            return { verdict: 'changes_requested', findings, improvements: [],
+              dispositions: promptIds(prompt).map((id) => ({ id, status: 'open', evidence: 'Still present at the pinned revision' })),
+              observations: findings.map(({ text: finding }, i) => ({ finding, invariant: `${moved ? 'new' : 'original'}-gate-${i + 1}`,
+                trigger: 'A request arrives without proof', expected: 'Keep the gate closed', observed: 'Transition advances',
+                evidence: 'Trace the evidence gate' })) };
+          },
+        },
+        testRepair: {
+          validate(_issue, _state, params) { return { ok: true, passed: params.suite.commands.map(({ label }) => label) }; },
+          address({ label }) { assert.equal(++addresses, 1); assert.match(label, /:fix-review$/); throw stop; },
+        },
+        correctionInspection: {
+          source(request) { return { ...request, text, rangeHash: byteHash(Buffer.from(text)) }; },
+          classify(prompt) {
+            const ids = promptIds(prompt);
+            requested.push(ids);
+            const candidate = JSON.parse(/Echo candidate (\{[^\n]+?\}) exactly\./.exec(prompt)[1]);
+            if (!recovering) return { candidate, entries: [] };
+            const second = ids.length === 1;
+            if (second && scenario === 'interrupted second page') throw interrupt;
+            return { candidate, entries: ids.map((id) => ({ id, classification: {
+              severity: 'P1', kind: 'source', location: 'runtime.mjs:1', impact: 'Required evidence can be skipped',
+              untested: 'Alternate entry points', evidenceKind: 'observed', source: 'Gate at pinned head',
+              observation: 'Transition omits the evidence check', correction: 'Require evidence before transition',
+              check: 'Exercise a rejected transition',
+            }, anchor: { path: 'runtime.mjs', start: 1, end: 1,
+              excerpt: second && scenario === 'bad second page' ? 'return staleEvidence;' : excerpt } })) };
+          },
+        },
+      });
+      const first = await h.start();
+      const initial = await h.finish(first.runId);
+      assert.equal(initial.status, 'blocked', initial.blocker);
+      if (scenario === 'capacity') {
+        assert.match(initial.blocker, /49 findings exceed the 48-finding limit; no inspection dispatched/);
+        assert.deepEqual(requested, []);
+        return;
+      }
+      const { key } = h.runs.get(first.runId).args.repairItem;
+      const inspectionRoot = () => {
+        const evidence = readItemEvidence(h.journal, key);
+        const candidate = evidence.candidateReviews.get(evidence.panels.at(-1).sequence).round.candidate;
+        return `${key}:correction-inspection:v1:${digest(candidate)}`;
+      };
+      rmSync(h.journal.pathFor(inspectionRoot()));
+      moved = true;
+      h.moveTarget(BASE_SHA_2);
+      h.reopen();
+      const [movedRun] = await h.recoverProvider();
+      assert.equal(movedRun.recovery, 'inspection-successor', movedRun.reason);
+      const held = await h.finish(movedRun.successorRunId);
+      assert.equal(held.heldCorrections?.findings.length, 13, held.blocker);
+      const root = inspectionRoot();
+      assert.deepEqual(requested.map(({ length }) => length), [8, 12]);
+      for (const attempt of h.journal.keysWithPrefix(root)) rmSync(h.journal.pathFor(attempt));
+      h.journal.claim(`${key}:automatic-carried-inspection-recovery:v1`, { runId: 'earlier-carried-successor' });
+      h.reopen();
+      const [ready] = await h.recoverProvider();
+      assert.equal(ready.recovery, 'inspection-successor', ready.reason);
+      assert.equal(ready.pr, held.pr);
+      assert.deepEqual(ready.pending, [228]);
+      assert.equal(h.forms.length, 1);
+      const { successorRunId } = ready;
+      recovering = true;
+      if (scenario === 'resume verified first page') {
+        const claim = h.journal.claim;
+        h.journal.claim = (key, value) => {
+          if (key === `${root}:page:2`) throw interrupt;
+          return claim(key, value);
+        };
+        await assert.rejects(h.finish(successorRunId), (error) => error === interrupt);
+        assert.ok(h.journal.read(`${root}:page:1:verified`));
+        assert.equal(h.journal.read(`${root}:page:2`), undefined);
+        h.reopen();
+      }
+      if (scenario === 'interrupted second page') {
+        await assert.rejects(h.finish(successorRunId), (error) => error === interrupt);
+        h.reopen();
+      }
+      if (scenario === 'recover' || scenario === 'resume verified first page') {
+        await assert.rejects(h.finish(successorRunId), (error) => error === stop);
+        assert.equal(addresses, 1);
+      } else {
+        const blocked = await h.finish(successorRunId);
+        assert.match(blocked.blocker, /^Correction inspect:/);
+        assert.deepEqual(blocked.repairs, held.repairs);
+        assert.equal(addresses, 0);
+        assert.equal(h.journal.read(`${root}:page:2:verified`), undefined);
+        h.reopen();
+        await h.recoverProvider();
+        assert.equal(h.launches.length, 3);
+      }
+      assert.ok(h.journal.read(`${root}:page:1:verified`));
+      assert.deepEqual(requested.slice(2).flat(), held.heldCorrections.findings.map(({ id }) => id));
+      assert.deepEqual(requested.map(({ length }) => length), [8, 12, 12, 1]);
+    });
+  }
+});
+
 function addForceCommand(h, request) {
   h.events.push({ type: 'skill.invoked', id: `force-${h.events.length}`,
     data: { name: 'factory', pluginName: 'workloom', trigger: 'user-invoked', arguments: request } });
