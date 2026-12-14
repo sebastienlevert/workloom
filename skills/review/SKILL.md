@@ -176,13 +176,6 @@ For each finding report: **priority, short title, exact file/line range, trigger
 condition, impact, supporting evidence, and smallest corrective direction**.
 Never inflate priority to force a preference. Keep uncertainty explicit.
 
-For Factory-bound Council findings, also apply the
-[correction contract](../factory/references/correction-contract.md): record the
-stable invariant, expected versus observed result, untested assumptions and
-disposition with the severity rationale. Distinguish source, read-only receipt
-and external prerequisite. Preserve disagreements and separate verified P2
-improvements from unverified advice. Do not downgrade any required gate to P2.
-
 ## 4. Return a consolidated review
 
 Lead with the recommendation and the most consequential finding. Group by lens

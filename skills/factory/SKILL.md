@@ -638,6 +638,9 @@ For a new run use the [Factory review panel](references/review-panel.md) with
 independent Architecture, Engineering and defensive Security reviews, with one
 verified COMMENT publication per candidate. Use the same verifier for the
 model-coordinated and deterministic routes; standalone Review is unchanged.
+When dispatching a model-coordinated Council review, include the
+[correction contract](references/correction-contract.md) for finding evidence,
+severity and disposition in the worker request, not in the pinned Review skill.
 
 The feature coordinator owns this entire chain and dispatches its actual
 owning-skill actions to fresh bounded phase workers, including implementation,
