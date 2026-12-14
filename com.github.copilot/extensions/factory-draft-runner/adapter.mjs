@@ -2412,6 +2412,7 @@ export function createController({ session, journal, workflow, workflowV2,
         } }),
   });
   let controlCalls = 0, resetting = false;
+  const inlineRescues = new Set();
   const recoverProvider = createV2ProviderRecovery({ session, journal, workflowV2, realityFactory: v2RealityFactory,
     observeRequest: v2RequestObserver, verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
     observeBatch: (input) => v2BatchObserver({ session, ...input }), signal: v2BatchSignal });
@@ -2435,7 +2436,31 @@ export function createController({ session, journal, workflow, workflowV2,
       throw new BatchHold('Factory reset is reconciling jobs; no new work can be dispatched.');
     }
     controlCalls++;
-    try { return await handle(args, invocation); }
+    try {
+      const result = await handle(args, invocation);
+      if (args.action !== 'resume' || args.continuationTarget === undefined ||
+          result?.recovery !== 'source-rescue-available' || !result.runId || inlineRescues.has(result.runId)) return result;
+      const { runId } = result;
+      const record = findV2Run(journal, runId);
+      if (record?.admission?.request.sessionId !== session.sessionId) return result;
+      const { repository, issue, host } = record.scope;
+      inlineRescues.add(runId);
+      try {
+        const adopted = await handleV2Action({ session, journal, workflowV2, invocation, prepareRescue: true,
+          args: { action: 'adopt-source', runId, repository, issue, host, engine: 'v2' }, foreignOwner: legacyOwner,
+          observeRequest: v2RequestObserver, verifyActor: v2VerifyActor, realityFactory: v2RealityFactory,
+          observeBatch: (input) => v2BatchObserver({ session, ...input }),
+        });
+        if (adopted?.status !== 'adopted') {
+          const reason = adopted?.reason ?? 'Factory could not verify recovery of the saved source. The original job remains held.';
+          return { ...result, recovery: adopted?.recovery ?? 'owner-adoption-held', reason,
+            report: result.report.replace(result.reason, reason) };
+        }
+        return await handle({ action: 'resume', runId }, invocation);
+      } finally {
+        inlineRescues.delete(runId);
+      }
+    }
     finally { controlCalls--; }
   };
   controller.recoverProvider = recoverProvider;
@@ -2562,10 +2587,12 @@ export function createController({ session, journal, workflow, workflowV2,
       if (v1 && v2) throw new BatchHold('Both v1 and v2 own records for this issue. Use the exact existing runner or batch to resume.');
       args = { action: 'resume', ...target, ...(v2 && { engine: 'v2' }) };
     }
-    if (args?.runId !== undefined) {
-      assert(['resume', 'status'].includes(args.action) && Object.keys(args).length === 2 &&
+    const adoptSource = args?.action === 'adopt-source';
+    if (adoptSource || args?.runId !== undefined || args?.sourceHead !== undefined) {
+      assert((adoptSource ? Object.keys(args).length === 3 && /^[a-f0-9]{40}$/.test(args.sourceHead ?? '') :
+        ['resume', 'status'].includes(args.action) && Object.keys(args).length === 2) &&
         typeof args.runId === 'string' && /^[\w.-]{1,256}$/.test(args.runId),
-      'Exact run recovery accepts only a native run ID, not endpoint or execution options.');
+      'Use the exact native run ID, with a full rescue commit SHA only for adopt-source.');
       const record = findV2Run(journal, args.runId);
       if (!record || record.admission?.request.sessionId !== session.sessionId) return { status: 'not-found', engine: 'v2' };
       const { repository, issue, host } = record.scope;
@@ -2588,11 +2615,12 @@ export function createController({ session, journal, workflow, workflowV2,
       }
       return args.action === 'status' ? status : v2Batch(batchArgs, invocation);
     }
-    if (memberBatch && !['status', 'resume'].includes(args.action)) {
+    if (memberBatch && !['status', 'resume', 'adopt-source'].includes(args.action)) {
       return { status: 'blocked', reason: 'This issue already belongs to a Factory v2 batch; use its status or resume.' };
     }
     const v2Options = { session, journal, workflowV2, args, invocation, foreignOwner: legacyOwner,
       observeRequest: v2RequestObserver, renewRequest: v2RenewRequest, verifyActor: v2VerifyActor, realityFactory: v2RealityFactory };
+    if (adoptSource) v2Options.observeBatch = (input) => v2BatchObserver({ session, ...input });
     if (args?.engine === 'v2' || args?.engine === undefined && args?.action === 'promote' &&
         findV2Record(journal, v2Target) && !journal.read(issueKey(v2Target))) {
       const handled = await handleV2Action(v2Options);

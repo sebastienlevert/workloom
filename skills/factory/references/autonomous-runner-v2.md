@@ -77,6 +77,66 @@ endpoint. It cannot replace revoked authority or approve a different endpoint.
 Inspect the exact run's status for its phase, recovery state and any remaining
 hold. An uncertain resume receipt refers to the same run; do not start again.
 
+Recovery starts with a read-only Discover pass, not the last recorded phase
+name. Factory distinguishes a retained Plan, recorded independent acceptance
+and a bounded or consolidated handoff (not approval). It checks the original
+checkout and remote candidate, native worker settlement and pending effects
+before resuming. The workflow verifies the current gates again before writing.
+If the exact Plan draft survived but its first critique never reached the
+dispatch fence, Factory reviews that draft without rerunning the planner or
+charging another Plan round. A draft on stale inputs cannot close the gate.
+
+For new source writes, Factory distinguishes a reservation from the durable
+dispatch fence. A reservation without a fence is not a dispatched worker.
+After a settled worker reports its exact HEAD, Factory can record a checkpoint
+for an attributable commit, a proven unchanged checkout, or explicitly
+reported partial work on the same HEAD. A complete commit goes to Test or
+the next due gate; a verified partial checkpoint goes to Address on the same
+checkout and uses the original repair budget. A checkpoint never replaces
+Plan acceptance, Test, or delivery evidence.
+
+If a write crossed its dispatch fence without a verifiable outcome, Factory
+preserves any changes and reports the missing evidence. An unchanged HEAD,
+a clean checkout or a stopped worker alone does not permit another write.
+This includes older dirty checkouts without an attributable checkpoint; inspect
+the original worker and checkout before deciding what to keep. Do not clean
+the checkout or start a replacement just to clear the hold.
+
+#### Recover an unattributed initial Build
+
+Use the ordinary `--continue` command in the original session. If Factory can
+verify the halted initial Build and safely inventory its saved changes, it asks
+once whether to keep the listed paths. It preserves any verified leftover
+Factory fixture outside the source checkout, prepares and verifies a local
+commit, and continues the original job. It does not push during preparation.
+Declining or changing the snapshot leaves the job held; provider reconnect
+does not ask or adopt legacy changes on its own.
+
+Staged changes, unknown artifacts, or competing effects are not automatically
+reconciled. For an unsupported checkout, the original owner can still
+explicitly adopt a reviewed rescue commit:
+
+1. Verify the exact halted run and the assigned checkout. Inspect the staged,
+   unstaged, and untracked changes. Preserve unrelated files and disposable
+   fixtures outside the checkout without deleting them or adding them to the
+   commit. Never stage everything indiscriminately.
+2. In that same checkout and branch, create one local commit containing only
+   the reviewed, in-scope candidate. Its only parent must be the interrupted
+   Build's recorded starting HEAD. Verify the complete commit and a clean,
+   idle checkout. Do not push or merge the target first. If the current target
+   object is unavailable locally, fetch it without merging and retry the
+   verification.
+3. Run `/workloom:factory adopt-source <run-id> <full-commit-sha>` in the
+   original session. Confirm only the exact commit named in the native prompt.
+   Factory records owner provenance, not worker completion, and does not
+   modify the checkout, publish, or launch a worker.
+4. Continue the original job with `/workloom:factory <run-id> --continue`.
+   Discover rechecks the receipt and checkout. It retains the original Plan
+   provenance, re-evaluates current inputs after a normal target advance, and
+   proceeds to Test and the usual review, proof, and delivery gates. A change
+   to the confirmed candidate or a competing effect remains a hold. Other
+   batch members do not advance until the original delivery is verified.
+
 `/workloom:factory release <batch-id> #<issue>` explicitly removes a settled
 active member after confirming its identity and effects. This keeps its
 history and checkout and does not mark it delivered. Eligible independent

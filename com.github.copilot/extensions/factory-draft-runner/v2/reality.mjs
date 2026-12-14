@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { constants as bufferLimits } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { lstat, open, readFile, readlink, realpath } from 'node:fs/promises';
-import { dirname, join, resolve, win32 } from 'node:path';
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rename, rmdir, unlink } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import { githubHost, githubRoot, parseGitHubRemote } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readNativeRuleAccess } from '../../../../skills/approve/scripts/native-rule-access.mjs';
 import { parseFactoryRouting, validateValidationPolicy } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { clipTail, sanitizeText } from './sanitize.mjs';
 import { digest } from '../journal.mjs';
+import { sourceSnapshot } from './source-recovery.mjs';
 import { byteHash, exactUtf8, issueAcceptance, reviewLimits, sectionPatch, validContextPath, validSourceSelector } from './evidence.mjs';
 
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -859,6 +860,166 @@ export function createReality({
     }
     return { branch, headSha, headTree, ...(baseSha ? { baseTree, commitsAhead: Number(countRaw) || 0 } : {}),
       dirtyFiles, conflictFiles, mergeHead, dirtyFingerprint };
+  }
+
+  async function inspectSourceCheckout({ worktree, branch, baseSha, signal }) {
+    const options = { worktree, branch, signal };
+    const { id, gitDir } = await worktreeIdentity(options);
+    await assertIdleIndex(worktree, gitDir, signal);
+    const before = await worktreeState({ ...options, baseSha, includeDirtyContent: true });
+    const after = await worktreeState({ ...options, baseSha, includeDirtyContent: true });
+    await assertIdleIndex(worktree, gitDir, signal);
+    assert((await worktreeIdentity(options)).id === id && digest(before) === digest(after),
+      'Source checkout changed during observation.');
+    return { ...after, identity: id };
+  }
+
+  async function verifySourceIdle(options) {
+    const { gitDir } = await worktreeIdentity(options);
+    await assertIdleIndex(options.worktree, gitDir, options.signal);
+  }
+
+  async function inspectRescueCommit({ headSha, ...options }) {
+    assertWorktreeEnvironment();
+    assert(isSha(headSha), 'Rescue requires the full commit SHA.');
+    if (repoDir) {
+      const common = async (cwd) => realpath(await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+        { signal: options.signal }));
+      assert(await common(options.worktree) === await common(repoDir),
+        'Rescue checkout is not registered with the admitted repository.');
+    }
+    const [commit, ...parents] = (await git(options.worktree,
+      ['rev-list', '--parents', '--max-count=1', headSha, '--'], { signal: options.signal })).split(' ');
+    assert(commit === headSha && parents.length === 1 && isSha(parents[0]), 'Rescue requires exactly one parent.');
+    const state = await inspectSourceCheckout(options);
+    assert(state.headSha === headSha && !state.dirtyFiles.length && !state.conflictFiles.length && !state.mergeHead,
+      'Rescue requires the exact clean local commit.');
+    return { ...state, parent: parents[0] };
+  }
+
+  const rescueFixtureName = /^\.factory-204-tests-[A-Za-z0-9]{6}$/;
+  const rescuePath = (path) => path.length <= 160 && path.split('/').every((part) =>
+    /^[A-Za-z0-9_.-]+$/.test(part) && !['.', '..'].includes(part) && !part.endsWith('.') &&
+    !/^\.git(?:$|attributes$|modules$)/i.test(part) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
+
+  async function rescueFixture(root, signal) {
+    const files = [], directories = [];
+    let entries = 0;
+    const walk = async (prefix) => {
+      assert((await lstat(join(root, prefix))).isDirectory(), 'Fixture contains an unsafe directory.');
+      directories.push(prefix);
+      for (const name of (await readdir(join(root, prefix))).sort()) {
+        signal?.throwIfAborted();
+        const path = prefix ? `${prefix}/${name}` : name;
+        assert(rescuePath(path) && path.split('/').length <= 8 && ++entries <= 512, 'Unsupported fixture inventory.');
+        const stat = await lstat(join(root, path));
+        if (stat.isDirectory()) {
+          assert(path === 'session' || path === 'session/files' || path.startsWith('session/files/'), 'Unknown fixture directory.');
+          await walk(path);
+        } else {
+          assert(stat.isFile() && path.startsWith('session/files/'), 'Unrecognized fixture data.');
+          files.push(path);
+        }
+      }
+    };
+    await walk('');
+    assert(files.length, 'Empty or unknown Factory fixture.');
+    return { files: files.sort(), hash: digest([directories, await dirtyContent(root, files.map((path) => `?? ${path}`), signal)]) };
+  }
+
+  async function inspectDirtyRescue(options) {
+    const { worktree, signal } = options;
+    const before = await inspectSourceCheckout(options);
+    const fixtures = new Map(), paths = [];
+    for (const entry of before.dirtyFiles) {
+      const mode = entry.slice(0, 2), path = entry.slice(3), first = path.split('/')[0];
+      assert(rescuePath(path) && [' M', ' D', '??'].includes(mode), 'Unsupported staged, conflicting or special source path.');
+      if (mode === '??' && rescueFixtureName.test(first)) {
+        if (!fixtures.has(first)) fixtures.set(first, []);
+        fixtures.get(first).push(path.slice(first.length + 1));
+        continue;
+      }
+      assert(mode !== '??' || !path.split('/').some((part) => part.startsWith('.') ||
+        /(?:^|[-_.])(?:secrets?|credentials?|tokens?|keys?|env)(?:$|[-_.])/i.test(part)), 'Unrecognized untracked source path.');
+      assert(mode === ' D' || (await lstat(join(worktree, path))).isFile(), 'Rescue source must be a regular file.');
+      paths.push(path);
+    }
+    assert(paths.length && paths.length <= 32 && paths.join('\n').length <= 2400 &&
+      new Set(paths.map((path) => path.toLowerCase())).size === paths.length && fixtures.size <= 1, 'Rescue inventory exceeds its review bounds.');
+    let fixture = null;
+    if (fixtures.size) {
+      const [[name, listed]] = fixtures;
+      const observed = await rescueFixture(join(worktree, name), signal);
+      assert(digest(listed.sort()) === digest(observed.files), 'The fixture has hidden, ignored or unverified contents.');
+      fixture = { name, hash: observed.hash };
+    }
+    assert(digest(await worktreeState({ ...options, includeDirtyContent: true })) ===
+      digest(Object.fromEntries(Object.entries(before).filter(([key]) => key !== 'identity'))), 'Rescue contents changed during inventory.');
+    return { paths, fixture, snapshot: sourceSnapshot(before), baseSha: options.baseSha };
+  }
+
+  async function rescueArchive(worktree, headSha, signal) {
+    const common = await realpath(await git(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { signal }));
+    const admin = relative(await realpath(worktree), common);
+    assert(isAbsolute(admin) || admin.startsWith(`..${sep}`), 'The rescue archive must be outside the source checkout.');
+    return join(common, `workloom-rescue-${headSha}`);
+  }
+
+  async function withRescueCandidate({ worktree, branch, signal, baseSha, preview, issue, apply }) {
+    const { id, gitDir } = await worktreeIdentity({ worktree, branch, signal });
+    assert(id === preview.snapshot.identity, 'Rescue checkout identity changed.');
+    await assertIdleIndex(worktree, gitDir, signal);
+    const attributes = nulRecords(await git(worktree, ['check-attr', '-z', 'filter', 'working-tree-encoding', '--', ...preview.paths], { signal }),
+      'rescue attributes');
+    assert(attributes.length === preview.paths.length * 6 && attributes.every((value, index) =>
+      index % 3 !== 2 || ['unspecified', 'unset'].includes(value)), 'Rescue source uses a custom Git filter or encoding.');
+    const index = await mkdtemp(join(gitDir, 'workloom-rescue-index-'));
+    const env = { ...gitEnv, GIT_INDEX_FILE: join(index, 'index') };
+    let tree, headSha;
+    try {
+      await git(worktree, ['read-tree', preview.snapshot.headSha], { signal, env });
+      await git(worktree, ['--literal-pathspecs', 'add', '-A', '--', ...preview.paths], { signal, env });
+      tree = await git(worktree, ['write-tree'], { signal, env });
+      assert(isSha(tree) && tree !== preview.snapshot.headTree, 'Rescue has no source changes.');
+      headSha = await git(worktree, ['commit-tree', tree, '-p', preview.snapshot.headSha,
+        '-m', `fix(factory): preserve interrupted source for #${issue}`], { signal });
+      assert(isSha(headSha), 'Could not prepare a one-parent rescue commit.');
+    } finally {
+      await unlink(env.GIT_INDEX_FILE).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+      await rmdir(index);
+    }
+    assert(digest(await inspectDirtyRescue({ worktree, branch, signal, baseSha })) === digest(preview),
+      'Recovery source changed before applying the prepared snapshot.');
+    const archive = preview.fixture && await rescueArchive(worktree, headSha, signal);
+    const guard = await apply({ headSha, tree });
+    if (archive) {
+      guard();
+      await mkdir(archive);
+      guard();
+      await rename(join(worktree, preview.fixture.name), join(archive, preview.fixture.name));
+    }
+    await assertIdleIndex(worktree, gitDir, signal);
+    guard();
+    await git(worktree, ['read-tree', tree], { signal });
+    const status = await worktreeState({ worktree, includeDirtyContent: true, signal });
+    assert(status.headSha === preview.snapshot.headSha && status.branch === branch &&
+      status.dirtyFiles.every((row) => ['M ', 'A ', 'D '].includes(row.slice(0, 2))) &&
+      await git(worktree, ['write-tree'], { signal }) === tree, 'Rescue index or source changed before moving the branch.');
+    await assertIdleIndex(worktree, gitDir, signal);
+    guard();
+    await git(worktree, ['update-ref', `refs/heads/${branch}`, headSha, preview.snapshot.headSha], { signal });
+  }
+
+  async function verifyPreparedRescue({ worktree, branch, signal, intent }) {
+    const { id } = await worktreeIdentity({ worktree, branch, signal });
+    const { fixture, snapshot } = intent.preview;
+    if (id !== snapshot.identity) return false;
+    if (!fixture) return true;
+    if (!rescueFixtureName.test(fixture.name)) return false;
+    const archive = await rescueArchive(worktree, intent.headSha, signal);
+    if (!(await lstat(archive)).isDirectory()) return false;
+    const saved = await rescueFixture(join(archive, fixture.name), signal);
+    return saved.hash === fixture.hash;
   }
 
   async function readTree({ worktree, revision, signal }) {
@@ -2403,6 +2564,12 @@ export function createReality({
     conflictWitness,
     verifyIntegrationCommit,
     worktreeState,
+    inspectSourceCheckout,
+    verifySourceIdle,
+    inspectRescueCommit,
+    inspectDirtyRescue,
+    withRescueCandidate,
+    verifyPreparedRescue,
     readTree,
     discoverPlanInputs,
     readDiff,

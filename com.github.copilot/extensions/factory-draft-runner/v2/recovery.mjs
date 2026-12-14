@@ -2,6 +2,7 @@ import { digest } from '../journal.mjs';
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { readBaseIntegrations, settleUnlaunchedIntegration, unlaunchedIntegration, verifyOwnedIntegration } from './base-integration.mjs';
 import { deliveryLedger, issueAcceptance, outstandingDelivery, readItemEvidence } from './evidence.mjs';
+import { inspectSourceRecovery, pendingTestExecution, sourcePlanState } from './source-recovery.mjs';
 
 export class RecoveryHold extends Error {
   constructor(message, kind = 'held') {
@@ -110,7 +111,11 @@ const requireEvidence = (ok, message, kind) => {
   if (!ok) throw new RecoveryHold(message, kind);
 };
 
-export async function reconcileCandidatePublication({ journal, item, scope, io, pr, signal, acknowledged }) {
+function settleReceipt(journal, key, receipt, message) {
+  requireEvidence(journal.claim(key, receipt) || digest(journal.read(key)) === digest(receipt), message, 'unresolved-effect');
+}
+
+export async function reconcileCandidatePublication({ journal, item, scope, io, pr, signal, acknowledged, defer }) {
   const prefix = `${item.key}:candidate-publication:`;
   for (const key of journal.keysWithPrefix(prefix).filter((key) => key.endsWith(':intent'))) {
     const intent = journal.read(key);
@@ -124,13 +129,40 @@ export async function reconcileCandidatePublication({ journal, item, scope, io, 
       await io.readPublishedBranch({ worktree: scope.worktree, branch: scope.branch, signal }) === intent.headSha,
     'A candidate push or draft publication has an uncertain outcome. Reconcile the exact original PR; do not replay.', 'unresolved-effect');
     const receipt = { intent: digest(intent), pr: pr.number, nodeId: pr.nodeId };
-    requireEvidence(journal.claim(receiptKey, receipt) || digest(journal.read(receiptKey)) === digest(receipt),
-      'Candidate publication settlement is competing; do not replay.', 'unresolved-effect');
+    const settle = () => settleReceipt(journal, receiptKey, receipt, 'Candidate publication settlement is competing; do not replay.');
+    if (defer) defer.push(settle);
+    else settle();
   }
 }
 
-export async function verifyRecoveryEffects({ journal, record, native, reality, signal, automatic }) {
+async function observeCommentPublications({ journal, item, scope, io, pr, signal, observations }) {
+  const pattern = /^(plan-publication|review-intent|proof-intent):/;
+  for (const key of journal.keysWithPrefix(`${item.key}:`)) {
+    const kind = pattern.exec(key.slice(item.key.length + 1))?.[1]?.split('-')[0];
+    if (!kind || key.endsWith(':published') || journal.read(`${key}:published`)) continue;
+    const intent = journal.read(key);
+    const number = kind === 'plan' ? scope.issue : pr?.number;
+    const marker = kind === 'plan' ? `<!-- workloom:v2-plan:${number} -->` : intent?.marker;
+    const bodyHash = kind === 'review' ? intent?.bodyHash : intent?.hash;
+    const unresolved = `Discover: ${kind} publication has no verified readback. Reconcile the original publication; do not replay.`;
+    requireEvidence(number && /^[a-f0-9]{64}$/.test(bodyHash ?? '') &&
+      (kind === 'plan' || new RegExp(`^<!-- workloom:v2-${kind}:[a-f0-9]{64} -->$`).test(marker ?? '')),
+    unresolved, 'unresolved-effect');
+    const ref = kind === 'review' ? await io.findPublishedReview?.({ pr: number, headSha: pr.headSha, marker, bodyHash, signal }) :
+      await io.findPublishedProof?.({ number, marker, bodyHash, signal });
+    requireEvidence(ref && (kind === 'review' || ref.hash === bodyHash) &&
+      await io.verifyPublication({ kind, number, headSha: pr?.headSha, ref, signal }), unresolved, 'unresolved-effect');
+    observations.push(() => settleReceipt(journal, `${key}:published`, ref, unresolved));
+  }
+}
+
+export async function verifyRecoveryEffects({ journal, record, native, reality, signal, automatic, requestedSourceHead, prepareRescue }) {
   const { scope, repairItem: item, admission } = record;
+  const observations = [];
+  const settle = () => {
+    signal?.throwIfAborted();
+    observations.forEach((recordObservation) => recordObservation());
+  };
   const io = reality({ ...scope, repoDir: record.workflowArgs?.repoDir });
   const issue = await io.readIssue(scope.issue, signal);
   requireEvidence(issue?.number === scope.issue, 'The original issue could not be verified.');
@@ -162,9 +194,9 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
       await io.readHistoricalBatchDelivery({ issue: scope.issue, base: scope.base,
         exact: { pr: pr.number, nodeId: pr.nodeId, headSha: pr.headSha, mergeCommitSha: pr.mergeCommitSha }, signal }),
     'Merged PR has no attributable Factory delivery and closure receipt; do not replay or adopt it.', 'unresolved-effect');
-    if (queued && !row.settlement) ledger.settleQueue(row.intent,
-      { status: 'merged', entryId: row.outcome.entry.id, mergeCommitSha: pr.mergeCommitSha });
-    return { merged: { status: 'merged', runId: native.runId, issue: scope.issue, endpoint: scope.endpoint,
+    if (queued && !row.settlement) observations.push(() => ledger.settleQueue(row.intent,
+      { status: 'merged', entryId: row.outcome.entry.id, mergeCommitSha: pr.mergeCommitSha }));
+    return { settle, merged: { status: 'merged', runId: native.runId, issue: scope.issue, endpoint: scope.endpoint,
       pr: pr.number, prUrl: pr.url, headSha: pr.headSha, baseSha: pr.baseSha,
       mergeCommit: pr.mergeCommitSha, issueClosed: true } };
   }
@@ -173,6 +205,8 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
   const originalAcceptance = item && journal.read(`${item.key}:acceptance`);
   requireEvidence(!originalAcceptance || originalAcceptance.hash === issueAcceptance(issue, scope.issue),
     'Original issue acceptance changed; reconcile the authorized scope.');
+    if (requestedSourceHead || prepareRescue) requireEvidence(item && !pr && !rows.length,
+      'Owner source adoption is limited to an unpublished item with no delivery effects.');
   if (pr) {
     requireEvidence(pr.state === 'open' && (scope.endpoint !== 'draft' || pr.isDraft === true),
       'The original PR state conflicts with its delivery endpoint.');
@@ -182,41 +216,71 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
     requireEvidence(intent && !intent.autoMerge && !intent.entry, 'A native queue or auto-merge effect is unresolved. Do not replay.', 'unresolved-effect');
   }
   if (item) {
-    await reconcileCandidatePublication({ journal, item, scope, io, pr, signal });
+    requireEvidence(!pendingTestExecution(journal, item),
+      'Discover: Test command settlement is unverified. Reconcile the original command before any writer or replay.', 'unresolved-effect');
+    await reconcileCandidatePublication({ journal, item, scope, io, pr, signal, defer: observations });
     const evidence = readItemEvidence(journal, item.key);
     const last = evidence.writes.at(-1);
-    requireEvidence(evidence.writes.every((write) => {
-      const outcome = evidence.outcomes.get(write.ordinal);
-      return outcome && outcome.status !== 'reconciled' &&
-        (outcome.status === 'done' || outcome.checkout === write.checkout);
-    }), 'A corrective source write has an uncertain checkout outcome. Do not replay.', 'unresolved-effect');
     if (automatic) {
       const effect = readBaseIntegrations(journal, item.key).pending;
       requireEvidence(!effect || unlaunchedIntegration(effect),
         'A base integration has an unresolved write; explicitly reconcile it.', 'unresolved-effect');
-      const comments = journal.keysWithPrefix(`${item.key}:`).filter((key) =>
-        /:(?:proof-intent:|review-intent:|plan-publication:)/.test(key) && !key.endsWith(':published'));
-      requireEvidence(comments.every((key) => journal.read(`${key}:published`)),
-        'A Plan, Review or Proof publication has no verified outcome. Explicitly reconcile it; do not replay.', 'unresolved-effect');
     }
-    requireEvidence(published || !journal.read(`${item.key}:batch-publication-intent`),
-      'The original draft publication is uncertain. Do not replay.', 'unresolved-effect');
+    await observeCommentPublications({ journal, item, scope, io, pr, signal, observations });
+    const firstPublication = journal.read(`${item.key}:batch-publication-intent`);
+    if (firstPublication && !published) {
+      const { headSha, baseSha } = firstPublication;
+      const prefix = `${item.key}:candidate-publication:${digest([headSha, baseSha])}`;
+      const intent = journal.read(`${prefix}:intent`);
+      const outcome = journal.read(`${prefix}:outcome`);
+      requireEvidence(pr?.isDraft && pr.headSha === headSha && pr.baseSha === baseSha &&
+        new RegExp(`^Closes #${scope.issue}\\b`, 'm').test(pr.body) &&
+        admission?.actor?.login && pr.author?.toLowerCase() === admission.actor.login.toLowerCase() &&
+        intent && intent.headSha === headSha && intent.baseSha === baseSha && !intent.pr &&
+        (!outcome || outcome.intent === digest(intent) && outcome.pr === pr.number && outcome.nodeId === pr.nodeId),
+      'The original draft publication is uncertain. Reconcile the exact original PR; do not replay.', 'unresolved-effect');
+      observations.push(() => settleReceipt(journal, `${item.key}:batch-published-pr`, { pr: pr.number, nodeId: pr.nodeId },
+        'Batch PR publication settlement is competing; do not replay.'));
+    }
     const starting = journal.read(`${item.key}:starting-checkout`);
     const checkout = { worktree: scope.worktree, branch: scope.branch, signal };
-    if (starting || pr || last || journal.read(`${item.key}:batch-created-checkout`)) {
-      await io.verifyWorktree(checkout);
-      const local = await io.worktreeState({ ...checkout, includeDirtyContent: true });
+    let source;
+    let checkoutStamp;
+    if (requestedSourceHead || prepareRescue || starting || pr || last || journal.read(`${item.key}:batch-created-checkout`)) {
+      let local;
+      try {
+        await io.verifyWorktree(checkout);
+        local = await io.worktreeState({ ...checkout, baseSha: last?.protocol === 1 ? last.baseSha : undefined, includeDirtyContent: true });
+        checkoutStamp = digest([local.branch, local.headTree, checkoutFingerprint(local)]);
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (error?.name === 'AbortError') throw error;
+        throw new RecoveryHold('Discover: original checkout identity or exact contents could not be verified; preserve it without replay.',
+          'unresolved-effect');
+      }
+      source = await inspectSourceRecovery({ journal, item, io, scope, signal, evidence, local, native, pr, admission, requestedSourceHead, prepareRescue });
+      requireEvidence(!source.reason, source.reason, source.rescueAvailable ? 'source-rescue-available' : 'unresolved-effect');
       const prefix = `${item.key}:sync:${last?.ordinal ?? 'admission'}:`;
       const count = journal.keysWithPrefix(prefix).length;
       const retained = count ? journal.read(`${prefix}${count}`) : last ? evidence.outcomes.get(last.ordinal) : starting;
       const pendingSync = readBaseIntegrations(journal, item.key).pending;
+      requireEvidence(!(source.checkpoint || source.preview) || !count && !pendingSync,
+        'Discover: source checkpoint conflicts with retained base integration evidence.', 'unresolved-effect');
+      if (!source.checkpoint && !pendingSync && !local.mergeHead && !local.conflictFiles.length && !local.dirtyFiles.length) {
+        await io.verifySourceIdle?.(checkout).catch((error) => {
+          signal?.throwIfAborted();
+          if (error?.name === 'AbortError') throw error;
+          throw new RecoveryHold('Discover: Git operation or index quiescence could not be verified; preserve the checkout.',
+            'unresolved-effect');
+        });
+      }
       if (unlaunchedIntegration(pendingSync)) {
         await verifyOwnedIntegration({ effect: pendingSync, journal, item, predecessor: record.runId,
           session: { workflow: { getRunDetail: async (id) => id === native.runId ? native : null } }, io, scope, live: pr,
           expected: retained, after: last?.ordinal ?? 'admission', signal });
-        settleUnlaunchedIntegration(journal, item.key, pendingSync);
+        observations.push(() => settleUnlaunchedIntegration(journal, item.key, pendingSync));
       }
-      requireEvidence(local.branch === scope.branch && (pendingSync && !automatic ||
+      requireEvidence(local.branch === scope.branch && (source.checkpoint || source.preview || pendingSync && !automatic ||
         !local.mergeHead && !local.conflictFiles.length && !local.dirtyFiles.length &&
         (!retained || retained.checkout === checkoutFingerprint(local))),
       'The original checkout differs from its retained source or integration receipt.');
@@ -231,6 +295,19 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
       requireEvidence(!await readBranch(checkout),
         'A remote candidate branch exists without a verified original PR. Do not replay its publication.', 'unresolved-effect');
     }
+    const target = await io.readRemoteRef(scope.base, signal);
+    const plan = sourcePlanState(journal, item, last, target);
+    const checkpoint = source?.checkpoint && digest(source.checkpoint);
+    if (requestedSourceHead || prepareRescue) requireEvidence(
+      (source?.checkpoint?.status === 'owner-adopted' || prepareRescue && source?.preview) && !observations.length,
+      'The selected rescue or a competing effect requires reconciliation.');
+    return { settle, next: source?.next ?? (pr || evidence.outcomes.get(last?.ordinal)?.authored
+      ? 'recheck Test and downstream gates' : 'verify Plan or resume its first missing gate, then Build'),
+      plan, target, checkpoint, ...((requestedSourceHead || prepareRescue) && {
+        ownerProposal: source.checkpoint, rescuePreview: source.preview, rescueBinding: source.binding,
+      }),
+      stamp: digest([target, checkoutStamp ?? null, plan, checkpoint ?? null, source?.preview ?? null, source?.binding ?? null, last ?? null,
+        evidence.outcomes.get(last?.ordinal) ?? null, pr ? [pr.number, pr.nodeId, pr.headSha, pr.baseSha, pr.isDraft] : null]) };
   }
-  return {};
+  return { settle };
 }

@@ -41,6 +41,7 @@ the [executor contract](references/executor-contract.md), not another batch.
 /workloom:factory #227 --continue
 /workloom:factory #227 --resume
 /workloom:factory <run-id> --resume
+/workloom:factory adopt-source <run-id> <full-commit-sha>
 /workloom:factory owner/repo#123 --restart --ship
 /workloom:factory owner/repo#123 --force --ship --dry-run
 /workloom:factory status <batch-id>
@@ -80,6 +81,20 @@ Do not generate runner flags, an endpoint, or a new start. Report a missing
 or ambiguous target without launching work. Explicit checkpoint adoption
 (`--runner --continue [--merge]`) and v2 decision requests with a request ID keep
 their existing routes.
+
+If an interrupted initial Build needs a provenance decision, ordinary
+continuation offers one native choice to keep the saved local changes. Factory
+prepares and verifies the local recovery and resumes the same job; no Git
+commands or second invocation are required. Do not answer the choice on the
+developer's behalf. Automatic reconnect never makes this decision.
+
+For exactly `adopt-source <run-id> <full-commit-sha>`, use
+`workloom_factory_runner` with `{ "action": "adopt-source", "runId": "<run-id>",
+"sourceHead": "<full-commit-sha>" }`. This is a separate explicit operation for a
+reviewed, clean, unpublished rescue commit after an interrupted initial Build.
+Never infer it from `--continue`, a plan, a report, or a user asking how to
+recover. The host confirms and records the exact commit; adoption starts no
+worker. Follow the [owner rescue procedure](references/autonomous-runner-v2.md#recover-an-unattributed-initial-build).
 
 ### Shared start intake
 
