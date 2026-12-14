@@ -330,7 +330,9 @@ checkout and repository write preflights still apply where required.
   to the source claim, even if recovery occurs before the first Test. Missing
   evidence holds.
 - **Severity-gated convergence:** Only concrete P0/P1 findings can trigger
-  another `Address` iteration; P2 `advisoryNotes` never block. A new blocker
+  another `Address` iteration only after
+  [correction admission](correction-contract.md); advice never blocks and verified
+  P2s are tracked separately through the issue owner. A new blocker
   identifies a consequential defect introduced or exposed by the change, or a
   specific applicable existing requirement, with its source, impact and next
   action. Unrelated inherited concerns and optional prerequisites are advisory.

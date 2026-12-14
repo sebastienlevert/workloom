@@ -192,6 +192,15 @@ affected dirty flags before advancing; unchanged valid evidence is not due work.
 2. **Review:** invoke the recorded review owner for a due exact-candidate
    `COMMENT` review after the affected source/check state is stable. Existing
    review evidence is reused when its inputs match, not re-posted every interval.
+   For Factory-bound findings, consult the persisted
+   [correction admission](../../factory/references/correction-contract.md)
+   before routing repair or scheduling another panel. An unchanged external
+   hold, unresolved unknown effect or repeated cause with no materially new
+   evidence schedules neither. Refresh the named receipt read-only first; no
+   stale evidence can satisfy review or proof on changed inputs. For a classified
+   source repair, require its before-failure and corrected rejection/success
+   receipts before the next required review. Report P2 issue links or tracking
+   gaps in the handoff; tracking never makes review, proof or merge due.
 3. **Prove:** only after current review/validation and no pending repair, invoke
    prove for missing/invalidated acceptance and verified publication evidence.
    Reuse valid checks/assets. A proof failure marks repair due for the next

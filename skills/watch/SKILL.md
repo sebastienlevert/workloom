@@ -61,6 +61,12 @@ Watch owns routing repairs, not recreating media or publishing success proof.
 
 ## One repair batch
 
+For Factory-bound work, apply the
+[correction admission](../factory/references/correction-contract.md) preflight
+before routing any Council finding or repeating a source correction, including
+on resume. A stable prerequisite hold or missing read-only receipt is not
+Address work. Preserve the existing queue, source and merge guards.
+
 Before other repairs, dispatch `resolve` when the actual target is not incorporated,
 its ancestry is unknown, or a new integration/conflict comment needs assessment.
 Base movement is actionable even without conflict markers or a `CONFLICTING`

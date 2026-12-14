@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { digest } from '../journal.mjs';
 import { candidateEvidenceVersion, readCandidateOutcome, readCandidatePanel } from './candidate-store.mjs';
 import { sanitizeText } from './sanitize.mjs';
+import { correctionClassification, evidenceIdentity } from '../../../../skills/factory/scripts/correction-admission.mjs';
 
 export function reviewDiffProblem(diff, { requireChanges = false } = {}) {
   if (diff == null) return 'unavailable';
@@ -41,6 +42,18 @@ export const validFindingLenses = (actual, expected) => Array.isArray(actual) &&
 export const mergeLensLabels = (first, second) => [...new Set([...first, ...second])].sort();
 export const findingLensLabel = ({ lens, lenses }) => lenses?.join(', ') ?? reviewUnitLabel(lens);
 export const formatFinding = (finding) => `- [${finding.id}] ${finding.lenses ? `[${findingLensLabel(finding)}] ` : ''}${finding.text}`;
+export function explainFinding(finding) {
+  const { behavioral: behavior, classification: row, candidate } = finding;
+  if (!behavior || !row) return formatFinding(finding);
+  return `${formatFinding(finding)}\n  ${row.severity} ${row.kind}, ${candidate?.headSha ?? 'unbound'} at ${row.location}; ` +
+    `${behavior.invariant}: ${behavior.trigger}. Expected ${behavior.expected}; observed ${behavior.observed}. ` +
+    `Evidence (${row.evidenceKind}) ${row.source}: ${row.observation} [${evidenceIdentity(row)}]. ` +
+    `Impact: ${row.impact}. Untested: ${row.untested}. ` +
+    (row.kind === 'source' ? `Correction: ${row.correction}. Check: ${row.check}.` :
+      `Missing: ${row.missing}. Owner: ${row.owner}. Reopen when: ${row.reopen}.`) +
+    (finding.classificationConflict ? ` Competing classification: ${finding.classificationConflict.kind}, ` +
+      `${finding.classificationConflict.source}: ${finding.classificationConflict.observation}.` : '');
+}
 
 export const reviewLimits = Object.freeze({
   deltaInline: 48_000, fullInline: 160_000, patchBytes: 384_000, sectionBytes: 32_000,
@@ -366,9 +379,16 @@ function addFindings(open, result, text, lenses, candidate) {
     row.expected !== row.observed
     ? Object.fromEntries(fields.map((key) => [key, boundedText(row[key], 400).trim()])) : null;
   const retained = open.get(id);
+  const classificationRequired = result.classificationRequired || observations.some((entry) => Object.hasOwn(entry ?? {}, 'classification')) ||
+    retained?.classificationRequired;
+  const explicitSeverity = /^\s*(?:\*\*)?(P[012])\b/i.exec(clean)?.[1]?.toUpperCase();
+  const proposed = behavioral && correctionClassification(row.classification, sanitizeText);
+  const classification = proposed && proposed.kind !== 'improvement' &&
+    (!explicitSeverity || explicitSeverity === proposed.severity) ? proposed : null;
   const bound = candidate && (behavioral || retained?.behavioral && digest(candidate) === digest(retained.candidate));
   mergeCandidateFinding(open, { id, lens, text: clean, ...(lenses && { identity, lenses: [...lenses].sort() }),
-    ...(bound && { candidate }), ...(behavioral && { behavioral }) });
+    ...(bound && { candidate }), ...(behavioral && { behavioral }),
+    ...(classificationRequired && { classificationRequired: true }), ...(classification && { classification }) });
 }
 
 export function mergeCandidateFinding(open, finding) {
@@ -379,6 +399,20 @@ export function mergeCandidateFinding(open, finding) {
   }
   if (!finding.behavioral && prior?.behavioral && finding.candidate && digest(finding.candidate) === digest(prior.candidate)) {
     finding = { ...finding, behavioral: prior.behavioral };
+  }
+  if (!finding.classification && prior?.classification && finding.candidate &&
+      digest(finding.candidate) === digest(prior.candidate)) {
+    finding = { ...finding, classificationRequired: true, classification: prior.classification };
+  }
+  if (finding.classification && prior?.classification && finding.candidate &&
+      digest(finding.candidate) === digest(prior.candidate)) {
+    if (prior.classification.kind !== finding.classification.kind) {
+      const [primary, other] = prior.classification.kind === 'external' || finding.classification.kind === 'source'
+        ? [prior.classification, finding.classification] : [finding.classification, prior.classification];
+      finding = { ...finding, classification: primary, classificationConflict: other };
+    } else if (prior.classificationConflict) {
+      finding = { ...finding, classificationConflict: prior.classificationConflict };
+    }
   }
   open.set(finding.id, finding);
   return finding;
@@ -399,7 +433,8 @@ export function assessFindings(results, previous, { legacy = true, candidate } =
           ...(finding.behavioral && candidate && { behavioral: finding.behavioral, candidate, failedOn: finding.candidate }) });
       }
     }
-    if (['changes_requested', 'conflict'].includes(result.verdict) || result.lens === consolidatedUnit && result.findings?.length) {
+    if (['changes_requested', 'conflict'].includes(result.verdict) ||
+        (result.lens === consolidatedUnit || result.classificationRequired && result.verdict === 'blocked') && result.findings?.length) {
       const individual = Array.isArray(result.findings) ? result.findings : [];
       const findings = individual.length ? individual : result.verdict === 'conflict' || result.lens === consolidatedUnit
         ? [] : [result.blockingFindings || result.summary];

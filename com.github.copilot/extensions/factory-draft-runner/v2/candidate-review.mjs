@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { digest } from '../journal.mjs';
 import { candidateEvidenceVersion, candidatePageId, candidateStageBinding, candidateStageWriter, exactDigest, writeCandidateRequest } from './candidate-store.mjs';
-import { assessFindings, byteHash, formatFinding, mergeCandidateFinding, reviewLimits, validSourceSelector } from './evidence.mjs';
+import { assessFindings, byteHash, explainFinding, mergeCandidateFinding, reviewLimits, validSourceSelector } from './evidence.mjs';
 import { capacityError, splitContext } from './paging.mjs';
 import { candidateEvidenceRequestSchema, candidatePageReviewerSchema } from './prompts.mjs';
 import { CandidateSourceMissing } from './reality.mjs';
@@ -96,7 +96,7 @@ export async function reviewCandidateUnit({
       `Request read-only candidate evidence for ${prUrl}.`,
       `${panel.mode}: from ${panel.fromSha}, head ${panel.headSha}, base ${panel.baseSha}.`,
       requirements,
-      ...(outstanding.length ? ['Open findings:', ...outstanding.filter(({ lens }) => lens === unit).map(formatFinding)] : []),
+      ...(outstanding.length ? ['Open findings:', ...outstanding.filter(({ lens }) => lens === unit).map(explainFinding)] : []),
       'The initial assignment contains no patch or inventory. Request both before reviewing: return requestInventory=true and requestPatch=true. Do not return a verdict here.',
     ].join('\n\n');
     const result = await send(`${label}:request-evidence`, prompt, { ...agentOpts, schema: candidateEvidenceRequestSchema });
@@ -117,7 +117,7 @@ export async function reviewCandidateUnit({
     ['manifest', block('manifest', 'Exact patch section inventory (ordered JSON with byte offsets)', JSON.stringify(ranges), panel.sections)],
     ['observations', () => block('observations', observations.length ? 'Lens observations (not a substitute for source)'
       : 'Lens observations (no completed section observations yet)', JSON.stringify(observations))],
-    ['open-findings', () => block('open-findings', 'Open findings', open().map(formatFinding).join('\n'))],
+    ['open-findings', () => block('open-findings', 'Open findings', open().map(explainFinding).join('\n'))],
   ]);
   function open() {
     const ledger = new Map(outstanding.map((finding) => [finding.id, finding]));
@@ -146,7 +146,7 @@ export async function reviewCandidateUnit({
       `Use evidence selectors: ${selectors}. Observations contain only completed sections and may be empty. Earlier evidence can be requested alongside new evidence for joint inspection.`,
       'Requests and page replies are provisional. Carry concise cumulative observations in contextNote. Finish with empty request arrays, all assigned coverage, and dispositions for all inherited findings.',
       'New findings remain open in this panel; do not mark them verified-resolved.',
-      ...(stage === 'final' ? ['Synthesize all section observations. Request actual relevant patch or pinned source before resolving inherited findings.'] : []),
+      ...(stage === 'final' ? ['Synthesize all section observations, including every distinct verified P2 improvement. Request actual relevant patch or pinned source before resolving inherited findings.'] : []),
     ].join('\n');
     const mandatory = [getEvidence('requirements')];
     if (!sectioned || stage === 1) mandatory.push(getEvidence('inventory'), getEvidence('manifest'));
@@ -228,7 +228,8 @@ export async function reviewCandidateUnit({
           hold('The reviewer did not acknowledge the exact current candidate evidence page after one retry.');
         }
         const parsed = parseFindings(raw);
-        const observed = assessFindings([{ lens: unit, verdict: 'changes_requested', findings: parsed.findings, observations: raw?.observations }]
+        const observed = assessFindings([{ lens: unit, verdict: 'changes_requested', findings: parsed.findings, observations: raw?.observations,
+          classificationRequired: Array.isArray(raw?.improvements) }]
           .filter(({ findings }) => findings.length), [], { legacy: false, candidate }).outstanding;
         const added = observed.map((finding) => !finding.candidate && newFindings.get(finding.id)?.candidate
           ? { ...finding, candidate } : finding).filter((finding) => {
@@ -281,7 +282,8 @@ export async function reviewCandidateUnit({
           if (verdict.broaderImpact) broader.add(verdict.broaderImpact);
           if (activeSection) {
             observations.push({ id: stage, verdict: verdict.verdict, summary: verdict.summary, advisoryNotes: verdict.advisoryNotes,
-              broaderImpact: verdict.broaderImpact, ...(verdict.risk && { risk: verdict.risk }) });
+              broaderImpact: verdict.broaderImpact, ...(verdict.risk && { risk: verdict.risk }),
+              ...(verdict.improvements?.length && { improvements: verdict.improvements }) });
             if (['blocked', 'conflict'].includes(verdict.verdict)) held ??= verdict;
           } else result = held ?? verdict;
           continue;

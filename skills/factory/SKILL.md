@@ -252,6 +252,11 @@ current evidence, consolidate related findings, establish the cause before
 editing, make one complete causal batch and reuse validation with unchanged
 inputs. The budget resolver keeps the configured default separate from an
 existing run's recorded maximum; neither owner handoffs nor file edits reset it.
+For model-coordinated execution, pass the current Council finding groups and
+durable attempt receipts to correction admission before starting or resuming
+an implementation repair. Carry held findings, focused receipts and verified P2
+links or tracking gaps into the same Ship handoff. A new plan or a new worker
+does not turn unchanged prerequisites into actionable repairs.
 
 ### Execution mode and agent limit
 

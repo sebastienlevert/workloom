@@ -198,6 +198,10 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
       issueLink,
       `Outcome: ${outcome.status} (endpoint: ${outcome.endpoint}${outcome.repairs ? '' : `, iterations: ${outcome.iterations ?? 0}`})`,
       ...(outcome.planHandoff ? [`Plan handed to Build after ${outcome.planHandoff.iterations} iterations without independent approval. Open: ${outcome.planHandoff.open.join(', ') || 'none'}.`] : []),
+      ...(outcome.correctionDispatches ? [`Correction dispatches in this attempt: ${Object.entries(outcome.correctionDispatches)
+        .map(([kind, count]) => `${kind} ${count}`).join(', ')}.`] : []),
+      ...(outcome.improvementTracking ?? []).map(({ findingKey, url, reason }) =>
+        `Non-blocking P2 ${findingKey}: ${url ?? reason}`),
       ...(outcome.repairs ? [
         `Repairs: ${outcome.repairs.consumed} consumed, ${outcome.repairs.remaining} remaining (maximum ${outcome.repairs.maximum}).`,
         `Candidate panels: ${outcome.reviewPanels.full} full, ${outcome.reviewPanels.delta} delta${outcome.reviewPanels.latest
