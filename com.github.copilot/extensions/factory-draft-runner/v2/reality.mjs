@@ -861,6 +861,23 @@ export function createReality({
       dirtyFiles, conflictFiles, mergeHead, dirtyFingerprint };
   }
 
+  async function inspectSourceCheckout({ worktree, branch, baseSha, signal }) {
+    const options = { worktree, branch, signal };
+    const { id, gitDir } = await worktreeIdentity(options);
+    await assertIdleIndex(worktree, gitDir, signal);
+    const before = await worktreeState({ ...options, baseSha, includeDirtyContent: true });
+    const after = await worktreeState({ ...options, baseSha, includeDirtyContent: true });
+    await assertIdleIndex(worktree, gitDir, signal);
+    assert((await worktreeIdentity(options)).id === id && digest(before) === digest(after),
+      'Source checkout changed during observation.');
+    return { ...after, identity: id };
+  }
+
+  async function verifySourceIdle(options) {
+    const { gitDir } = await worktreeIdentity(options);
+    await assertIdleIndex(options.worktree, gitDir, options.signal);
+  }
+
   async function readTree({ worktree, revision, signal }) {
     if (!isSha(revision)) throw new Error('Tree identity requires an exact revision.');
     const tree = await git(worktree, ['rev-parse', '--verify', `${revision}^{tree}`], { signal });
@@ -2403,6 +2420,8 @@ export function createReality({
     conflictWitness,
     verifyIntegrationCommit,
     worktreeState,
+    inspectSourceCheckout,
+    verifySourceIdle,
     readTree,
     discoverPlanInputs,
     readDiff,

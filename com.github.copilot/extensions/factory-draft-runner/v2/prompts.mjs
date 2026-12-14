@@ -77,6 +77,8 @@ export const builderSchema = {
     summary: { type: 'string' },
     blocked: { type: 'boolean' },
     reason: { type: 'string' },
+    sourceHead: { type: 'string' },
+    partial: { type: 'boolean' },
   },
 };
 
@@ -89,6 +91,8 @@ export const addressSchema = {
     blocked: { type: 'boolean' },
     conflict: { type: 'boolean' },
     reason: { type: 'string' },
+    sourceHead: { type: 'string' },
+    partial: { type: 'boolean' },
   },
 };
 
@@ -354,7 +358,9 @@ function handoffBlock(handoff) {
     ...(handoff.reviewGaps?.length ? ['## Incomplete Plan review coverage', ...handoff.reviewGaps.map((gap) => `- ${gap}`)] : [])];
 }
 
-export function builderPrompt({ issue, repository, plan, worktree, branch, base, details, guidance, planHandoff, controllerValidation }) {
+const sourceCheckpointInstruction = 'After all commands settle, report sourceHead as the exact commit from git rev-parse HEAD. If you stopped with unfinished in-scope changes still present in the assigned checkout, report partial=true and done=false rather than claiming completion.';
+
+export function builderPrompt({ issue, repository, plan, worktree, branch, base, details, guidance, planHandoff, controllerValidation, sourceRecovery }) {
   return [
     `You are the Builder (Build phase) for ${repository}#${issue.number} in worktree ${worktree} (branch ${branch}, base ${base}).`,
     `Implement the ${planHandoff ? 'handed-off' : 'accepted'} plan completely in the task worktree. Add focused tests, run targeted checks, and commit your changes with a Conventional Commit message (no push, no PR creation — the controller handles pushing and PRs).`,
@@ -365,6 +371,7 @@ export function builderPrompt({ issue, repository, plan, worktree, branch, base,
     ] : []),
     'Preserve applicable existing checks. An unrelated improvement or optional new executor is not a prerequisite for Build. If an actual blocker applies, identify the source, impact and next action.',
     'Keep private plan text and review evidence out of committed files and worker summaries.',
+    ...(sourceRecovery ? [sourceCheckpointInstruction] : []),
     'Set blocked=true ONLY if an external permission, missing credential, or unresolvable contradiction prevents proceeding; explain concretely in reason.',
     ...guidanceBlock(guidance),
     '',
@@ -384,9 +391,10 @@ const addressInstructions = {
   'fix-comments': 'Address the actionable PR review comments shown below cleanly on the same branch, verify with targeted tests, and commit your changes.',
   'fix-ci': 'Diagnose and fix the failing hosted CI check from the failure logs below. Verify locally and commit your fix on the same branch.',
   'clean-dirty': 'Review, stage, and commit (or clean) the uncommitted working-tree changes so the worktree is clean before validation.',
+  'resume-source': 'Inspect and continue the verified partial source on this exact checkout. Preserve staged, unstaged, and untracked work; do not restart, reset, stash, or delete it. Finish the missing in-scope changes, run focused checks, and commit before handing off to controller Test.',
 };
 
-export function addressPrompt({ issue, repository, plan, worktree, branch, base, taskKind, details, reviewHistory, guidance, planHandoff, controllerValidation }) {
+export function addressPrompt({ issue, repository, plan, worktree, branch, base, taskKind, details, reviewHistory, guidance, planHandoff, controllerValidation, sourceRecovery }) {
   const historyBlock = formatReviewHistory(reviewHistory);
   return [
     `You are the Address engineer (Address phase: ${taskKind}) for ${repository}#${issue.number} in worktree ${worktree} (branch ${branch}, base ${base}).`,
@@ -402,6 +410,7 @@ export function addressPrompt({ issue, repository, plan, worktree, branch, base,
     'Fix the named in-scope defect or applicable requirement. Do not promote unrelated advice into another prerequisite.',
     'If the requirements appear incompatible, set conflict=true (and blocked=true), and provide the shared trigger, both incompatible expected results, the decisive check, and why no design can satisfy both. Do not edit for an unresolved tradeoff.',
     'Set blocked=true ONLY for an unresolvable external prerequisite, permission issue, or genuine cross-lens contradiction.',
+    ...(sourceRecovery ? [sourceCheckpointInstruction] : []),
     ...guidanceBlock(guidance),
     '',
     `## Issue #${issue.number}: ${issue.title}`,
