@@ -83,9 +83,14 @@ new independently observed cause that makes the next correction testable. Use
 the same invariant key across rewrites, models and candidate commits. Carry
 prior dispatches, candidate identities, causal evidence identities and
 settlement forward. Reconcile uncertain effects read-only; a lost reply is not
-a no-effect retry. The replan and stalled-attempt thresholds still apply even
-when new evidence is available. A valid replan, fresh SHA, unrelated green
-check, or supported capability path is not evidence of behavior or live access.
+a no-effect retry. A valid replan, fresh SHA, unrelated green check, or
+supported capability path is not evidence of behavior or live access.
+
+The replan and stalled-attempt thresholds still apply even when new evidence
+is available. In particular, diagnose after the second unsuccessful same-cause
+attempt instead of taking a blind third. Reuse the diagnosis if its inputs and
+cause are unchanged. At the existing stall threshold, pause repair with the
+concrete blocker rather than spending from the larger total budget.
 
 At the Factory/Ship correction boundary, run
 `node <toolkit>\skills\factory\scripts\correction-admission.mjs <facts.json>`
