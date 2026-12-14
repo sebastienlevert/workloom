@@ -878,6 +878,24 @@ export function createReality({
     await assertIdleIndex(options.worktree, gitDir, options.signal);
   }
 
+  async function inspectRescueCommit({ headSha, ...options }) {
+    assertWorktreeEnvironment();
+    assert(isSha(headSha), 'Rescue requires the full commit SHA.');
+    if (repoDir) {
+      const common = async (cwd) => realpath(await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+        { signal: options.signal }));
+      assert(await common(options.worktree) === await common(repoDir),
+        'Rescue checkout is not registered with the admitted repository.');
+    }
+    const [commit, ...parents] = (await git(options.worktree,
+      ['rev-list', '--parents', '--max-count=1', headSha, '--'], { signal: options.signal })).split(' ');
+    assert(commit === headSha && parents.length === 1 && isSha(parents[0]), 'Rescue requires exactly one parent.');
+    const state = await inspectSourceCheckout(options);
+    assert(state.headSha === headSha && !state.dirtyFiles.length && !state.conflictFiles.length && !state.mergeHead,
+      'Rescue requires the exact clean local commit.');
+    return { ...state, parent: parents[0] };
+  }
+
   async function readTree({ worktree, revision, signal }) {
     if (!isSha(revision)) throw new Error('Tree identity requires an exact revision.');
     const tree = await git(worktree, ['rev-parse', '--verify', `${revision}^{tree}`], { signal });
@@ -2422,6 +2440,7 @@ export function createReality({
     worktreeState,
     inspectSourceCheckout,
     verifySourceIdle,
+    inspectRescueCommit,
     readTree,
     discoverPlanInputs,
     readDiff,

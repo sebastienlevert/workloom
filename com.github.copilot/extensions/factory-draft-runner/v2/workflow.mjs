@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { reconcileCandidatePublication } from './recovery.mjs';
-import { inspectSourceRecovery, measureSourceCheckpoint, needsSourceRecovery, sourceCheckpointKey, sourceSnapshot, sourceWorker } from './source-recovery.mjs';
+import { inspectSourceRecovery, measureSourceCheckpoint, needsSourceRecovery, ownerSourceAdoptionKey,
+  sourceCheckpointKey, sourceSnapshot, sourceWorker, validOwnerSourceOutcome } from './source-recovery.mjs';
 import { githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import {
   addressPrompt,
@@ -1253,10 +1254,12 @@ export function defineAutonomousWorkflow({
         return prior;
       };
       const sourceAuthorship = (before, after) => after.headTree !== after.baseTree &&
-        (before.authored || after.status === 'done' && after.headSha !== before.headSha && after.headTree !== before.headTree);
+        (before.authored || ['done', 'owner-adopted'].includes(after.status) &&
+          after.headSha !== before.headSha && after.headTree !== before.headTree);
       const sourceOutcome = (write, wt, status) => {
         const outcome = { ordinal: write.ordinal, status, headSha: wt.headSha, checkout: checkoutFingerprint(wt),
-          headTree: wt.headTree, baseTree: wt.baseTree };
+          headTree: wt.headTree, baseTree: wt.baseTree,
+          ...(status === 'owner-adopted' && { adoption: digest(candidateRead(ownerSourceAdoptionKey)) }) };
         return { ...outcome, authored: existingPr ? authored : sourceAuthorship(write, outcome) };
       };
       const auditSource = (starting, writes, recovery) => {
@@ -1267,6 +1270,7 @@ export function defineAutonomousWorkflow({
           if (!outcome || outcome.status === 'reconciled' || !exactTree(outcome.headTree) || !exactTree(outcome.baseTree) ||
               write.authored !== prior.authored || write.headSha !== prior.headSha || write.headTree !== prior.headTree ||
               write.checkout !== prior.checkout || outcome.baseTree !== write.baseTree ||
+              outcome.status === 'owner-adopted' && !validOwnerSourceOutcome(write, outcome, candidateRead(ownerSourceAdoptionKey)) ||
               outcome.authored !== sourceAuthorship(write, outcome)) {
             throw new PlanHold('checkout', 'Reconcile the prior source claim and attributable checkout outcome; do not replay uncertain work.');
           }
@@ -1757,17 +1761,17 @@ export function defineAutonomousWorkflow({
 
       let recoveryCheckout;
       if (!recoveredConflict && (item || !existingPr)) {
-        if (item && needsSourceRecovery(itemEvidence)) {
+        if (item && needsSourceRecovery(itemEvidence, candidateRead(ownerSourceAdoptionKey))) {
           const last = itemEvidence.writes.at(-1);
           const local = await readCheckout(last.protocol === 1 ? last.baseSha : undefined);
           const result = await inspectSourceRecovery({ journal, item, io: reality, scope, signal: ctx.signal, evidence: itemEvidence,
-            local, pr: existingPr, replayRunIds: [ctx.runId, item.predecessor].filter(Boolean) });
+            local, pr: existingPr, admission: args.admission, replayRunIds: [ctx.runId, item.predecessor].filter(Boolean) });
           if (result.reason) throw new CandidateHold(result.reason);
           if (result.checkpoint) {
             if (syncReceipts().count || readIntegrations().pending || !existingPr && (!sourcePlan || !candidateRead('starting-checkout'))) {
               throw new CandidateHold('Source checkpoint lacks its original Plan/checkout or conflicts with base integration.');
             }
-            if (result.checkpoint.status !== 'done') {
+            if (!['done', 'owner-adopted'].includes(result.checkpoint.status)) {
               if (last.planRevision) {
                 acceptedPlan = planReview.verify(await planInputs(last.baseSha));
                 if (planReview.verifiedRevision !== last.planRevision) throw new PlanHold('stale', 'The source checkpoint Plan is no longer current.');
@@ -1776,13 +1780,14 @@ export function defineAutonomousWorkflow({
               }
             }
             if (!existingPr) auditSource(candidateRead('starting-checkout'), itemEvidence.writes,
-              local && { write: result.write, wt: local, status: result.checkpoint.status });
+              { write: result.write, wt: result.local, status: result.checkpoint.status });
             verifyNotReset();
             ctx.signal?.throwIfAborted();
-            if (!itemEvidence.outcomes.has(last.ordinal)) recordSource(last, local, result.checkpoint.status);
+            if (!itemEvidence.outcomes.has(last.ordinal)) recordSource(last, result.local, result.checkpoint.status);
             refreshEvidence();
             if (result.checkpoint.status === 'partial') recoveredSource = result;
-            reporter.logPhase('Discover', 'passed', `Reused a verified source checkpoint; ${result.next}.`);
+            const origin = result.checkpoint.status === 'owner-adopted' ? 'the reviewed owner commit' : 'a verified source checkpoint';
+            reporter.logPhase('Discover', 'passed', `Reused ${origin}; ${result.next}.`);
           }
         }
         const current = recoveryCheckout = recoveredSource?.local ?? await requireCleanRecovery();

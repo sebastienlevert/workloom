@@ -3167,6 +3167,16 @@ function dependencyBatchFixture(t, selection, options = {}) {
     async readBatchActor() { return { ...actor }; },
     async readDeliveryActor() { return { ...actor }; },
     async readBatchPolicy() { return pin; },
+    ...(options.rescue && {
+      async inspectRescueCommit({ headSha, branch }) {
+        const member = byIssue.get(scope.issue);
+        const wt = await member.io.worktreeState();
+        assert.equal(wt.headSha, headSha);
+        assert.equal(wt.branch, branch);
+        assert.equal(wt.dirtyFiles.length, 0);
+        return { ...wt, parent: member.state.rescueParent ?? BASE_SHA, identity: digest('owned batch checkout') };
+      },
+    }),
     async readHistoricalBatchDelivery({ issue, exact, base }) {
       const item = byIssue.get(issue), pr = item?.state.pr;
       if (item?.issue.state !== 'closed' || pr?.state !== 'merged' || pr.baseRef !== base) return null;
@@ -3213,7 +3223,9 @@ function dependencyBatchFixture(t, selection, options = {}) {
   const session = {
     sessionId: 'batch-owner', getEvents: async () => events,
     rpc: { mode: { get: async () => 'autopilot' } },
-    capabilities: { ui: { elicitation: true } }, ui: { async elicitation() {} },
+    capabilities: { ui: { elicitation: true } }, ui: { async elicitation(form) {
+      return options.rescue?.confirm?.(form);
+    } },
     workflow: {
       async start(_workflow, { args }) {
         assert.equal([...runs.values()].filter(({ status }) => status === 'running').length, 0, 'overlapping native runs');
@@ -3289,7 +3301,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
   const invoke = async (args) => {
     const request = new AbortController();
     try {
-        const input = args.continuationTarget === undefined && !['preflight', 'dispatch'].includes(args.action)
+        const input = args.continuationTarget === undefined && !['preflight', 'dispatch', 'adopt-source'].includes(args.action)
         ? { engine: 'v2', ...args } : args;
       return await controller(input, { sessionId: session.sessionId, signal: request.signal });
     } finally {
@@ -3303,7 +3315,11 @@ function dependencyBatchFixture(t, selection, options = {}) {
       if (planHandler && (label.startsWith('v2:plan:') || label.startsWith('v2:plan-review:'))) return planHandler(prompt, label);
       if (label.startsWith('v2:plan:')) return { plan: 'Implement the original acceptance.', blocked: false };
       if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
-      if (label.startsWith('v2:build:')) { buildHead(state); return doneWriting; }
+      if (label.startsWith('v2:build:')) {
+        options.rescue?.beforeBuild?.({ label, native, issue: native.args.scope.issue });
+        buildHead(state);
+        return doneWriting;
+      }
       if (label.startsWith('v2:review:')) return cleanReview({
         lensCoverage: native.args.reviewLenses, contextRanges: [], relatedSections: [], contextPage: pageId(prompt),
         risk: { value: 'moderate', recovery: 'Revert the candidate commit.' },
@@ -3749,6 +3765,61 @@ test('#241 automatic recovery shares the active batch member claim with explicit
   assert.deepEqual(native.args, original);
   assert.deepEqual(h.effects, []);
   assert.equal(h.forms.length, 1, 'The original batch confirmation survives provider recreation');
+});
+
+test('#302 explicit owner adoption and ordinary continue preserve the active batch slot and endpoint', async (t) => {
+  let builds = 0, prompts = 0;
+  const h = dependencyBatchFixture(t, '227 228', { disconnected: true, argumentless: true, recovery: true, rescue: {
+    beforeBuild({ native, issue, label }) {
+      assert.equal(issue, 227);
+      assert.equal(++builds, 1, 'do not replay the interrupted Build');
+      const when = Date.now();
+      native.agents = [{ label, runId: native.runId, agentId: 'halted-build', status: 'cancelled', startedAt: when, completedAt: when }];
+      throw new DOMException('Provider disconnected', 'AbortError');
+    },
+    confirm({ message }) {
+      prompts++;
+      assert.match(message, /#227.*attempt 1.*original merge endpoint/);
+      return { action: 'accept', content: { decision: 'adopt' } };
+    },
+  } });
+  const start = await h.start();
+  await assert.rejects(h.finish(start.runId), { name: 'AbortError' });
+  const native = h.runs.get(start.runId);
+  Object.assign(native, { status: 'halted', canResume: true, revision: 2,
+    failure: { type: 'workflow_provider_disconnected', runId: native.runId } });
+  const { state } = h.byIssue.get(227);
+  buildHead(state);
+  const adopt = () => h.invoke({ action: 'adopt-source', runId: start.runId, sourceHead: HEAD_SHA_1 });
+  assert.match((await h.invoke({ action: 'resume', continuationTarget: '227' })).reason, /No attributable settled source checkpoint/);
+  state.rescueParent = BASE_SHA_2;
+  assert.match((await adopt()).reason, /one-parent commit/);
+  state.rescueParent = BASE_SHA;
+  h.actor.id++;
+  assert.match((await adopt()).reason, /actor or repository access changed/);
+  h.actor.id--;
+  state.publishedBranchHead = HEAD_SHA_1;
+  assert.match((await adopt()).reason, /remote branch exists/);
+  state.publishedBranchHead = null;
+  assert.equal(prompts, 0, 'Competing evidence or actors never reach consent');
+  const adopted = await adopt();
+  assert.equal(adopted.status, 'adopted', adopted.reason);
+  const stillHeld = await h.invoke({ action: 'status', batchId: start.batchId });
+  assert.deepEqual([stillHeld.activeIssue, stillHeld.pending, stillHeld.nativeStatus], [227, [228], 'halted']);
+  assert.equal(h.resumes.length, 0);
+  const resumed = await h.invoke({ action: 'resume', continuationTarget: '227' });
+  assert.equal(resumed.runId, start.runId);
+  assert.deepEqual(h.resumes, [start.runId], resumed.reason);
+  assert.deepEqual(h.launches.map(([number]) => number), [227]);
+  const verified = await h.finish(start.runId);
+  assert.equal(verified.status, 'merged', verified.blocker);
+  assert.equal(state.validateCalls, 1);
+  assert.deepEqual(h.effects, [227]);
+  const next = await h.waitFor(async () => {
+    const view = await h.invoke({ action: 'status', batchId: start.batchId });
+    return view.activeIssue === 228 && view;
+  });
+  assert.deepEqual(next.completed, [227]);
 });
 
 function addForceCommand(h, request) {
@@ -6304,6 +6375,96 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     });
     return { journal, real, baseSha, moveBase, liveBase, worktree, git, scope: makeScope({ baseSha, worktree, branch, issue: 164 }) };
   }
+
+  test('#302 an exact reviewed rescue unlocks the original run without replaying Build', async (t) => {
+    const fixture = await planGitFixture(t);
+    const { worktree, baseSha, real } = fixture;
+    const git = (...args) => fixture.git(worktree, ...args);
+    const file = join(worktree, 'src', 'index.mjs');
+    const fx = beginRepairScenario({ fixtureJournal: fixture.journal, scope: { ...fixture.scope, issue: 302 },
+      initial: { baseSha, headSha: baseSha, baseTree: git('rev-parse', 'HEAD^{tree}') },
+      gitRuntime(io, state) {
+        return { ...io, worktreeState: real.worktreeState, verifyWorktree: real.verifyWorktree,
+          inspectRescueCommit: real.inspectRescueCommit, isAncestor: real.isAncestor,
+          async syncBase(options) {
+            if (state.baseSha === baseSha) return io.syncBase(options);
+            const result = await real.syncBase(options);
+            state.headSha = result.headSha;
+            state.baseTree = git('rev-parse', `${state.baseSha}^{tree}`);
+            return result;
+          },
+        };
+      },
+    });
+    const start = await fx.start();
+    const native = fx.runs.get(start.runId);
+    const { key } = native.args.repairItem;
+    const originalArgs = structuredClone(native.args);
+    await assert.rejects(fx.run(start, (_prompt, { label }) => {
+      assert.match(label, /^v2:build:/);
+      writeFileSync(file, 'export const rescue = true;\n');
+      const when = Date.now();
+      native.agents.push({ runId: native.runId, agentId: 'interrupted-build', label,
+        status: 'cancelled', startedAt: when, completedAt: when });
+      throw new DOMException('Provider disconnected', 'AbortError');
+    }), { name: 'AbortError' });
+    Object.assign(native, { status: 'halted', canResume: true, revision: 2,
+      failure: { type: 'workflow_provider_disconnected', runId: native.runId } });
+    git('add', 'src/index.mjs');
+    git('commit', '--quiet', '-m', 'fix: prepare reviewed local rescue');
+    const candidate = git('rev-parse', 'HEAD');
+    fx.state.headSha = candidate;
+    fx.state.baseSha = fixture.moveBase();
+    git('fetch', '--quiet', join(worktree, '..', 'origin'), 'main');
+    const route = { repository: fixture.scope.repository, issue: 302, runId: start.runId };
+    const adopt = (sourceHead = candidate) => fx.action({ action: 'adopt-source', ...route, sourceHead });
+    const resume = () => fx.action({ action: 'resume', ...route });
+    assert.match((await resume()).reason, /No attributable settled source checkpoint/);
+    assert.match((await adopt(HEAD_SHA_2)).reason, /not the exact local HEAD/);
+    let confirmation = 'decline';
+    let prompts = 0;
+    fx.session.capabilities = { ui: { elicitation: true } };
+    fx.session.ui = { async elicitation({ message }) {
+      prompts++;
+      assert.ok(message.includes(candidate) && message.includes(start.runId) && message.includes(git('rev-parse', 'HEAD^{tree}')));
+      if (confirmation === 'decline') return { action: 'cancel' };
+      if (confirmation === 'changed') writeFileSync(file, 'export const foreign = true;\n');
+      return { action: 'accept', content: { decision: 'adopt' } };
+    } };
+    assert.match((await adopt()).reason, /confirmation was not granted/);
+    assert.equal(fx.journal.read(`${key}:owner-source-adoption:v1`), undefined);
+    confirmation = 'changed';
+    assert.match((await adopt()).reason, /exact clean, one-parent commit/);
+    assert.equal(fx.journal.read(`${key}:owner-source-adoption:v1`), undefined);
+    writeFileSync(file, 'export const rescue = true;\n');
+    confirmation = 'accept';
+    assert.equal((await adopt()).status, 'adopted');
+    assert.equal((await adopt()).status, 'adopted');
+    assert.equal(prompts, 3, 'An identical confirmed receipt is not prompted for twice');
+    assert.equal(fx.journal.read(`${key}:outcome:0`), undefined, 'Adoption does not assert the worker completed');
+    assert.equal(native.attempt, 1, 'Adoption itself does not launch or resume work');
+    assert.equal(fx.state.validateCalls + fx.state.pushCalls, 0);
+    writeFileSync(file, 'export const foreign = true;\n');
+    assert.match((await resume()).reason, /exact clean, one-parent commit/);
+    assert.equal(native.attempt, 1, 'A confirmed receipt cannot authorize changed bytes');
+    writeFileSync(file, 'export const rescue = true;\n');
+    const resumed = await resume();
+    assert.equal(resumed.recovery, 'resumed', resumed.reason);
+    assert.deepEqual(native.args, originalArgs);
+    const result = await fx.run(resumed, (_prompt, { label }) => {
+      assert.match(label, /^v2:review:/, 'No source worker or repeat Build');
+      return cleanReview();
+    }, { planHandler: () => assert.fail('Do not rerun the historical source plan for an exact committed candidate') });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.equal(fx.journal.read(`${key}:outcome:0`).status, 'owner-adopted');
+    assert.equal(fx.journal.read(`${key}:source-checkpoint:v1:0`), undefined);
+    assert.equal(fx.state.validateCalls, 1);
+    assert.equal(fx.state.pushCalls, 1);
+    assert.equal(fx.runs.size, 1);
+    assert.equal(git('status', '--porcelain'), '');
+    assert.equal(git('rev-parse', 'HEAD^1'), candidate, 'Normal target integration preserved the reviewed rescue commit');
+    assert.equal(git('rev-parse', 'HEAD^2'), fx.state.baseSha);
+  });
 
   test('#300 native recovery discovers actual source before choosing the next writer', { concurrency: 3 }, async (t) => {
     const scenarios = ['before fence', 'legacy dirty', 'partial', 'foreign edit', 'Git operation', 'moved base', 'commit', 'no effect', 'unsettled Test'];

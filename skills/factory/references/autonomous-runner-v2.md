@@ -102,6 +102,32 @@ This includes older dirty checkouts without an attributable checkpoint; inspect
 the original worker and checkout before deciding what to keep. Do not clean
 the checkout or start a replacement just to clear the hold.
 
+#### Recover an unattributed initial Build
+
+When Discover retains an unpublished initial Build without a source outcome,
+the original owner can explicitly adopt a reviewed rescue commit:
+
+1. Verify the exact halted run and the assigned checkout. Inspect the staged,
+   unstaged, and untracked changes. Preserve unrelated files and disposable
+   fixtures outside the checkout without deleting them or adding them to the
+   commit. Never stage everything indiscriminately.
+2. In that same checkout and branch, create one local commit containing only
+   the reviewed, in-scope candidate. Its only parent must be the interrupted
+   Build's recorded starting HEAD. Verify the complete commit and a clean,
+   idle checkout. Do not push or merge the target first. If the current target
+   object is unavailable locally, fetch it without merging and retry the
+   verification.
+3. Run `/workloom:factory adopt-source <run-id> <full-commit-sha>` in the
+   original session. Confirm only the exact commit named in the native prompt.
+   Factory records owner provenance, not worker completion, and does not
+   modify the checkout, publish, or launch a worker.
+4. Continue the original job with `/workloom:factory <run-id> --continue`.
+   Discover rechecks the receipt and checkout. It retains the original Plan
+   provenance, re-evaluates current inputs after a normal target advance, and
+   proceeds to Test and the usual review, proof, and delivery gates. A change
+   to the confirmed candidate or a competing effect remains a hold. Other
+   batch members do not advance until the original delivery is verified.
+
 `/workloom:factory release <batch-id> #<issue>` explicitly removes a settled
 active member after confirming its identity and effects. This keeps its
 history and checkout and does not mark it delivered. Eligible independent
