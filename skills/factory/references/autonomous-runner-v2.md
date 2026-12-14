@@ -25,6 +25,10 @@ Factory displays a stable dependency order
 and preserves input order among eligible issues. Cycles and unavailable
 relationship evidence prevent kickoff. An unresolved external prerequisite
 holds its dependent without admitting the external issue.
+The blocked-by reader retries only transient read failures, at most twice.
+Each attempt reads the full listing; partial pages and previous dependency
+graphs never substitute for a successful fresh read. A persistent failure
+holds the item and reports the known failure category without raw CLI output.
 
 The original scoped request controls every item; the host may ask for one
 batch confirmation if it cannot directly verify all command arguments.

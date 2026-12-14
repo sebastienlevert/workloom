@@ -7,6 +7,7 @@ import { deliveryLedger, outstandingDelivery, readItemEvidence } from './evidenc
 import { RecoveryHold, resumeNativeAttempt, resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
 import { needsSourceRecovery, ownerSourceAdoptionKey, validOwnerSourceOutcome } from './source-recovery.mjs';
 import { readBaseIntegrations, verifyOwnedIntegration } from './base-integration.mjs';
+import { DependencyReadError } from './reality.mjs';
 import { resetBatchFence, resetBatchRetired, resetRunRetired } from './reset-fence.mjs';
 
 export class BatchHold extends Error {}
@@ -126,6 +127,9 @@ async function observed(reason, read, signal) {
   try { return await read(); } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof BatchHold) throw error;
+    if (error instanceof DependencyReadError) {
+      throw new BatchHold(`${reason.replace(/\.$/, '')}: ${error.message}.`);
+    }
     throw new BatchHold(reason);
   }
 }
