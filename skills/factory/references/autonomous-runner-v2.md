@@ -394,6 +394,9 @@ checkout and repository write preflights still apply where required.
 - **Candidate receipts and continuation:** Each new panel has a versioned
   dispatch tied to the exact revisions, review assignment and inputs.
   Acknowledgements advance the ordered evidence chain, not the verdict.
+  Each page requires its exact acknowledgement in the response schema.
+  A missing or incorrect acknowledgement gets one retry of the same page,
+  without accepting any content or requests from the rejected response.
   Findings observed before a final reply remain open; only complete
   independent coverage and final dispositions can authorize proof or delivery.
   The session keeps hashes, evidence references and sanitized findings in a
@@ -406,7 +409,10 @@ checkout and repository write preflights still apply where required.
 - **Plan context:** New items pin a read-only context protocol. The reviewer may
   ask for the full Plan, whole files or inclusive exact-base ranges, and reread without
   spending a Plan round. A range extending beyond EOF returns its actual
-  extent; a missing or mismatched source holds with a bounded diagnosis.
+  extent. If a literal tree lookup confirms a requested path is absent, the
+  controller sends the other verified results and identifies that path as
+  unavailable in the same round. The notice is not source evidence. Denied,
+  unverifiable, or mismatched source still holds with a bounded diagnosis.
   Advertised model capacity and explicit capacity rejections can split context
   into pages without dropping evidence. The reviewer acknowledges each paged
   input and carries its observations forward before returning final coverage.

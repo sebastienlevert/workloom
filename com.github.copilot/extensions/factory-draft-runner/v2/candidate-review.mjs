@@ -110,7 +110,6 @@ export async function reviewCandidateUnit({
     const entry = evidence.get(kind);
     return typeof entry === 'function' ? entry() : entry;
   };
-  const opts = { ...agentOpts, schema: candidatePageReviewerSchema(Boolean(dimensions), selectors) };
   const version = candidateEvidenceVersion;
   for (const stage of sectioned ? [...sections.map(({ id }) => id), 'final'] : ['inline']) {
     const activeSection = Number.isInteger(stage) ? sections[stage - 1] : null;
@@ -161,20 +160,26 @@ export async function reviewCandidateUnit({
         }
         const id = candidatePageId({ binding, previous, batch, batchRef, remaining: coverage, pieces });
         const render = (header, piece, text) => `## ${header} (byte offset ${piece.offset}, ${piece.bytes} bytes)\n${text}`;
-        const prompt = [
+        let prompt = [
           briefing, ...(note ? [`Prior reviewer observations (review data):\n${note}`] : []),
           coverage.blocks ? 'More evidence is pending. Acknowledge and provide cumulative contextNote; no new requests or dispositions yet.'
             : 'All current evidence is in this dispatch. Acknowledge even if returning a final verdict.',
           ...current.map(({ header, text }, i) => render(header, pieces[i], text)),
           `Candidate evidence page: ${id}. Echo the exact ID in contextPage.`,
         ].join('\n\n');
-        let raw;
-        try {
-          const limit = await getCapacity();
+        const opts = { ...agentOpts, schema: candidatePageReviewerSchema(Boolean(dimensions), selectors, id) };
+        const pageLabel = paged ? `${prefix}:page-${turn}:${id}` : prefix;
+        const limit = await getCapacity();
+        const sendPage = (label) => {
+          ctx.signal?.throwIfAborted();
           if (Number.isSafeInteger(limit) && limit > 0 && Buffer.byteLength(prompt) > limit) {
             throw Object.assign(new Error(), { code: 'payload_too_large' });
           }
-          raw = await send(paged ? `${prefix}:page-${turn}:${id}` : prefix, prompt, opts, capacityError);
+          return send(label, prompt, opts, capacityError);
+        };
+        let raw;
+        try {
+          raw = await sendPage(pageLabel);
         } catch (error) {
           if (isHardAbort(error) || ctx.signal?.aborted || !capacityError(error)) throw error;
           const parts = splitContext(current);
@@ -182,6 +187,22 @@ export async function reviewCandidateUnit({
           paged = true;
           pending.push(parts[1], parts[0]);
           continue;
+        }
+        if (raw && !raw.__failed && raw.contextPage !== id) {
+          // Retry the same evidence bytes and schema without carrying any rejected response content.
+          const correction = '\nThe previous acknowledgement was invalid. Reply to this same evidence page using the exact contextPage value in the schema.';
+          if (!Number.isSafeInteger(limit) || limit <= 0 || Buffer.byteLength(prompt + correction) <= limit) prompt += correction;
+          try {
+            raw = await sendPage(`${pageLabel}:ack-retry`);
+          } catch (error) {
+            if (isHardAbort(error) || ctx.signal?.aborted || !capacityError(error)) throw error;
+            hold('The selected model or transport could not fit the candidate acknowledgement retry.');
+          }
+        }
+        ctx.signal?.throwIfAborted();
+        const actions = selections(raw);
+        if (raw.contextPage !== id) {
+          hold('The reviewer did not acknowledge the exact current candidate evidence page after one retry.');
         }
         const parsed = parseFindings(raw);
         const observed = assessFindings([{ lens: unit, verdict: 'changes_requested', findings: parsed.findings, observations: raw?.observations }]
@@ -192,13 +213,9 @@ export async function reviewCandidateUnit({
           return !prior || digest(prior) !== digest(mergeCandidateFinding(newFindings, finding));
         });
         const promptHash = digest(prompt);
-        let actions, verdict;
+        let verdict;
         try {
           if (parsed.malformed) hold('The reviewer returned malformed finding attribution.');
-          actions = selections(raw);
-          if (raw.contextPage !== id) {
-            hold('The reviewer did not acknowledge the exact current candidate evidence page.');
-          }
           if (coverage.blocks && actions.more) hold('The reviewer requested new context before acknowledging pending candidate evidence.');
           if (coverage.blocks || actions.more) {
             if (typeof raw.contextNote !== 'string' || !raw.contextNote.trim()) {

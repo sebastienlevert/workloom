@@ -6228,6 +6228,65 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     assert.ok(records.every((record) => !JSON.stringify(fx.journal.read(record)).includes('source-line-3800')));
   });
 
+  test('#295 Plan delivers valid pinned files and recovers a provably absent literal path in the same round', async (t) => {
+    const git = await planGitFixture(t, { sources: { 'src/broad.mjs': 'EXACT_MIXED_SOURCE\n', 'src/near1.mjs': 'LITERAL_NEIGHBOR\n' } });
+    const options = { scope: git.scope, initial: { baseSha: git.baseSha, headSha: git.baseSha } };
+    const absent = 'src/near[1].mjs';
+    for (const mode of ['corrected', 'repeated', 'denied']) await t.test(mode, async (t) => {
+      const reads = [];
+      let plans = 0, reviews = 0, builds = 0;
+      const fx = beginRepairScenario({ ...options, fixtureJournal: openJournal(join(git.worktree, '..', mode)),
+        async readPlanContext(_state, params) {
+          reads.push(params);
+          if (mode === 'denied' && params.path === absent) {
+            return createReality({ host: 'github.com', repository: 'octo/demo', actor: 'alice', async exec(_file, args) {
+              assert.ok(args.includes('cat-file'), 'Denied source must not be retried as absence');
+              throw Object.assign(new Error('private denial diagnostic'), { code: 'EACCES' });
+            } }).readPlanContext(params);
+          }
+          return git.real.readPlanContext(params);
+        },
+      });
+      const admission = await fx.start({ reviewTopology: 'consolidated', maxPlanRounds: 1 });
+      const { planReviewLenses: lenses } = fx.runs.get(admission.runId).args;
+      const result = await fx.run(admission, (_prompt, { label }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state); }
+        return cleanReview({ lensCoverage: lenses, contextRanges: [] });
+      }, {
+        planHandler(prompt, { label }) {
+          if (label.startsWith('v2:plan:')) { plans++; return planDraft(); }
+          switch (reviews++) {
+            case 0:
+              return { verdict: 'blocked', coverage: [], contextRanges: [{ path: absent }, { path: 'src/broad.mjs' }] };
+            case 1:
+              assert.match(prompt, /EXACT_MIXED_SOURCE/);
+              assert.match(prompt, /Absent at the exact Plan base \(not source evidence\): "src\/near\[1\]\.mjs"/);
+              assert.doesNotMatch(prompt, /LITERAL_NEIGHBOR/);
+              return { verdict: 'blocked', coverage: [], contextRanges: [{ path: mode === 'repeated' ? absent : 'src/near1.mjs' }],
+                contextPage: /Context page: ([a-f0-9]{64})/.exec(prompt)[1], contextNote: 'Read the available broad source.' };
+            default:
+              assert.match(prompt, /LITERAL_NEIGHBOR/);
+              return { verdict: 'clean', lensCoverage: lenses, contextPage: /Context page: ([a-f0-9]{64})/.exec(prompt)[1] };
+          }
+        },
+      });
+      assert.equal(plans, 1);
+      assert.ok(reads.every(({ revision }) => revision === git.baseSha));
+      if (mode === 'corrected') {
+        assert.equal(result.status, 'verified-draft', result.blocker);
+        assert.equal(result.planProgress.round, 1);
+        assert.deepEqual([reviews, builds], [3, 1]);
+        assert.deepEqual(reads.map(({ path }) => path), [absent, 'src/broad.mjs', 'src/near1.mjs']);
+      } else {
+        assert.equal(result.planHold?.kind, 'incomplete', result.blocker);
+        assert.match(result.blocker, mode === 'repeated' ? /without adding coverage/ : /source was denied/);
+        assert.doesNotMatch(result.report, /private denial diagnostic/);
+        assert.deepEqual([reviews, builds], [mode === 'repeated' ? 2 : 1, 0]);
+        assert.equal(fx.state.pr, null);
+      }
+    });
+  });
+
   test('#220/#237 Plan follows actual capacity and permits rereads without waiving evidence checks', async (t) => {
     for (const mode of ['capacity', 'wrong page', 'repeated request', 'unavailable', 'mismatched', 'incomplete final']) {
       await t.test(mode, async () => {
@@ -6814,6 +6873,58 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       assert.equal(repo.journal.read(`${key}:panel:1`).manifest, undefined);
     });
 
+  test('#294 a bad acknowledgement retries the exact candidate page and disregards the rejected requests', async (t) => {
+    const repo = candidateGit224(t);
+    const reads = [];
+    const fx = candidateScenario224(repo, {
+      readReviewContext(_state, params) {
+        reads.push(params);
+        return repo.real.readReviewContext(params);
+      },
+    });
+    const admission = await fx.start({ reviewTopology: 'consolidated' });
+    const valid = { revision: 'head', path: 'src/source-0.mjs', start: 40, end: 42 };
+    let first, builds = 0, acknowledgements = 0;
+    const result = await fx.run(admission, (prompt, { label, schema }) => {
+      if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state, repo.inline); }
+      const id = pageId(prompt);
+      assert.ok(id);
+      assert.ok(schema.required.includes('contextPage'));
+      assert.deepEqual(schema.properties.contextPage.enum, [id]);
+      switch (acknowledgements++) {
+        case 0:
+          first = { id, prompt, label };
+          return sectionClean({ contextPage: id.slice(0, -5),
+            findings: [{ text: candidateFinding224, lenses: ['architecture'] }],
+            contextRanges: [{ ...valid, path: 'src/not-a-real-file.mjs' }] });
+        case 1:
+          assert.equal(id, first.id);
+          assert.ok(prompt.startsWith(first.prompt));
+          assert.match(label, /ack-retry/);
+          assert.notEqual(label, first.label);
+          assert.deepEqual(reads, []);
+          assert.deepEqual(fx.state.reviews, []);
+          return sectionClean({ contextPage: id, contextRanges: [valid], contextNote: 'Need exact pinned source first.' });
+        default:
+          assert.equal(acknowledgements, 3);
+          assert.notEqual(id, first.id);
+          assert.match(prompt, /Pinned source .*"src\/source-0\.mjs" lines 40/);
+          return sectionClean({ lensCoverage: dimensionsFor224, contextPage: id });
+      }
+    }, { planHandler: candidatePlan224 });
+    assert.equal(result.status, 'verified-draft', result.blocker);
+    assert.deepEqual([builds, acknowledgements, result.repairs.consumed], [1, 3, 0]);
+    assert.equal(reads.length, 1);
+    assert.deepEqual(reads.map(({ path, start, end, revision }) => ({ path, start, end, revision })),
+      [{ ...valid, revision: repo.inline }]);
+    const item = fx.runs.get(admission.runId).args.repairItem.key;
+    const evidence = readItemEvidence(repo.journal, item);
+    assert.equal(evidence.panels.length, 1);
+    assert.equal(evidence.reviews.length, 1);
+    assert.ok(evidence.candidatePanels.get(1).coverage);
+    assert.deepEqual(evidence.assessments.flatMap(({ outstanding }) => outstanding), []);
+  });
+
   test('#224 invalid, denied and unfit evidence cannot decide or repair a candidate', async (t) => {
       const repo = candidateGit224(t);
       const cases = [
@@ -6839,9 +6950,11 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
         });
         const admission = await fx.start({ reviewTopology: 'consolidated' });
         const ranges = [{ revision: 'head', path: mode === 'missing file' ? 'PRIVATE_224_PLAN.mjs' : 'src/source-0.mjs', start: 3, end: 90 }];
+        let ackRetries = 0;
         const decide = async (prompt, { label }) => {
           if (label.startsWith('v2:build:')) return buildHead(fx.state, repo.inline);
           assert.match(label, /^v2:review:/, 'Evidence requests never allow a corrective source dispatch');
+          if (label.includes(':ack-retry')) ackRetries++;
           if (mode === 'no capacity' || mode === 'premature final' && Buffer.byteLength(prompt) > 1_700) {
             throw Object.assign(new Error('Native capacity diagnostic'), { code: 'context_length_exceeded' });
           }
@@ -6876,6 +6989,7 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
         }
         assert.equal(fx.state.reviews.length, 0);
         assert.equal(fx.state.comments.length, 0);
+        assert.equal(ackRetries, Number(mode === 'missing ack' || mode === 'foreign ack'));
         if (!['cancelled', 'budget', 'premature final', 'no capacity', 'incomplete coverage', 'changed acceptance', 'changed policy'].includes(mode)) {
           const key = fx.runs.get(admission.runId).args.repairItem.key;
           const evidence = readItemEvidence(journal, key);
