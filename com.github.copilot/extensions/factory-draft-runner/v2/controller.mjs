@@ -21,7 +21,7 @@ import { checkAbandonedAdmission } from './reset.mjs';
 import { pendingRestart } from './restart.mjs';
 import { activeStatus, providerDisconnected, readRecoveryAttempt, RecoveryHold, resumableStatus, resumeNativeAttempt,
   resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
-import { ownerSourceAdoptionKey } from './source-recovery.mjs';
+import { inlineRescueKey, ownerSourceAdoptionKey } from './source-recovery.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
 // Strict Git ref check (leading alphanumeric, no control chars, no option-like leading '-', no '..' or '.lock').
@@ -844,7 +844,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   observeRequest = observeV2Request,
   verifyActor = (scope, signal) => realityFactory(scope).readDeliveryActor({ signal }),
   batchAdmission, batchPolicyPin, batchRecovery, foreignOwner = () => false,
-  renewRequest, observeBatch, automatic = false, selectedRun, listedRevision, restartAdmission,
+  renewRequest, observeBatch, automatic = false, selectedRun, listedRevision, restartAdmission, prepareRescue = false,
 }) {
   const action = args.action;
   assert(['start', 'status', 'resume', 'adopt-source', 'promote', 'continue'].includes(action), `Unsupported Factory v2 action "${action}"`);
@@ -1366,11 +1366,14 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   };
   if (action === 'adopt-source') {
     try {
-      if (!selected || !isSha(args.sourceHead) || invocation?.sessionId !== session.sessionId || invocation.agentId ||
+      if (!selected || !prepareRescue && !isSha(args.sourceHead) || invocation?.sessionId !== session.sessionId || invocation.agentId ||
           !record.repairItem || record.reconcileOnly || readDecision(journal, native.runId)) {
         throw new RecoveryHold('Owner adoption requires this original root session and its exact interrupted source run.');
       }
       const read = () => readRecoveryAttempt(session.workflow, native.runId, workflowV2Name);
+      const io = realityFactory({ ...scope, repoDir: record.workflowArgs?.repoDir });
+      const key = `${record.repairItem.key}:${ownerSourceAdoptionKey}`;
+      const intentKey = `${record.repairItem.key}:${inlineRescueKey}`;
       const observe = async () => {
         const mode = await executionModeHold(session);
         if (mode) throw new RecoveryHold(mode.reason);
@@ -1385,42 +1388,90 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         await readAuthority(batch);
         if (batch) await checkBatchPrerequisites(batch, scope, readBatchPosition(journal, batch).completed, realityFactory, signal);
         const observed = await verifyRecoveryEffects({ journal, record, native: current, reality: realityFactory, signal,
-          requestedSourceHead: args.sourceHead });
-        const io = realityFactory({ ...scope, repoDir: record.workflowArgs?.repoDir });
+          requestedSourceHead: args.sourceHead, prepareRescue });
         const expected = batch ? record.batchPolicyPin : journal.read(`${record.repairItem.key}:delivery-policy:${original.id}`)?.fingerprint;
         const policy = await io.readPolicyPins({ worktree: scope.worktree, baseSha: observed.target, files: [], signal });
-        if (!policy?.fingerprint || (batch || scope.endpoint !== 'draft') && policy.fingerprint !== expected) {
+        const prepared = journal.read(intentKey);
+        if (!policy?.fingerprint || (batch || scope.endpoint !== 'draft') && policy.fingerprint !== expected ||
+            prepared && prepared.policy !== policy.fingerprint) {
           throw new RecoveryHold('Current trusted target policy does not match the original source admission.');
         }
         return { ...observed, policy: policy.fingerprint };
       };
       const before = await observe();
-      const key = `${record.repairItem.key}:${ownerSourceAdoptionKey}`;
-      const receipt = { ...before.ownerProposal, confirmation: 'native-owner-consent' };
-      const adopted = { engine: 'v2', status: 'adopted', runId: native.runId, issue: scope.issue, headSha: args.sourceHead,
-        report: `Owner rescue ${args.sourceHead} recorded for #${scope.issue}. Continue the original job to reach Test or the first stale gate; no worker was launched.` };
-      if (journal.read(key)) {
-        if (digest(journal.read(key)) !== digest(receipt)) throw new RecoveryHold('A different owner adoption is already recorded.');
-        return adopted;
-      }
-      const answer = await elicitFactoryDecision(session,
-        `Adopt the owner-reviewed local commit ${args.sourceHead} (tree ${receipt.snapshot.headTree}) for ` +
-        `${scope.repository}#${scope.issue}, native run ${native.runId}, attempt ${receipt.attempt}, original ${scope.endpoint} endpoint? ` +
-        'Confirm only after reviewing the complete commit and excluding unrelated files. This records owner provenance, not worker completion, Test, or delivery approval.',
+      const { rescuePreview } = before;
+      const prior = journal.read(key);
+      const intent = journal.read(intentKey);
+      const confirm = (message) => elicitFactoryDecision(session, message,
         [{ id: 'adopt', title: 'Adopt this reviewed commit' }, { id: 'hold', title: 'Keep the job held' }]);
-      if (answer.state !== 'answered' || answer.selection !== 'adopt') throw new RecoveryHold('Native owner confirmation was not granted.');
-      const after = await observe();
+      let after = before;
+      const guard = () => {
+        verifyOwner();
+        signal?.throwIfAborted();
+        if (pendingRestart(journal, scope)) throw new RecoveryHold('A replacement already owns this source; adoption is unavailable.');
+      };
+      if (rescuePreview) {
+        const answer = await elicitFactoryDecision(session,
+          `Continue #${scope.issue} with these saved local changes?\n\n${rescuePreview.paths.join('\n')}` +
+          (rescuePreview.fixture ? `\n\nFactory will preserve the generated fixture ${rescuePreview.fixture.name} separately.` : '') +
+          '\n\nKeep these changes only if they belong to this issue. Factory will handle recovery and run the usual checks.',
+          [{ id: 'adopt', title: 'Keep changes and continue' }, { id: 'hold', title: 'Leave paused' }]);
+        if (answer.state !== 'answered' || answer.selection !== 'adopt') {
+          throw new RecoveryHold('Source recovery was not confirmed. The original job and checkout remain unchanged.');
+        }
+        if (!io.withRescueCandidate) throw new RecoveryHold('This host cannot prepare the saved source.');
+        try {
+          await io.withRescueCandidate({ worktree: scope.worktree, branch: scope.branch, signal,
+            baseSha: before.rescuePreview.baseSha, preview: rescuePreview, issue: scope.issue,
+            apply: async ({ headSha, tree }) => {
+              const rechecked = await observe();
+              const current = await read();
+              const binding = before.rescueBinding;
+              if (before.stamp !== rechecked.stamp || before.policy !== rechecked.policy || !rechecked.rescuePreview ||
+                  current.attempt !== binding.attempt || current.revision !== binding.revision || current.status !== 'halted' ||
+                  current.liveAgentCount !== 0 || resumeReceipt(journal, current)) {
+                throw new RecoveryHold('The checkout or original job changed while awaiting confirmation. Nothing was adopted.');
+              }
+              guard();
+              if (!journal.claim(intentKey, { version: 1, binding, preview: rescuePreview, policy: before.policy, headSha, tree })) {
+                throw new RecoveryHold('A competing source recovery is already recorded.');
+              }
+              return guard;
+            },
+          });
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (error instanceof RecoveryHold) throw error;
+          if (!journal.read(intentKey)) throw new RecoveryHold('The saved changes could not be prepared. The original checkout remains unchanged.');
+        }
+        after = await observe();
+        if (before.policy !== after.policy || !after.ownerProposal ||
+            after.ownerProposal.snapshot.headSha !== journal.read(intentKey)?.headSha) {
+          throw new RecoveryHold('The prepared source or target policy could not be verified. No write was replayed.');
+        }
+      } else if (!prior && !intent) {
+        const { ownerProposal } = before;
+        const answer = await confirm(
+          `Adopt the owner-reviewed local commit ${args.sourceHead} (tree ${ownerProposal.snapshot.headTree}) for ` +
+          `${scope.repository}#${scope.issue}, native run ${native.runId}, attempt ${ownerProposal.attempt}, original ${scope.endpoint} endpoint? ` +
+          'Confirm only after reviewing the complete commit and excluding unrelated files. This records owner provenance, not worker completion, Test, or delivery approval.');
+        if (answer.state !== 'answered' || answer.selection !== 'adopt') throw new RecoveryHold('Native owner confirmation was not granted.');
+        after = await observe();
+        if (before.stamp !== after.stamp || before.policy !== after.policy) {
+          throw new RecoveryHold('The native attempt or rescue changed after confirmation; nothing was adopted.');
+        }
+      }
+      const receipt = { ...after.ownerProposal, confirmation: 'native-owner-consent' };
       const current = await read();
-      if (before.stamp !== after.stamp || before.policy !== after.policy || !after.ownerProposal ||
-          digest(after.ownerProposal) !== digest(before.ownerProposal) || current.attempt !== receipt.attempt ||
+      if (!after.ownerProposal || current.attempt !== receipt.attempt ||
           current.revision !== receipt.revision || current.status !== 'halted' || current.liveAgentCount !== 0 ||
           resumeReceipt(journal, current)) throw new RecoveryHold('The native attempt or rescue changed after confirmation; nothing was adopted.');
-      verifyOwner();
-      signal?.throwIfAborted();
+      guard();
       if (!journal.claim(key, receipt) && digest(journal.read(key)) !== digest(receipt)) {
         throw new RecoveryHold('A competing owner-adoption receipt exists; reconcile without replay.');
       }
-      return adopted;
+      return { engine: 'v2', status: 'adopted', runId: native.runId, issue: scope.issue, headSha: receipt.snapshot.headSha,
+        report: `Owner rescue ${receipt.snapshot.headSha} recorded for #${scope.issue}. No worker was launched by adoption.` };
     } catch (error) {
       signal?.throwIfAborted();
       if (error instanceof RecoveryHold || error instanceof BatchHold || error instanceof FactoryAuthorityHold) {

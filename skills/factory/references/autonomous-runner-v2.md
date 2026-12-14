@@ -104,8 +104,17 @@ the checkout or start a replacement just to clear the hold.
 
 #### Recover an unattributed initial Build
 
-When Discover retains an unpublished initial Build without a source outcome,
-the original owner can explicitly adopt a reviewed rescue commit:
+Use the ordinary `--continue` command in the original session. If Factory can
+verify the halted initial Build and safely inventory its saved changes, it asks
+once whether to keep the listed paths. It preserves any verified leftover
+Factory fixture outside the source checkout, prepares and verifies a local
+commit, and continues the original job. It does not push during preparation.
+Declining or changing the snapshot leaves the job held; provider reconnect
+does not ask or adopt legacy changes on its own.
+
+Staged changes, unknown artifacts, or competing effects are not automatically
+reconciled. For an unsupported checkout, the original owner can still
+explicitly adopt a reviewed rescue commit:
 
 1. Verify the exact halted run and the assigned checkout. Inspect the staged,
    unstaged, and untracked changes. Preserve unrelated files and disposable

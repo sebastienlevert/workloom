@@ -555,6 +555,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
         resultStatus === 'queued' || resultStatus === 'pending-ci' ? 'waiting' : 'active',
       activeIssue: active?.issue ?? null, runId: record?.runId ?? null, pr: pr ?? null, nativeStatus: native?.status ?? null,
       resultStatus, ...(record?.attempts?.length > 1 && { recoveredFrom: record.attempts.at(-2).runId }),
+      ...(hold?.rescueAvailable && { recovery: 'source-rescue-available' }),
       ...(reason && { reason, nextAction: 'Inspect the held issue and resume this batch when the original evidence can be verified.' }),
       report: `Factory v2 batch ${batch.id}: dependency order ${batch.order.map((issue) => `#${issue}`).join(', ')}.` +
         ` Active: ${active ? `#${active.issue}` : 'none'}; pending: ${pending.map((issue) => `#${issue}`).join(', ') || 'none'}.` +
@@ -759,7 +760,8 @@ export function createBatchController({ session, journal, realityFactory, prepar
         const reason = error instanceof BatchHold || error instanceof RecoveryHold ? error.message :
           signal?.aborted ? 'Factory batch observation was cancelled; resume the original batch.' :
             'Factory batch evidence or native receipt could not be verified; inspect the same batch without replay.';
-        const hold = { reason, ...(error.order && { order: error.order }), ...(error.waiting && { waiting: true }) };
+        const hold = { reason, ...(error.order && { order: error.order }), ...(error.waiting && { waiting: true }),
+          ...(error instanceof RecoveryHold && error.kind === 'source-rescue-available' && { rescueAvailable: true }) };
         blocking.set(batch.id, hold);
         if (signal?.aborted) return 'hold';
         const { slot } = readBatchPosition(journal, batch);
