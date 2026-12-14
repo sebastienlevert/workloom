@@ -5,6 +5,7 @@ import { issueAcceptance } from './evidence.mjs';
 const sha = /^[a-f0-9]{40}$/;
 const hash = /^[a-f0-9]{64}$/;
 export const integrationRefreshLimit = 3;
+export const integrationRefreshHold = 'Target or PR base projection did not settle within the integration refresh limit; no write was replayed.';
 export class IntegrationTargetChanged extends Error {}
 export const unlaunchedIntegration = (effect) =>
   effect?.intent?.launchProtocol === 1 && !Object.hasOwn(effect, 'launched') && !Object.hasOwn(effect, 'result');
@@ -72,9 +73,22 @@ export function readBaseIntegrations(journal, itemKey) {
       }
       if (!result || result.status === 'conflicts' && !resolved) pending = row;
     }
-    return { pending, last: records.get(records.size), nextKey: `${prefix}${records.size + 1}` };
+    return { pending, last: records.get(records.size), records: [...records.values()], nextKey: `${prefix}${records.size + 1}` };
   } catch {
     throw new Error('Base integration write is uncertain: incomplete or competing integration records; do not replay.');
+  }
+}
+
+export async function matchesPrTarget({ io, scope, live, target, signal }) {
+  if (!sha.test(target ?? '') || !sha.test(live?.baseSha ?? '')) return false;
+  if (live.baseSha === target) return true;
+  if (!ownsPr(scope, live) || !scope.worktree) return false;
+  try {
+    const behind = await io.isAncestor({ worktree: scope.worktree, fromSha: live.baseSha, toSha: target, signal });
+    return behind && await io.readRemoteRef(scope.base, signal) === target;
+  } catch (error) {
+    if (error.code !== 1 || signal?.aborted) throw error;
+    return false;
   }
 }
 
@@ -85,10 +99,12 @@ export async function assertLiveIntegration({ io, scope, intent, live, signal, a
       throw new Error('Unattributable checkout: the original published PR or its exact head changed.');
     }
     const target = await io.readRemoteRef(scope.base, signal);
-    if (target === intent.baseSha && live.baseSha === target) return live;
-    if (allowAdvance && sha.test(target) && target !== intent.baseSha && live.baseSha === target) {
+    const matches = () => intent.launchProtocol === 1 || allowAdvance
+      ? matchesPrTarget({ io, scope, live, target, signal }) : live.baseSha === target;
+    if (target === intent.baseSha && await matches()) return live;
+    if (allowAdvance && sha.test(target) && target !== intent.baseSha) {
       await io.fetchIntegrationTarget?.({ worktree: scope.worktree, branch: scope.branch, base: scope.base, signal });
-      if (await io.isAncestor({ worktree: scope.worktree,
+      if (await matches() && await io.isAncestor({ worktree: scope.worktree,
         fromSha: intent.baseSha, toSha: target, signal }) &&
         await io.readRemoteRef(scope.base, signal) === target) return live;
     }
