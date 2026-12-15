@@ -94,11 +94,6 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
       }
       const baseline = read('baseline');
       const active = new Set();
-      if (acceptance !== baseline.acceptance) {
-        active.add(retain({ source: 'issue', artifact: issue.nodeId, revision: issue.revision, fingerprint: acceptance,
-          author: issue.revisionAuthor, kind: 'issue', runId: read(`issue-origin:${acceptance}:${issue.revision}`)?.runId ??
-            observeOrigin(`issue-origin:${acceptance}:${issue.revision}`) }));
-      }
       for (const [index, comment] of comments.entries()) {
         if (baseline.comments.includes(commentKeys[index]) || comment.databaseId === planCommentId) continue;
         const marked = directive.test(comment.body);
@@ -112,6 +107,18 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
           ...(kind !== 'evidence' && text && Buffer.byteLength(text) <= contextLimit && { text }) }));
       }
       const rows = entries();
+      // Once a changed issue has been applied, admitted wording is no longer an implicit approval.
+      const trackIssue = acceptance !== baseline.acceptance ||
+        rows.some((row) => row.kind === 'issue' && read(`applied:${row.id}`));
+      let issueObservation;
+      if (trackIssue) {
+        const origin = `issue-origin:${acceptance}:${issue.revision}`;
+        const evidence = { source: 'issue', artifact: issue.nodeId, revision: issue.revision, fingerprint: acceptance,
+          author: issue.revisionAuthor, kind: 'issue', runId: read(origin)?.runId ?? observeOrigin(origin) };
+        issueObservation = retain(evidence);
+        if (!rows.some(({ id }) => id === issueObservation)) rows.push({ id: issueObservation, ...evidence });
+        active.add(issueObservation);
+      }
       const withdrawn = appliedWithdrawals(rows);
       const commentById = new Map(comments.map((comment) => [comment.id, comment]));
       const withdrawals = new Map();
@@ -152,8 +159,8 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
         throw new OwnerContextHold('Applied owner context changed or disappeared: accept the exact withdrawal to reassess without it, or reject the withdrawal to keep it.');
       }
       if (pending.length) throw new OwnerContextHold('Owner context is pending: verify the exact source issue revision or requested owner edit, then accept or reject the named observation.');
-      if (acceptance !== baseline.acceptance && !included.some((row) => row.kind === 'issue')) {
-        throw new OwnerContextHold('The current issue differs from the admitted acceptance; restore it or explicitly reconcile the exact current revision.');
+      if (issueObservation && !included.some(({ id }) => id === issueObservation)) {
+        throw new OwnerContextHold('The current issue revision is not approved; reconcile the exact current revision before dependent work.');
       }
       const ids = included.map(({ id }) => id).sort();
       const text = included.filter((row) => row.text).sort((a, b) => a.id.localeCompare(b.id))

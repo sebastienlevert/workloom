@@ -1555,6 +1555,74 @@ test('#116 context recorded while Build is active is verified before Test or pub
   assert.equal(state.pr.number, 101);
 });
 
+test('#116 issue acceptance reversion requires an exact owner disposition before dependent dispatch', async () => {
+  const journal = memoryJournal();
+  const scope = makeScope();
+  const input = ownerContext({ journal, scope, item: 'run-v2-test', runId: 'run-v2-test' });
+  const { state, realityFactory } = makeFakeReality({ ownerContext: true, runValidation: (state, { suite }) => {
+    if (state.validateCalls === 1) {
+      assert.equal(input.status().find(({ revision }) => revision === 'amended').disposition, 'applied');
+      Object.assign(state.issue, { body: baseline, revision: 'reverted', revisionAuthor: 'other-editor' });
+    }
+    return { ok: true, passed: suite.commands.map(({ label }) => label) };
+  } });
+  const baseline = state.issue.body;
+  let builds = 0, plans = 0, revisedCritiques = 0, reviews = 0;
+  let amended;
+  const { ctx } = makeFakeContext({ scope }, async (_prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) {
+      return { plan: `Plan ${++plans} for ${state.issue.body}`, blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:plan-review:')) {
+      if (plans === 3) revisedCritiques++;
+      return { verdict: 'clean' };
+    }
+    if (label.startsWith('v2:build:')) {
+      builds++;
+      Object.assign(state.issue, { body: 'Verify empty results as part of the acceptance.', revision: 'amended' });
+      await assert.rejects(input.observe(realityFactory()), /Owner context is pending/);
+      amended = input.status().find(({ source, revision }) => source === 'issue' && revision === 'amended');
+      assert.equal(amended.disposition, 'pending');
+      input.decide(amended.id, 'accept');
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:review:')) {
+      reviews++;
+      return { verdict: 'clean' };
+    }
+    assert.fail(`Unexpected worker: ${label}`);
+  });
+  const wf = defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {} });
+  const held = await wf.run(ctx);
+  assert.equal(held.status, 'blocked',
+    `Result ${held.status}; Test=${state.validateCalls}, pushes=${state.pushCalls}, Review=${reviews}; ${held.blocker ?? ''}`);
+  const reverted = input.status().find(({ source, revision }) => source === 'issue' && revision === 'reverted');
+  assert.ok(reverted, `Reverted issue revision was not retained; blocker: ${held.blocker}`);
+  assert.equal(reverted.author, 'other-editor');
+  assert.equal(reverted.disposition, 'pending');
+  assert.equal(input.status().find(({ id }) => id === amended.id).disposition, 'applied');
+  assert.deepEqual([builds, plans, state.validateCalls, state.pushCalls, reviews], [1, 2, 1, 0, 0]);
+
+  input.decide(reverted.id, 'reject');
+  const rejected = await wf.run(ctx);
+  assert.equal(rejected.status, 'blocked', rejected.blocker);
+  assert.deepEqual([builds, plans, state.validateCalls, state.pushCalls, reviews], [1, 2, 1, 0, 0]);
+
+  Object.assign(state.issue, { revision: 'owner-reverted', revisionAuthor: 'alice' });
+  assert.equal((await wf.run(ctx)).status, 'blocked', 'The rejected observation cannot decide a newer revision');
+  const ownerRevision = input.status().find(({ source, revision }) => source === 'issue' && revision === 'owner-reverted');
+  assert.equal(ownerRevision.disposition, 'pending');
+  input.decide(ownerRevision.id, 'accept');
+  const result = await wf.run(ctx);
+  assert.equal(result.status, 'verified-draft', result.blocker);
+  assert.equal(input.status().find(({ id }) => id === ownerRevision.id).disposition, 'applied');
+  assert.deepEqual([builds, plans, revisedCritiques, state.validateCalls, state.pushCalls, state.reviews.length],
+    [1, 3, 3, 2, 1, 1]);
+  assert.equal(state.pr.headSha, HEAD_SHA_1);
+});
+
 test('#116 context after draft creation invalidates same-head Test and review without making a second PR', async () => {
   const { state, realityFactory } = makeFakeReality({ ownerContext: true });
   const journal = memoryJournal();
