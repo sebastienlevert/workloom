@@ -76,6 +76,7 @@ void handle.recoverProvider().then(async (runs) => {
     const next = run.reason ? `held: ${run.reason}` :
       run.result?.status === 'merged' ? 'delivery reconciled as merged.' :
         run.recovery === 'review-successor' ? 'continued the same batch slot at Review.' :
+        run.recovery === 'focused-repair-successor' ? 'continued the same batch slot at focused behavior verification.' :
         run.recovery === 'base-successor' ? 'continued the same batch slot to integrate the verified target.' :
         run.recovery === 'conflict-successor' ? 'continued the same batch slot with the verified existing merge conflict.' :
         run.recovery === 'inspection-successor' ? 'continued the same batch slot to inspect unclassified review findings.' :

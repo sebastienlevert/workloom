@@ -2,6 +2,10 @@ import { correctionClassification } from '../../../../skills/factory/scripts/cor
 import { digest } from '../journal.mjs';
 import { sanitizeText } from './sanitize.mjs';
 
+export const focusedRepairHold = 'Independent focused rejection and success were not verified; no new panel was dispatched.';
+export const focusedRepairKey = (repair, current) => `focused-repair:${digest([repair.candidate, repair.checks, current])}`;
+export const focusedControllerKey = (key) => `${key}:controller-inputs`;
+
 export function focusedRepairReceipt(repair, result, headSha) {
   const findings = repair?.checks ?? [];
   if (!findings.length) return null;
