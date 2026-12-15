@@ -33,7 +33,7 @@ export function passed(attempt, risky) {
   const root = `https://${scope.host ?? 'github.com'}/${scope.repository}`;
   const pr = scope.issue + 5;
   const candidate = { ...target, baseSha: scope.baseSha, pr };
-  const current = { ...candidate, head: attempt.inputs.correct?.head ?? candidate.head };
+  const current = { ...candidate, head: attempt.inputs.correct?.head ?? attempt.inputs.implement?.head ?? candidate.head };
   const id = attempt.attemptId ?? attempt.phase;
   const marker = attempt.planMarker ?? (attempt.privateRecovery ? `${attempt.privateRecovery.runId}:plan` : id.replace(/:draft-plan(?:-\d+)?$/, ':plan'));
   const body = `<!-- workloom:plan:${marker} -->\n## Full plan\nRevision ${id}`;
@@ -52,6 +52,7 @@ export function passed(attempt, risky) {
     critique: { planFingerprint: planHash, accepted: true, source: 'observed plan review' },
     implement: { ...candidate, planFingerprint: attempt.inputs.plan?.fingerprint ?? planHash, branch: scope.branch, draft: true,
       url: `${root}/pull/${pr}`, validation: 'bound check receipt',
+      ...(attempt.ownerPreviousCandidate && { head: attempt.ownerPreviousCandidate.head, sourceAssessment: 'unchanged' }),
       summary: 'Added a README table to help readers choose the right workflow.' },
     validate: { ...current, exitCode: 0, terminalReceipt: 'Verified initial terminal receipt',
       validationPolicySha256: attempt.inputs.triage?.validationPolicySha256 },
@@ -102,7 +103,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders, projectProfile = (profile) => profile,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
   agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens,
-  nativeAssessmentSupport, now } = {}) {
+  nativeAssessmentSupport, now, ownerContextReality, v2VerifyActor, pause } = {}) {
   const path = mkdtempSync(join(process.cwd(), '.workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -143,6 +144,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     peak = Math.max(peak, live(agent.runId).length);
   };
   const getRunDetail = async (runId) => observeDetail({ runId, status: nativeRuns.get(runId)?.status,
+    workflowName: workflow.meta.name,
     terminal: nativeRuns.get(runId)?.terminal,
     startedAt: Date.UTC(2026, 11, 6, 18),
     ...(observePanelCapacity && { approved: panelApproval ?? { maxConcurrentSubagents: limits?.maxConcurrentSubagents ?? 1 } }),
@@ -190,7 +192,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
           log(line) { logs.push(line); },
           session: { ...human, rpc: { eventLog, model }, workflow: { getRunDetail, getRun }, send: sendFollowUp,
             log: async (message) => { finishReports.push(message); } },
-          pause: async (checkpoint) => { throw Object.assign(new Error('Paused'), { code: 'paused', checkpoint }); },
+          pause: pause ?? (async (checkpoint) => { throw Object.assign(new Error('Paused'), { code: 'paused', checkpoint }); }),
           agents: coordinatorAvailable ? { 'workloom-coordinator-v1': { id: 'workflow-restricted-coordinator' } } : {},
           agent: async (prompt, opts) => {
             if (opts.agent) {
@@ -449,7 +451,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     } } : storage;
     workflow = defineDraftWorkflow(journal, undefined, {
       observeDecisionRoute, candidateEvidence: candidateEvidence ?? (async () => 'a'.repeat(64)), observeLens, now,
-      nativeAssessmentSupport: assessmentSupport,
+      nativeAssessmentSupport: assessmentSupport, ownerContextReality,
     });
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       schedulePanels: observePanelCapacity, coordinationEnabled: agentic,
@@ -458,6 +460,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
       capabilityProtocol: capability ? 1 : 0,
       nativeAssessmentSupport: assessmentSupport,
+      ownerContextReality, v2VerifyActor,
       ...(profileReaders ? { profileReaders } : { resolveProfile: async () => projectProfile(profile) }) });
   };
   connect();

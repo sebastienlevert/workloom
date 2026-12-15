@@ -2,6 +2,7 @@ import { digest } from '../journal.mjs';
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
 import { readBaseIntegrations, settleUnlaunchedIntegration, unlaunchedIntegration, verifyOwnedIntegration } from './base-integration.mjs';
 import { deliveryLedger, issueAcceptance, outstandingDelivery, readItemEvidence } from './evidence.mjs';
+import { ownerContext, OwnerContextHold } from '../owner-context.mjs';
 import { inspectSourceRecovery, interruptedBuildKey, noEffectRepairKey, pendingTestExecution, sourcePlanState } from './source-recovery.mjs';
 import { historicalReview, preparedReview, reviewIntentKey, reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
 
@@ -226,8 +227,10 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
   requireEvidence(!pending, `Outstanding native ${pending?.intent.operation} intent has no verified outcome. Do not replay.`, 'unresolved-effect');
   requireEvidence(issue.state === 'open', 'The original issue is no longer open.');
   const originalAcceptance = item && journal.read(`${item.key}:acceptance`);
-  requireEvidence(!originalAcceptance || originalAcceptance.hash === issueAcceptance(issue, scope.issue),
-    'Original issue acceptance changed; reconcile the authorized scope.');
+  const acceptance = issueAcceptance(issue, scope.issue);
+  const changedAcceptance = originalAcceptance && originalAcceptance.hash !== acceptance;
+  if (changedAcceptance) requireEvidence(!automatic && !requestedSourceHead && !prepareRescue &&
+    typeof io.readOwnerContext === 'function', 'Original issue acceptance changed; reconcile the authorized scope.');
     if (requestedSourceHead || prepareRescue) requireEvidence(item && !pr && !rows.length,
       'Owner source adoption is limited to an unpublished item with no delivery effects.');
   if (pr) {
@@ -336,13 +339,28 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
       'The selected rescue or a competing effect requires reconciliation.');
     if (requireSettledEffects) requireEvidence(!observations.length,
       'Competing unsettled effects block automatic recovery.', 'unresolved-effect');
+    let contextRevision;
+    if (changedAcceptance) {
+      try {
+        const projection = await ownerContext({ journal, scope, item: item.key, runId: native.runId }).observe(io, signal, {
+          initialAcceptance: originalAcceptance.hash, planCommentId: journal.read(`${item.key}:plan-publication:${scope.issue}:published`)?.id,
+        });
+        requireEvidence(projection.acceptance === acceptance && projection.revision,
+          'The exact current issue revision could not be verified.');
+        contextRevision = projection.revision;
+      } catch (error) {
+        if (!(error instanceof OwnerContextHold)) throw error;
+        throw new RecoveryHold(error.message);
+      }
+    }
     return { settle, next: source?.next ?? (pr || evidence.outcomes.get(last?.ordinal)?.authored
       ? 'recheck Test and downstream gates' : 'verify Plan or resume its first missing gate, then Build'),
       plan, target, checkpoint, ...((requestedSourceHead || prepareRescue) && {
         ownerProposal: source.checkpoint, rescuePreview: source.preview, rescueBinding: source.binding,
       }),
       stamp: digest([target, checkoutStamp ?? null, plan, checkpoint ?? null, source?.preview ?? null, source?.binding ?? null, last ?? null,
-        evidence.outcomes.get(last?.ordinal) ?? null, pr ? [pr.number, pr.nodeId, pr.headSha, pr.baseSha, pr.isDraft] : null]) };
+        evidence.outcomes.get(last?.ordinal) ?? null, pr ? [pr.number, pr.nodeId, pr.headSha, pr.baseSha, pr.isDraft] : null,
+        ...(contextRevision ? [contextRevision] : [])]) };
   }
   return { settle };
 }
