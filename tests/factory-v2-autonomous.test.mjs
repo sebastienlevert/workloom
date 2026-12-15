@@ -3418,7 +3418,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
             throw new Error(`Unattributable checkout: ${conflictUnexpectedFiles}.`);
           }
           state.baseSha = tip;
-          state.headSha = HEAD_SHA_2;
+          state.headSha = options.baseRefresh.head?.(tip) ?? HEAD_SHA_2;
           return { status: 'merged', baseSha: tip, headSha: state.headSha, conflictFiles: [] };
         },
         ...(options.baseRefresh.witness && { conflictWitness: () => options.baseRefresh.witness(state) }),
@@ -3668,6 +3668,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
       if (options.correctionInspection && label.startsWith('v2:correction-inspection:')) {
         return options.correctionInspection.classify(prompt);
       }
+      if (options.focused && label.startsWith('v2:focused-repair:')) return options.focused(prompt);
       if (label.startsWith('v2:review:')) return cleanReview({
         lensCoverage: native.args.reviewLenses, contextRanges: [], relatedSections: [], contextPage: pageId(prompt),
         risk: { value: 'moderate', recovery: 'Revert the candidate commit.' },
@@ -5336,6 +5337,105 @@ test('#338 provider recovers one settled mixed review and routes only current so
   await assert.rejects(h.finish(ready.successorRunId), (error) => error === stop);
   assert.equal(h.forms.length, 1);
   assert.equal(h.launches.length, 2);
+});
+
+test('#343 controller owns policy and recovers only the exact settled legacy focused check', async (t) => {
+  for (const scenario of ['same candidate', 'target moves', 'bad behavior', 'wrong echo', 'modern rejection', 'changed draft']) await t.test(scenario, async (t) => {
+    const finding = 'P1: Progress can advance without required evidence.';
+    const authored = 'e'.repeat(40), newer = 'f'.repeat(40), base3 = '3'.repeat(40);
+    const classification = { severity: 'P1', kind: 'source', evidenceKind: 'observed', location: 'runtime.mjs:1',
+      impact: 'Required evidence can be skipped', untested: 'Alternate entry points', source: 'Pinned progress gate',
+      observation: 'Transition omits the evidence check', correction: 'Require evidence before transition',
+      check: 'Exercise a rejected transition' };
+    let builds = 0, addresses = 0, verification = 0, reviewed = 0, findingId;
+    const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true,
+      baseRefresh: { reject: () => false, head: (base) => base === base3 ? newer : HEAD_SHA_2 },
+      finalReview: {
+        built() { assert.equal(++builds, 1); },
+        reply(prompt) {
+          if (++reviewed === 1) return { verdict: 'changes_requested', findings: [{ text: finding, lenses: ['engineering'] }],
+            observations: [{ finding, invariant: 'require-progress-evidence', trigger: 'An update arrived without proof',
+              expected: 'Keep the gate closed', observed: 'Transition advances', evidence: 'Trace the progress gate', classification }] };
+          if (verification === 1) return { dispositions: [{ id: 'invalid-legacy-final', status: 'open', evidence: 'not a finding' }] };
+          assert.equal(verification, 3);
+          return { dispositions: [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) => disposition(id)) };
+        },
+      },
+      testRepair: {
+        validate(_issue, _state, params) { return { ok: true, passed: params.suite.commands.map(({ label }) => label) }; },
+        address({ label, state, native }) {
+          assert.equal(++addresses, 1);
+          assert.match(label, /:fix-review$/);
+          const repair = readItemEvidence(h.journal, native.args.repairItem.key).writes.at(-1).correction;
+          [findingId] = repair.checks;
+          const result = buildHead(state, authored);
+          return { ...result, focusedChecks: [{ finding: findingId, before: HEAD_SHA_1, after: authored,
+            entryPoint: 'resume', command: 'node --test resume.test.mjs', failure: 'Unauthorized resume advanced',
+            rejection: 'Unauthorized resume rejected', success: 'Authorized resume advanced' }] };
+        },
+      },
+      focused(prompt) {
+        assert.match(prompt, /controller verifies policy and candidate inputs/);
+        assert.doesNotMatch(prompt, /head\/base\/policy|[a-f0-9]{64}/);
+        const headSha = /Corrected head: ([a-f0-9]{40})\./.exec(prompt)[1];
+        const baseSha = /Target base: ([a-f0-9]{40})\./.exec(prompt)[1];
+        if (++verification === 1) assert.equal(headSha, authored);
+        else if (verification === 2) assert.equal(headSha, HEAD_SHA_2);
+        else assert.equal(headSha, scenario === 'target moves' ? newer : HEAD_SHA_2);
+        return { verified: verification === 1 || verification === 3 && scenario !== 'bad behavior',
+          headSha: verification === 3 && scenario === 'wrong echo' ? authored : headSha, baseSha,
+          checks: [{ finding: findingId, rejection: 'Current unauthorized resume rejected', success: 'Current authorized resume advanced' }] };
+      },
+    });
+    const first = await h.start();
+    const invalidReview = await h.finish(first.runId);
+    assert.match(invalidReview.blocker, /final candidate response lacks valid coverage/);
+    h.moveTarget(BASE_SHA_2);
+    h.reopen();
+    const [reviewRestart] = await h.recoverProvider();
+    assert.equal(reviewRestart.recovery, 'review-successor', reviewRestart.reason);
+    const held = await h.finish(reviewRestart.successorRunId);
+    assert.match(held.blocker, /^Independent focused rejection and success were not verified/);
+    assert.equal(held.headSha, HEAD_SHA_2);
+    assert.equal(reviewed, 3);
+    const { key } = h.runs.get(reviewRestart.successorRunId).args.repairItem;
+    const [modern] = h.journal.keysWithPrefix(`${key}:focused-repair:`).filter((key) =>
+      key.endsWith(':controller-inputs') && h.journal.read(key).current.headSha === HEAD_SHA_2);
+    assert.ok(modern);
+    const legacy = modern.slice(0, -':controller-inputs'.length);
+    if (scenario !== 'modern rejection') {
+      h.journal.claim(legacy, h.journal.read(modern));
+      rmSync(h.journal.pathFor(modern));
+    }
+    if (scenario === 'target moves') h.moveTarget(base3);
+    if (scenario === 'changed draft') h.byIssue.get(227).state.pr.headSha = newer;
+    h.reopen();
+    const [ready] = await h.recoverProvider();
+    if (['modern rejection', 'changed draft'].includes(scenario)) {
+      assert.equal(h.launches.length, 2, ready?.reason);
+      assert.equal(verification, 2);
+      return;
+    }
+    assert.equal(ready.recovery, 'focused-repair-successor', ready.reason);
+    assert.equal(ready.pr, held.pr);
+    assert.deepEqual(ready.pending, [228]);
+    const result = await h.finish(ready.successorRunId);
+    assert.deepEqual(result.repairs, held.repairs);
+    assert.equal(verification, 3);
+    if (['same candidate', 'target moves'].includes(scenario)) {
+      assert.equal(result.status, 'merged', result.blocker);
+      assert.ok(h.journal.keysWithPrefix(`${key}:focused-repair:`).some((key) =>
+        key.endsWith(':controller-inputs:verified') && h.journal.read(key).current.headSha === result.headSha));
+    } else {
+      assert.equal(result.status, 'blocked', result.blocker);
+      assert.equal(reviewed, 3, 'Unverified behavior must not open another panel');
+      h.reopen();
+      await h.recoverProvider();
+      assert.equal(h.launches.length, 3);
+    }
+    assert.equal(h.forms.length, 1);
+    assert.ok(h.journal.read(legacy), 'Preserve the original intent');
+  });
 });
 
 function addForceCommand(h, request) {

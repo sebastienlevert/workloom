@@ -88,6 +88,11 @@ requires current pinned source evidence and the original correction gates;
 missing or contradictory evidence still holds. Provider-ready recovery can
 continue one matching legacy inspection hold on the original draft, without
 changing its budget. Moved targets still require current review evidence.
+For focused repair checks, the controller owns policy/input freshness. The
+independent verifier observes rejection and success on the exact Git candidate,
+not an opaque policy digest. An attributable settled legacy hold after base
+integration can continue once on the same tested draft under this contract.
+An in-flight or failed new-contract verification is not replayed.
 An unresolved finding carried into a fresh sealed Review can be inspected
 alongside new findings when its exact origin is an earlier sealed, unrejected
 Review on the same PR. The origin only proves continuity; repair still needs

@@ -11,6 +11,7 @@ import { conflictObservationHold, integrationRefreshHold, integrationRefreshLimi
   settleObservedConflict, verifyOwnedIntegration } from './base-integration.mjs';
 import { DependencyReadError, publicationReadExhausted } from './reality.mjs';
 import { finalCandidateVerdictHold } from './candidate-review.mjs';
+import { focusedControllerKey, focusedRepairHold, focusedRepairKey } from './corrections.mjs';
 import { correctionAdmission } from '../../../../skills/factory/scripts/correction-admission.mjs';
 import { correctedInspectionKey, inspectionBinding, inspectionHold, inspectionKey, inspectionSelection, repairableReviewSubset,
   settledInspectionRecovery } from './correction-inspection.mjs';
@@ -22,6 +23,7 @@ const idPattern = /^[a-f0-9]{64}$/;
 const sha = /^[a-f0-9]{40}$/;
 export const settledRecoveryKind = (blocker) =>
   blocker === finalCandidateVerdictHold ? 'review' : blocker === integrationRefreshHold ? 'base' :
+    blocker === focusedRepairHold ? 'focused-repair' :
     blocker === conflictObservationHold ? 'conflict' : inspectionHold.test(blocker ?? '') ? 'inspection' :
       blocker === `Could not verify authorized inputs before publication: ${publicationReadExhausted}` ||
       blocker === 'Could not verify authorized inputs before publication: Command timed out after 60000ms: gh' ? 'publication-read' : null;
@@ -653,7 +655,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
           ref: review.publication, signal }), 'The original held review publication could not be verified.');
         witness = { panel: digest(panel), review: digest(review.publication), ...selection,
           ...(settledAttempt && { inspection: digest(binding) }) };
-      } else if (automaticKind === 'publication-read') {
+      } else if (['publication-read', 'focused-repair'].includes(automaticKind)) {
         const io = realityFactory({ ...batch, ...active.scope });
         const local = await io.worktreeState({ ...active.scope, baseSha: result.baseSha, includeDirtyContent: true, signal });
         const prefix = `${item}:test:v1:`;
@@ -667,12 +669,38 @@ export function createBatchController({ session, journal, realityFactory, prepar
               binding.baseSha === result.baseSha && binding.baseTree === local.baseTree &&
               verifiedTestExecution(journal, item, receipt);
           });
-        const publication = `${item}:candidate-publication:${digest([local.headSha, result.baseSha])}`;
         requireEvidence(receipts.length === 1 && local.branch === active.scope.branch &&
-          !local.dirtyFiles.length && !local.conflictFiles.length && !local.mergeHead &&
-          !journal.read(`${publication}:intent`) && !journal.read(`${publication}:outcome`),
-        'The publication read hold lacks settled Test evidence or has a competing publication effect.');
+          !local.dirtyFiles.length && !local.conflictFiles.length && !local.mergeHead,
+        'The hold lacks exact settled Test or clean checkout evidence.');
         witness = { test: digest(receipts[0].receipt), checkout: checkoutFingerprint(local) };
+        if (automaticKind === 'publication-read') {
+          const publication = `${item}:candidate-publication:${digest([local.headSha, result.baseSha])}`;
+          requireEvidence(!journal.read(`${publication}:intent`) && !journal.read(`${publication}:outcome`),
+            'The publication read hold has a competing publication effect.');
+        } else {
+          const write = evidence.writes.at(-1);
+          const outcome = evidence.outcomes.get(write?.ordinal);
+          const repair = write?.correction;
+          const focus = outcome?.focused;
+          const rows = integrations.records.filter(({ intent, result: settled }) =>
+            intent.runId === record.runId && intent.attempt === record.repairItem.attempt && intent.after === write?.ordinal &&
+            intent.pr === result.pr && intent.nodeId === published.nodeId && intent.headSha === focus?.headSha &&
+            intent.baseSha === result.baseSha && settled?.status === 'merged' && settled.headSha === result.headSha);
+          const dispatches = result.correctionDispatches;
+          const prefix = `${item}:focused-repair:`;
+          const intents = repair && journal.keysWithPrefix(prefix).map((key) => ({ key, value: journal.read(key) }))
+            .filter(({ key, value }) => value?.current?.headSha === result.headSha && value.current.baseSha === result.baseSha &&
+              /^[a-f0-9]{64}$/.test(value.current.inputs ?? '') && key === `${item}:${focusedRepairKey(repair, value.current)}`);
+          const intent = intents?.length === 1 && intents[0];
+          requireEvidence(local.headSha === result.headSha && panel?.headSha !== result.headSha && rows.length === 1 &&
+            result.repairs?.remaining > 0 && outcome?.status === 'done' && focus?.headSha === outcome.headSha &&
+            repair?.checks?.length && digest([...repair.checks].sort()) === digest(focus.checks?.map(({ finding }) => finding).sort()) &&
+            focus.baseSha === repair.candidate.baseSha && focus.inputs === repair.candidate.inputs &&
+            dispatches?.verification === 1 && ['source', 'receipt', 'external', 'issue', 'reconciliation'].every((name) => dispatches[name] === 0) &&
+            intent && !journal.read(`${intent.key}:verified`) && !journal.read(focusedControllerKey(intent.key)),
+          'The focused hold is not an exact settled legacy attempt on an integrated repair.');
+          witness = { ...witness, intent: intent.key.slice(item.length + 1), repair: digest(focus) };
+        }
       } else {
         requireEvidence(checkpoint && integrations.pending?.key === checkpoint.key &&
           digest(integrations.pending.intent) === checkpoint.intent, 'Original launched conflict evidence changed.');
@@ -685,7 +713,8 @@ export function createBatchController({ session, journal, realityFactory, prepar
       `The exact held draft changed before automatic ${automaticKind === 'review' ? 'Review' : automaticKind} recovery.`);
       const checked = await verifyRecoveryEffects({ journal, record: { ...record, scope: active.scope }, native: current,
         reality: realityFactory, signal, automatic: !reobserveConflict,
-        requireSettledEffects: reobserveConflict || automaticKind === 'publication-read' || claimKind === 'settled-inspection' });
+        requireSettledEffects: reobserveConflict || ['publication-read', 'focused-repair'].includes(automaticKind) ||
+          claimKind === 'settled-inspection' });
       requireEvidence(!checked.merged && !checked.checkpoint && !pendingBatchForce(journal, batch, active) &&
         !resetBatchFence(journal, batch.id) && readAdmission(active.scope, batch.request)?.runId === record.runId,
       'The original batch or its effects changed before automatic recovery.');
