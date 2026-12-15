@@ -562,6 +562,11 @@ checkout and repository write preflights still apply where required.
   reuse verified bytes. If a completed lookup adds no evidence or findings,
   the reviewer gets one guided reread. If that still adds nothing, Factory
   requests one verdict-only synthesis on the same stage and pinned evidence.
+  Previously supplied patch sections are retained separately from source
+  rereads and take priority within the bounded synthesis window. If any
+  previously supplied section does not fit, the prompt identifies its ID.
+  Section coverage applies to that section; final synthesis still evaluates
+  the complete comparison and its outstanding findings.
   The reviewer must acknowledge the evidence, cover every assigned lens, and
   account for outstanding findings using only controller-issued IDs. A final
   verdict with invalid findings, coverage or dispositions gets one correction

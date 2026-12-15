@@ -8894,6 +8894,51 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
     });
   });
 
+  test('#341 synthesis keeps earlier patch sections across repeated rereads', async (t) => {
+    for (const fileCount of [7, 12]) await t.test(`${fileCount} pinned sections`, async (t) => {
+      const files = Array.from({ length: fileCount }, (_, i) => `part-${String(i + 1).padStart(2, '0')}.mjs`);
+      const patch = files.map((file) => largeFile(file, 'x'.repeat(24_500))).join('');
+      const reality = measuredReality(() => patch, { files });
+      const fx = beginRepairScenario({ modern: true, fixtureJournal: localJournal(t).journal,
+        readDiff: (_state, params) => reality.readDiff(params) });
+      const start = await fx.start({ reviewTopology: 'consolidated' });
+      const lenses = fx.runs.get(start.runId).args.reviewLenses;
+      const sections = Array.from({ length: fileCount }, (_, i) => i + 1);
+      let firstStageTurns = 0, synthesized = 0, stageVerdicts = 0;
+      const out = await fx.run(start, (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        assert.doesNotMatch(label, /:verdict-retry/);
+        const reply = (extra) => sectionClean({ lensCoverage: lenses, contextPage: pageId(prompt), ...extra });
+        if (!label.includes(':section-1:')) {
+          stageVerdicts++;
+          assert.match(prompt, label.includes(':section-final:') ? /complete candidate comparison/ : /not a verdict on the entire candidate/);
+          return reply();
+        }
+        if (++firstStageTurns <= 3) {
+          const requested = [sections.slice(1), [1, 2, 3, 4], sections.slice(-3)][firstStageTurns - 1];
+          return reply({ relatedSections: requested, contextNote: 'Compared the available pinned sections.' });
+        }
+        assert.match(prompt, /Verdict-only synthesis/);
+        assert.match(prompt, /not a verdict on the entire candidate/);
+        const included = [...prompt.matchAll(/^## Exact patch section (\d+):/gm)].map(([, id]) => Number(id)).sort((a, b) => a - b);
+        if (fileCount === 7) {
+          assert.deepEqual(included, sections);
+          assert.doesNotMatch(prompt, /did not fit this synthesis window/);
+        } else {
+          const omitted = sections.filter((id) => !included.includes(id));
+          assert.ok(omitted.length);
+          assert.ok(prompt.includes(`Previously supplied patch section IDs ${omitted.join(', ')} did not fit`));
+          assert.ok(Buffer.byteLength(prompt) < reviewLimits.inlinePromptBytes + 40_000);
+        }
+        synthesized++;
+        return reply();
+      }, { planHandler: candidatePlan224 });
+      assert.equal(out.status, 'verified-draft', out.blocker);
+      assert.equal(synthesized, 1);
+      assert.equal(stageVerdicts, fileCount, 'Every other section and final synthesis still needs a verdict');
+    });
+  });
+
   test('#208 GitHub inventory is host-qualified, exact and complete before evidence is supplied', async (t) => {
     for (const mode of ['valid rename', 'missing page', 'moved head', 'different files', 'delta']) await t.test(mode, async () => {
       let snapshots = 0;
