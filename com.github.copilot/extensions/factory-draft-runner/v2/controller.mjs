@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, normalize, win32 } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readFactoryConfig, resolveCorrectionBudget, validateValidationPolicy } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { factoryStartOptions, normalizeFactoryStart, routeFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
@@ -1636,38 +1637,74 @@ export function createV2ProviderRecovery(options) {
   let pass;
   return () => pass ??= (async () => {
     const { session, journal, signal } = options;
-    if (typeof session.workflow?.listRuns !== 'function' || typeof session.workflow?.getRunDetail !== 'function') return [];
+    const { workflow } = session;
+    if (typeof workflow?.getRun !== 'function' || typeof workflow.getRunDetail !== 'function') return [];
     const limit = 16;
-    const page = await session.workflow.listRuns({ limit });
-    if (!Array.isArray(page?.runs)) throw new RecoveryHold('Host could not verify the session-local Factory runs.');
     const { entries, incomplete } = journal.scanEntries((key) => v2NativeEntry.test(key));
     if (incomplete) throw new RecoveryHold('Factory journal ownership is incomplete; no automatic recovery was dispatched.');
     const owned = new Map();
+    const latest = new Map();
     for (const { key, value } of entries) {
       if (value?.runId && value.scope &&
           key === (key.endsWith(':native') ? attemptNativeKey(v2IssueKey(value.scope), value.attempt) : v2IssueKey(value.scope))) {
         owned.set(value.runId, owned.has(value.runId) ? null : value);
+        const scopeKey = v2IssueKey(value.scope);
+        if (!latest.has(scopeKey) || (latest.get(scopeKey).attempt ?? 1) < (value.attempt ?? 1)) latest.set(scopeKey, value);
       }
     }
-    return (await Promise.all(page.runs.filter((row) => {
-      const request = owned.get(row.runId)?.admission?.request;
-      return row.workflowName === workflowV2Name && request?.sessionId === session.sessionId &&
-        (row.status === 'halted' || row.status === 'completed' && options.recoverSettled && request.batchId &&
-          (!row.result || settledRecoveryKind(row.result.blocker)));
-    })
-      .slice(-limit)
-      .map(async ({ runId, revision, status }) => {
-        const selectedRun = owned.get(runId);
-        const { repository, issue, host } = selectedRun.scope;
+    const page = await Promise.resolve().then(() => workflow.listRuns?.({ limit })).catch(() => undefined);
+    signal?.throwIfAborted();
+    const hints = new Map((Array.isArray(page?.runs) ? page.runs : []).map((row) => [row?.runId, row]));
+    const eligible = (native, request) => native.status === 'halted' ||
+      native.status === 'completed' && options.recoverSettled && request.batchId &&
+      (!native.result || settledRecoveryKind(native.result.blocker));
+    const candidates = [...latest.values()].filter((record) => owned.get(record.runId) === record &&
+      record.admission?.request.sessionId === session.sessionId && !resetRunFence(journal, record.runId));
+    const order = (record) => {
+      const hint = hints.get(record.runId);
+      if (hint && eligible(hint, record.admission.request)) return 0;
+      if (!hint || activeStatus(hint.status)) return 1;
+      return 2;
+    };
+    const observe = async ({ runId, admission: { request } }) => {
+      let failure;
+      for (const wait of [0, 350, 1400]) {
+        if (wait) await delay(wait, undefined, { signal });
+        signal?.throwIfAborted();
         try {
-          if (status === 'completed') {
-            const native = await readRecoveryAttempt(session.workflow, runId, workflowV2Name);
-            if (native.status !== 'completed' || revision !== undefined && native.revision !== revision || native.liveAgentCount !== 0 ||
-                native.result?.status !== 'blocked' || !settledRecoveryKind(native.result.blocker)) return;
+          const row = await workflow.getRun(runId);
+          if (row?.runId !== runId || row.workflowName && row.workflowName !== workflowV2Name) {
+            throw new RecoveryHold('Exact native Factory attempt could not be verified.');
+          }
+          failure = undefined;
+          if (eligible(row, request)) return await readRecoveryAttempt(workflow, runId, workflowV2Name);
+          if (!activeStatus(row.status)) return;
+        } catch (error) {
+          signal?.throwIfAborted();
+          failure = error;
+        }
+      }
+      if (failure) throw new RecoveryHold('Exact native Factory attempt could not be verified.');
+    };
+    return (await Promise.all(candidates.sort((a, b) => order(a) - order(b)).slice(0, limit)
+      .map(async (selectedRun) => {
+        const { runId, admission: { request } } = selectedRun;
+        const { repository, issue, host } = selectedRun.scope;
+        let native;
+        try {
+          native = await observe(selectedRun);
+        } catch (error) {
+          signal?.throwIfAborted();
+          return { runId, status: 'blocked', reason: error.message };
+        }
+        if (!native || !eligible(native, request)) return;
+        try {
+          if (native.status === 'completed') {
+            if (native.liveAgentCount !== 0 || native.result?.status !== 'blocked' || !settledRecoveryKind(native.result.blocker)) return;
             const result = await options.recoverSettled(selectedRun, native, signal);
             return result && { ...result, runId };
           }
-          const result = await handleV2Action({ ...options, automatic: true, selectedRun, listedRevision: revision,
+          const result = await handleV2Action({ ...options, automatic: true, selectedRun, listedRevision: native.revision,
             args: { action: 'resume', runId, repository, issue, host }, invocation: { sessionId: session.sessionId, signal } });
           return { runId, ...result };
         } catch {

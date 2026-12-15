@@ -6371,7 +6371,7 @@ test('#300 Discover reads back the exact interrupted batch publication without r
   assert.equal(state.pushCalls, 0);
 });
 
-test('#241 provider readiness resumes only exact interrupted attempts, once across reconnect and manual resume', async (t) => {
+test('#241/#345 provider readiness finds exact interrupted attempts despite stale discovery and resumes once', async (t) => {
   const workspace = join(process.cwd(), `.factory-recovery-${randomUUID()}`);
   mkdirSync(workspace);
   t.after(() => rmSync(workspace, { recursive: true, force: true }));
@@ -6391,10 +6391,25 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
         runs.set(runId, run);
         return { ...run };
       },
-      async listRuns() { lists++; return { runs: [...runs.values()].map((run) => ({ ...run })) }; },
-      async getRun(id) { return { ...runs.get(id) }; },
+      async listRuns() {
+        lists++;
+        return { runs: [...runs.values()].filter((run) => !run.omitFromList).map((run) =>
+          run.staleList ? { ...run, status: 'running', revision: run.revision - 1 } : { ...run }) };
+      },
+      async getRun(id) {
+        const run = runs.get(id);
+        if (run?.staleExactReads > 0) {
+          run.staleExactReads--;
+          return { ...run, status: 'running' };
+        }
+        return { ...run };
+      },
       async getRunDetail(id) {
         const run = runs.get(id);
+        if (run.transientDetailReads > 0) {
+          run.transientDetailReads--;
+          return { ...run, status: 'running' };
+        }
         return { ...run, runId: run.foreignDetail ? 'foreign' : run.runId, terminal: { failure: run.failure } };
       },
       async resume(id, options) {
@@ -6442,8 +6457,8 @@ test('#241 provider readiness resumes only exact interrupted attempts, once acro
       currentPhase: { title: 'Plan review' }, ...fault });
     return id;
   }
-  const first = await seed(206);
-  const second = await seed(257);
+  const first = await seed(206, { staleList: true });
+  const second = await seed(257, { omitFromList: true, staleExactReads: 1, transientDetailReads: 1 });
   const nonResumable = await seed(260, { canResume: false });
   const live = await seed(261, { liveAgentCount: 1 });
   const unknown = await seed(262, { foreignDetail: true });
