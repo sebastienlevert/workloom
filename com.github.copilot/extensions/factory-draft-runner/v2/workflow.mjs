@@ -885,6 +885,8 @@ export function defineAutonomousWorkflow({
       let planRef;
       let contextPlan;
       let activeContext = null;
+      const contextSourceKey = () => contextPlan && activeContext?.revision &&
+        `context-source:${activeContext.revision}:${contextPlan.planRevision}:${contextPlan.baseSha}`;
       const readOwnerContext = async () => {
         try {
           return await ownerInput.observe(reality, ctx.signal, {
@@ -2762,7 +2764,25 @@ export function defineAutonomousWorkflow({
           }
         }
 
+        const sourceContext = contextSourceKey();
+        if (sourceContext && !candidateRead(sourceContext) && !noCandidate && isCleanCheckout(wt) &&
+            !['resolve-conflicts', 'resume-source'].includes(nextTask)) {
+          nextTask = 'reassess-context';
+          taskDetails = 'Verify and complete the revised Plan on the exact existing candidate before Test.';
+        }
+
         if (nextTask) {
+          const reassessingContext = nextTask === 'reassess-context';
+          const priorContextCheckout = reassessingContext && checkoutFingerprint(wt);
+          const priorContextHead = wt.headSha;
+          const verifyContextSource = (result, observed) => {
+            if (reassessingContext && result?.done === true &&
+                (result.sourceHead !== observed.headSha || result.partial === true || !isCleanCheckout(observed) ||
+                 result.sourceAssessment !== (observed.headSha === priorContextHead ? 'unchanged' : 'updated') ||
+                 observed.headSha === priorContextHead && checkoutFingerprint(observed) !== priorContextCheckout)) {
+              candidateHold('Source reassessment did not verify the exact revised candidate; do not replay or validate.');
+            }
+          };
           const correction = nextTask === 'fix-review' && repairAdmission?.receipt;
           if (correction) {
             const currentInputs = await readInputs();
@@ -3058,6 +3078,7 @@ export function defineAutonomousWorkflow({
                 !await reality.verifyIntegrationCommit({ ...checkout, intent: resolvingIntegration.intent, headSha }))) {
               candidateHold('Owned base integration write is uncertain: Address did not produce an attributable clean resolution with both recorded parents; do not replay or refund.');
             }
+            verifyContextSource(workerResult, wt);
             recordSource(sourceClaim, wt, status, focusedRepairReceipt(correction, workerResult, wt.headSha));
             if (resolvingIntegration) {
               if (!journal.claim(`${resolvingIntegration.key}:resolved`, { intent: sourceClaim.integration, ordinal, headSha })) {
@@ -3077,6 +3098,7 @@ export function defineAutonomousWorkflow({
             if (!existingPr) {
               await requireUnchangedCheckout(wt, baseSha, 'source dispatch');
               if (needsPlan) acceptedPlan = planReview.verify(await planInputs(baseSha));
+              if (ownerInput) await ensureAcceptance();
               ctx.signal?.throwIfAborted();
               legacyWrite = { ordinal: (legacyWrite?.ordinal ?? -1) + 1, label, headSha: wt.headSha,
                 headTree: wt.headTree, baseTree: wt.baseTree, authored, checkout: checkoutFingerprint(wt),
@@ -3093,6 +3115,7 @@ export function defineAutonomousWorkflow({
               if (status !== 'done' && checkoutFingerprint(wt) !== legacyWrite.checkout) {
                 candidateHold('Checkout changed without an attributable source outcome; reconcile the claimed source batch.');
               }
+              verifyContextSource(workerResult, wt);
               const focused = focusedRepairReceipt(correction, workerResult, wt.headSha);
               recordSource(legacyWrite, wt, status, focused);
               if (!journal && correction) localRepairs.push({ ...correction, status, focused });
@@ -3113,6 +3136,14 @@ export function defineAutonomousWorkflow({
                 }
                 workerResult = recorded.result;
               } else {
+                if (reassessingContext && pr) {
+                  const live = await reality.readPr(pr.number, ctx.signal);
+                  if (live?.state !== 'open' || live.nodeId !== pr.nodeId || live.headSha !== pr.headSha ||
+                      live.isDraft !== pr.isDraft || !ownsCandidatePr(live)) {
+                    candidateHold('The original PR changed before revised source assessment.');
+                  }
+                }
+                if (ownerInput) await ensureAcceptance();
                 if (journal && !journal.claim(key, { task: nextTask, headSha, baseSha, feedbackVersions,
                   ...(correction && { correction }) })) {
                   candidateHold('Legacy corrective write is uncertain.');
@@ -3123,11 +3154,13 @@ export function defineAutonomousWorkflow({
                 if (wt.branch !== scope.branch || workerResult?.done !== true && checkoutFingerprint(wt) !== beforeCheckout) {
                   candidateHold('Legacy worker changed the checkout without an attributable source outcome.');
                 }
+                verifyContextSource(workerResult, wt);
                 const focused = focusedRepairReceipt(correction, workerResult, wt.headSha);
                 if (!journal && correction) localRepairs.push({ ...correction, status: 'settled', focused });
                 journal?.claim(`${key}:outcome`, { checkout: checkoutFingerprint(wt), ...(focused && { focused }), result: workerResult && {
                   done: workerResult.done, conflict: workerResult.conflict, blocked: workerResult.blocked,
                   summary: boundedText(workerResult.summary), reason: boundedText(workerResult.reason),
+                  ...(reassessingContext && { sourceAssessment: workerResult.sourceAssessment }),
                 } });
                 await reality.verifyWorktree(checkout);
               }
@@ -3223,11 +3256,15 @@ export function defineAutonomousWorkflow({
             consumeIteration('no-commits-ahead');
             continue;
           }
+          if (sourceContext && workerResult.done === true && (isBuild || reassessingContext) && !candidateRead(sourceContext)) {
+            candidateClaim(sourceContext, { headSha, assessment: reassessingContext ? workerResult.sourceAssessment : 'built' });
+          }
           nextTask = null;
           taskDetails = '';
         }
 
         // 3c. Dedicated Test phase (deterministic local validation)
+        if (sourceContext && !candidateRead(sourceContext)) continue;
         if (!pr && !hasAuthoredCandidate(wt)) {
           throw new PlanHold('checkout', 'No attributable authored candidate exists to validate or publish.');
         }
@@ -3276,6 +3313,7 @@ export function defineAutonomousWorkflow({
         if (prePushSync.status === 'merged' || headSha !== validatedHead || baseSha !== validatedBase) {
           if (prePushSync.status === 'merged') logIntegratedBase();
           if (activeContext?.revision && contextPlan?.baseSha !== baseSha) await refreshContextPlan(baseSha);
+          if (contextSourceKey() && !candidateRead(contextSourceKey())) continue;
           await reevaluateIntegratedPlan(baseSha, pr);
           const postMergeVal = await testCandidate(item || !existingPr ? observedCheckout : await readCheckout(baseSha), headSha, baseSha);
           if (!postMergeVal.ok) {

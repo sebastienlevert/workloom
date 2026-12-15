@@ -104,27 +104,38 @@ native form records supplemental context without interrupting a worker. Use
 `action: "context-status"` with the same selectors to distinguish receipt,
 rejection, pending decisions, and application. To decide an exact pending
 revision, use `context` with its `contextId`; never select for the owner.
+Completed deterministic draft runs cannot consume new context. Context holds
+stay resumable on the original run within its existing correction budget.
 
 On GitHub, the admitted actor can add or edit a source-issue comment.
 `Factory context:` identifies supplemental context; other nonempty owner
 comments need a decision on the exact revision before dependent work.
-Factory checks the revision author and treats third-party comments as evidence
-only. At startup, it skips only revisions known to precede the run's start
+Factory checks the revision author. Third-party revisions are evidence only;
+an owner edit of someone else's comment requires an exact decision. At startup,
+Factory skips only revisions known to precede the run's start
 second. If an applied context comment changes
 or disappears, Factory holds dependent work until the owner decides on that
 exact withdrawal. Rejecting it keeps the applied context; accepting it
 requires a revised Plan before the withdrawal is applied. Direct changes to
 the source issue require a decision on the observed revision, including when
 an edit restores the admitted wording after an acceptance change was applied.
-A return to previously accepted wording needs a new decision even if the
-provider reports the same revision timestamp and editor.
+A restoration cannot dispose of pending context. Explicitly dismiss a stale
+observation that no longer applies. Restoring a withdrawn comment or returning
+to previously accepted issue wording needs a new decision even if the provider
+reports the same revision timestamp and editor.
 A rejected revision cannot drive dependent work. To change the
 original issue, edit it there; the form can bind a requested change to `issueBodyHash`
 (SHA-256 of the exact UTF-8 body). Factory reads it back, not overwrites it.
+Once applied, the hash remains historical evidence and does not gate later issue
+edits. Session updates retain their receipt order. To consolidate applied
+session context, supply a replacement summary and the exact applied receipt IDs
+in the native form. Factory retains the old receipts and reassesses the summary.
 
 A pending Plan edit includes the exact original comment and proposed content.
 Edit that same comment and resume the run; do not create a new Plan. Factory
-verifies and records application before dispatching dependent work. The
+verifies and records application before dispatching dependent work. On an
+existing candidate, its source owner assesses the revised Plan and completes
+any required changes on the same candidate before fresh gates. The
 deterministic draft runner, including runs using a coordinator, needs its
 feedback loop and, once a candidate exists, its separate
 validation gate. Context cannot grant additional scope, policy, budget, or

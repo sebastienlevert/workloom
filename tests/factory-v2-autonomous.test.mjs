@@ -1539,7 +1539,19 @@ test('#116 context recorded while Build is active is verified before Test or pub
       state.commitsAhead = 1;
       return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
     }
+    if (label.startsWith('v2:address:')) {
+      assert.match(prompt, /check pagination/);
+      assert.equal(state.validateCalls, 0);
+      assert.equal(state.pushCalls, 0);
+      assert.equal(state.headSha, HEAD_SHA_1);
+      assert.equal(input.status().find(({ id }) => id === receipt.id).disposition, 'applied');
+      state.headSha = HEAD_SHA_2;
+      state.commitsAhead = 2;
+      return { done: true, summary: 'Implemented pagination on the original branch.', blocked: false, reason: '',
+        sourceAssessment: 'updated', sourceHead: HEAD_SHA_2 };
+    }
     if (label.startsWith('v2:review:')) {
+      assert.equal(state.headSha, HEAD_SHA_2, 'Test and review must follow the required source revision');
       assert.equal(input.status().find(({ id }) => id === receipt.id).disposition, 'applied');
       return { verdict: 'clean' };
     }
@@ -1553,6 +1565,37 @@ test('#116 context recorded while Build is active is verified before Test or pub
   assert.equal(state.validateCalls, 1);
   assert.equal(state.pushCalls, 1);
   assert.equal(state.pr.number, 101);
+  assert.equal(state.pr.headSha, HEAD_SHA_2);
+});
+
+test('#116 v2 rejects a stale source assessment before Test or publication', async () => {
+  const { state, realityFactory } = makeFakeReality({ ownerContext: true });
+  const journal = memoryJournal();
+  const scope = makeScope();
+  const input = ownerContext({ journal, scope, item: 'run-v2-test', runId: 'run-v2-test' });
+  let built = false;
+  const { ctx } = makeFakeContext({ scope }, async (_prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return {
+      plan: built ? 'Implement corrected empty results.' : 'Implement the issue.', blocked: false, reason: '',
+    };
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean' };
+    if (label.startsWith('v2:build:')) {
+      built = true;
+      input.receive('Correct empty results on this candidate.');
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return doneWriting;
+    }
+    if (label.endsWith(':reassess-context')) return {
+      ...doneWriting, sourceHead: HEAD_SHA_2, sourceAssessment: 'updated',
+    };
+    assert.fail(`Unexpected worker: ${label}`);
+  });
+  const result = await defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {} }).run(ctx);
+  assert.equal(result.status, 'blocked', result.blocker);
+  assert.match(result.blocker, /source reassessment did not verify the exact revised candidate/i);
+  assert.equal(state.headSha, HEAD_SHA_1);
+  assert.deepEqual([state.validateCalls, state.pushCalls, state.reviews.length], [0, 0, 0]);
 });
 
 test('#116 issue acceptance reversion requires an exact owner disposition before dependent dispatch', async () => {
@@ -1588,6 +1631,9 @@ test('#116 issue acceptance reversion requires an exact owner disposition before
       state.commitsAhead = 1;
       return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
     }
+    if (label.endsWith(':reassess-context')) return {
+      done: true, sourceHead: state.headSha, sourceAssessment: 'unchanged',
+    };
     if (label.startsWith('v2:review:')) {
       reviews++;
       return { verdict: 'clean' };
@@ -1626,7 +1672,9 @@ test('#116 issue acceptance reversion requires an exact owner disposition before
 test('#116 issue acceptance reversion with colliding provider metadata requires a new decision', async () => {
   const a = { body: 'Verify empty results.', revision: '2026-12-14T12:00:01Z', revisionAuthor: 'other-editor' };
   const b = { ...a, body: 'Verify cursor pagination instead.' };
-  const h = deliveryHarness({ ownerContext: true, endpoint: 'draft', runValidation(state, { suite }) {
+  const h = deliveryHarness({ ownerContext: true, endpoint: 'draft', reassessContext: (state) => ({
+    done: true, sourceHead: state.headSha, sourceAssessment: 'unchanged',
+  }), runValidation(state, { suite }) {
     const next = [a, b, a][state.validateCalls - 1];
     if (next) Object.assign(state.issue, next);
     return { ok: true, passed: suite.commands.map(({ label }) => label) };
@@ -1696,6 +1744,11 @@ test('#116 context after draft creation invalidates same-head Test and review wi
       state.headSha = HEAD_SHA_1;
       state.commitsAhead = 1;
       return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
+    }
+    if (label.endsWith(':reassess-context')) {
+      assert.equal(state.pr.nodeId, originalPr);
+      assert.equal(state.validateCalls, 1);
+      return { done: true, sourceHead: state.headSha, sourceAssessment: 'unchanged' };
     }
     if (label.startsWith('v2:review:')) {
       if (firstReview) {
@@ -1794,6 +1847,9 @@ test('#116 published Plan needs exact same-comment owner readback before the nat
       state.commitsAhead = 1;
       return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
     }
+    if (label.endsWith(':reassess-context')) return {
+      done: true, sourceHead: state.headSha, sourceAssessment: 'unchanged',
+    };
     if (label.startsWith('v2:review:')) return { verdict: 'clean' };
     assert.fail(`Unexpected worker: ${label}`);
   });
@@ -3601,7 +3657,7 @@ test('#277 the real finite executor reports a deadline without treating it as an
   assert.equal(result.timeoutMs, 30);
 });
 
-function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, candidateRisk, ...overrides } = {}) {
+function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, candidateRisk, reassessContext, ...overrides } = {}) {
   const events = [];
   const entries = new Map(), runs = new Map();
   const journal = fixtureJournal ?? memoryJournal(entries);
@@ -3667,6 +3723,7 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
         contextRanges: [], relatedSections: [], contextPage: pageId(prompt),
         risk: { value: candidateRisk?.(label) ?? 'moderate', recovery: 'Revert the candidate commit.' },
       });
+      if (label.endsWith(':reassess-context') && reassessContext) return reassessContext(state);
       assert.fail('Unexpected candidate mutation worker ' + label);
     });
     Object.assign(ctx, { session, runId: native.runId, signal });

@@ -28,10 +28,20 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
   const retain = (evidence) => {
     const observation = { target, ...evidence };
     const id = digest(observation);
-    if (!read(`observation:${id}`)) record(`observation:${id}`, observation);
+    if (!read(`observation:${id}`)) {
+      if (evidence.text) {
+        for (let index = 0; ; index++) {
+          const key = `sequence:${index}`;
+          const receipt = read(key);
+          if (receipt === id || !receipt && (journal.claimAtomic?.(prefix + key, id) ?? journal.claim(prefix + key, id))) break;
+          if (!receipt && read(key) === id) break;
+        }
+      }
+      record(`observation:${id}`, observation);
+    }
     return id;
   };
-  const resolution = (id) => read(`decision:${id}`)?.selection;
+  const resolution = (id) => read(`dismissed:${id}`) ? 'reject' : read(`decision:${id}`)?.selection;
   const appliedWithdrawals = (rows) => new Map(rows
     .filter((row) => row.kind === 'withdrawal' && read(`applied:${row.id}`))
     .map((row) => [row.withdraws, row.id]));
@@ -41,26 +51,42 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
   };
   const hasRevision = (id) => hash.test(id) && read(`observation:${id}`);
   const api = {
-    receive(text, issueBodyHash, actorId) {
+    receive(text, issueBodyHash, actorId, replaceContextIds) {
       assert(typeof text === 'string' && text.trim() && Buffer.byteLength(text) <= 4000,
         'Submit bounded supplemental context in the native owner form.');
       assert(issueBodyHash === undefined || hash.test(issueBodyHash), 'Invalid requested issue body fingerprint.');
-      const id = retain({ source: 'session', artifact: runId, revision: digest([text, issueBodyHash ?? null]),
+      let replaces;
+      if (replaceContextIds !== undefined) {
+        if (!Array.isArray(replaceContextIds) || !replaceContextIds.length || replaceContextIds.length > 128 ||
+            new Set(replaceContextIds).size !== replaceContextIds.length ||
+            replaceContextIds.some((id) => typeof id !== 'string' || hasRevision(id)?.source !== 'session' || !read(`applied:${id}`))) {
+          throw new OwnerContextHold('Consolidation must name exact applied session receipt IDs in this Factory item.');
+        }
+        replaces = replaceContextIds.toSorted();
+      }
+      const id = retain({ source: 'session', artifact: runId,
+        revision: digest(replaces ? [text, issueBodyHash ?? null, replaces] : [text, issueBodyHash ?? null]),
         fingerprint: digest(text), author: scope.actor, runId, kind: 'supplement', text,
-        ...(issueBodyHash && { issueBodyHash }), ...(Number.isSafeInteger(actorId) && { actorId }) });
+        ...(issueBodyHash && { issueBodyHash }), ...(Number.isSafeInteger(actorId) && { actorId }), ...(replaces && { replaces }) });
       return { id, receipt: 'received', disposition: disposition({ id, kind: 'supplement' }) };
     },
     decisionInfo(id) {
       const row = hasRevision(id);
       if (!row || row.kind === 'evidence') throw new OwnerContextHold('No eligible exact context revision in this run.');
       return { source: row.source, artifact: row.artifact, revision: row.revision, fingerprint: row.fingerprint,
-        author: row.author, ...(row.withdraws && { withdraws: row.withdraws }) };
+        author: row.author, ...(row.withdraws && { withdraws: row.withdraws }),
+        ...(read(`inactive:${id}`) && { inactive: true }) };
     },
     decide(id, selection) {
       const row = hasRevision(id);
-      if (!row || row.kind === 'evidence' || !['accept', 'reject'].includes(selection) ||
+      if (!row || row.kind === 'evidence' || !['accept', 'reject', 'dismiss'].includes(selection) ||
           read(`applied:${id}`) || read(`superseded:${id}`)) {
         throw new OwnerContextHold('Context decision is not eligible for that exact revision.');
+      }
+      if (selection === 'dismiss') {
+        if (!read(`inactive:${id}`)) throw new OwnerContextHold('Dismissal requires an observed inactive revision.');
+        if (!read(`dismissed:${id}`)) record(`dismissed:${id}`, { actor: scope.actor, runId });
+        return { id, receipt: 'received', disposition: 'rejected' };
       }
       const previous = resolution(id);
       if (previous && previous !== selection) throw new OwnerContextHold('A conflicting disposition was already recorded for this revision.');
@@ -74,6 +100,9 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
         id: row.id, source: row.source, revision: row.revision, fingerprint: row.fingerprint, author: row.author,
         ...(row.source !== 'session' && { artifact: row.artifact }),
         ...(row.withdraws && { withdraws: row.withdraws }),
+        ...(row.restores && { restores: row.restores }),
+        ...(row.replaces && { replaces: row.replaces }),
+        ...(read(`inactive:${row.id}`) && { inactive: true }),
         ...(withdrawn.has(row.id) && { withdrawnBy: withdrawn.get(row.id) }),
         disposition: disposition(row),
       }));
@@ -94,18 +123,27 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
       const baseline = read('baseline');
       const cutoff = baseline.cutoff === undefined ? startCutoff : baseline.cutoff;
       const active = new Set();
+      const priorRows = entries();
+      const withdrawn = appliedWithdrawals(priorRows);
       for (const [index, comment] of comments.entries()) {
         if (comment.databaseId === planCommentId ||
             historical(comment.revision, cutoff) && baseline.comments.includes(commentKeys[index])) continue;
         const marked = directive.test(comment.body);
-        const owner = sameActor(comment.author, scope.actor) && sameActor(comment.revisionAuthor, scope.actor);
+        const owner = sameActor(comment.revisionAuthor, scope.actor);
+        const ownComment = sameActor(comment.author, scope.actor);
         const text = comment.body.replace(directive, '').trim();
-        const kind = owner && text ? (marked ? 'supplement' : 'unclassified')
-          : text && sameActor(comment.author, scope.actor) && !comment.revisionAuthor ? 'unattributed' : 'evidence';
+        const kind = owner && text ? (marked && ownComment ? 'supplement' : 'unclassified')
+          : text && ownComment && !comment.revisionAuthor ? 'unattributed' : 'evidence';
         const seen = `comment-origin:${commentKeys[index]}`;
-        active.add(retain({ source: 'comment', artifact: comment.id, revision: comment.revision, fingerprint: digest(comment.body),
-          author: comment.revisionAuthor, kind, runId: read(seen)?.runId ?? observeOrigin(seen),
-          ...(kind !== 'evidence' && text && Buffer.byteLength(text) <= contextLimit && { text }) }));
+        const evidence = { source: 'comment', artifact: comment.id, revision: comment.revision, fingerprint: digest(comment.body),
+          author: comment.revisionAuthor, kind, runId: observeOrigin(seen),
+          ...(kind !== 'evidence' && text && Buffer.byteLength(text) <= contextLimit && { text }) };
+        let id = retain(evidence);
+        while (withdrawn.has(id)) {
+          const restores = withdrawn.get(id);
+          id = retain({ ...evidence, kind: 'unclassified', restores, runId: observeOrigin(`${seen}:restored:${restores}`) });
+        }
+        active.add(id);
       }
       const rows = entries();
       // Once a changed issue has been applied, admitted wording is no longer an implicit approval.
@@ -113,7 +151,7 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
         rows.some((row) => row.kind === 'issue' && read(`applied:${row.id}`));
       const issueEvidence = { source: 'issue', artifact: issue.nodeId, revision: issue.revision, fingerprint: acceptance,
         author: issue.revisionAuthor, kind: 'issue' };
-      const epoch = observeIssueEpoch(trackIssue ? digest(issueEvidence) : null);
+      const epoch = observeIssueEpoch(issueEvidence);
       let issueObservation;
       if (trackIssue) {
         const evidence = { ...issueEvidence, ...epoch };
@@ -121,7 +159,6 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
         if (!rows.some(({ id }) => id === issueObservation)) rows.push({ id: issueObservation, ...evidence });
         active.add(issueObservation);
       }
-      const withdrawn = appliedWithdrawals(rows);
       const commentById = new Map(comments.map((comment) => [comment.id, comment]));
       const withdrawals = new Map();
       for (const row of rows) {
@@ -132,13 +169,18 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
       }
       const included = [];
       const pending = [];
+      const bodyHash = byteHash(Buffer.from(issue.body));
+      const waitingForEdit = (row) => row.issueBodyHash && !read(`applied:${row.id}`) && row.issueBodyHash !== bodyHash;
+      const replaced = new Set(rows.filter((row) => row.replaces && resolution(row.id) !== 'reject' && !waitingForEdit(row))
+        .flatMap((row) => row.replaces));
       for (const row of rows) {
         if (row.kind === 'withdrawal') {
           if (withdrawn.get(row.withdraws) === row.id) included.push(row);
           continue;
         }
         const decision = resolution(row.id);
-        if (row.kind === 'evidence' || decision === 'reject' || read(`superseded:${row.id}`) || withdrawn.has(row.id)) continue;
+        if (row.kind === 'evidence' || decision === 'reject' || read(`superseded:${row.id}`) ||
+            withdrawn.has(row.id) || replaced.has(row.id)) continue;
         if (row.source === 'comment' && read(`applied:${row.id}`)) {
           const withdrawal = observeWithdrawal(row, commentById.get(row.artifact), active.has(row.id), withdrawals.get(row.id) ?? []);
           if (withdrawal) {
@@ -150,11 +192,14 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
           }
         }
         if (row.source !== 'session' && !active.has(row.id)) {
-          if (!read(`applied:${row.id}`)) record(`superseded:${row.id}`, { reason: 'Not in the live issue projection.' });
+          if (!read(`applied:${row.id}`)) {
+            if (!read(`inactive:${row.id}`)) record(`inactive:${row.id}`, true);
+            pending.push(row);
+          }
           continue;
         }
         if (row.kind !== 'supplement' && decision !== 'accept' || row.kind !== 'issue' && !row.text ||
-            row.issueBodyHash && row.issueBodyHash !== byteHash(Buffer.from(issue.body))) pending.push(row);
+            waitingForEdit(row)) pending.push(row);
         else included.push(row);
       }
       if (pending.some((row) => row.kind === 'withdrawal')) {
@@ -165,7 +210,13 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
         throw new OwnerContextHold('The current issue revision is not approved; reconcile the exact current revision before dependent work.');
       }
       const ids = included.map(({ id }) => id).sort();
-      const text = included.filter((row) => row.text).sort((a, b) => a.id.localeCompare(b.id))
+      const order = new Map();
+      for (let index = 0, id; (id = read(`sequence:${index}`)); index++) order.set(id, index);
+      const textual = included.filter((row) => row.text);
+      if (textual.filter(({ id }) => !order.has(id)).length > 1) {
+        throw new OwnerContextHold('The saved context order is ambiguous. Consolidate applied session observations or reject pending observations before reassessment.');
+      }
+      const text = textual.sort((a, b) => (order.get(a.id) ?? -1) - (order.get(b.id) ?? -1))
         .map((row) => `Context ${row.id} (${row.source}):\n${sanitizeText(row.text)}`).join('\n\n');
       if (Buffer.byteLength(text) > contextLimit) throw new OwnerContextHold('Owner context exceeds the bounded reassessment; reject or consolidate observations first.');
       const revision = ids.length || read('reassessment-started') ? digest([acceptance, issue.revision, ids]) : null;
@@ -218,20 +269,19 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
   };
   return api;
 
-  function observeIssueEpoch(identity) {
+  function observeIssueEpoch(evidence) {
     // Provider timestamps can collide. Only consecutive observations of the same issue evidence may share a decision.
     // Older receipts without transition history cannot establish that ordering.
+    const identity = digest(evidence);
     let epoch = 0, previous, next;
     while ((next = read(`issue-transition:${epoch}`))) {
       previous = next;
       epoch++;
     }
     if (previous?.identity === identity) return { epoch: epoch - 1, runId: previous.runId };
-    if (!previous && identity === null) return;
-
-    // Record transitions back to the untracked baseline too, so a later return cannot reuse an unapplied decision.
+    // Record the baseline transition even when it needs no decision.
     const key = `issue-transition:${epoch}`;
-    const receipt = { identity, runId };
+    const receipt = { identity, runId, evidence };
     const claimed = journal.claimAtomic?.(prefix + key, receipt) ?? journal.claim(prefix + key, receipt);
     const current = claimed ? receipt : read(key);
     if (current?.identity !== identity) {
@@ -257,8 +307,10 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
   }
 
   function observeOrigin(key) {
+    const existing = read(key);
+    if (existing) return existing.runId;
     const receipt = { runId };
-    if (!journal.claim(prefix + key, receipt)) return read(key).runId;
+    if (!(journal.claimAtomic?.(prefix + key, receipt) ?? journal.claim(prefix + key, receipt))) return read(key).runId;
     return runId;
   }
 }

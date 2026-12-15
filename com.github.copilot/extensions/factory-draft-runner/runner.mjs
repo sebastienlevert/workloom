@@ -310,10 +310,14 @@ function validateReceipt(attempt, result) {
     'verify-recovered-plan': () => exact(['commentId', 'fingerprint', 'acceptanceSha256']) &&
       r.commentId === inputs.plan.commentId && r.fingerprint === inputs.plan.fingerprint &&
       r.acceptanceSha256 === inputs.plan.acceptanceSha256,
-    implement: () => exact(['pr', 'url', 'head', 'planFingerprint', 'branch', 'draft', 'validation', 'validationState', 'summary']) &&
+    implement: () => exact(['pr', 'url', 'head', 'planFingerprint', 'branch', 'draft', 'validation', 'validationState', 'summary',
+      ...(attempt.ownerPreviousCandidate ? ['sourceAssessment'] : [])]) &&
       positive(r.pr) && r.url === `${githubRoot(scope)}/pull/${r.pr}` &&
       sha(r.head) && r.planFingerprint === inputs.plan.fingerprint && r.branch === scope.branch &&
-      r.draft === true && bounded(r.validation, 512) && r.validationState === validationState,
+      r.draft === true && bounded(r.validation, 512) && r.validationState === validationState &&
+      (!attempt.ownerPreviousCandidate || (
+        r.pr === attempt.ownerPreviousCandidate.pr && r.url === attempt.ownerPreviousCandidate.url &&
+        r.sourceAssessment === (r.head === attempt.ownerPreviousCandidate.head ? 'unchanged' : 'updated'))),
     validate: () => validated() || defect(),
     review: () => exact(['pr', 'head', 'source', 'clean', 'finding', 'feedback', 'advisory', 'panel',
       ...(attempt.coordination ? ['repairOptions'] : [])]) && reviewResult() && validRepairOptions(),
@@ -415,6 +419,7 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof, validationPr
   if (phase.priorFindings?.length) attempt.priorFindings = phase.priorFindings;
   if (phase.ownerContext) attempt.ownerContext = phase.ownerContext;
   if (phase.ownerPreviousPlan) attempt.ownerPreviousPlan = phase.ownerPreviousPlan;
+  if (phase.ownerPreviousCandidate) attempt.ownerPreviousCandidate = phase.ownerPreviousCandidate;
   if (panelIntake && ['review', 're-review'].includes(phase.id)) attempt.panelIntake = panelIntake;
   attempt.binding = digest(attempt);
   return attempt;
@@ -612,11 +617,33 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     planInputs();
     if (!(yield* advance())) return;
   } else if (!binding.implementRecovery) yield pass('triage');
+  function* reassessTriage() {
+    if (consumed >= maximum) return yield loopHold('plan', 'The original correction budget cannot accommodate another owner-context Plan.');
+    const gates = ({ validationMode, validationInvocation, validationPolicySha256, deliveryPolicy, panelPolicy, privateBase }) =>
+      [validationMode, validationInvocation, validationPolicySha256, deliveryPolicy, panelPolicy,
+        privateBase?.access, privateBase?.destination, privateBase?.policy, privateBase?.dependencies];
+    const admitted = digest(gates(inputs.triage));
+    consumed++;
+    revision++;
+    for (const key of ['draft-plan', 'draft-critique']) {
+      delete inputs[key];
+      privateState.producing.delete(key);
+    }
+    yield pass('triage', revision);
+    if (digest(gates(inputs.triage)) !== admitted) {
+      return yield loopHold('triage', 'Owner context cannot change the admitted validation, review, delivery policy, or base.');
+    }
+    return true;
+  }
+
   function* planLoop() {
   while (!binding.implementRecovery) {
     planInputs();
     if (revision !== recovery?.revision) {
-      yield pass('draft-plan', revision);
+      if ((yield pass('draft-plan', revision)) === 'owner-context-replan') {
+        if (!(yield* reassessTriage())) return;
+        continue;
+      }
       if (privateState.writerHold) {
         return yield loopHold('draft-plan', writerBlocked);
       }
@@ -689,14 +716,7 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     const contextDecision = yield { ...pass('plan', ++publications),
       ...(privateState.ownerPreviousPlan && { ownerPreviousPlan: privateState.ownerPreviousPlan }) };
     if (contextDecision === 'owner-context-replan') {
-      if (consumed >= maximum) return yield loopHold('plan', 'The original correction budget cannot accommodate another owner-context Plan.');
-      consumed++;
-      revision++;
-      delete inputs['draft-plan'];
-      delete inputs['draft-critique'];
-      privateState.producing.delete('draft-plan');
-      privateState.producing.delete('draft-critique');
-      yield pass('triage', revision);
+      if (!(yield* reassessTriage())) return;
       continue;
     }
     if (!privateState.movement) break;
@@ -710,23 +730,8 @@ function* feedbackSequence(binding, config, inputs, privateState) {
   }
 
   function* replanPublished() {
-    if (consumed >= maximum) return yield loopHold('plan', 'The original correction budget cannot accommodate another owner-context Plan.');
-    const priorTriage = inputs.triage;
     privateState.ownerPreviousPlan = inputs.plan;
-    consumed++;
-    revision++;
-    for (const key of ['draft-plan', 'draft-critique']) {
-      delete inputs[key];
-      privateState.producing.delete(key);
-    }
-    yield pass('triage', revision);
-    const gates = ({ validationMode, validationInvocation, validationPolicySha256, deliveryPolicy, panelPolicy, privateBase }) =>
-      [validationMode, validationInvocation, validationPolicySha256, deliveryPolicy, panelPolicy,
-        privateBase?.access, privateBase?.destination, privateBase?.policy, privateBase?.dependencies];
-    if (digest(gates(inputs.triage)) !== digest(gates(priorTriage))) {
-      return yield loopHold('triage', 'Owner context cannot change the admitted validation, review, delivery policy, or base.');
-    }
-    return yield* planLoop();
+    return (yield* reassessTriage()) && (yield* planLoop());
   }
 
   if (!(yield* planLoop())) return;
@@ -765,9 +770,16 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     if (contextReplan) {
       if (!separate) return yield loopHold('validate', 'Owner context needs the deterministic runner’s separate fresh validation gate.');
       if (!(yield* replanPublished())) return;
-      contextReplan = false;
+      const { pr, url, head } = candidate(inputs);
       for (const key of ['draft-plan', 'privatePlanning', 'validate', 'revalidate', 'review', 're-review',
-        'publish-review', 'publish-re-review', 'proof', 'correction']) delete inputs[key];
+        'publish-review', 'publish-re-review', 'proof', 'correction']) {
+        delete inputs[key];
+        privateState.producing.delete(key);
+      }
+      if ((yield { ...pass('implement', implementOrdinal++), ownerPreviousCandidate: { pr, url, head } }) === 'owner-context-replan') continue;
+      delete inputs.correct;
+      privateState.producing.delete('correct');
+      contextReplan = false;
     }
     let feedback, from;
     if (separate) {
@@ -1292,11 +1304,15 @@ async function correctWorker({ journal, attempt, packet, raw, observeWorker, inv
 const contextAttemptId = (runId, phase) => `${runId}:${phase.attemptName ?? phase.id}`;
 const contextFrameKey = (runId, phase) => `owner-draft-context:${contextAttemptId(runId, phase)}`;
 const contextTransitionKey = (runId, phase) => `owner-replan:${contextAttemptId(runId, phase)}`;
-const observesNewContext = new Set(['plan', 'implement', 'validate', 'revalidate', 'review', 're-review', 'publish-review',
+const observesNewContext = new Set(['draft-plan', 'plan', 'implement', 'validate', 'revalidate', 'review', 're-review', 'publish-review',
   'publish-re-review', 'proof', 'assess', 'correct']);
 function bindOwnerDraft(journal, runId, phase, state) {
+  if (phase.id === 'triage') {
+    state.ownerTriage = journal.read(contextFrameKey(runId, phase));
+    return state.ownerTriage?.revision ? { ...phase, ownerContext: state.ownerTriage } : phase;
+  }
   if (phase.id === 'draft-plan') state.ownerDraft = journal.read(contextFrameKey(runId, phase));
-  return ['draft-plan', 'draft-critique'].includes(phase.id) && state.ownerDraft?.revision
+  return (['draft-plan', 'draft-critique'].includes(phase.id) || phase.ownerPreviousCandidate) && state.ownerDraft?.revision
     ? { ...phase, ownerContext: state.ownerDraft } : phase;
 }
 
@@ -1405,17 +1421,18 @@ export async function runFactory({ binding, config, select, journal, checkDispat
       try {
         const projection = await observeContext();
         if (!looping && projection.revision) throw new OwnerContextHold('This legacy Plan route cannot safely revise the original published Plan.');
-        if (looping && observesNewContext.has(phase.id) && projection.revision !== (privateState.ownerDraft?.revision ?? null)) {
+        const boundContext = phase.id === 'draft-plan' ? privateState.ownerTriage : privateState.ownerDraft;
+        if (looping && observesNewContext.has(phase.id) && projection.revision !== (boundContext?.revision ?? null)) {
           assert(journal.claim(contextTransitionKey(runId, phase), { revision: projection.revision }),
             'An owner-context Plan transition already exists.');
           selection = 'owner-context-replan';
           continue;
         }
-        if (looping && phase.id === 'draft-plan') {
+        if (looping && ['triage', 'draft-plan'].includes(phase.id)) {
           const key = contextFrameKey(runId, phase);
           const retained = journal.read(key);
           if (retained && retained.revision !== projection.revision) {
-            throw new OwnerContextHold('Owner context changed after reserving this private Plan. Reconcile the saved draft before dispatch.');
+            throw new OwnerContextHold('Owner context changed after reserving this attempt. Reconcile the saved binding before dispatch.');
           }
           if (!retained && projection.revision) {
             const { revision, acceptance, ids, text } = projection;
@@ -1434,7 +1451,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
             throw new OwnerContextHold('The original published Plan requires the exact owner edit before dependent work; no Plan writer was replayed.');
           }
         }
-        if (observesNewContext.has(phase.id) && phase.id !== 'plan') currentPlanApplied(projection);
+        if (observesNewContext.has(phase.id) && !['draft-plan', 'plan'].includes(phase.id)) currentPlanApplied(projection);
       } catch (error) {
         signal?.throwIfAborted();
         return { status: 'owner-context-hold', phase: phase.id,
