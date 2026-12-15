@@ -3560,8 +3560,9 @@ function dependencyBatchFixture(t, selection, options = {}) {
     }),
   });
   const session = {
-    sessionId: 'batch-owner', getEvents: async () => events,
-    rpc: { mode: { get: async () => 'autopilot' } },
+    sessionId: 'batch-owner', getEvents: async () => options.eventLog?.full?.(events) ?? events,
+    rpc: { mode: { get: async () => 'autopilot' },
+      ...(options.eventLog && { eventLog: { read: (args) => options.eventLog.read(events, args) } }) },
     capabilities: { ui: { elicitation: true } }, ui: { async elicitation(form) {
       return options.rescue?.confirm?.(form);
     } },
@@ -4288,6 +4289,61 @@ test('#241 automatic recovery shares the active batch member claim with explicit
   assert.deepEqual(native.args, original);
   assert.deepEqual(h.effects, []);
   assert.equal(h.forms.length, 1, 'The original batch confirmation survives provider recreation');
+});
+
+test('#347 provider recovery rechecks the exact batch authority using bounded native pages', async (t) => {
+  for (const scenario of ['confirmed', 'legacy anchor', 'revoked later', 'bad cursor']) await t.test(scenario, async (t) => {
+    let recovering = false, reads = 0, unfiltered = 0;
+    const h = dependencyBatchFixture(t, '227 228', { disconnected: true, argumentless: true, recovery: true,
+      eventLog: {
+        full(events) {
+          assert.equal(recovering, false, 'Existing authority must not load the full session history');
+          return events;
+        },
+        read(events, { direction, cursor, types, max }) {
+          if (recovering) reads++;
+          assert.equal(direction, 'backward');
+          assert.equal(max, 100);
+          if (!types && recovering) unfiltered++;
+          const visible = types ? events.filter(({ type }) => types.includes(type)) : events;
+          const end = cursor ? Number(cursor) : visible.length;
+          const start = Math.max(end - 1, 0);
+          return { events: visible.slice(start, end), hasMore: start > 0,
+            cursor: scenario === 'bad cursor' && recovering ? '' : String(start) };
+        },
+      },
+    });
+    const first = await h.start();
+    const native = h.runs.get(first.runId);
+    const request = native.args.admission.request;
+    if (scenario === 'legacy anchor') {
+      const key = `v2:confirmation:${digest([request.sessionId, request.id])}:batch`;
+      const retained = h.journal.read(key);
+      rmSync(h.journal.pathFor(key));
+      h.events.push({ id: 'legacy-anchor', type: 'assistant.message', data: { content: 'Native confirmation was pending.' } });
+      h.journal.claim(key, { ...retained, anchor: 'legacy-anchor' });
+    }
+    h.events.push({ id: 'unrelated', type: 'assistant.message', data: { content: 'Past review.' } });
+    h.events.push({ id: 'latest-user', type: 'user.message', data: {
+      content: scenario === 'revoked later' ? 'Stop Factory.' : 'What is the current status?',
+    } });
+    Object.assign(native, { status: 'halted', canResume: true, revision: 2,
+      failure: { type: 'workflow_provider_disconnected', runId: first.runId } });
+    recovering = true;
+    h.reopen();
+    const [ready] = await h.recoverProvider();
+    assert.ok(reads > 0 && reads <= 20, `${reads} bounded native page reads`);
+    assert.equal(unfiltered > 0, scenario === 'legacy anchor');
+    if (scenario === 'confirmed' || scenario === 'legacy anchor') {
+      assert.equal(ready.recovery, 'resumed', ready.reason);
+      assert.deepEqual(h.resumes, [first.runId]);
+      assert.equal(native.attempt, 2);
+      assert.equal(h.launches.length, 1);
+    } else {
+      assert.match(ready.reason, scenario === 'bad cursor' ? /incomplete Factory authority/ : /stopped, replaced/);
+      assert.deepEqual(h.resumes, []);
+    }
+  });
 });
 
 test('#302 explicit owner adoption and ordinary continue preserve the active batch slot and endpoint', async (t) => {

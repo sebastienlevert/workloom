@@ -190,7 +190,45 @@ const revokesRequest = (row) => rootEvent(row) && row.type === 'user.message' &&
   /^(?:(?:please\s+)?(?:do not|don['\u2019]t|never)\s+(?:ready|merge|ship)\b|(?:please\s+)?(?:stop|cancel|abort|pause|hold)(?:\s+(?:(?:this|the|current)\s+)?(?:factory|run|delivery|merge|ship|here)\b|\s*[.!]?$)|\/(?:workloom:)?factory\s+stop\b)/i
     .test(row.data.content.trim());
 
-async function requestEvents(session) {
+const authorityEventTypes = ['user.message', 'skill.invoked', 'abort', 'session.shutdown', 'session.snapshot_rewind', 'session.start'];
+
+async function requestEvents(session, anchor, unfiltered = false) {
+  const log = session?.rpc?.eventLog;
+  if (anchor && typeof log?.read === 'function') {
+    const events = [], seen = new Set(), cursors = new Set();
+    let cursor;
+    for (let i = 0; i < 64; i++) {
+      let page;
+      try {
+        page = await log.read({ direction: 'backward', max: 100, ...(cursor && { cursor }),
+          ...(unfiltered ? {} : { types: authorityEventTypes, agentScope: 'primary' }) });
+      } catch {
+        throw new FactoryAuthorityHold('Host could not read the pinned Factory authority history.');
+      }
+      if (!Array.isArray(page?.events) || typeof page.hasMore !== 'boolean' ||
+          page.events.some((row) => typeof row?.id !== 'string' || !row.id || typeof row.type !== 'string') ||
+          page.hasMore && (typeof page.cursor !== 'string' || !page.cursor || cursors.has(page.cursor))) {
+        throw new FactoryAuthorityHold('Host returned incomplete Factory authority history.');
+      }
+      const relevant = page.events.filter((row) => row.id === anchor ||
+        rootEvent(row) && authorityEventTypes.includes(row.type));
+      for (const event of relevant) {
+        if (seen.has(event.id)) {
+          throw new FactoryAuthorityHold('Host returned ambiguous Factory authority history.');
+        }
+        seen.add(event.id);
+      }
+      events.unshift(...relevant);
+      if (seen.has(anchor)) return events;
+      if (!page.hasMore) {
+        if (!unfiltered) return requestEvents(session, anchor, true);
+        throw new FactoryAuthorityHold('Factory cannot verify the original command in this session history.');
+      }
+      cursors.add(page.cursor);
+      cursor = page.cursor;
+    }
+    throw new FactoryAuthorityHold('Factory authority history exceeded the bounded lookup for its original command.');
+  }
   if (typeof session?.getEvents !== 'function') throw new FactoryAuthorityHold('Host cannot observe current scoped Factory authority.');
   const events = await session.getEvents();
   if (!Array.isArray(events)) throw new FactoryAuthorityHold('Host did not return verifiable Factory request history.');
@@ -298,8 +336,8 @@ function batchRead(text, batch) {
     batch.issues.some(({ issue }) => issue === ref.issue);
 }
 
-export async function observeV2BatchRequest({ session, original, batch }) {
-  const events = await requestEvents(session);
+export async function observeV2BatchRequest({ session, original, batch, events = undefined }) {
+  events ??= await requestEvents(session, original?.id);
   const index = original ? events.findIndex((event) => userFactoryEvent(event) && event.id === original.id) :
     events.findLastIndex(userFactoryEvent);
   const event = events[index];
@@ -387,7 +425,10 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       }
       const hold = await executionModeHold(session);
       if (hold) throw new FactoryAuthorityHold(hold.reason);
-      const anchor = (await requestEvents(session)).findLast(({ id }) => typeof id === 'string');
+      const history = await requestEvents(session);
+      const anchor = history.findLast((event) => rootEvent(event) &&
+        authorityEventTypes.includes(event.type) && typeof event.id === 'string') ??
+        history.findLast(({ id }) => typeof id === 'string');
       if (!anchor) throw new FactoryAuthorityHold('Factory cannot verify the owning session history.');
       const request = { id: randomUUID(), invocation: input, sessionId: session.sessionId, action: 'start' };
       const offer = { request, anchor: anchor.id, createdAt: now(), batch };
@@ -406,11 +447,12 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       }
     },
     async observeBatch({ session, original, batch }) {
-      const events = await requestEvents(session);
+      const retained = original?.source && journal.read(`${confirmationKey(original)}:batch`);
+      const events = await requestEvents(session, retained?.anchor ?? original?.id);
       const explicitIndex = events.findLastIndex(userFactoryEvent);
       const nativeIndex = nativeCommand ? events.findIndex(({ id }) => id === nativeCommand.anchor) : -1;
         if (original?.source) {
-          const receipt = journal.read(`${confirmationKey(original)}:batch`);
+          const receipt = retained;
           if (!receipt) {
           throw new BatchHold('Original Factory batch confirmation is no longer verifiable.');
         }
@@ -430,7 +472,7 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
         if (nativeIndex >= 0 && events.findIndex(({ id }) => id === original.id) <= nativeIndex) {
           throw new BatchHold('A newer native Factory command replaced the batch request.');
         }
-        return observeV2BatchRequest({ session, original, batch });
+        return observeV2BatchRequest({ session, original, batch, events });
       }
       if (nativeCommand && nativeIndex >= explicitIndex && nativeIndex >= 0) {
         if (!nativeCommand.batch || !recent(nativeCommand.createdAt)) throw new BatchHold('No current native Factory batch command.');
@@ -438,7 +480,7 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
         return { ...nativeCommand.request, source: 'native-confirmation', anchor: nativeCommand.anchor };
       }
       const event = events[explicitIndex];
-      if (event?.data.arguments !== undefined) return observeV2BatchRequest({ session });
+      if (event?.data.arguments !== undefined) return observeV2BatchRequest({ session, events });
       const command = events.findLast((row) => rootEvent(row) && row.type === 'user.message' && !row.data?.isAutopilotContinuation);
       const args = command && factoryMessage(command)?.[1];
       if (!event?.id || !command?.id || !args || events.indexOf(command) <= explicitIndex || !recent(Date.parse(command.timestamp))) {
