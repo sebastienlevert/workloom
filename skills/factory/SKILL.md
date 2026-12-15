@@ -113,6 +113,8 @@ exact withdrawal. Rejecting it keeps the applied context; accepting it
 requires a revised Plan before the withdrawal is applied. Direct changes to
 the source issue require a decision on the observed revision, including when
 an edit restores the admitted wording after an acceptance change was applied.
+A return to previously accepted wording needs a new decision even if the
+provider reports the same revision timestamp and editor.
 A rejected revision cannot drive dependent work. To change the
 original issue, edit it there; the form can bind a requested change to `issueBodyHash`
 (SHA-256 of the exact UTF-8 body). Factory reads it back, not overwrites it.

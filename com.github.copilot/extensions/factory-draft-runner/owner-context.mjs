@@ -110,11 +110,12 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
       // Once a changed issue has been applied, admitted wording is no longer an implicit approval.
       const trackIssue = acceptance !== baseline.acceptance ||
         rows.some((row) => row.kind === 'issue' && read(`applied:${row.id}`));
+      const issueEvidence = { source: 'issue', artifact: issue.nodeId, revision: issue.revision, fingerprint: acceptance,
+        author: issue.revisionAuthor, kind: 'issue' };
+      const epoch = observeIssueEpoch(trackIssue ? digest(issueEvidence) : null);
       let issueObservation;
       if (trackIssue) {
-        const origin = `issue-origin:${acceptance}:${issue.revision}`;
-        const evidence = { source: 'issue', artifact: issue.nodeId, revision: issue.revision, fingerprint: acceptance,
-          author: issue.revisionAuthor, kind: 'issue', runId: read(origin)?.runId ?? observeOrigin(origin) };
+        const evidence = { ...issueEvidence, ...epoch };
         issueObservation = retain(evidence);
         if (!rows.some(({ id }) => id === issueObservation)) rows.push({ id: issueObservation, ...evidence });
         active.add(issueObservation);
@@ -206,6 +207,28 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
     },
   };
   return api;
+
+  function observeIssueEpoch(identity) {
+    // Provider timestamps can collide. Only consecutive observations of the same issue evidence may share a decision.
+    // Older receipts without transition history cannot establish that ordering.
+    let epoch = 0, previous, next;
+    while ((next = read(`issue-transition:${epoch}`))) {
+      previous = next;
+      epoch++;
+    }
+    if (previous?.identity === identity) return { epoch: epoch - 1, runId: previous.runId };
+    if (!previous && identity === null) return;
+
+    // Record transitions back to the untracked baseline too, so a later return cannot reuse an unapplied decision.
+    const key = `issue-transition:${epoch}`;
+    const receipt = { identity, runId };
+    const claimed = journal.claimAtomic?.(prefix + key, receipt) ?? journal.claim(prefix + key, receipt);
+    const current = claimed ? receipt : read(key);
+    if (current?.identity !== identity) {
+      throw new OwnerContextHold('The observed issue transition changed concurrently. Verify the latest issue before dependent work.');
+    }
+    return { epoch, runId: current.runId };
+  }
 
   function observeWithdrawal(row, comment, isActive, related) {
     const previous = related.find(({ id }) => !read(`superseded:${id}`));

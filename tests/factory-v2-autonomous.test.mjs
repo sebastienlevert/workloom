@@ -1623,6 +1623,62 @@ test('#116 issue acceptance reversion requires an exact owner disposition before
   assert.equal(state.pr.headSha, HEAD_SHA_1);
 });
 
+test('#116 issue acceptance reversion with colliding provider metadata requires a new decision', async () => {
+  const a = { body: 'Verify empty results.', revision: '2026-12-14T12:00:01Z', revisionAuthor: 'other-editor' };
+  const b = { ...a, body: 'Verify cursor pagination instead.' };
+  const h = deliveryHarness({ ownerContext: true, endpoint: 'draft', runValidation(state, { suite }) {
+    const next = [a, b, a][state.validateCalls - 1];
+    if (next) Object.assign(state.issue, next);
+    return { ok: true, passed: suite.commands.map(({ label }) => label) };
+  } });
+  h.hostRequest();
+  // Use the supported Plan allowance that fits the initial Plan and three independently reviewed revisions.
+  const admission = await handleV2Action({ session: h.session, journal: h.journal, workflowV2: { name: workflowV2Name },
+    invocation: { sessionId: h.session.sessionId }, boundedPlan: true,
+    verifyActor: () => ({ login: 'alice', id: 17 }),
+    args: { engine: 'v2', action: 'start', scope: h.scope, maxIterations: 3, maxPlanRounds: 5 } });
+  const { runId } = admission;
+  const item = h.runs.get(runId).args.repairItem.key;
+  const open = () => ownerContext({ journal: h.journal, scope: h.scope, item, runId });
+  const current = () => open().status().find(({ source, disposition }) => source === 'issue' && disposition === 'pending');
+  const disposition = (observation) => open().status().find(({ id }) => id === observation.id).disposition;
+  const counts = () => [h.state.validateCalls, h.state.pushCalls, h.state.reviews.length];
+  const run = () => h.run(admission);
+  const approve = async (edit) => {
+    const held = await run();
+    assert.equal(held.status, 'blocked', held.blocker);
+    const pending = current();
+    assert.ok(pending, held.blocker);
+    assert.equal(pending.fingerprint, issueAcceptance({ ...h.state.issue, ...edit }, h.scope.issue));
+    open().decide(pending.id, 'accept');
+    return pending;
+  };
+  const firstA = await approve(a);
+  const appliedB = await approve(b);
+  assert.equal(disposition(firstA), 'applied');
+  const held = await run();
+  assert.equal(disposition(appliedB), 'applied', held.blocker);
+  const restored = current();
+  assert.ok(restored, `No pending A→B→A transition: ${held.status}; dispatched ${counts().join(', ')}; ${held.blocker ?? ''}`);
+  assert.equal(held.status, 'blocked', held.blocker);
+  assert.notEqual(restored.id, firstA.id);
+  assert.deepEqual([restored.revision, restored.fingerprint, restored.author],
+    [firstA.revision, firstA.fingerprint, firstA.author]);
+  assert.deepEqual(counts(), [3, 0, 0]);
+
+  assert.throws(() => open().decide(firstA.id, 'accept'), /exact revision/);
+  assert.equal((await run()).status, 'blocked');
+  assert.equal(current().id, restored.id);
+  assert.deepEqual(counts(), [3, 0, 0]);
+
+  open().decide(restored.id, 'accept');
+  const complete = await run();
+  assert.equal(complete.status, 'verified-draft', complete.blocker);
+  assert.equal(disposition(restored), 'applied');
+  assert.deepEqual(counts(), [4, 1, 1]);
+  assert.equal(h.state.pr.headSha, HEAD_SHA_1);
+});
+
 test('#116 context after draft creation invalidates same-head Test and review without making a second PR', async () => {
   const { state, realityFactory } = makeFakeReality({ ownerContext: true });
   const journal = memoryJournal();

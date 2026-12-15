@@ -69,6 +69,29 @@ test('#116 direct issue edits require the exact decision; third-party comments c
   assert.equal(input.status().find(({ id }) => id === direct.id).disposition, 'rejected');
 });
 
+test('#116 returning from the untracked baseline cannot revive an unapplied issue decision', async () => {
+  const f = fixture();
+  const input = f.open();
+  const baseline = { ...f.issue };
+  const edit = { body: 'Corrected acceptance', revision: 'second' };
+  await input.observe(f.io);
+  Object.assign(f.issue, edit);
+  await assert.rejects(input.observe(f.io), OwnerContextHold);
+  const [first] = input.status();
+  input.decide(first.id, 'accept');
+
+  Object.assign(f.issue, baseline);
+  assert.equal((await input.observe(f.io)).revision, null);
+  Object.assign(f.issue, edit);
+  const resumed = f.open('successor');
+  await assert.rejects(resumed.observe(f.io), OwnerContextHold);
+  const pending = resumed.status().find(({ disposition }) => disposition === 'pending');
+  assert.notEqual(pending.id, first.id);
+  assert.throws(() => resumed.decide(first.id, 'accept'), OwnerContextHold);
+  resumed.decide(pending.id, 'accept');
+  assert.deepEqual((await f.open('another-successor').observe(f.io)).ids, [pending.id]);
+});
+
 function deterministicDraft({ scope, journal, comments, io }, ownerInput, afterDispatch) {
   const binding = { runId: 'first', scope, feedbackProtocol: 1, validationProtocol: 1 };
   const config = readFactoryConfig();
