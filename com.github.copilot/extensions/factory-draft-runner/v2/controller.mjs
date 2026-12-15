@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, normalize, win32 } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readFactoryConfig, resolveCorrectionBudget, validateValidationPolicy } from '../../../../skills/factory/scripts/phase-config.mjs';
 import { factoryStartOptions, normalizeFactoryStart, routeFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
@@ -189,7 +190,45 @@ const revokesRequest = (row) => rootEvent(row) && row.type === 'user.message' &&
   /^(?:(?:please\s+)?(?:do not|don['\u2019]t|never)\s+(?:ready|merge|ship)\b|(?:please\s+)?(?:stop|cancel|abort|pause|hold)(?:\s+(?:(?:this|the|current)\s+)?(?:factory|run|delivery|merge|ship|here)\b|\s*[.!]?$)|\/(?:workloom:)?factory\s+stop\b)/i
     .test(row.data.content.trim());
 
-async function requestEvents(session) {
+const authorityEventTypes = ['user.message', 'skill.invoked', 'abort', 'session.shutdown', 'session.snapshot_rewind', 'session.start'];
+
+async function requestEvents(session, anchor, unfiltered = false) {
+  const log = session?.rpc?.eventLog;
+  if (anchor && typeof log?.read === 'function') {
+    const events = [], seen = new Set(), cursors = new Set();
+    let cursor;
+    for (let i = 0; i < 64; i++) {
+      let page;
+      try {
+        page = await log.read({ direction: 'backward', max: 100, ...(cursor && { cursor }),
+          ...(unfiltered ? {} : { types: authorityEventTypes, agentScope: 'primary' }) });
+      } catch {
+        throw new FactoryAuthorityHold('Host could not read the pinned Factory authority history.');
+      }
+      if (!Array.isArray(page?.events) || typeof page.hasMore !== 'boolean' ||
+          page.events.some((row) => typeof row?.id !== 'string' || !row.id || typeof row.type !== 'string') ||
+          page.hasMore && (typeof page.cursor !== 'string' || !page.cursor || cursors.has(page.cursor))) {
+        throw new FactoryAuthorityHold('Host returned incomplete Factory authority history.');
+      }
+      const relevant = page.events.filter((row) => row.id === anchor ||
+        rootEvent(row) && authorityEventTypes.includes(row.type));
+      for (const event of relevant) {
+        if (seen.has(event.id)) {
+          throw new FactoryAuthorityHold('Host returned ambiguous Factory authority history.');
+        }
+        seen.add(event.id);
+      }
+      events.unshift(...relevant);
+      if (seen.has(anchor)) return events;
+      if (!page.hasMore) {
+        if (!unfiltered) return requestEvents(session, anchor, true);
+        throw new FactoryAuthorityHold('Factory cannot verify the original command in this session history.');
+      }
+      cursors.add(page.cursor);
+      cursor = page.cursor;
+    }
+    throw new FactoryAuthorityHold('Factory authority history exceeded the bounded lookup for its original command.');
+  }
   if (typeof session?.getEvents !== 'function') throw new FactoryAuthorityHold('Host cannot observe current scoped Factory authority.');
   const events = await session.getEvents();
   if (!Array.isArray(events)) throw new FactoryAuthorityHold('Host did not return verifiable Factory request history.');
@@ -297,8 +336,8 @@ function batchRead(text, batch) {
     batch.issues.some(({ issue }) => issue === ref.issue);
 }
 
-export async function observeV2BatchRequest({ session, original, batch }) {
-  const events = await requestEvents(session);
+export async function observeV2BatchRequest({ session, original, batch, events = undefined }) {
+  events ??= await requestEvents(session, original?.id);
   const index = original ? events.findIndex((event) => userFactoryEvent(event) && event.id === original.id) :
     events.findLastIndex(userFactoryEvent);
   const event = events[index];
@@ -386,7 +425,10 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       }
       const hold = await executionModeHold(session);
       if (hold) throw new FactoryAuthorityHold(hold.reason);
-      const anchor = (await requestEvents(session)).findLast(({ id }) => typeof id === 'string');
+      const history = await requestEvents(session);
+      const anchor = history.findLast((event) => rootEvent(event) &&
+        authorityEventTypes.includes(event.type) && typeof event.id === 'string') ??
+        history.findLast(({ id }) => typeof id === 'string');
       if (!anchor) throw new FactoryAuthorityHold('Factory cannot verify the owning session history.');
       const request = { id: randomUUID(), invocation: input, sessionId: session.sessionId, action: 'start' };
       const offer = { request, anchor: anchor.id, createdAt: now(), batch };
@@ -405,11 +447,12 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
       }
     },
     async observeBatch({ session, original, batch }) {
-      const events = await requestEvents(session);
+      const retained = original?.source && journal.read(`${confirmationKey(original)}:batch`);
+      const events = await requestEvents(session, retained?.anchor ?? original?.id);
       const explicitIndex = events.findLastIndex(userFactoryEvent);
       const nativeIndex = nativeCommand ? events.findIndex(({ id }) => id === nativeCommand.anchor) : -1;
         if (original?.source) {
-          const receipt = journal.read(`${confirmationKey(original)}:batch`);
+          const receipt = retained;
           if (!receipt) {
           throw new BatchHold('Original Factory batch confirmation is no longer verifiable.');
         }
@@ -429,7 +472,7 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
         if (nativeIndex >= 0 && events.findIndex(({ id }) => id === original.id) <= nativeIndex) {
           throw new BatchHold('A newer native Factory command replaced the batch request.');
         }
-        return observeV2BatchRequest({ session, original, batch });
+        return observeV2BatchRequest({ session, original, batch, events });
       }
       if (nativeCommand && nativeIndex >= explicitIndex && nativeIndex >= 0) {
         if (!nativeCommand.batch || !recent(nativeCommand.createdAt)) throw new BatchHold('No current native Factory batch command.');
@@ -437,7 +480,7 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
         return { ...nativeCommand.request, source: 'native-confirmation', anchor: nativeCommand.anchor };
       }
       const event = events[explicitIndex];
-      if (event?.data.arguments !== undefined) return observeV2BatchRequest({ session });
+      if (event?.data.arguments !== undefined) return observeV2BatchRequest({ session, events });
       const command = events.findLast((row) => rootEvent(row) && row.type === 'user.message' && !row.data?.isAutopilotContinuation);
       const args = command && factoryMessage(command)?.[1];
       if (!event?.id || !command?.id || !args || events.indexOf(command) <= explicitIndex || !recent(Date.parse(command.timestamp))) {
@@ -1636,38 +1679,74 @@ export function createV2ProviderRecovery(options) {
   let pass;
   return () => pass ??= (async () => {
     const { session, journal, signal } = options;
-    if (typeof session.workflow?.listRuns !== 'function' || typeof session.workflow?.getRunDetail !== 'function') return [];
+    const { workflow } = session;
+    if (typeof workflow?.getRun !== 'function' || typeof workflow.getRunDetail !== 'function') return [];
     const limit = 16;
-    const page = await session.workflow.listRuns({ limit });
-    if (!Array.isArray(page?.runs)) throw new RecoveryHold('Host could not verify the session-local Factory runs.');
     const { entries, incomplete } = journal.scanEntries((key) => v2NativeEntry.test(key));
     if (incomplete) throw new RecoveryHold('Factory journal ownership is incomplete; no automatic recovery was dispatched.');
     const owned = new Map();
+    const latest = new Map();
     for (const { key, value } of entries) {
       if (value?.runId && value.scope &&
           key === (key.endsWith(':native') ? attemptNativeKey(v2IssueKey(value.scope), value.attempt) : v2IssueKey(value.scope))) {
         owned.set(value.runId, owned.has(value.runId) ? null : value);
+        const scopeKey = v2IssueKey(value.scope);
+        if (!latest.has(scopeKey) || (latest.get(scopeKey).attempt ?? 1) < (value.attempt ?? 1)) latest.set(scopeKey, value);
       }
     }
-    return (await Promise.all(page.runs.filter((row) => {
-      const request = owned.get(row.runId)?.admission?.request;
-      return row.workflowName === workflowV2Name && request?.sessionId === session.sessionId &&
-        (row.status === 'halted' || row.status === 'completed' && options.recoverSettled && request.batchId &&
-          (!row.result || settledRecoveryKind(row.result.blocker)));
-    })
-      .slice(-limit)
-      .map(async ({ runId, revision, status }) => {
-        const selectedRun = owned.get(runId);
-        const { repository, issue, host } = selectedRun.scope;
+    const page = await Promise.resolve().then(() => workflow.listRuns?.({ limit })).catch(() => undefined);
+    signal?.throwIfAborted();
+    const hints = new Map((Array.isArray(page?.runs) ? page.runs : []).map((row) => [row?.runId, row]));
+    const eligible = (native, request) => native.status === 'halted' ||
+      native.status === 'completed' && options.recoverSettled && request.batchId &&
+      (!native.result || settledRecoveryKind(native.result.blocker));
+    const candidates = [...latest.values()].filter((record) => owned.get(record.runId) === record &&
+      record.admission?.request.sessionId === session.sessionId && !resetRunFence(journal, record.runId));
+    const order = (record) => {
+      const hint = hints.get(record.runId);
+      if (hint && eligible(hint, record.admission.request)) return 0;
+      if (!hint || activeStatus(hint.status)) return 1;
+      return 2;
+    };
+    const observe = async ({ runId, admission: { request } }) => {
+      let failure;
+      for (const wait of [0, 350, 1400]) {
+        if (wait) await delay(wait, undefined, { signal });
+        signal?.throwIfAborted();
         try {
-          if (status === 'completed') {
-            const native = await readRecoveryAttempt(session.workflow, runId, workflowV2Name);
-            if (native.status !== 'completed' || revision !== undefined && native.revision !== revision || native.liveAgentCount !== 0 ||
-                native.result?.status !== 'blocked' || !settledRecoveryKind(native.result.blocker)) return;
+          const row = await workflow.getRun(runId);
+          if (row?.runId !== runId || row.workflowName && row.workflowName !== workflowV2Name) {
+            throw new RecoveryHold('Exact native Factory attempt could not be verified.');
+          }
+          failure = undefined;
+          if (eligible(row, request)) return await readRecoveryAttempt(workflow, runId, workflowV2Name);
+          if (!activeStatus(row.status)) return;
+        } catch (error) {
+          signal?.throwIfAborted();
+          failure = error;
+        }
+      }
+      if (failure) throw new RecoveryHold('Exact native Factory attempt could not be verified.');
+    };
+    return (await Promise.all(candidates.sort((a, b) => order(a) - order(b)).slice(0, limit)
+      .map(async (selectedRun) => {
+        const { runId, admission: { request } } = selectedRun;
+        const { repository, issue, host } = selectedRun.scope;
+        let native;
+        try {
+          native = await observe(selectedRun);
+        } catch (error) {
+          signal?.throwIfAborted();
+          return { runId, status: 'blocked', reason: error.message };
+        }
+        if (!native || !eligible(native, request)) return;
+        try {
+          if (native.status === 'completed') {
+            if (native.liveAgentCount !== 0 || native.result?.status !== 'blocked' || !settledRecoveryKind(native.result.blocker)) return;
             const result = await options.recoverSettled(selectedRun, native, signal);
             return result && { ...result, runId };
           }
-          const result = await handleV2Action({ ...options, automatic: true, selectedRun, listedRevision: revision,
+          const result = await handleV2Action({ ...options, automatic: true, selectedRun, listedRevision: native.revision,
             args: { action: 'resume', runId, repository, issue, host }, invocation: { sessionId: session.sessionId, signal } });
           return { runId, ...result };
         } catch {

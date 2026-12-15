@@ -72,8 +72,13 @@ An unchanged validated draft resumes at the unfinished review or delivery
 gate, not at Plan or Build. Moved revisions invalidate only the affected
 evidence; unknown writes are reconciled, not repeated.
 
-After provider registration, Factory checks a bounded page of this session's
-own runs once. A provider-disconnected halt needs native resume eligibility,
+After provider registration, Factory checks a bounded set of this session's
+current journal owners by exact run ID. The host list only prioritizes those
+reads. Startup briefly rechecks unavailable or transitional native metadata
+without replaying a resume. For existing batches, capable hosts page relevant
+authority events backward to the retained confirmation or invocation anchor.
+Unverifiable history holds recovery, and unrelated review history does not
+have to be loaded. A provider-disconnected halt needs native resume eligibility,
 verified zero live workers and current authority to resume automatically.
 For versioned candidate Review, Factory retains the exact prepared publication
 and panel, then records dispatch immediately before the GitHub write. An
