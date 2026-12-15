@@ -107,9 +107,12 @@ revision, use `context` with its `contextId`; never select for the owner.
 
 On GitHub, the admitted actor can add or edit a source-issue comment starting
 with `Factory context:`. Factory checks the author of that exact revision and
-treats other comments as evidence only. Direct changes to the source issue
-require a decision on the observed revision. If you need to change the original
-issue, edit it there; the form can bind a requested change to `issueBodyHash`
+treats other comments as evidence only. If an applied context comment changes
+or disappears, Factory holds dependent work until the owner decides on that
+exact withdrawal. Rejecting it keeps the applied context; accepting it
+requires a revised Plan before the withdrawal is applied. Direct changes to
+the source issue require a decision on the observed revision. To change the
+original issue, edit it there; the form can bind a requested change to `issueBodyHash`
 (SHA-256 of the exact UTF-8 body). Factory reads it back, not overwrites it.
 
 A pending Plan edit includes the exact original comment and proposed content.

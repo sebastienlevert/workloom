@@ -2548,10 +2548,14 @@ export function createController({ session, journal, workflow, workflowV2,
         const target = `${githubRoot(scope)}/issues/${issue} (Factory run ${runId})`;
         if (contextId) {
           const observation = ledger.decisionInfo(contextId);
-          const choice = await elicitFactoryDecision(session, `Review the exact ${observation.source} revision ${observation.revision} ` +
-            `for ${target}. Fingerprint: ${observation.fingerprint}. This cannot grant new scope or delivery authority.`, [
-            { id: 'accept', title: 'Accept this exact revision within the existing scope' },
-            { id: 'reject', title: 'Reject this context revision' },
+          const revision = observation.revision ?? '(comment absent)';
+          const withdrawal = observation.withdraws;
+          const choice = await elicitFactoryDecision(session, `Review the exact ${observation.source} revision ${revision} ` +
+            `for ${target}. Fingerprint: ${observation.fingerprint}. ` +
+            (withdrawal ? `Applied context ${withdrawal} will be removed only if you accept the withdrawal. ` : '') +
+            'This cannot grant new scope or delivery authority.', [
+            { id: 'accept', title: withdrawal ? 'Withdraw the previously applied context' : 'Accept this exact revision within the existing scope' },
+            { id: 'reject', title: withdrawal ? 'Keep the previously applied context' : 'Reject this context revision' },
             { id: 'hold', title: 'Keep it pending' },
           ]);
           if (choice.state !== 'answered' || choice.selection === 'hold') return { status: 'pending', id: contextId };

@@ -32,6 +32,9 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
     return id;
   };
   const resolution = (id) => read(`decision:${id}`)?.selection;
+  const appliedWithdrawals = (rows) => new Map(rows
+    .filter((row) => row.kind === 'withdrawal' && read(`applied:${row.id}`))
+    .map((row) => [row.withdraws, row.id]));
   const disposition = (row) => {
     if (row.kind === 'evidence' || resolution(row.id) === 'reject' || read(`superseded:${row.id}`)) return 'rejected';
     return read(`applied:${row.id}`) ? 'applied' : 'pending';
@@ -50,7 +53,8 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
     decisionInfo(id) {
       const row = hasRevision(id);
       if (!row || row.kind === 'evidence') throw new OwnerContextHold('No eligible exact context revision in this run.');
-      return { source: row.source, artifact: row.artifact, revision: row.revision, fingerprint: row.fingerprint, author: row.author };
+      return { source: row.source, artifact: row.artifact, revision: row.revision, fingerprint: row.fingerprint,
+        author: row.author, ...(row.withdraws && { withdraws: row.withdraws }) };
     },
     decide(id, selection) {
       const row = hasRevision(id);
@@ -64,9 +68,13 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
       return { id, receipt: 'received', disposition: disposition({ id, ...row }) };
     },
     status() {
-      return entries().map((row) => ({
+      const rows = entries();
+      const withdrawn = appliedWithdrawals(rows);
+      return rows.map((row) => ({
         id: row.id, source: row.source, revision: row.revision, fingerprint: row.fingerprint, author: row.author,
         ...(row.source !== 'session' && { artifact: row.artifact }),
+        ...(row.withdraws && { withdraws: row.withdraws }),
+        ...(withdrawn.has(row.id) && { withdrawnBy: withdrawn.get(row.id) }),
         disposition: disposition(row),
       }));
     },
@@ -104,11 +112,34 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
           ...(kind !== 'evidence' && text && Buffer.byteLength(text) <= contextLimit && { text }) }));
       }
       const rows = entries();
+      const withdrawn = appliedWithdrawals(rows);
+      const commentById = new Map(comments.map((comment) => [comment.id, comment]));
+      const withdrawals = new Map();
+      for (const row of rows) {
+        if (row.kind !== 'withdrawal') continue;
+        const related = withdrawals.get(row.withdraws) ?? [];
+        related.push(row);
+        withdrawals.set(row.withdraws, related);
+      }
       const included = [];
       const pending = [];
       for (const row of rows) {
+        if (row.kind === 'withdrawal') {
+          if (withdrawn.get(row.withdraws) === row.id) included.push(row);
+          continue;
+        }
         const decision = resolution(row.id);
-        if (row.kind === 'evidence' || decision === 'reject' || read(`superseded:${row.id}`)) continue;
+        if (row.kind === 'evidence' || decision === 'reject' || read(`superseded:${row.id}`) || withdrawn.has(row.id)) continue;
+        if (row.source === 'comment' && read(`applied:${row.id}`)) {
+          const withdrawal = observeWithdrawal(row, commentById.get(row.artifact), active.has(row.id), withdrawals.get(row.id) ?? []);
+          if (withdrawal) {
+            const choice = resolution(withdrawal.id);
+            if (choice === 'accept') included.push(withdrawal);
+            else if (choice === 'reject') included.push(row);
+            else pending.push(withdrawal);
+            continue;
+          }
+        }
         if (row.source !== 'session' && !active.has(row.id)) {
           if (!read(`applied:${row.id}`)) record(`superseded:${row.id}`, { reason: 'Not in the live issue projection.' });
           continue;
@@ -116,6 +147,9 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
         if (row.kind !== 'supplement' && decision !== 'accept' || row.kind !== 'issue' && !row.text ||
             row.issueBodyHash && row.issueBodyHash !== byteHash(Buffer.from(issue.body))) pending.push(row);
         else included.push(row);
+      }
+      if (pending.some((row) => row.kind === 'withdrawal')) {
+        throw new OwnerContextHold('Applied owner context changed or disappeared: accept the exact withdrawal to reassess without it, or reject the withdrawal to keep it.');
       }
       if (pending.length) throw new OwnerContextHold('Owner context is pending: verify the exact source issue revision or requested owner edit, then accept or reject the named observation.');
       if (acceptance !== baseline.acceptance && !included.some((row) => row.kind === 'issue')) {
@@ -165,6 +199,22 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
     },
   };
   return api;
+
+  function observeWithdrawal(row, comment, isActive, related) {
+    const previous = related.find(({ id }) => !read(`superseded:${id}`));
+    const revision = comment?.revision ?? null;
+    const fingerprint = digest(comment?.body ?? null);
+    const author = comment?.revisionAuthor ?? null;
+    if (!isActive && previous && previous.revision === revision && previous.fingerprint === fingerprint && previous.author === author) {
+      return previous;
+    }
+    if (previous) record(`superseded:${previous.id}`, { reason: 'The observed comment revision changed again.' });
+    if (isActive) return null;
+    // A later disappearance must not inherit a decision from an earlier disappearance.
+    const evidence = { source: 'comment', artifact: row.artifact, revision, fingerprint, author,
+      kind: 'withdrawal', withdraws: row.id, runId, sequence: related.length };
+    return { id: retain(evidence), ...evidence };
+  }
 
   function observeOrigin(key) {
     const receipt = { runId };
