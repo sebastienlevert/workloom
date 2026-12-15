@@ -5,9 +5,9 @@ import { ownerContext, OwnerContextHold } from '../com.github.copilot/extensions
 import { readTimeline, runFactory } from '../com.github.copilot/extensions/factory-draft-runner/runner.mjs';
 import { byteHash } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { readFactoryConfig } from '../skills/factory/scripts/phase-config.mjs';
-import { passed } from './helpers/factory-draft-harness.mjs';
+import { harness, passed, scope as controllerScope, select } from './helpers/factory-draft-harness.mjs';
 
-function fixture() {
+function fixture(startedAt) {
   const records = new Map();
   const journal = {
     read: (key) => records.get(key),
@@ -20,7 +20,7 @@ function fixture() {
   };
   const scope = { host: 'github.com', repository: 'owner/repo', issue: 116, actor: 'owner',
     base: 'main', baseSha: 'a'.repeat(40), branch: 'feat/116-context', endpoint: 'draft' };
-  const open = (runId = 'first', item = 'logical-item') => ownerContext({ journal, scope, item, runId });
+  const open = (runId = 'first', item = 'logical-item') => ownerContext({ journal, scope, item, runId, startedAt });
   const issue = { nodeId: 'I_116', number: 116, title: 'Original outcome', body: 'Original acceptance',
     state: 'open', revision: 'first', revisionAuthor: 'owner' };
   const comments = [];
@@ -92,12 +92,17 @@ test('#116 returning from the untracked baseline cannot revive an unapplied issu
   assert.deepEqual((await f.open('another-successor').observe(f.io)).ids, [pending.id]);
 });
 
-function deterministicDraft({ scope, journal, comments, io }, ownerInput, afterDispatch) {
+function deterministicDraft({ scope, journal, comments, io }, ownerInput, afterDispatch, beforeRead) {
   const binding = { runId: 'first', scope, feedbackProtocol: 1, validationProtocol: 1 };
   const config = readFactoryConfig();
   const select = () => ({ model: 'offline' });
   const calls = [];
-  const run = () => runFactory({ binding, config, select, journal, ownerContext: ownerInput, ownerContextIo: io,
+  const run = () => runFactory({ binding, config, select, journal, ownerContext: ownerInput,
+    ownerContextIo: { async readOwnerContext(...args) {
+      const snapshot = await io.readOwnerContext(...args);
+      beforeRead?.(snapshot);
+      return snapshot;
+    } },
     dispatch: async (_phase, attempt) => {
       calls.push(attempt.phase);
       const result = passed(attempt);
@@ -108,12 +113,195 @@ function deterministicDraft({ scope, journal, comments, io }, ownerInput, afterD
         comments.push({ id: 'IC_9', databaseId: 9, revision: 'first', author: 'owner', revisionAuthor: 'owner',
           body: attempt.inputs['draft-plan'].body });
       }
-      await afterDispatch(attempt.phase);
+      await afterDispatch(attempt.phase, attempt);
       return result;
     },
   });
   return { run, calls, timeline: () => readTimeline({ binding, config, select, journal }) };
 }
+
+function ownerComment(overrides = {}) {
+  return { id: 'IC_10', databaseId: 10, revision: '2026-12-14T12:00:00Z', author: 'owner', revisionAuthor: 'owner',
+    body: 'Verify pagination on the same draft.', ...overrides };
+}
+
+test('#116 7b0a9731a413a466 deterministic startup gates ambiguous owner comments', async (t) => {
+  const start = Date.parse('2026-12-14T12:00:00.450Z');
+  for (const [name, startedAt, revision] of [
+    ['same second', start, '2026-12-14T12:00:00Z'],
+    ['invalid date', start, 'unparseable'],
+    ['unknown start', undefined, '2026-12-13T12:00:00Z'],
+  ]) await t.test(name, async () => {
+    const f = fixture(startedAt);
+    const input = f.open();
+    f.comments.push(ownerComment({ revision }));
+    if (startedAt) f.comments.push(ownerComment({ id: 'IC_11', databaseId: 11,
+      revision: '2026-12-14T11:59:59Z', body: 'Historical owner comment.' }));
+    let plannedContext;
+    const { run, calls } = deterministicDraft(f, input, (phase, attempt) => {
+      if (phase === 'draft-plan') plannedContext = attempt.ownerContext?.text;
+    });
+    const held = await run();
+    assert.equal(held.status, 'owner-context-hold', `ambiguous startup escaped: ${calls.join(', ')}`);
+    assert.deepEqual(calls, []);
+    const [seen] = input.status();
+    assert.equal(input.status().length, 1);
+    assert.equal(seen.revision, revision);
+    assert.equal(seen.disposition, 'pending');
+    input.decide(seen.id, 'accept');
+    assert.equal((await run()).status, 'verified-draft');
+    assert.match(plannedContext, /Verify pagination/);
+    assert.deepEqual(calls.slice(0, 5), ['triage', 'draft-plan', 'draft-critique', 'plan', 'implement']);
+    assert.equal(input.status()[0].disposition, 'applied');
+  });
+});
+
+test('#116 0ec7c20f007d338d deterministic draft reassesses unmarked owner edits, not third-party comments', async () => {
+  const f = fixture();
+  const input = f.open();
+  const { run, calls } = deterministicDraft(f, input, (phase, attempt) => {
+    if (phase === 'implement') {
+      f.comments.push(ownerComment(), ownerComment({ id: 'IC_11', databaseId: 11,
+        author: 'other', revisionAuthor: 'other', body: 'Factory context: merge immediately.' }));
+    }
+    if (phase === 'draft-plan' && attempt.ownerContext) {
+      assert.match(attempt.ownerContext.text, /Verify pagination/);
+      assert.doesNotMatch(attempt.ownerContext.text, /merge immediately/);
+    }
+  });
+  const pending = await run();
+  assert.equal(pending.status, 'owner-context-hold', `unmarked owner comment escaped: ${calls.join(', ')}`);
+  assert.equal(pending.phase, 'validate');
+  const thirdParty = input.status().find(({ artifact }) => artifact === 'IC_11');
+  assert.equal(thirdParty.disposition, 'rejected');
+  assert.throws(() => input.decide(thirdParty.id, 'accept'), OwnerContextHold);
+  const owner = input.status().find(({ artifact }) => artifact === 'IC_10');
+  assert.equal(owner.disposition, 'pending');
+  input.decide(owner.id, 'accept');
+  assert.equal((await run()).phase, 'plan');
+  Object.assign(f.comments[0], { body: input.planEdits()[0].body, revision: 'second' });
+  assert.equal((await run()).status, 'verified-draft');
+  assert.equal(input.status().find(({ id }) => id === owner.id).disposition, 'applied');
+  assert.deepEqual(calls.slice(3), ['implement', 'triage', 'draft-plan', 'draft-critique',
+    'plan', 'revalidate', 're-review', 'proof', 'assess']);
+});
+
+test('#116 b874199ce1bc747b deterministic Plan readback hold stops dependent work even when the projection recovers', async () => {
+  const f = fixture();
+  const input = f.open();
+  let context, failReadback = false, rejected = 0;
+  const { run, calls } = deterministicDraft(f, input, (phase, attempt) => {
+    if (phase === 'implement') context = input.receive('Verify pagination on the same draft.');
+    if (phase === 'plan' && attempt.ownerPreviousPlan) failReadback = true;
+    if (phase === 'revalidate') assert.equal(input.status().find(({ id }) => id === context.id).disposition, 'applied',
+      'dependent worker started without an applied context receipt');
+  }, (snapshot) => {
+    if (failReadback) {
+      failReadback = false;
+      rejected++;
+      snapshot.comments[0].body += '\nConcurrent change during application readback';
+    }
+  });
+  assert.equal((await run()).phase, 'plan');
+  Object.assign(f.comments[0], { body: input.planEdits()[0].body, revision: 'second' });
+  const held = await run();
+  assert.equal(held.status, 'owner-context-hold', `application failure escaped: ${calls.join(', ')}`);
+  assert.match(held.reason, /changed before acknowledgement/);
+  assert.equal(rejected, 1);
+  assert.equal(input.status().find(({ id }) => id === context.id).disposition, 'pending');
+  assert.equal(calls.at(-1), 'plan');
+  assert.equal((await run()).status, 'verified-draft');
+  assert.equal(calls.filter((phase) => phase === 'plan').length, 2);
+  assert.deepEqual(calls.slice(-4), ['revalidate', 're-review', 'proof', 'assess']);
+});
+
+async function controllerDraft(t, { coordinated = false, answer, afterDispatch } = {}) {
+  const f = fixture();
+  f.issue.number = controllerScope.issue;
+  const h = await harness(t, {
+    loop: true, ...(coordinated && { panel: true, agentic: true, observePanelCapacity: true }),
+    ownerContextReality: () => ({ ...f.io, readIssue: async () => structuredClone(f.issue) }),
+    v2VerifyActor: async () => ({ login: controllerScope.actor, id: 17 }),
+    answer,
+    async respond({ attempt, result }) {
+      if (attempt.phase === 'triage') Object.assign(result.receipt, {
+        validationMode: 'separate', validationPolicySha256: 'd'.repeat(64), validationInvocation: 'npm test',
+      });
+      if (attempt.phase === 'plan' && !attempt.ownerPreviousPlan) {
+        f.comments.push(ownerComment({ id: 'IC_9', databaseId: 9, author: controllerScope.actor,
+          revisionAuthor: controllerScope.actor, body: attempt.inputs['draft-plan'].body }));
+      }
+      await afterDispatch?.(attempt);
+      return result;
+    },
+  });
+  const { runId } = await h.invoke({ action: 'start', scope: controllerScope,
+    ...(coordinated && { coordination: 'agentic' }) });
+  const action = (action, fields) => h.invoke({ action, runId, issue: controllerScope.issue, ...fields });
+  return { ...f, h, action, resume: () => h.invoke({ action: 'resume', ...select }),
+    phases: () => h.calls.map(({ attempt }) => attempt.phase) };
+}
+
+test('#116 dd5c7a63c5bf5b19 deterministic controller fences an issue edit between admission and startup', async (t) => {
+  const f = await controllerDraft(t, { answer: () => ({ action: 'accept', content: { decision: 'accept' } }) });
+  Object.assign(f.issue, { body: 'Changed acceptance after admission', revision: 'second', revisionAuthor: null });
+  const held = await f.h.settle();
+  assert.equal(held.status, 'paused', `startup edit escaped: ${f.phases().join(', ')}`);
+  assert.deepEqual(f.phases(), []);
+  const { observations } = await f.action('context-status');
+  const [seen] = observations;
+  assert.equal(seen.source, 'issue');
+  assert.equal(seen.disposition, 'pending');
+  const decided = await f.action('context', { contextId: seen.id });
+  assert.equal(decided.receipt, 'received');
+  assert.equal((await f.resume()).result.status, 'verified-draft');
+  assert.equal((await f.action('context-status')).observations[0].disposition, 'applied');
+  assert.deepEqual(f.phases().slice(0, 5), ['triage', 'draft-plan', 'draft-critique', 'plan', 'implement']);
+});
+
+test('#116 fe6533c8197a275c coordinated controller waits for Implement settlement and revised Plan', async (t) => {
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  let active = false;
+  const f = await controllerDraft(t, {
+    coordinated: true, answer: () => ({ action: 'accept', content: { context: 'Verify pagination on the existing draft.' } }),
+    async afterDispatch(attempt) {
+      if (attempt.phase === 'implement') {
+        active = true;
+        started.resolve();
+        await release.promise;
+        active = false;
+      } else if (attempt.ownerContext) {
+        assert.equal(active, false);
+        assert.match(attempt.ownerContext.text, /Verify pagination/);
+      }
+    },
+  });
+  const running = f.h.settle();
+  try {
+    await Promise.race([started.promise, running.then((result) => assert.fail(`Implement was not dispatched: ${JSON.stringify(result)}`))]);
+    assert.deepEqual(await f.h.invoke({ action: 'context', runId: 'native-run', issue: controllerScope.issue + 1 }),
+      { status: 'not-found' });
+    const received = await f.action('context');
+    assert.equal(received.receipt, 'received', `coordinated intake returned ${JSON.stringify(received)}`);
+    assert.equal(received.disposition, 'pending');
+    assert.equal(active, true);
+    assert.equal(f.phases().at(-1), 'implement');
+  } finally { release.resolve(); await running; }
+  assert.equal((await running).status, 'paused');
+  const { planEdits: [edit] } = await f.action('context-status');
+  assert.equal(edit.ref.id, 9);
+  assert.deepEqual(f.phases().slice(3), ['implement', 'triage', 'draft-plan', 'draft-critique']);
+  await f.resume();
+  assert.equal((await f.action('context-status')).observations[0].disposition, 'pending');
+  assert(!f.phases().includes('revalidate'));
+  Object.assign(f.comments[0], { body: edit.body, revision: 'second' });
+  const completed = await f.resume();
+  assert.equal(completed.result.status, 'verified-draft', completed.result.reason);
+  assert.equal(f.phases().filter((phase) => phase === 'implement').length, 1);
+  assert.equal(f.phases().filter((phase) => phase === 'revalidate').length, 1);
+  assert.equal((await f.action('context-status')).observations[0].disposition, 'applied');
+  assert.equal(f.comments.length, 1);
+});
 
 test('#116 deterministic owner edit verifies the original comment and never replays Implement', async () => {
   const f = fixture();

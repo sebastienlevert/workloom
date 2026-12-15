@@ -842,6 +842,10 @@ function* feedbackSequence(binding, config, inputs, privateState) {
             { id: 'hold', kind: 'hold' }],
           predecessor: digest([...outstanding.keys()]),
         } };
+        if (reported === 'owner-context-replan') {
+          contextReplan = true;
+          continue;
+        }
         const choice = options.find(([id]) => `repair-${id}` === reported);
         if (!choice) return;
         feedback = choice[1];
@@ -1298,7 +1302,7 @@ function bindOwnerDraft(journal, runId, phase, state) {
 
 export async function runFactory({ binding, config, select, journal, checkDispatch, dispatch, observeWorker, decideAt,
   checkCoordination, signal, progress = () => {},
-  history = [], promotion, ownerContext, ownerContextIo }) {
+  history = [], promotion, ownerContext, ownerContextIo, ownerContextAcceptance, requireOwnerContextAcceptance }) {
   const { runId, scope, critiqueRecovery } = binding;
   const inputs = historyInputs(history, promotion);
   const producing = phaseProducers(history, journal, binding, promotion);
@@ -1309,32 +1313,49 @@ export async function runFactory({ binding, config, select, journal, checkDispat
   let verifiedBeforeDispatch = false;
   const sequence = looping ? feedbackSequence(binding, config, inputs, privateState)
     : phasesFor(scope, binding.validationProtocol, critiqueRecovery, binding.panelProtocol).values();
+  const observeContext = (planCommentId = inputs.plan?.commentId) => ownerContext.observe(ownerContextIo, signal, {
+    initialAcceptance: ownerContextAcceptance, requireInitialAcceptance: requireOwnerContextAcceptance, planCommentId,
+  });
+  const currentPlanApplied = (projection) => {
+    if (!projection.revision) return;
+    const plan = inputs.plan;
+    const applied = plan && ownerContext.appliedPlan(projection.revision, plan.fingerprint);
+    if (!applied?.publication || applied.publication.id !== plan.commentId || applied.publication.url !== plan.url ||
+        !projection.comments.some((comment) => comment.databaseId === plan.commentId &&
+          comment.author?.toLowerCase() === scope.actor.toLowerCase() &&
+          comment.revisionAuthor?.toLowerCase() === scope.actor.toLowerCase() &&
+          digest(comment.body) === applied.publication.hash && bodyHash(comment.body) === plan.fingerprint)) {
+      throw new OwnerContextHold('The exact context and original Plan application are not verified; no dependent work may start.');
+    }
+  };
   let selection;
   for (let step; !(step = sequence.next(selection)).done;) {
     let phase = step.value;
     selection = undefined;
-    if (phase.ownerContextBoundary) {
-      if (!ownerContext) continue;
-      const key = `${contextTransitionKey(runId, phase)}:settled`;
+    const decision = phase.coordinationBoundary && frontier(phase.coordinationBoundary);
+    // An existing decision can have a reserved correction behind it. Reconcile that attempt first.
+    if (ownerContext && (phase.ownerContextBoundary || decision && !journal.read(decision.key))) {
+      const key = `${contextTransitionKey(runId, phase)}:${phase.coordinationBoundary?.id ?? 'settled'}`;
       if (journal.read(key)) {
         selection = 'owner-context-replan';
         continue;
       }
       try {
-        const current = await ownerContext.observe(ownerContextIo, signal, { planCommentId: inputs.plan.commentId });
+        const current = await observeContext();
         if (current.revision !== (privateState.ownerDraft?.revision ?? null)) {
-          assert(journal.claim(key, { revision: current.revision }), 'Final owner-context transition already recorded.');
+          assert(journal.claim(key, { revision: current.revision }), 'The owner-context boundary transition already exists.');
           selection = 'owner-context-replan';
-        }
+          continue;
+        } else currentPlanApplied(current);
       } catch (error) {
         signal?.throwIfAborted();
         return { status: 'owner-context-hold', phase: phase.id,
           reason: error instanceof OwnerContextHold ? error.message : 'Could not verify final owner context; delivery remains pending.' };
       }
-      continue;
     }
+    if (phase.ownerContextBoundary) continue;
     if (phase.coordinationBoundary) {
-      const { key, snapshot } = frontier(phase.coordinationBoundary);
+      const { key, snapshot } = decision;
       const check = () => checkCoordination?.(snapshot, privateState.scope, inputs);
       const verdict = await decideAt(key, snapshot, check);
       if (verdict.disposition === 'wait' && verdict.source === 'developer') {
@@ -1382,7 +1403,7 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     }
     if (ownerContext && isNewPhase) {
       try {
-        const projection = await ownerContext.observe(ownerContextIo, signal, { planCommentId: inputs.plan?.commentId });
+        const projection = await observeContext();
         if (!looping && projection.revision) throw new OwnerContextHold('This legacy Plan route cannot safely revise the original published Plan.');
         if (looping && observesNewContext.has(phase.id) && projection.revision !== (privateState.ownerDraft?.revision ?? null)) {
           assert(journal.claim(contextTransitionKey(runId, phase), { revision: projection.revision }),
@@ -1407,18 +1428,13 @@ export async function runFactory({ binding, config, select, journal, checkDispat
           const id = original.commentId;
           const expected = { id, url: original.url, hash: digest(draft.body) };
           const comment = projection.comments.find(({ databaseId }) => databaseId === id);
-          if (comment?.revisionAuthor?.toLowerCase() !== scope.actor.toLowerCase() || comment.body !== draft.body) {
+          if (comment?.author?.toLowerCase() !== scope.actor.toLowerCase() ||
+              comment.revisionAuthor?.toLowerCase() !== scope.actor.toLowerCase() || comment.body !== draft.body) {
             ownerContext.requirePlanEdit(projection, expected, draft.body);
             throw new OwnerContextHold('The original published Plan requires the exact owner edit before dependent work; no Plan writer was replayed.');
           }
         }
-        if (inputs.plan && observesNewContext.has(phase.id) && phase.id !== 'plan' && privateState.ownerDraft?.revision) {
-          const comment = projection.comments.find(({ databaseId }) => databaseId === inputs.plan.commentId);
-          if (!comment || bodyHash(comment.body) !== inputs.plan.fingerprint ||
-              comment.revisionAuthor?.toLowerCase() !== scope.actor.toLowerCase()) {
-            throw new OwnerContextHold('The verified original Plan changed; restore and verify it before dependent work.');
-          }
-        }
+        if (observesNewContext.has(phase.id) && phase.id !== 'plan') currentPlanApplied(projection);
       } catch (error) {
         signal?.throwIfAborted();
         return { status: 'owner-context-hold', phase: phase.id,
@@ -1687,16 +1703,20 @@ export async function runFactory({ binding, config, select, journal, checkDispat
     }
     rememberVerifiedProducer(journal, producing, attempt, result, checked.receipt, mode);
     acceptReceipt(inputs, attempt, checked.receipt);
-    if (ownerContext && phase.id === 'plan' && !privateState.movement && privateState.ownerDraft) {
+    const frame = privateState.ownerDraft;
+    if (ownerContext && phase.id === 'plan' && !privateState.movement && frame?.revision &&
+        !ownerContext.appliedPlan(frame.revision, checked.receipt.fingerprint)) {
       try {
-        await ownerContext.apply(privateState.ownerDraft, { revision: checked.receipt.fingerprint,
+        // Settle the cached Plan without replaying it; a newer projection must take the replan boundary.
+        if (cached !== undefined && (await observeContext(checked.receipt.commentId)).revision !== frame.revision) continue;
+        await ownerContext.apply(frame, { revision: checked.receipt.fingerprint,
           publication: { id: checked.receipt.commentId, url: checked.receipt.url,
             hash: digest(attempt.inputs['draft-plan'].body) } },
           ownerContextIo, signal, { planCommentId: checked.receipt.commentId });
       } catch (error) {
         signal?.throwIfAborted();
-        if (!(error instanceof OwnerContextHold)) return { status: 'owner-context-hold', phase: phase.id,
-          reason: 'Published Plan context readback failed; no dependent worker was launched.' };
+        return { status: 'owner-context-hold', phase: phase.id, reason: error instanceof OwnerContextHold ? error.message :
+          'Published Plan context readback failed; no dependent worker was launched.' };
       }
     }
   }
@@ -1729,6 +1749,10 @@ export function readTimeline({ binding, config, select, journal, history = [], p
       continue;
     }
     if (phase.coordinationBoundary) {
+      if (journal.read(`${contextTransitionKey(binding.runId, phase)}:${phase.coordinationBoundary.id}`)) {
+        selection = 'owner-context-replan';
+        continue;
+      }
       const { key, snapshot } = nextDecision(phase.coordinationBoundary);
       const verdict = decisionRecord(journal, key, snapshot);
       if (verdict?.disposition === 'dispatch') {

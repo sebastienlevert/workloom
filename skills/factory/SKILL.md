@@ -105,9 +105,12 @@ native form records supplemental context without interrupting a worker. Use
 rejection, pending decisions, and application. To decide an exact pending
 revision, use `context` with its `contextId`; never select for the owner.
 
-On GitHub, the admitted actor can add or edit a source-issue comment starting
-with `Factory context:`. Factory checks the author of that exact revision and
-treats other comments as evidence only. If an applied context comment changes
+On GitHub, the admitted actor can add or edit a source-issue comment.
+`Factory context:` identifies supplemental context; other nonempty owner
+comments need a decision on the exact revision before dependent work.
+Factory checks the revision author and treats third-party comments as evidence
+only. At startup, it skips only revisions known to precede the run's start
+second. If an applied context comment changes
 or disappears, Factory holds dependent work until the owner decides on that
 exact withdrawal. Rejecting it keeps the applied context; accepting it
 requires a revised Plan before the withdrawal is applied. Direct changes to
@@ -121,8 +124,9 @@ original issue, edit it there; the form can bind a requested change to `issueBod
 
 A pending Plan edit includes the exact original comment and proposed content.
 Edit that same comment and resume the run; do not create a new Plan. Factory
-verifies the edit before dispatching dependent work. The deterministic draft
-runner needs its feedback loop and, once a candidate exists, its separate
+verifies and records application before dispatching dependent work. The
+deterministic draft runner, including runs using a coordinator, needs its
+feedback loop and, once a candidate exists, its separate
 validation gate. Context cannot grant additional scope, policy, budget, or
 delivery authority.
 

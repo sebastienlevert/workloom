@@ -37,6 +37,7 @@ import { createFactoryReset } from './v2/reset.mjs';
 import { createFactoryRestart, readRestartReceipt } from './v2/restart.mjs';
 import { resetRunRetired } from './v2/reset-fence.mjs';
 import { createReality, defaultExec } from './v2/reality.mjs';
+import { issueAcceptance } from './v2/evidence.mjs';
 import { workflowV2Name } from './v2/workflow.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
   promotionPredecessorHold, readPromotion, revalidatePromotion } from './promotion.mjs';
@@ -1424,9 +1425,12 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
           history, promotion: promotionEvidence,
           decideAt,
           checkCoordination: coordination ? (_snapshot, scope, inputs) => candidateFence(scope, inputs) : undefined,
-          ...(!batch && !coordination && item.endpoint === 'draft' && ownerContextReality && {
-            ownerContext: ownerContext({ journal, scope: item, item: ctx.runId, runId: ctx.runId, startedAt: journal.read(startedKey) }),
+          ...(!batch && item.endpoint === 'draft' && ownerContextReality && {
+            ownerContext: ownerContext({ journal, scope: item, item: ctx.runId, runId: ctx.runId,
+              startedAt: kickoff.binding.ownerContextAdmission?.observedAt ?? journal.read(startedKey) }),
             ownerContextIo: ownerContextReality(item),
+            ownerContextAcceptance: kickoff.binding.ownerContextAdmission?.acceptance,
+            requireOwnerContextAcceptance: feedbackProtocol === 1,
           }),
           progress: (entry) => {
             if (!entry.coordination) return logProgress(ctx, item, entry, usage, modelNames);
@@ -2370,7 +2374,7 @@ export async function prepareV2Batch(realityFactory, signal, cwd) {
   } };
 }
 
-export function createController({ session, journal, workflow, workflowV2,
+export function createController({ session, journal, workflow, workflowV2, ownerContextReality,
   profileReaders, resolveProfile = (target) => pinProfile(session.rpc?.model, undefined, { ...profileReaders, target }),
   feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = critiqueRoundsVersion, phaseStartProtocol = 1,
   baseMovement = baseMovementVersion, workerRecoveryProtocol = workerRecoveryVersion, capabilityProtocol = capabilityVersion,
@@ -2513,8 +2517,8 @@ export function createController({ session, journal, workflow, workflowV2,
         const { entries, incomplete } = journal.scanEntries((key) => key.startsWith('kickoff:') && key.endsWith(':native'));
         const matches = entries.filter(({ key, value }) => value?.runId === runId && (() => {
           const original = journal.read(key.slice(0, -7));
-          return original?.binding?.scope?.issue === issue && original.binding.scope.endpoint === 'draft' &&
-            !original.binding.batch && !original.binding.coordination && digest(original.binding) === value.fingerprint;
+          return ownerContextReality && original?.binding?.scope?.issue === issue && original.binding.scope.endpoint === 'draft' &&
+            !original.binding.batch && original.fingerprint === value.fingerprint && digest(original.binding) === value.fingerprint;
         })());
         if (!incomplete && matches.length === 1) {
           scope = journal.read(matches[0].key.slice(0, -7)).binding.scope;
@@ -3157,7 +3161,20 @@ export function createController({ session, journal, workflow, workflowV2,
     const coordination = start ? coordinationEnabled && feedbackProtocol && panelProtocol && panelScheduling &&
       args.coordination !== 'deterministic' && coordinationPin : retryOf && existing.binding.coordination;
     verifyCoordinationPin(coordination || undefined);
+    let ownerContextAdmission = retryOf ? existing.binding.ownerContextAdmission : undefined;
+    if (start && scope?.endpoint === 'draft' && ownerContextReality) {
+      try {
+        const observedAt = now();
+        const issue = await ownerContextReality(scope).readIssue(scope.issue, invocation.signal, true);
+        assert(issue.state === 'open', 'Source issue is not open');
+        ownerContextAdmission = { acceptance: issueAcceptance(issue, scope.issue), observedAt };
+      } catch {
+        invocation.signal?.throwIfAborted();
+        return { status: 'blocked', reason: 'Could not verify original issue acceptance before Factory admission.' };
+      }
+    }
     const binding = { ...(batch ? { batch } : { scope }), profile, feedback: true, humanInput: true, reportClock: true,
+      ...(ownerContextAdmission && { ownerContextAdmission }),
       ...(validationProtocol ? { validationProtocol } : {}),
       ...(loopProtocol ? { feedbackProtocol: loopProtocol } : {}),
       ...(reviewProtocol ? { panelProtocol: reviewProtocol } : {}),

@@ -102,7 +102,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders, projectProfile = (profile) => profile,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
   agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens,
-  nativeAssessmentSupport, now } = {}) {
+  nativeAssessmentSupport, now, ownerContextReality, v2VerifyActor } = {}) {
   const path = mkdtempSync(join(process.cwd(), '.workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -143,6 +143,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     peak = Math.max(peak, live(agent.runId).length);
   };
   const getRunDetail = async (runId) => observeDetail({ runId, status: nativeRuns.get(runId)?.status,
+    workflowName: workflow.meta.name,
     terminal: nativeRuns.get(runId)?.terminal,
     startedAt: Date.UTC(2026, 11, 6, 18),
     ...(observePanelCapacity && { approved: panelApproval ?? { maxConcurrentSubagents: limits?.maxConcurrentSubagents ?? 1 } }),
@@ -449,7 +450,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     } } : storage;
     workflow = defineDraftWorkflow(journal, undefined, {
       observeDecisionRoute, candidateEvidence: candidateEvidence ?? (async () => 'a'.repeat(64)), observeLens, now,
-      nativeAssessmentSupport: assessmentSupport,
+      nativeAssessmentSupport: assessmentSupport, ownerContextReality,
     });
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       schedulePanels: observePanelCapacity, coordinationEnabled: agentic,
@@ -458,6 +459,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
       capabilityProtocol: capability ? 1 : 0,
       nativeAssessmentSupport: assessmentSupport,
+      ownerContextReality, v2VerifyActor,
       ...(profileReaders ? { profileReaders } : { resolveProfile: async () => projectProfile(profile) }) });
   };
   connect();

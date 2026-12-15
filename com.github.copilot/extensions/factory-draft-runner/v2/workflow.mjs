@@ -2817,6 +2817,12 @@ export function defineAutonomousWorkflow({
               })) {
                 planUrl = posted.url;
                 planRef = { revision: planReview.verifiedRevision, publication: publicationRef(posted, marker, body) };
+                if (activeContext?.revision) {
+                  contextPlan = { ...contextPlan, publication: planRef.publication };
+                  await ensureAcceptance();
+                  await ownerInput.apply(activeContext, { revision: planRef.revision, publication: planRef.publication },
+                    reality, ctx.signal, { initialAcceptance: acceptance, planCommentId: planRef.publication.id });
+                }
                 reporter.logPhase('Plan', bounded ? 'observed' : 'passed', 'Published the verified implementation plan.', {
                  statusLabel: 'Plan published',
                   links: [{ label: 'Plan comment', url: planUrl }],

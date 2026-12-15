@@ -1719,6 +1719,65 @@ test('#116 context after draft creation invalidates same-head Test and review wi
   assert.equal(state.pr.headSha, HEAD_SHA_1);
 });
 
+test('#116 d29c38fc32f0db2e v2 fences edits to the Plan first published after owner context', async () => {
+  const { state, realityFactory } = makeFakeReality({ ownerContext: true });
+  const reality = realityFactory();
+  let originalBody, publicationVerified = false;
+  const readContext = reality.readOwnerContext;
+  const verifyPublication = reality.verifyPublication;
+  reality.verifyPublication = async (params) => {
+    const verified = await verifyPublication(params);
+    if (verified && params.kind === 'plan') publicationVerified = true;
+    return verified;
+  };
+  reality.readOwnerContext = async (...args) => {
+    if (publicationVerified && !originalBody) {
+      const [comment] = state.comments;
+      originalBody = comment.body;
+      comment.body += '\nConcurrent Plan change';
+      comment.revision = 'owner-edit';
+    }
+    return readContext(...args);
+  };
+  const journal = memoryJournal();
+  const scope = makeScope();
+  const input = ownerContext({ journal, scope, item: 'run-v2-test', runId: 'run-v2-test' });
+  const context = input.receive('Verify pagination without widening scope.');
+  let builds = 0;
+  const { ctx } = makeFakeContext({ scope, publishPlan: true }, async (prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) {
+      assert.match(prompt, /Verify pagination/);
+      return { plan: 'Implement the original issue and verify pagination.', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean' };
+    if (label.startsWith('v2:build:')) {
+      builds++;
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:review:')) return { verdict: 'clean' };
+    assert.fail(`Unexpected worker: ${label}`);
+  });
+  const wf = defineAutonomousWorkflow({ journal, realityFactory: () => reality, sleep: async () => {} });
+  const held = await wf.run(ctx);
+  assert.equal(held.status, 'blocked', `edited Plan escaped: Build ${builds}, Test ${state.validateCalls}, push ${state.pushCalls}`);
+  assert.match(held.blocker, /published Plan changed/);
+  assert.equal(builds, 0);
+  assert.equal(state.validateCalls, 0);
+  const [original] = state.comments;
+  assert.match(original.body, /Concurrent Plan change/);
+  original.body = originalBody;
+  original.revision = 'restored';
+  const complete = await wf.run(ctx);
+  assert.equal(complete.status, 'verified-draft', complete.blocker);
+  assert.equal(complete.planUrl, original.url);
+  assert.equal(input.status().find(({ id }) => id === context.id).disposition, 'applied');
+  assert.equal(state.comments.filter(({ number }) => number === 42).length, 1);
+  assert.equal(builds, 1);
+  assert.equal(state.validateCalls, 1);
+});
+
 test('#116 published Plan needs exact same-comment owner readback before the native candidate proceeds', async () => {
   const { state, realityFactory } = makeFakeReality({ ownerContext: true });
   const journal = memoryJournal();

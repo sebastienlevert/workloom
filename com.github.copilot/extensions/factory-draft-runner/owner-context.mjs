@@ -78,29 +78,30 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
         disposition: disposition(row),
       }));
     },
-    async observe(io, signal, { initialAcceptance, planCommentId } = {}) {
+    async observe(io, signal, { initialAcceptance, requireInitialAcceptance, planCommentId } = {}) {
       const snapshot = await io.readOwnerContext({ issue: scope.issue, signal });
       const { issue, comments } = snapshot;
       const acceptance = issueAcceptance(issue, scope.issue);
       assert(Array.isArray(comments) && issue.state === 'open', 'Cannot reassess context on a closed or unverified source issue.');
       const commentKeys = comments.map(({ id, revision, body }) => digest([id, revision, digest(body)]));
+      // Only revisions strictly before the start second are provably historical.
+      const startCutoff = Number.isSafeInteger(startedAt) ? Math.floor(startedAt / 1_000) * 1_000 : null;
+      const historical = (revision, cutoff) => cutoff !== null && Date.parse(revision) < cutoff;
       if (!read('baseline')) {
-        // GitHub timestamps are second-resolution. An observation in the start second is not demonstrably new.
-        const cutoff = Number.isSafeInteger(startedAt) ? Math.floor(startedAt / 1_000) * 1_000 : undefined;
-        record('baseline', { acceptance: initialAcceptance ?? acceptance, comments: commentKeys.filter((_, i) => {
-          const revision = Date.parse(comments[i].revision);
-          return cutoff === undefined || !Number.isFinite(revision) || revision <= cutoff;
-        }) });
+        record('baseline', { acceptance: initialAcceptance ?? (requireInitialAcceptance ? null : acceptance),
+          cutoff: startCutoff, comments: commentKeys.filter((_, i) => historical(comments[i].revision, startCutoff)) });
       }
       const baseline = read('baseline');
+      const cutoff = baseline.cutoff === undefined ? startCutoff : baseline.cutoff;
       const active = new Set();
       for (const [index, comment] of comments.entries()) {
-        if (baseline.comments.includes(commentKeys[index]) || comment.databaseId === planCommentId) continue;
+        if (comment.databaseId === planCommentId ||
+            historical(comment.revision, cutoff) && baseline.comments.includes(commentKeys[index])) continue;
         const marked = directive.test(comment.body);
         const owner = sameActor(comment.author, scope.actor) && sameActor(comment.revisionAuthor, scope.actor);
-        const text = marked ? comment.body.replace(directive, '').trim() : '';
-        const kind = marked && owner && text ? 'supplement'
-          : marked && sameActor(comment.author, scope.actor) && !comment.revisionAuthor ? 'unattributed' : 'evidence';
+        const text = comment.body.replace(directive, '').trim();
+        const kind = owner && text ? (marked ? 'supplement' : 'unclassified')
+          : text && sameActor(comment.author, scope.actor) && !comment.revisionAuthor ? 'unattributed' : 'evidence';
         const seen = `comment-origin:${commentKeys[index]}`;
         active.add(retain({ source: 'comment', artifact: comment.id, revision: comment.revision, fingerprint: digest(comment.body),
           author: comment.revisionAuthor, kind, runId: read(seen)?.runId ?? observeOrigin(seen),
@@ -183,7 +184,10 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
           !read(`plan-superseded:${context}:${ref.hash}`));
     },
     appliedPlan(context, revision) {
-      return read(`applied-epoch:${context}:${revision}`)?.plan;
+      const epoch = read(`applied-epoch:${context}:${revision}`);
+      if (epoch && epoch.ids.every((id) => read(`applied:${id}`))) {
+        return read(`applied-publication:${context}:${revision}`) ?? epoch.plan;
+      }
     },
     async apply(projection, plan, io, signal, options) {
       if (!projection.revision) return;
@@ -197,10 +201,16 @@ export function ownerContext({ journal, scope, item, runId, startedAt }) {
         throw new OwnerContextHold('The original published Plan changed before acknowledgement; verify the exact owner edit.');
       }
       record('reassessment-started', true);
-      record(`applied-epoch:${projection.revision}:${plan.revision}`, {
-        acceptance: projection.acceptance, ids: projection.ids, plan,
-      });
-      if (plan.publication) record(`plan-synced:${projection.revision}:${plan.publication.hash}`, true);
+      const key = `applied-epoch:${projection.revision}:${plan.revision}`;
+      const prior = read(key);
+      assert(!prior || !prior.plan.publication || digest(prior.plan) === digest(plan),
+        'A different published Plan is already bound to this context revision.');
+      record(key, { acceptance: projection.acceptance, ids: projection.ids, plan: prior?.plan ?? plan });
+      if (plan.publication) {
+        // Optional first publication can follow verification of the same private Plan.
+        if (prior && !prior.plan.publication) record(`applied-publication:${projection.revision}:${plan.revision}`, plan);
+        record(`plan-synced:${projection.revision}:${plan.publication.hash}`, true);
+      }
       for (const id of projection.ids) {
         if (!read(`applied:${id}`)) record(`applied:${id}`, { revision: projection.revision, plan });
       }
