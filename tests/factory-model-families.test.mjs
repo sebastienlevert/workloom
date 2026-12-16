@@ -132,6 +132,8 @@ test('#187 configuration editor previews and applies only confirmed revisions', 
   assert.equal(inspected.stored.phases.planning.model, undefined);
   assert.equal(inspected.config.phases.planning.model, readFactoryConfig().phases.planning.model);
   assert.equal(inspected.inherited.phases.planning.model, readFactoryConfig().phases.planning.model);
+  writeFileSync(join(home, '.workloom', 'factory.json'), '{"version":1,"phases":{"planning":{"reasoningEffort":"invalid"}}}');
+  assert.throws(() => configureFactory({ action: 'inspect', scope: 'global', homeDirectory: () => home }), /invalid reasoning effort/);
   const schema = factoryConfigSchema(catalog([model('claude-opus-5.5')]));
   assert.ok(schema.settings.some(({ path, options }) => path === 'phases.planning.model' && options.includes('claude')));
   const dynamic = factoryConfigSchema({}, { version: 1, phases: {}, custom: { newSetting: true } });

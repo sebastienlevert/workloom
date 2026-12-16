@@ -112,8 +112,10 @@ export function configureFactory({ action, scope, patch = {}, expectedRevision, 
     const global = scope === 'repository' ? readGlobalProfile(homeDirectory) : undefined;
     const inherited = global ? mergeSettings(bundled, JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(global))) : bundled;
     validateFactoryConfig(inherited);
-    return { scope, destination: label, revision, config: scope === 'global' ? mergeSettings(bundled, value) :
-      value ?? { version: 1, phases: {} }, inherited, ...(value && { stored: value }) };
+    const config = scope === 'global' ? mergeSettings(bundled, value) : value ?? { version: 1, phases: {} };
+    if (scope === 'global') validateFactoryConfig(config);
+    else if (value) parseFactoryRouting(bytes);
+    return { scope, destination: label, revision, config, inherited, ...(value && { stored: value }) };
   }
   validatePatch(scope, patch);
   const { raw, next } = effective(scope, value, patch);
