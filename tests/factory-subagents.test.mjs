@@ -875,6 +875,34 @@ test('versionless and version 1 terminal events keep their original JSONL prefix
   });
 });
 
+test('projection v2 blocker observations and resolutions replay without changing the existing log', (t) => {
+  const f = fixture(t);
+  const item = member(claim(f));
+  admit(f, item);
+  const coordinator = handoff(f.factory, item, 'coordinator');
+  const wait = f.factory.record({ ...coordinator, kind: 'progress', observation: 'before', code: 'waiting' });
+  const log = join(f.logs, wait.logging.fileName);
+  const records = openRecords(f.workspace, `workloom-subagents-${item.runId}-v1`);
+  function legacy(action) {
+    const revision = records.keysWithPrefix('event:').length;
+    assert.ok(records.claimAtomic(`event:${String(revision).padStart(6, '0')}`,
+      { ...coordinator, ...action, blockerProjection: 2, at: f.setup.now() }));
+    const { event } = createSubagentFactory(f.setup).status({ target: item.runId }).items[0];
+    appendFileSync(log, `${JSON.stringify(event)}\n`);
+    return { revision, event };
+  }
+  const { revision, event } = legacy({ kind: 'progress', observation: 'old-format', code: 'validation-failed',
+    prerequisite: 'validation' });
+  assert.deepEqual(event.blocker, { code: 'validation-failed', phase: 'coordinator', attempt: coordinator.attempt });
+  const resolved = legacy({ kind: 'blocker-resolved', observation: 'old-format', code: 'validation-failed',
+    blockerRevision: revision, prerequisite: 'validation', headSha: baseSha, baseSha, outcome: 'verified', receipt: proof });
+  assert.equal(resolved.event.blocker, undefined);
+  const prefix = readFileSync(log, 'utf8');
+  const next = createSubagentFactory(f.setup).record({ ...coordinator, kind: 'progress', observation: 'after', code: 'waiting' });
+  assert.equal(next.logging.status, 'written');
+  assert.ok(readFileSync(log, 'utf8').startsWith(prefix));
+});
+
 test('verified torn JSONL data is repaired without replaying progress or adding cumulative usage twice', (t) => {
   const f = fixture(t);
   const item = member(claim(f));

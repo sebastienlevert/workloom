@@ -206,9 +206,9 @@ the same file after resume. Version 1 entries have `eventId`, `runId`, `host`,
 `repository`, `issue`, `timestamp`, `type`, `state`, `detail`, `next`,
 `endpoint`, `corrections`, `featureElapsedMs`, and when known phase/attempt,
 phase elapsed, model/effort provenance, verified links and usage. Ledger
-projection version 2 reports the applicable blocker code and originating
-phase/attempt while preserving the original JSONL projection of versionless
-and version 1 ledger records on replay.
+projection version 3 also exposes the opaque resolution subject. Replay
+preserves the original JSONL projection of versionless, version 1, and
+version 2 ledger records, and accepts already-committed version 2 resolutions.
 For example:
 
 ```json
