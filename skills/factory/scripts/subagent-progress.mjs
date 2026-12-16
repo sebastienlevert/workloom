@@ -73,7 +73,8 @@ export function projectProgress(binding, item, { id, kind, at, code, phase, atte
     featureElapsedMs: Math.max(0, at - item.startedAt),
     ...(phase && { phase, attempt, phaseElapsedMs: Math.max(0, at - phaseStart) }),
     ...(model && { model }), ...(links && { links: { ...links } }), ...(needed && { prerequisite: needed }),
-    ...(carried && { blocker: { code: carried.code, phase: carried.phase, attempt: carried.attempt } }), usage: safeUsage(usage, at) };
+    ...(carried && { blocker: { code: carried.code, phase: carried.phase, attempt: carried.attempt,
+      ...(carried.resolution && { resolution: carried.resolution }) } }), usage: safeUsage(usage, at) };
 }
 
 export function formatSubagentProgress(event) {

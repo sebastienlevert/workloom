@@ -196,7 +196,8 @@ function clearProgressBlockers(item, matches = () => true) {
 
 function retainedBlocker(item) {
   // Replay accumulates facts independently of the projection chosen for each historical event.
-  return [...(item.progressFacts?.values() ?? [])].at(-1);
+  const fact = [...(item.progressFacts?.values() ?? [])].at(-1);
+  return fact && { ...fact, resolution: { revision: fact.revision, subject: fact.subject } };
 }
 
 function retireProgressFacts(item, matches) {
@@ -421,7 +422,8 @@ function applyAction(binding, state, act, id, replay = false) {
             if (isProgressBlocker(code)) {
               phase.progressBlocker = { code, prerequisite: act.prerequisite, phase: phase.role, attempt: phase.id,
                 revision: id, effectId: phase.effect?.id };
-              (item.progressFacts ??= new Map()).set(id, { ...phase.progressBlocker, observation: act.observation,
+              (item.progressFacts ??= new Map()).set(id, { ...phase.progressBlocker,
+                subject: digest([binding.id, item.issue, item.slot, item.generation, phase.id, act.observation, id]),
                 lens: phase.lens, headSha: item.headSha, baseSha: item.baseSha,
                 candidate: code === 'validation-failed' ||
                   (code === 'evidence-missing' && ['candidate', 'validation', 'review', 'proof'].includes(act.prerequisite)) });
@@ -430,9 +432,10 @@ function applyAction(binding, state, act, id, replay = false) {
           case 'blocker-resolved': {
             const fact = item.progressFacts?.get(act.blockerRevision);
             assert(phase.status === 'running' && fact && fact.code !== 'effect-unknown' &&
-              fact.observation === act.observation && fact.code === act.code &&
+              fact.subject === act.blockerSubject && fact.code === act.code &&
               fact.phase === phase.role && fact.lens === phase.lens &&
-              fact.prerequisite === act.prerequisite && fact.headSha === act.headSha && fact.baseSha === act.baseSha &&
+              fact.prerequisite === act.prerequisite &&
+              (!fact.candidate || fact.headSha === act.headSha && fact.baseSha === act.baseSha) &&
               item.headSha === act.headSha && item.baseSha === act.baseSha && act.outcome === 'verified' &&
               fingerprint(act.receipt) && !item.progressResolutionReceipts?.has(act.receipt),
             'Require the bound phase owner’s verified resolution of the exact blocker observation and candidate');
@@ -492,13 +495,13 @@ const actionFields = Object.freeze({
   'effect-settled': ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'effectId', 'outcome', 'receipt',
     'pr', 'headSha', 'baseSha', 'repair', 'links'],
   progress: ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'code', 'observation', 'links', 'linkEvidence', 'usage', 'prerequisite'],
-  'blocker-resolved': ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'blockerRevision', 'observation', 'code',
+  'blocker-resolved': ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'blockerRevision', 'blockerSubject', 'code',
     'prerequisite', 'headSha', 'baseSha', 'outcome', 'receipt'],
   settled: ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'quiescent', 'receipt'],
   terminal: ['code', 'evidence'],
 });
 const idFields = ['owner', 'attempt', 'agentId', 'start', 'effectId', 'executor', 'lens', 'turn', 'observation'];
-const hashFields = ['checkout', 'handoff', 'receipt', 'evidence', 'linkEvidence', 'blocker', 'preparation'];
+const hashFields = ['checkout', 'handoff', 'receipt', 'evidence', 'linkEvidence', 'blocker', 'blockerSubject', 'preparation'];
 const allowedOutcomes = ['verified', 'verified-no-effect'];
 const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
 const selectionOnly = (request) => ({ route: request.route, target: request.target, scope: request.issues.map(({ issue }) => issue),

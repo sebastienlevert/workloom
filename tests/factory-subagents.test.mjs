@@ -783,9 +783,10 @@ test('only verified, relevant resolution retires a blocker', async (t) => {
         f.factory.record({ ...worker, kind: 'effect-settled', effectId: 'updated-candidate', outcome: 'verified',
           receipt: proof, headSha, baseSha });
       } else if (supersededBy === 'verified resolution') {
-        const resolution = { ...worker, kind: 'blocker-resolved', observation: 'old-failure', prerequisite: 'validation',
+        const resolution = { ...worker, kind: 'blocker-resolved', prerequisite: 'validation',
           code: 'validation-failed',
-          blockerRevision: Number(observed.event.eventId.split(':').at(-1)), headSha: baseSha, baseSha,
+          blockerRevision: observed.event.blocker.resolution.revision, blockerSubject: observed.event.blocker.resolution.subject,
+          headSha: baseSha, baseSha,
           outcome: 'verified', receipt: digest('verified passing check for the original failure') };
         assert.throws(() => f.factory.record({ ...resolution, headSha }), /exact blocker observation/);
         f.factory.record(resolution);
@@ -831,7 +832,16 @@ test('settling an exact effect reveals the earlier unrelated capability blocker'
   assert.equal(settled.event.state, 'running');
   assert.equal(settled.event.blocker.code, 'capability-unavailable');
   assert.equal(settled.event.prerequisite, 'nesting');
-  assert.deepEqual(createSubagentFactory(f.setup).status({ target: item.runId }).items[0].event, settled.event);
+  const recovered = createSubagentFactory(f.setup);
+  assert.deepEqual(recovered.status({ target: item.runId }).items[0].event, settled.event);
+  recovered.record({ ...worker, kind: 'intent', effect: 'source', effectId: 'refreshed-candidate' });
+  recovered.record({ ...worker, kind: 'effect-settled', effectId: 'refreshed-candidate', outcome: 'verified', receipt: proof,
+    headSha, baseSha });
+  const { revision, subject } = recovered.status({ target: item.runId }).items[0].event.blocker.resolution;
+  const resolution = { ...worker, kind: 'blocker-resolved', code: 'capability-unavailable', prerequisite: 'nesting',
+    blockerRevision: revision, blockerSubject: subject, headSha, baseSha, outcome: 'verified', receipt: digest('host recovery') };
+  assert.throws(() => recovered.record({ ...resolution, blockerSubject: digest('foreign subject') }), /exact blocker observation/);
+  assert.equal(recovered.record(resolution).event.blocker, undefined);
 });
 
 test('versionless and version 1 terminal events keep their original JSONL prefix when reopened', async (t) => {

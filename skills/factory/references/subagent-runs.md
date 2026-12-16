@@ -184,8 +184,11 @@ originating attempt. A verified reopen clears the old facts; verified candidate
 movement clears candidate-specific facts only, and exact effect settlement
 clears uncertainty for that effect only. For same-candidate resolution, the
 bound owner verifies the underlying outcome and records `blocker-resolved`
-with the exact blocker revision, observation, code, prerequisite, candidate, and
-verified outcome receipt. A link or `resumed` report is not verification.
+with the projected `blocker.resolution` pair (`blockerRevision` and
+`blockerSubject`), code, prerequisite, current candidate, and verified outcome
+receipt. The opaque subject identifies the observation without exposing its raw
+ID. Candidate-independent blockers can be resolved on the refreshed candidate.
+A link or `resumed` report is not verification.
 Success never inherits a blocker. If no current actionable blocker was reported,
 the terminal report remains generic. Emit final status from the same projection, not
 raw prompts, commands, results or private receipts. Meter values are optional:
