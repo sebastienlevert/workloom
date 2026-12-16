@@ -90,14 +90,28 @@ function write(path, bytes, expectedRevision) {
   const fd = openSync(temporary, 'wx', 0o600);
   try { writeFileSync(fd, bytes); fsyncSync(fd); }
   finally { closeSync(fd); }
+  let backup;
   try {
-    if (lstatSync(path, { throwIfNoEntry: false })) renameSync(temporary, path);
+    if (lstatSync(path, { throwIfNoEntry: false })) {
+      if (process.platform === 'win32') {
+        backup = join(directory, `.workloom-factory-${randomUUID()}.bak`);
+        renameSync(path, backup);
+        try { renameSync(temporary, path); }
+        catch (error) {
+          if (!lstatSync(path, { throwIfNoEntry: false })) renameSync(backup, path);
+          throw error;
+        }
+      } else renameSync(temporary, path);
+    }
     else {
       try { linkSync(temporary, path); }
       catch (error) { if (error.code !== 'EEXIST') throw error; }
       unlinkSync(temporary);
     }
-  } finally { if (lstatSync(temporary, { throwIfNoEntry: false })) unlinkSync(temporary); }
+  } finally {
+    if (lstatSync(temporary, { throwIfNoEntry: false })) unlinkSync(temporary);
+    if (backup && lstatSync(path, { throwIfNoEntry: false }) && read(path)?.equals(bytes)) unlinkSync(backup);
+  }
   assert(read(path)?.equals(bytes), 'Factory configuration write could not be verified');
 }
 
