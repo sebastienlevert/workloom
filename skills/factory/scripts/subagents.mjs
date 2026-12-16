@@ -9,6 +9,7 @@ import { issueSelector, normalizeFactoryStart, routeFactoryStart } from './intak
 import { modelPanelGrant, modelPanelGrants, pinPanelScheduling } from './panel-scheduling.mjs';
 import { initializeFactoryGlobalDefaults, resolveTargetFactoryProfile } from './phase-config.mjs';
 import { createParentReset } from './reset-parent.mjs';
+import { createResetFormHost } from './reset-host.mjs';
 import { digest, openRecords } from './session-records.mjs';
 import { defaultLogDirectory, flushSubagentLog, formatSubagentProgress, progressCodes,
   projectProgress, safeId, safeLinks, safeUsage, whole } from './subagent-progress.mjs';
@@ -39,6 +40,8 @@ const fenceReason = ({ kind }) => ({
 })[kind];
 const seqKey = (index) => String(index).padStart(6, '0');
 const idCompare = (a, b) => a.localeCompare(b);
+const triageBinding = (binding, issue, receipt) =>
+  digest([binding.sessionId, binding.id, binding.host, binding.repository, binding.selectionSource, issue, receipt]);
 
 function assertWorkspace(path) {
   assert(typeof path === 'string' && isAbsolute(path) && lstatSync(path).isDirectory(), 'Verified native session workspace is required');
@@ -569,6 +572,8 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
       } else if (entry.member) {
         assert(prior?.request.selection === 'auto' && entry.source === prior.selectionSource &&
           fingerprint(entry.receipt) && number(entry.member) && !prior.issues.includes(entry.member) &&
+          (entry.selectionBinding === undefined || !prior.selectionReceipts.has(entry.receipt) &&
+            entry.selectionBinding === triageBinding(prior, entry.member, entry.receipt)) &&
           !prior.selectionClosed && prior.issues.length < prior.request.limit, 'Foreign or stale auto selection');
         prior.issues.push(entry.member);
         prior.selectionReceipts.add(entry.receipt);
@@ -881,6 +886,7 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
         !binding.selectionClosed && binding.selectionSource === input.selectionSource && fingerprint(input.selectionReceipt) &&
         number(input.issue) && binding.issues.length < binding.request.limit,
       'Keep the original automatic selection source, receipt and finite limit');
+      assert(!binding.selectionReceipts.has(input.selectionReceipt), 'The Triage receipt was already used; verify a fresh receipt for this issue');
       const state = readState(binding).value;
       assert(binding.issues.length === state.items.size &&
         ![...state.items.values()].some((item) => item.terminal === 'blocked') &&
@@ -894,7 +900,8 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
       assert(remote.actor === binding.actor && remote.base === binding.base && sha(remote.baseSha),
         'Original actor, target base or issue readiness no longer matches');
       const entry = { version: 1, id: binding.id, sessionId, capabilityProtocol: 1,
-        member: input.issue, receipt: input.selectionReceipt, source: input.selectionSource };
+        member: input.issue, receipt: input.selectionReceipt, source: input.selectionSource,
+        selectionBinding: triageBinding(binding, input.issue, input.selectionReceipt) };
       return records.claimAtomic(snapshot.next, entry) ? { status: 'claimed', issue: input.issue, baseSha: remote.baseSha } :
         { status: 'held', reason: 'A concurrent claim won; inspect the original owner before any admission.' };
     },
@@ -992,6 +999,17 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
         ...recoverAttempt(binding, item, Array.isArray(input.agents) ? input.agents : undefined) })) };
     },
   };
+}
+
+// Only an owning in-process host can supply a session and independent inventory.
+export function createOriginalParentReset(session, readNativeOwnership, workspace = session?.workspacePath) {
+  try {
+    return createSubagentFactory({ workspace, sessionId: session?.sessionId, resetHost: {
+      ...createResetFormHost(session), readNativeOwnership,
+    } }).reset;
+  } catch {
+    return async () => ({ status: 'blocked', reason: 'The exact original parent session workspace is unavailable; no reset was attempted.' });
+  }
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

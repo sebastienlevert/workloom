@@ -1,5 +1,6 @@
 import { digest } from '../journal.mjs';
 import { createSubagentFactory } from '../../../../skills/factory/scripts/subagents.mjs';
+import { createResetFormHost } from '../../../../skills/factory/scripts/reset-host.mjs';
 import { BatchHold, batchForMember, readBatchPosition } from './batch.mjs';
 import { readBaseIntegrations } from './base-integration.mjs';
 import { v2IssueKey, readDecision } from './decision.mjs';
@@ -119,7 +120,7 @@ function unresolvedEffect(journal, run) {
   }
 }
 
-export function createFactoryReset({ session, journal, confirm, resetHuman }) {
+export function createFactoryReset({ session, journal, confirm }) {
   const workflow = session.workflow;
   const sessionId = session.sessionId;
 
@@ -276,7 +277,7 @@ export function createFactoryReset({ session, journal, confirm, resetHuman }) {
       }
       gate = createSubagentFactory({ workspace: session.workspacePath, sessionId, resetHost: {
         readNativeOwnership: async () => (await nativeStopPreview())?.inventory,
-        ...(resetHuman && { requestHuman: resetHuman.requestHuman, readHumanResult: resetHuman.readHumanResult }),
+        ...createResetFormHost(session),
         async retireNative({ fingerprint: id, preview, stopReceipt }) {
           const retained = gate.stopReceipt(id);
           hold(retained?.fence === id && retained.native === 'unsettled' && digest(retained.receipt) === digest(stopReceipt),

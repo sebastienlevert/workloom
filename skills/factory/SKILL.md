@@ -72,7 +72,9 @@ subagent owners hold the reset. A verified quiescent blocker can make the
 exact never-admitted explicit tail eligible to stop. Require an affirmative
 human result correlated to this exact preview. If the original parent
 cannot independently verify a supported interactive operation and result,
-hold without changes. Neither an absent extension nor a tool approval
+hold without changes. Use the owning SDK host adapter only if available;
+the stock shell preview cannot verify either native capability on its own.
+Neither an absent extension nor a tool approval
 proves native absence or human stop consent. A dry run changes nothing.
 With verified native owners, use their compatibility reset; mixed scope
 must share one verified confirmation or hold everything.

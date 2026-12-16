@@ -35,7 +35,9 @@ coordinator receipts. Only the bound coordinator applies its phase receipts.
    For `--auto`, use `selectNext` only after a fresh Triage receipt from the
    same `selectionSource` and confirmed capacity, with the original
    `runId`, `sessionId`, `protocol`, `owner` (root session ID), selected
-   `issue` and `selectionReceipt`. Do not cache a future automatic queue.
+   `issue` and a fresh `selectionReceipt` from that exact issue's verified
+   decision. A receipt already consumed by this run cannot select another
+   issue. Do not cache a future automatic queue.
    Record verified exhaustion with `closeSelection` using the same owner,
    session, run, protocol and source, the exact new `selectionReceipt`, and
    `outcome: "empty"`, `coverage: "complete"`. This closes selection, not
@@ -131,18 +133,26 @@ preparation cannot prove that their missing item records mean no effects;
 they hold. Auto selection still uses its separate verified exhaustion
 operation. A terminal blocker is not delivery.
 
-The extension-independent `createSubagentFactory(...).reset` parent entry
-requires an independently bound host adapter for a complete native ownership
-read and genuine interactive confirmation. The trusted adapter receives the
-exact preview in `requestHuman` and reads the native response for that
-request ID using `readHumanResult`. Do not pass an answer as CLI arguments,
-copy a digest from chat, or substitute tool approval. If there is no supported
-operation or verified result, report the hold. `resetPreview` in the
-standalone helper reads the ledger without changing it; host evidence still
-needs the original parent. Verified native-only work retains its native reset
-owner. Mixed scopes use one preview and one confirmation of both rosters;
-without a verified native continuation owner and human-result adapter, hold
-both. No absent extension or empty local directory proves native absence.
+An in-process SDK host that already owns the original session can call
+`createOriginalParentReset(session, readNativeOwnership, workspace?)`. It
+must supply its own complete read-only inventory for that exact session and
+its actual session workspace. The adapter opens an SDK form only in
+Interactive mode. It uses live `elicitation.requested` and
+`human_response.recorded` events to match the original form, native request
+ID and human response event ID. A returned answer without that native
+evidence, a predicted answer, or a reply from host automation cannot authorize
+a stop. The same proof adapter is wired into the existing native compatibility
+handler for mixed scope. Native-only reset keeps its original owner.
+
+The stock shell-facing `resetPreview` command can inspect the ledger; it has
+no independently verified inventory and human event channel, so it reports
+a hold rather than calling an extension or a workflow for a subagent-only
+reset. Do not pass answers, event IDs, or claimed inventory as ordinary CLI
+input, and do not substitute a chat reply or tool permission approval.
+Without an original in-process host with both capabilities, leave the tail
+pending. Mixed scope requires one verified confirmation of both rosters
+and its existing native continuation owner. No absent extension or empty
+local directory proves native absence.
 
 Reset, explicit stop, preparation, claims, and reopen use the same roster
 fence. The stop receipt records exact ordered issues; it does not cancel

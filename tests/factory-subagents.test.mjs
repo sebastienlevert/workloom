@@ -10,7 +10,7 @@ import { openJournal } from '../com.github.copilot/extensions/factory-draft-runn
 import { createV2RequestAuthority, factoryCommandName } from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
 import { readFactoryConfig, resolveFactoryProfile } from '../skills/factory/scripts/phase-config.mjs';
 import { digest, openRecords } from '../skills/factory/scripts/session-records.mjs';
-import { createSubagentFactory } from '../skills/factory/scripts/subagents.mjs';
+import { createOriginalParentReset, createSubagentFactory } from '../skills/factory/scripts/subagents.mjs';
 
 const target = { host: 'github.com', repository: 'org/project' };
 const baseSha = 'a'.repeat(40), proof = 'b'.repeat(64), headSha = 'c'.repeat(40);
@@ -75,7 +75,7 @@ function handoff(factory, item, role, owner = sessionId, extras = {}) {
 const settle = (f, attempt) => f.factory.record({ ...attempt, kind: 'settled', quiescent: true, receipt: proof });
 const observe = (attempt) => ({ agentId: attempt.agentId, handoff: attempt.handoff, model: attempt.model, status: 'idle' });
 
-function nativeResetFixture(f, { duringConfirm, duringCancel, resetHuman } = {}) {
+function nativeResetFixture(f, { duringConfirm, duringCancel, resetForm } = {}) {
   const journal = openJournal(f.workspace);
   const key = 'v2:kickoff:org/project#91:attempt-1';
   const pin = { version: 2, attempt: 1, scope: { ...target, issue: 91 },
@@ -85,7 +85,7 @@ function nativeResetFixture(f, { duringConfirm, duringCancel, resetHuman } = {})
   journal.claim(`${key}:native`, { ...pin, runId });
   let state = { runId, workflowName: 'workloom-factory-v2', status: 'running', attempt: 1, liveAgentCount: 1, canResume: false };
   const actions = [];
-  const session = { sessionId, workspacePath: f.workspace, workflow: {
+  const session = { sessionId, workspacePath: f.workspace, ...resetForm, workflow: {
     async listRuns() { return { runs: [state], omittedOlder: 0 }; },
     async getRun() { return state; },
     async getRunDetail() { return state; },
@@ -95,7 +95,7 @@ function nativeResetFixture(f, { duringConfirm, duringCancel, resetHuman } = {})
       state = { ...state, status: 'cancelled', liveAgentCount: 0 };
     },
   } };
-  const controller = createController({ session, journal, resetHuman,
+  const controller = createController({ session, journal,
     confirmReset: async () => {
       actions.push('confirmed');
       duringConfirm?.();
@@ -162,6 +162,41 @@ test('the original parent stops the exact explicit tail once with verified human
     evidence: digest('checked original blocker') }).status, 'recorded');
   assert.throws(() => reader.prepare(destination(f, member(item.runId, 31))), /next authorized issue/);
   assert.notEqual(claim({ ...f, factory: reader }, args('#31')), item.runId);
+});
+
+test('the owning SDK parent uses scoped form events without requiring the runner or workflow API', async (t) => {
+  const f = fixture(t);
+  const item = blockedTail(f);
+  const form = sdkForm();
+  const sdkParent = { sessionId, workspacePath: f.workspace, ...form.sdk,
+    get workflow() { assert.fail('an independently empty native inventory must not require the workflow API'); } };
+  const parentReset = createOriginalParentReset(sdkParent, independentlyEmpty);
+  const preview = await parentReset({ request: '--reset --dry-run' });
+  assert.equal(preview.status, 'preview');
+  assert.equal(form.prompts.length, 0);
+  const result = await parentReset(resetDispatch(preview.intakeFingerprint));
+  assert.equal(result.status, 'stopped');
+  assert.deepEqual(result.receipt.confirmation, {
+    requestId: 'native-form-1', resultId: 'native-answer-1', origin: 'human', selection: 'stop',
+  });
+  assert.match(form.prompts[0].message, /github\.com\/org\/project#31.*ordinal 2/);
+  assert.equal(form.listenerCount(), 0);
+  assert.deepEqual(f.factory.status({ target: item.runId }).stopped, [31, 32]);
+});
+
+test('the stock preview and SDK without independent native inventory fail closed without opening a form', async (t) => {
+  const f = fixture(t);
+  blockedTail(f);
+  const form = sdkForm();
+  const sdkParent = { sessionId, workspacePath: f.workspace, ...form.sdk };
+  const local = spawnSync(process.execPath, [cli, 'resetPreview'], {
+    input: JSON.stringify({ workspace: f.workspace, sessionId, request: '--reset --dry-run' }), encoding: 'utf8',
+  });
+  assert.equal(local.status, 0, local.stderr);
+  assert.match(JSON.parse(local.stdout).reason, /complete independent native inventory is unavailable/);
+  const reset = createOriginalParentReset(sdkParent, async () => ({ ...await independentlyEmpty(), sessionId: 'other' }));
+  assert.match((await reset()).reason, /complete independent native inventory is unavailable/);
+  assert.deepEqual(form.prompts, []);
 });
 
 test('unverified inventory, unavailable human evidence, and foreign or synthetic results never stop a selection', async (t) => {
@@ -240,13 +275,15 @@ test('a pending preparation is not a never-admitted stop candidate until exact n
 });
 
 test('the mixed compatibility adapter confirms both rosters before retiring native tracking', async (t) => {
-  for (const cancellation of ['settled', 'uncertain', 'unavailable confirmation']) {
+  for (const cancellation of ['settled', 'uncertain', 'unavailable confirmation', 'missing receipt',
+    'foreign receipt', 'automated receipt', 'predicted receipt']) {
     await t.test(cancellation, async (nested) => {
       const f = fixture(nested);
       const item = blockedTail(f);
-      const ui = interactiveStop();
+      const form = sdkForm({ omitReceipt: cancellation === 'missing receipt', foreignRequest: cancellation === 'foreign receipt',
+        ...(cancellation === 'automated receipt' && { actor: 'host_automation' }), predicted: cancellation === 'predicted receipt' });
       const native = nativeResetFixture(f, {
-        resetHuman: cancellation === 'unavailable confirmation' ? undefined : ui,
+        resetForm: cancellation === 'unavailable confirmation' ? undefined : form.sdk,
         duringCancel() {
           assert.deepEqual(f.factory.status({ target: item.runId }).stopped, [31, 32]);
           if (cancellation === 'uncertain') throw new Error('native reply lost');
@@ -256,21 +293,46 @@ test('the mixed compatibility adapter confirms both rosters before retiring nati
       assert.deepEqual(preview.selection.tail.map(({ issue }) => issue), [31, 32]);
       assert.deepEqual(preview.native.jobs.map(({ issue }) => issue), [91]);
       const result = await native.reset(preview.intakeFingerprint);
-      if (cancellation === 'unavailable confirmation') {
+      if (!['settled', 'uncertain'].includes(cancellation)) {
         assert.equal(result.status, 'blocked');
         assert.deepEqual(native.actions, []);
         assert.deepEqual(f.factory.status({ target: item.runId }).pending, [31, 32]);
       } else {
-        assert.equal(ui.prompts.length, 1);
-        assert.deepEqual(ui.prompts[0].preview.native, preview.native);
+        assert.equal(form.prompts.length, 1);
+        assert.match(form.prompts[0].message, /Native jobs to retire: github\.com\/org\/project#91/);
+        assert.match(form.prompts[0].message, /github\.com\/org\/project#31.*ordinal 2/);
         assert.equal(result.status, cancellation === 'uncertain' ? 'partial' : 'stopped');
         assert.deepEqual(native.actions, ['existing-native-run']);
         assert.deepEqual(await native.reset(preview.intakeFingerprint), result);
         assert.deepEqual(native.actions, ['existing-native-run']);
       }
+      assert.equal(form.listenerCount(), 0);
     });
   }
 });
+
+function sdkForm({ actor = 'human_response', predicted, omitReceipt = false, foreignRequest = false, mode = 'interactive' } = {}) {
+  const listeners = new Map(), prompts = [];
+  const deliver = (type, event) => { for (const observer of listeners.get(type) ?? []) observer(event); };
+  const sdk = { capabilities: { ui: { elicitation: true } }, rpc: { mode: { get: async () => mode } },
+    on(type, observer) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      const active = listeners.get(type);
+      active.add(observer);
+      return () => active.delete(observer);
+    }, ui: { async elicitation(form) {
+      prompts.push(form);
+      const requestId = `native-form-${prompts.length}`;
+      const { message, requestedSchema } = form;
+      deliver('elicitation.requested', { data: { requestId, message, requestedSchema } });
+      if (!omitReceipt) deliver('human_response.recorded', { id: `native-answer-${prompts.length}`,
+        data: { requestId: foreignRequest ? 'other-request' : requestId, actor, predicted,
+          response: { responseKind: 'ask_user', message, requestedSchema, content: { decision: 'stop' } } } });
+      return { action: 'accept', content: { decision: 'stop' } };
+    } },
+  };
+  return { sdk, prompts, listenerCount: () => [...listeners.values()].reduce((count, observers) => count + observers.size, 0) };
+}
 
 test('ordinary intake works without a workflow host; flags, dry runs, and absent capabilities never dispatch', (t) => {
   const f = fixture(t);
@@ -669,6 +731,8 @@ test('automatic selection rereads the same bounded source after each verified sl
   assert.throws(() => f.factory.record({ ...turn, kind: 'release-merge', quiescent: true }), /Reconcile queue/);
   f.factory.record({ ...turn, kind: 'release-merge', quiescent: true, outcome: 'verified' });
   f.factory.record(end);
+  assert.throws(() => f.factory.selectNext({ ...next, selectionReceipt: proof }), /already used/);
+  assert.deepEqual(f.factory.status({ target: runId }).pending, []);
   assert.equal(f.factory.selectNext(next).status, 'claimed');
   assert.equal(admit(f, member(runId, 31, 1, 2)).event.issue, 31);
   assert.throws(() => f.factory.selectNext({ ...next, issue: 32 }), /finite limit/);

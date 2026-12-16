@@ -2364,7 +2364,7 @@ export function createController({ session, journal, workflow, workflowV2,
   v2RealityFactory = createReality, v2PrepareBatch = prepareV2Batch, v2BatchObserver = observeV2BatchRequest,
   resolveCheckout = resolveFactoryCheckout,
   v2ConfirmBatch = async () => {}, v2RecoverBatch, v2BoundedPlan, v2BatchSleep, v2BatchSignal,
-  confirmReset = elicitFactoryDecision, resetHuman, confirmRestart = elicitFactoryDecision, now = Date.now,
+  confirmReset = elicitFactoryDecision, confirmRestart = elicitFactoryDecision, now = Date.now,
   nativeRecovery = true }) {
   assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
   assert([0, 1, privateCritiqueVersion, critiqueRoundsVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
@@ -2407,7 +2407,7 @@ export function createController({ session, journal, workflow, workflowV2,
       observeRequest: () => v2BatchObserver({ session, batch, original: batch.request }),
     }),
   });
-  const reset = createFactoryReset({ session, journal, confirm: confirmReset, resetHuman });
+  const reset = createFactoryReset({ session, journal, confirm: confirmReset });
   const restart = createFactoryRestart({ session, journal, realityFactory: v2RealityFactory, bindScope: bindV2Scope,
     confirm: confirmRestart, readAttempts: readV2Attempts, observeRequest: observeV2RestartRequest,
     observeBatch: (input) => v2BatchObserver({ session, ...input }),
