@@ -47,6 +47,12 @@
   effects remain held. A native batch advances on verified attributable merge, closure and settlement, not
   draft, green CI, or queue admission. See
   [reset implementation](https://github.com/sebastienlevert/workloom/blob/1379e8c2da44efd3940cfc78b2716c142b1148f5/com.github.copilot/extensions/factory-draft-runner/v2/reset.mjs).
+  For a subagent-only stop, the stock preview is read-only and reports the
+  missing inventory rather than an empty native roster. With verified
+  inventory but no request-correlated human confirmation, the owning
+  dispatcher reports a separate hold. Both leave the original item and tail
+  unchanged. The accepted limitation grants no consent; a capable-host SDK
+  fixture does not establish stock support.
 - **Project observability separately.** Regular subagent control records live
   in the original session and bind each reservation, launch/start and effect
   to the exact run/item/attempt. Live, status, terminal and durable JSONL use

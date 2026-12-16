@@ -184,19 +184,78 @@ test('the owning SDK parent uses scoped form events without requiring the runner
   assert.deepEqual(f.factory.status({ target: item.runId }).stopped, [31, 32]);
 });
 
-test('the stock preview and SDK without independent native inventory fail closed without opening a form', async (t) => {
+function resetLedgerSnapshot(f) {
+  const files = join(f.workspace, 'files');
+  return readdirSync(files).sort().map((directory) => {
+    const path = join(files, directory);
+    return [directory, readdirSync(path).sort().map((name) => [name, readFileSync(join(path, name), 'utf8')])];
+  });
+}
+
+test('the shipped stock reset preview names missing inventory and preserves the exact blocked item and tail', async (t) => {
+  const f = fixture(t);
+  const item = blockedTail(f);
+  const before = resetLedgerSnapshot(f);
+  const statusBefore = f.factory.status({ target: item.runId });
+  for (const request of ['--reset', '--reset --dry-run']) {
+    const local = spawnSync(process.execPath, [cli, 'resetPreview'], {
+      input: JSON.stringify({ workspace: f.workspace, sessionId, request }), encoding: 'utf8',
+    });
+    assert.equal(local.status, 0, local.stderr);
+    const result = JSON.parse(local.stdout);
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.missing, 'verified-native-inventory');
+    assert.match(result.reason, /complete independent native inventory is unavailable/);
+    assert.match(result.nextStep, /original parent session/);
+    assert.deepEqual(result.selection.tail.map(({ issue }) => issue), [31, 32]);
+    assert.equal(result.receipt, undefined);
+    assert.equal(result.retired, undefined);
+    assert.equal(result.cancellation, undefined);
+    assert.deepEqual(resetLedgerSnapshot(f), before);
+  }
+  const reader = createSubagentFactory(f.setup);
+  const unchanged = reader.status({ target: item.runId });
+  assert.deepEqual(unchanged, statusBefore);
+  assert.equal(unchanged.items[0].event.state, 'blocked');
+  assert.deepEqual(unchanged.pending, [31, 32]);
+  assert.equal(unchanged.stopped, undefined);
+});
+
+test('the SDK parent without independent native inventory does not open a confirmation form', async (t) => {
   const f = fixture(t);
   blockedTail(f);
   const form = sdkForm();
   const sdkParent = { sessionId, workspacePath: f.workspace, ...form.sdk };
-  const local = spawnSync(process.execPath, [cli, 'resetPreview'], {
-    input: JSON.stringify({ workspace: f.workspace, sessionId, request: '--reset --dry-run' }), encoding: 'utf8',
-  });
-  assert.equal(local.status, 0, local.stderr);
-  assert.match(JSON.parse(local.stdout).reason, /complete independent native inventory is unavailable/);
   const reset = createOriginalParentReset(sdkParent, async () => ({ ...await independentlyEmpty(), sessionId: 'other' }));
-  assert.match((await reset()).reason, /complete independent native inventory is unavailable/);
+  assert.equal((await reset()).missing, 'verified-native-inventory');
   assert.deepEqual(form.prompts, []);
+});
+
+test('verified inventory without a request-correlated human confirmation holds without changing records', async (t) => {
+  const f = fixture(t);
+  const item = blockedTail(f);
+  const before = resetLedgerSnapshot(f);
+  const statusBefore = f.factory.status({ target: item.runId });
+  const form = sdkForm({ omitReceipt: true });
+  const sdkParent = { sessionId, workspacePath: f.workspace, ...form.sdk };
+  const formWithoutReceipt = createOriginalParentReset(sdkParent, independentlyEmpty);
+  const noForm = createSubagentFactory({ ...f.setup, resetHost: { readNativeOwnership: independentlyEmpty } }).reset;
+  for (const reset of [noForm, formWithoutReceipt]) {
+    const preview = await reset();
+    assert.equal(preview.status, 'preview');
+    assert.equal(preview.native.kind, 'empty');
+    const result = await reset(resetDispatch(preview.intakeFingerprint));
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.missing, 'request-correlated-human-confirmation');
+    assert.match(result.nextStep, /original parent session/);
+    assert.equal(result.receipt, undefined);
+    assert.equal(result.retired, undefined);
+    assert.equal(result.cancellation, undefined);
+    assert.deepEqual(resetLedgerSnapshot(f), before);
+  }
+  assert.equal(form.prompts.length, 1, 'Only the fixture with a form can attempt confirmation');
+  assert.equal(form.listenerCount(), 0);
+  assert.deepEqual(createSubagentFactory(f.setup).status({ target: item.runId }), statusBefore);
 });
 
 test('unverified inventory, unavailable human evidence, and foreign or synthetic results never stop a selection', async (t) => {

@@ -147,12 +147,20 @@ handler for mixed scope. Native-only reset keeps its original owner.
 The stock shell-facing `resetPreview` command can inspect the ledger; it has
 no independently verified inventory and human event channel, so it reports
 a hold rather than calling an extension or a workflow for a subagent-only
-reset. Do not pass answers, event IDs, or claimed inventory as ordinary CLI
-input, and do not substitute a chat reply or tool permission approval.
-Without an original in-process host with both capabilities, leave the tail
-pending. Mixed scope requires one verified confirmation of both rosters
-and its existing native continuation owner. No absent extension or empty
-local directory proves native absence.
+reset. Both `--reset` and `--reset --dry-run` are read-only through this
+entry. `missing: "verified-native-inventory"` means inventory is not proven
+empty. An owning host with verified inventory still reports
+`missing: "request-correlated-human-confirmation"` when it cannot verify the
+exact affirmative response. Follow `nextStep` in the original parent session
+and leave the tail pending unless that host can supply both capabilities.
+No ownership, cancellation, or reset record is changed on these holds.
+The owner's acceptance of this stock limitation is not reset consent.
+An offline SDK fixture tests the supported adapter contract, not stock
+CLI capability. Do not pass answers, event IDs, or claimed inventory in
+ordinary CLI input or substitute a chat reply or tool permission approval.
+Mixed scope requires one verified confirmation of both rosters and its
+existing native continuation owner. No absent extension or empty local
+directory proves native absence.
 
 Reset, explicit stop, preparation, claims, and reopen use the same roster
 fence. The stop receipt records exact ordered issues; it does not cancel

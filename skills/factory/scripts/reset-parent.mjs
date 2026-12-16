@@ -6,6 +6,14 @@ const identity = (value) => typeof value === 'string' && /^[a-z\d][\w.-]{0,159}$
 const issue = (value) => Number.isSafeInteger(value) && value > 0;
 const limit = 16;
 const held = (reason, extra) => ({ status: 'blocked', reason, ...extra });
+const missingInventory = {
+  missing: 'verified-native-inventory',
+  nextStep: 'Inspect the recorded Factory run in its original parent session. Leave the tail pending unless that host can verify the complete inventories and human confirmation.',
+};
+const missingConfirmation = {
+  missing: 'request-correlated-human-confirmation',
+  nextStep: 'Inspect this preview and its confirmation in the original parent session. Keep the tail pending without replaying an uncertain request.',
+};
 
 function inventory(value, sessionId) {
   if (value?.sessionId !== sessionId || value.complete !== true || !hash(value.receipt) ||
@@ -52,7 +60,7 @@ export function createParentReset({ sessionId, host, inspectSelection, readRecei
     }
     try { native = await readNative(); } catch { /* Denied or incomplete inventory is not empty. */ }
     if (!native) return held('A complete independent native inventory is unavailable; inspect the original session without switching routes.',
-      { selection });
+      { ...missingInventory, selection });
     const preview = { sessionId, operation: 'factory-reset', selection, native };
     if (selection.tail.length + selection.blockers.length + native.jobs.length + native.batches.length > limit ||
         Buffer.byteLength(JSON.stringify(preview)) > 24 * 1024) return held('Reset preview exceeds the exact confirmation bound.');
@@ -67,7 +75,7 @@ export function createParentReset({ sessionId, host, inspectSelection, readRecei
       return held('Mixed reset needs its verified native owner and one confirmation of both rosters; neither roster was changed.');
     }
     if (typeof host?.requestHuman !== 'function' || typeof host?.readHumanResult !== 'function') {
-      return held('An independently verifiable interactive human result is unavailable; inspect this preview in the original parent session.');
+      return held('A request-correlated human confirmation is unavailable; no stop was recorded.', missingConfirmation);
     }
     let requestId, result;
     try {
@@ -80,11 +88,12 @@ export function createParentReset({ sessionId, host, inspectSelection, readRecei
     } catch { /* Uncertain human operations are not retried. */ }
     if (!requestId || result?.sessionId !== sessionId || result.requestId !== requestId || result.fingerprint !== fingerprint ||
         result.operation !== preview.operation || result.origin !== 'human' || !identity(result.resultId) || result.selection !== 'stop') {
-      return held('No exact affirmative human receipt was verified. No stop was recorded; inspect the original confirmation rather than replaying it.');
+      return held('No exact affirmative human receipt was verified; no stop was recorded.', missingConfirmation);
     }
-    try {
-      if (digest(await readNative() ?? null) !== digest(native)) return held('Native ownership changed after confirmation; no stop was recorded.');
-    } catch { return held('Native ownership cannot be reverified after confirmation; no stop was recorded.'); }
+    let currentNative;
+    try { currentNative = await readNative(); } catch { /* Missing evidence does not authorize a stop. */ }
+    if (!currentNative) return held('Native ownership cannot be reverified after confirmation; no stop was recorded.', missingInventory);
+    if (digest(currentNative) !== digest(native)) return held('Native ownership changed after confirmation; no stop was recorded.');
     return commit({ preview, fingerprint, confirmation: { requestId, resultId: result.resultId, origin: 'human', selection: 'stop' },
       readNative, retireNative: host.retireNative });
   };

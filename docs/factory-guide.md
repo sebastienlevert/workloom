@@ -52,6 +52,16 @@ If an agent handle or write result cannot be recovered, stop and inspect the
 original effect. Do not start a replacement or assume agents survive a host
 restart. Old native runs continue through the compatibility owner.
 
+For a subagent-only batch, the stock `resetPreview` helper is read-only for
+both `--reset` and `--reset --dry-run`. It reports a hold when it cannot
+verify native inventory; an eligible tail is not a completed stop. A host
+with verified inventory still cannot stop the tail without a genuine human
+confirmation tied to that request. Inspect the recorded run in its original
+parent session and leave the tail pending unless that host can verify both.
+This accepted stock limitation is not reset consent. Offline tests of the
+[supported SDK adapter](../skills/factory/references/subagent-runs.md#stop-a-never-admitted-explicit-tail)
+do not establish stock CLI support.
+
 ## Configure phase routing
 
 Fresh runs resolve their phase profile in this order:
