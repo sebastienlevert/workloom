@@ -119,7 +119,7 @@ function unresolvedEffect(journal, run) {
   }
 }
 
-export function createFactoryReset({ session, journal, confirm }) {
+export function createFactoryReset({ session, journal, confirm, resetHuman }) {
   const workflow = session.workflow;
   const sessionId = session.sessionId;
 
@@ -260,8 +260,43 @@ export function createFactoryReset({ session, journal, confirm }) {
   return async ({ signal, fingerprint, dryRun = false }) => {
     let gate, subagents;
     try {
-      gate = createSubagentFactory({ workspace: session.workspacePath, sessionId });
+      async function nativeStopPreview() {
+        const preview = await inspect(signal, 0);
+        if (preview.held.length || preview.restarts.length) return;
+        const jobs = preview.runs.map(({ scope, runId }) => ({
+          host: scope.host, repository: scope.repository, issue: scope.issue, runId,
+        }));
+        const batches = preview.batches.map(({ id: batchId, pending }) => ({ batchId, pending }));
+        if (!jobs.length && !batches.length) return;
+        const effects = preview.effects.map(({ issue, runId, batchId, pr, reason }) => ({
+          issue, runId, batchId, pr, state: reason === 'The existing PR is preserved.' ? 'preserved' : 'unresolved',
+        }));
+        const receipt = digest([preview.fingerprint, preview.refs, preview.effects]);
+        return { preview, inventory: { sessionId, complete: true, owner: 'native-compatibility', receipt, jobs, batches, effects } };
+      }
+      gate = createSubagentFactory({ workspace: session.workspacePath, sessionId, resetHost: {
+        readNativeOwnership: async () => (await nativeStopPreview())?.inventory,
+        ...(resetHuman && { requestHuman: resetHuman.requestHuman, readHumanResult: resetHuman.readHumanResult }),
+        async retireNative({ fingerprint: id, preview, stopReceipt }) {
+          const retained = gate.stopReceipt(id);
+          hold(retained?.fence === id && retained.native === 'unsettled' && digest(retained.receipt) === digest(stopReceipt),
+            'Retire native jobs only under the verified combined stop and its exact fence.');
+          const current = await nativeStopPreview();
+          hold(current?.inventory.receipt === preview.receipt, 'Native ownership changed; inspect the committed stop without retrying.');
+          const result = await dispatch(current.preview, signal);
+          return { ...result, receipt: digest(result),
+            status: result.cancellation.some(({ status }) => status === 'uncertain') ? 'partial' : result.status };
+        },
+      } });
+      if (!dryRun && fingerprint) {
+        const stopped = gate.stopReceipt(fingerprint);
+        if (stopped) return stopped;
+      }
       subagents = gate.inspectNativeReset();
+      if (subagents.status !== 'clear' && gate.inspectStopSelection().tail?.length) {
+        return gate.reset({ action: fingerprint === undefined ? 'preflight' : 'dispatch',
+          request: dryRun ? '--reset --dry-run' : '--reset', ...(fingerprint !== undefined && { intakeFingerprint: fingerprint }) });
+      }
     } catch { return subagentHold(unknownSubagents()); }
     if (subagents.status !== 'clear') return subagentHold(subagents);
     if (!dryRun && fingerprint) {

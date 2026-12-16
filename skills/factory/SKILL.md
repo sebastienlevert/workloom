@@ -65,18 +65,19 @@ after explicit confirmation. A canceled interview, status, or dry run never
 creates or changes configuration. Repository edits take effect only after
 they are committed to the trusted base; do not commit or push from configuration.
 
-For an exact `/workloom:factory --reset` or `--reset --dry-run`, use the
-packaged runner's `{ "action": "preflight", "request": "<original arguments>" }`
-to check regular subagent ownership and preview eligible native jobs.
-Active, pending or unverifiable subagent owners hold the entire reset.
-Use status or resume in the original session to reconcile them; do not
-interpret a hold or missing runner as a completed reset. A dry run changes
-nothing. For a clear native preview, `dispatch` once with the unchanged
-request and `intakeFingerprint`; the runner confirms that roster and
-fences new subagent admissions until native reset settles. Report retired
-native jobs, dropped native entries, and any holds. Distinguish abandoned
-tracking from verified cancellation, preserved PRs and unresolved effects.
-A reset does not retire regular subagent history or prove old effects settled.
+For `/workloom:factory --reset` or `--reset --dry-run`, begin in the original
+parent using the [reset preview](references/subagent-runs.md#stop-a-never-admitted-explicit-tail)
+and verify native ownership separately. Active, preparing or unverifiable
+subagent owners hold the reset. A verified quiescent blocker can make the
+exact never-admitted explicit tail eligible to stop. Require an affirmative
+human result correlated to this exact preview. If the original parent
+cannot independently verify a supported interactive operation and result,
+hold without changes. Neither an absent extension nor a tool approval
+proves native absence or human stop consent. A dry run changes nothing.
+With verified native owners, use their compatibility reset; mixed scope
+must share one verified confirmation or hold everything.
+Report stopped selections, retired native tracking, verified cancellation,
+and preserved or unresolved effects separately. Do not count a stop as delivery.
 A verified quiescent blocker does not itself hold native reset or count as
 delivery. To resume that issue after its blocker clears, reopen the exact
 item with current evidence and bind a fresh start to the original owner.
@@ -447,6 +448,9 @@ refreshed actual base using setup-repo/implement's checkout rules. Retain its
 absolute path, branch and base revision; the executor reuses and verifies them,
 not the parent checkout or a second worktree. The parent may prepare checkout
 ownership, but does not author the feature or create its implementation plan.
+On a new regular subagent run, record `prepare` with the exact destination
+before the first preparation effect. Only the matching receipt can be
+admitted. Reset holds while that preparation has no verified disposition.
 
 Record a unique executor generation and `starting` state before the single
 launch. Give the child a bounded readiness brief from the

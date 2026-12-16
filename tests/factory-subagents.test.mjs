@@ -47,9 +47,15 @@ function claim(f, input = args()) {
 }
 
 const member = (runId, issue = 30, slot = 1, generation = 1) => ({ runId, issue, slot, generation, sessionId, protocol: 1 });
+function destination(f, item) {
+  return { ...item, owner: sessionId, checkout: proof, headSha: baseSha, baseSha,
+    worktree: join(f.root, `checkout-${item.issue}`), branch: `feat/issue-${item.issue}` };
+}
 function admit(f, item) {
-  return f.factory.record({ ...item, owner: sessionId, kind: 'admit', checkout: proof, headSha: baseSha, baseSha,
-    worktree: join(f.root, `checkout-${item.issue}`), branch: `feat/issue-${item.issue}` });
+  const input = destination(f, item);
+  const prep = f.factory.prepare(input);
+  assert.equal(prep.status, 'reserved', prep.reason);
+  return f.factory.record({ ...input, kind: 'admit', preparation: prep.receipt });
 }
 
 function handoff(factory, item, role, owner = sessionId, extras = {}) {
@@ -69,7 +75,7 @@ function handoff(factory, item, role, owner = sessionId, extras = {}) {
 const settle = (f, attempt) => f.factory.record({ ...attempt, kind: 'settled', quiescent: true, receipt: proof });
 const observe = (attempt) => ({ agentId: attempt.agentId, handoff: attempt.handoff, model: attempt.model, status: 'idle' });
 
-function nativeResetFixture(f, { duringConfirm, duringCancel } = {}) {
+function nativeResetFixture(f, { duringConfirm, duringCancel, resetHuman } = {}) {
   const journal = openJournal(f.workspace);
   const key = 'v2:kickoff:org/project#91:attempt-1';
   const pin = { version: 2, attempt: 1, scope: { ...target, issue: 91 },
@@ -89,7 +95,7 @@ function nativeResetFixture(f, { duringConfirm, duringCancel } = {}) {
       state = { ...state, status: 'cancelled', liveAgentCount: 0 };
     },
   } };
-  const controller = createController({ session, journal,
+  const controller = createController({ session, journal, resetHuman,
     confirmReset: async () => {
       actions.push('confirmed');
       duringConfirm?.();
@@ -100,6 +106,171 @@ function nativeResetFixture(f, { duringConfirm, duringCancel } = {}) {
     reset: (intakeFingerprint) => controller({ action: 'dispatch', request: '--reset', intakeFingerprint }, { sessionId }),
   };
 }
+
+function interactiveStop({ origin = 'human', selection = 'stop', resultOverride, onAsk } = {}) {
+  const prompts = [];
+  const results = new Map();
+  return { prompts, async requestHuman(input) {
+    prompts.push(input);
+    const requestId = `form-${prompts.length}`;
+    results.set(requestId, { requestId, resultId: `answer-${prompts.length}`, origin, selection,
+      sessionId: input.sessionId, fingerprint: input.fingerprint, operation: input.operation, ...resultOverride });
+    await onAsk?.(input);
+    return { requestId, sessionId: input.sessionId, fingerprint: input.fingerprint };
+  }, readHumanResult: async ({ requestId }) => results.get(requestId) };
+}
+const independentlyEmpty = async () => ({ sessionId, complete: true, jobs: [], batches: [], receipt: digest('native inventory receipt') });
+const resetDispatch = (intakeFingerprint) => ({ action: 'dispatch', request: '--reset', intakeFingerprint });
+
+function blockedTail(f, request = '#30 #31 #32') {
+  const item = member(claim(f, args(request)));
+  admit(f, item);
+  f.factory.record({ ...item, owner: sessionId, kind: 'terminal', code: 'blocked', evidence: proof });
+  return item;
+}
+
+test('the original parent stops the exact explicit tail once with verified human evidence and no native provider', async (t) => {
+  const f = fixture(t);
+  const item = blockedTail(f);
+  const ui = interactiveStop();
+  const parent = createSubagentFactory({ ...f.setup, resetHost: { ...ui, readNativeOwnership: independentlyEmpty,
+    retireNative: () => assert.fail('empty native inventory must never reach the native adapter') } });
+  const before = parent.inspectStopSelection().revision;
+  const preview = await parent.reset({ request: '--reset --dry-run' });
+  assert.equal(preview.status, 'preview');
+  assert.equal(preview.native.kind, 'empty');
+  assert.deepEqual(preview.selection.tail.map(({ ordinal, issue, runId }) => [ordinal, issue, runId]),
+    [[2, 31, item.runId], [3, 32, item.runId]]);
+  assert.deepEqual(preview.selection.blockers.map(({ issue, headSha }) => [issue, headSha]), [[30, baseSha]]);
+  assert.equal(ui.prompts.length, 0);
+  assert.equal(parent.inspectStopSelection().revision, before);
+  assert.equal((await parent.reset({ ...resetDispatch(preview.intakeFingerprint), confirmed: true })).status, 'blocked');
+  const result = await parent.reset(resetDispatch(preview.intakeFingerprint));
+  assert.equal(result.status, 'stopped');
+  assert.equal(result.native, 'none');
+  assert.equal(result.receipt.confirmation.origin, 'human');
+  assert.equal(ui.prompts[0].fingerprint, preview.intakeFingerprint);
+  const reader = createSubagentFactory(f.setup);
+  assert.deepEqual(await reader.reset(resetDispatch(preview.intakeFingerprint)), result);
+  assert.equal(ui.prompts.length, 1);
+  assert.deepEqual(reader.status({ target: item.runId }).stopped, [31, 32]);
+  assert.deepEqual(reader.status({ target: item.runId }).pending, []);
+  assert.equal(reader.resume({ target: 'org/project#31' }).status, 'stopped');
+  assert.equal(reader.status({ target: item.runId }).items[0].event.state, 'blocked');
+  const recovery = reader.resume({ target: item.runId }).items[0];
+  assert.equal(reader.record({ ...item, owner: sessionId, kind: 'reopen', blocker: recovery.blocker, headSha: baseSha, baseSha,
+    evidence: digest('checked original blocker') }).status, 'recorded');
+  assert.throws(() => reader.prepare(destination(f, member(item.runId, 31))), /next authorized issue/);
+  assert.notEqual(claim({ ...f, factory: reader }, args('#31')), item.runId);
+});
+
+test('unverified inventory, unavailable human evidence, and foreign or synthetic results never stop a selection', async (t) => {
+  const f = fixture(t);
+  const item = blockedTail(f);
+  const cases = [
+    { readNativeOwnership: async () => undefined },
+    { readNativeOwnership: independentlyEmpty },
+    { readNativeOwnership: independentlyEmpty, ...interactiveStop({ origin: 'autopilot' }) },
+    { readNativeOwnership: independentlyEmpty, ...interactiveStop({ resultOverride: { sessionId: 'foreign' } }) },
+    { readNativeOwnership: independentlyEmpty, ...interactiveStop({ resultOverride: { requestId: 'old-form' } }) },
+    { readNativeOwnership: independentlyEmpty, ...interactiveStop({ selection: 'hold' }) },
+  ];
+  for (const resetHost of cases) {
+    const parent = createSubagentFactory({ ...f.setup, resetHost });
+    const before = parent.inspectStopSelection().revision;
+    const preview = await parent.reset();
+    const result = preview.status === 'preview' ? await parent.reset(resetDispatch(preview.intakeFingerprint)) : preview;
+    assert.equal(result.status, 'blocked', result.reason);
+    assert.equal(parent.inspectStopSelection().revision, before);
+    assert.deepEqual(parent.status({ target: item.runId }).pending, [31, 32]);
+  }
+  const cliAttempt = spawnSync(process.execPath, [cli, 'reset'], {
+    input: JSON.stringify({ workspace: f.workspace, sessionId, confirmed: true }), encoding: 'utf8',
+  });
+  assert.notEqual(cliAttempt.status, 0);
+});
+
+test('an accepted native result cannot be reused for a different explicit stop', async (t) => {
+  const f = fixture(t);
+  blockedTail(f);
+  const ui = interactiveStop({ resultOverride: { resultId: 'stale-reused-answer' } });
+  const parent = createSubagentFactory({ ...f.setup, resetHost: { ...ui, readNativeOwnership: independentlyEmpty } });
+  const first = await parent.reset();
+  assert.equal((await parent.reset(resetDispatch(first.intakeFingerprint))).status, 'stopped');
+  const next = member(claim(f, args('#41 #42')), 41);
+  admit(f, next);
+  f.factory.record({ ...next, owner: sessionId, kind: 'terminal', code: 'blocked', evidence: proof });
+  const preview = await parent.reset();
+  const before = parent.inspectStopSelection().revision;
+  assert.match((await parent.reset(resetDispatch(preview.intakeFingerprint))).reason, /already belongs/);
+  assert.equal(parent.inspectStopSelection().revision, before);
+  assert.deepEqual(parent.status({ target: next.runId }).pending, [42]);
+});
+
+test('an original blocker reopen racing confirmation wins without stopping the tail', async (t) => {
+  const f = fixture(t);
+  const item = blockedTail(f);
+  const { blocker } = f.factory.resume({ target: item.runId }).items[0];
+  const ui = interactiveStop({ onAsk() {
+    assert.equal(f.factory.record({ ...item, owner: sessionId, kind: 'reopen', blocker, headSha: baseSha, baseSha,
+      evidence: digest('blocker cleared before confirmation') }).status, 'recorded');
+  } });
+  const parent = createSubagentFactory({ ...f.setup, resetHost: { ...ui, readNativeOwnership: independentlyEmpty } });
+  const { intakeFingerprint } = await parent.reset();
+  assert.equal((await parent.reset(resetDispatch(intakeFingerprint))).status, 'blocked');
+  assert.equal(parent.stopReceipt(intakeFingerprint), undefined);
+  assert.deepEqual(parent.status({ target: item.runId }).pending, [31, 32]);
+});
+
+test('a pending preparation is not a never-admitted stop candidate until exact no-effect settlement', async (t) => {
+  const f = fixture(t);
+  const runId = claim(f, args('#30 #31 --parallel --max-agents 2'));
+  const first = member(runId);
+  admit(f, first);
+  const second = destination(f, member(runId, 31, 2));
+  const reserved = f.factory.prepare(second);
+  assert.equal(reserved.status, 'reserved');
+  f.factory.record({ ...first, owner: sessionId, kind: 'terminal', code: 'blocked', evidence: proof });
+  assert.deepEqual(f.factory.inspectStopSelection().owners, [{ runId, active: [31] }]);
+  assert.throws(() => f.factory.settlePreparation({ ...second, preparation: reserved.receipt }), /without an effect/);
+  assert.equal(f.factory.settlePreparation({ ...second, preparation: reserved.receipt,
+    outcome: 'verified-no-effect', evidence: digest('original checkout reservation never took effect') }).status, 'settled');
+  assert.deepEqual(f.factory.inspectStopSelection().tail.map(({ issue }) => issue), [31]);
+  assert.throws(() => f.factory.record({ ...second, kind: 'admit', preparation: reserved.receipt }), /preparation reservation/);
+});
+
+test('the mixed compatibility adapter confirms both rosters before retiring native tracking', async (t) => {
+  for (const cancellation of ['settled', 'uncertain', 'unavailable confirmation']) {
+    await t.test(cancellation, async (nested) => {
+      const f = fixture(nested);
+      const item = blockedTail(f);
+      const ui = interactiveStop();
+      const native = nativeResetFixture(f, {
+        resetHuman: cancellation === 'unavailable confirmation' ? undefined : ui,
+        duringCancel() {
+          assert.deepEqual(f.factory.status({ target: item.runId }).stopped, [31, 32]);
+          if (cancellation === 'uncertain') throw new Error('native reply lost');
+        },
+      });
+      const preview = await native.preview();
+      assert.deepEqual(preview.selection.tail.map(({ issue }) => issue), [31, 32]);
+      assert.deepEqual(preview.native.jobs.map(({ issue }) => issue), [91]);
+      const result = await native.reset(preview.intakeFingerprint);
+      if (cancellation === 'unavailable confirmation') {
+        assert.equal(result.status, 'blocked');
+        assert.deepEqual(native.actions, []);
+        assert.deepEqual(f.factory.status({ target: item.runId }).pending, [31, 32]);
+      } else {
+        assert.equal(ui.prompts.length, 1);
+        assert.deepEqual(ui.prompts[0].preview.native, preview.native);
+        assert.equal(result.status, cancellation === 'uncertain' ? 'partial' : 'stopped');
+        assert.deepEqual(native.actions, ['existing-native-run']);
+        assert.deepEqual(await native.reset(preview.intakeFingerprint), result);
+        assert.deepEqual(native.actions, ['existing-native-run']);
+      }
+    });
+  }
+});
 
 test('ordinary intake works without a workflow host; flags, dry runs, and absent capabilities never dispatch', (t) => {
   const f = fixture(t);
@@ -160,6 +331,17 @@ test('ordinary Factory does not admit --configure and pins model families only a
   assert.equal(planning.model, 'claude-opus-5.5');
   assert.equal(f.factory.claim(input).status, 'existing');
   assert.equal(seeds, 1);
+});
+
+test('a concurrent global or family change during seeding cannot claim a different profile', (t) => {
+  const f = fixture(t);
+  let changed = false;
+  f.factory = createSubagentFactory({ ...f.setup, initializeGlobal() { changed = true; },
+    resolveProfile: (_scope, caps) => ({ ...profile(caps), ...(changed && { configFingerprint: digest('new family winner') }) }) });
+  const input = args();
+  const preview = f.factory.preflight(input);
+  assert.match(f.factory.claim({ ...input, intakeFingerprint: preview.intakeFingerprint }).reason, /profile changed/);
+  assert.deepEqual(f.factory.status().runs, []);
 });
 
 test('native preflight, direct v1/v2/batch starts and the shortcut cannot create new native runs', async () => {

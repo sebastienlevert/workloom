@@ -8,6 +8,7 @@ import { ghApiArgs, githubHost, githubRoot, storedGitHubHost } from '../../setup
 import { issueSelector, normalizeFactoryStart, routeFactoryStart } from './intake.mjs';
 import { modelPanelGrant, modelPanelGrants, pinPanelScheduling } from './panel-scheduling.mjs';
 import { initializeFactoryGlobalDefaults, resolveTargetFactoryProfile } from './phase-config.mjs';
+import { createParentReset } from './reset-parent.mjs';
 import { digest, openRecords } from './session-records.mjs';
 import { defaultLogDirectory, flushSubagentLog, formatSubagentProgress, progressCodes,
   projectProgress, safeId, safeLinks, safeUsage, whole } from './subagent-progress.mjs';
@@ -31,7 +32,11 @@ const runPrefix = 'event:';
 const rosterPrefix = 'roster:';
 const resetFenceReason = 'An exact native Factory reset is in progress or unsettled; reconcile it in the original session before admitting subagents.';
 const recoveryFenceReason = 'An exact subagent recovery is in progress or unsettled; inspect the original item before resetting or admitting work.';
-const fenceReason = ({ kind }) => kind === 'reset' ? resetFenceReason : recoveryFenceReason;
+const fenceReason = ({ kind }) => ({
+  reset: resetFenceReason, recovery: recoveryFenceReason,
+  stop: 'An explicit stop is in progress or unsettled; reconcile its exact receipt in the original session.',
+  admission: 'An admission is in progress or unsettled; reconcile the original preparation before resetting.',
+})[kind];
 const seqKey = (index) => String(index).padStart(6, '0');
 const idCompare = (a, b) => a.localeCompare(b);
 
@@ -178,7 +183,8 @@ function applyAction(binding, state, act, id, replay = false) {
   assert(number(act.at) && act.at >= binding.startedAt && act.at >= state.lastAt, 'Factory timestamps must not move backwards');
   state.lastAt = act.at;
   if (act.kind === 'admit') {
-    assert(act.owner === binding.sessionId && !state.items.has(act.issue) && binding.issues[state.items.size] === act.issue,
+    assert(act.owner === binding.sessionId && !state.items.has(act.issue) &&
+      binding.issues[state.items.size] === act.issue && !binding.stopped?.has(act.issue),
       'Only admit the next authorized issue; do not replace a retained member');
     assert(![...state.items.values()].some((item) => item.terminal === 'blocked'),
       'An earlier admitted issue is blocked; do not advance the batch');
@@ -408,7 +414,7 @@ function applyAction(binding, state, act, id, replay = false) {
 }
 
 const actionFields = Object.freeze({
-  admit: ['checkout', 'headSha', 'baseSha', 'worktree', 'branch'],
+  admit: ['checkout', 'headSha', 'baseSha', 'worktree', 'branch', 'preparation'],
   reopen: ['headSha', 'baseSha', 'blocker', 'evidence', 'native'],
   'grant-merge': ['pr', 'turn', 'executor', 'headSha', 'baseSha', 'evidence'],
   'release-merge': ['pr', 'turn', 'executor', 'headSha', 'baseSha', 'evidence', 'quiescent', 'outcome'],
@@ -426,7 +432,7 @@ const actionFields = Object.freeze({
   terminal: ['code', 'evidence'],
 });
 const idFields = ['owner', 'attempt', 'agentId', 'start', 'effectId', 'executor', 'lens', 'turn', 'observation'];
-const hashFields = ['checkout', 'handoff', 'receipt', 'evidence', 'linkEvidence', 'blocker'];
+const hashFields = ['checkout', 'handoff', 'receipt', 'evidence', 'linkEvidence', 'blocker', 'preparation'];
 const allowedOutcomes = ['verified', 'verified-no-effect'];
 const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
 const selectionOnly = (request) => ({ route: request.route, target: request.target, scope: request.issues.map(({ issue }) => issue),
@@ -501,16 +507,16 @@ function recoverAttempt(binding, item, host) {
 }
 
 export function createSubagentFactory({ workspace, sessionId, readTarget = defaultTargetRead, resolveProfile = resolveTargetFactoryProfile,
-  initializeGlobal = initializeFactoryGlobalDefaults, logs = defaultLogDirectory(), now = Date.now, emit = () => {} }) {
+  initializeGlobal = initializeFactoryGlobalDefaults, resetHost, logs = defaultLogDirectory(), now = Date.now, emit = () => {} }) {
   assert(safeId(sessionId), 'An exact native session identity is required');
   const path = assertWorkspace(workspace);
   const records = openRecords(path, 'workloom-subagents-v1');
   const native = openRecords(path, 'workloom-draft-runner-v1');
   const roster = () => {
-    const snapshot = sequence(records, rosterPrefix, { runs: [], fence: null }, (state, entry) => {
+    const snapshot = sequence(records, rosterPrefix, { runs: [], fence: null, stops: new Map() }, (state, entry) => {
       assert(entry.version === 1 && entry.sessionId === sessionId && entry.capabilityProtocol === 1 &&
         safeId(entry.id), 'Foreign or invalid Factory admission');
-      const kind = entry.reset !== undefined ? 'reset' : entry.recovery !== undefined ? 'recovery' : null;
+      const kind = ['reset', 'recovery', 'stop', 'admission'].find((type) => entry[type] !== undefined);
       if (kind) {
         assert(fingerprint(entry.id), 'Invalid roster fence');
         if (entry[kind] === 'reserve') {
@@ -523,9 +529,39 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
         }
         return;
       }
-      assert(!state.fence, 'Subagent admission overlaps a roster fence');
+      if (entry.stopReceipt) {
+        const receipt = entry.stopReceipt;
+        assert(state.fence?.kind === 'stop' && state.fence.id === entry.id && receipt.fingerprint === entry.id &&
+          digest(receipt.preview) === entry.id && !state.stops.has(entry.id), 'Explicit stop receipt cannot be verified');
+        for (const { runId, issue, ordinal } of receipt.preview.selection.tail) {
+          const run = state.runs.find(({ id }) => id === runId);
+          assert(run?.request.selection === 'explicit' && run.issues[ordinal - 1] === issue &&
+            !run.stopped.has(issue), 'Explicit stop does not match the retained selection');
+          run.stopped.add(issue);
+        }
+        state.stops.set(entry.id, { receipt, native: receipt.preview.native.kind === 'empty' ? 'none' : 'unsettled' });
+        return;
+      }
+      if (entry.nativeStopResult) {
+        const existing = state.stops.get(entry.id);
+        assert(state.fence?.kind === 'stop' && state.fence.id === entry.id && existing?.native === 'unsettled',
+          'Native retirement does not match the retained stop');
+        Object.assign(existing, { native: 'recorded', nativeResult: entry.nativeStopResult });
+        return;
+      }
+      const underOwnClaim = state.fence?.kind === 'admission' && entry.claimFence === state.fence.id;
+      assert(!state.fence || underOwnClaim, 'Subagent admission overlaps a roster fence');
       const prior = state.runs.find(({ id }) => id === entry.id);
-      if (entry.selectionClosed !== undefined) {
+      if (entry.prepared) {
+        const { issue, receipt } = entry.prepared;
+        assert(prior?.issues.includes(issue) && !prior.stopped.has(issue) &&
+          !prior.prepared.has(issue) && fingerprint(receipt), 'Foreign or duplicate preparation');
+        prior.prepared.set(issue, entry.prepared);
+      } else if (entry.preparationAborted) {
+        const { issue, receipt, evidence } = entry.preparationAborted;
+        assert(prior?.prepared.get(issue)?.receipt === receipt && fingerprint(evidence), 'Unverified preparation settlement');
+        prior.prepared.delete(issue);
+      } else if (entry.selectionClosed !== undefined) {
         assert(prior?.request.selection === 'auto' && !prior.selectionClosed && entry.source === prior.selectionSource &&
           entry.selectionClosed === 'empty' && fingerprint(entry.receipt) && !prior.selectionReceipts.has(entry.receipt),
         'Automatic selection closure cannot be verified');
@@ -537,11 +573,12 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
         prior.issues.push(entry.member);
         prior.selectionReceipts.add(entry.receipt);
       } else {
-        assert(!prior, 'Duplicate original Factory admission');
-        state.runs.push({ ...entry, selectionReceipts: new Set(entry.selectionReceipt ? [entry.selectionReceipt] : []) });
+        assert(!prior && (!entry.claimFence || underOwnClaim), 'Duplicate or unfenced original Factory admission');
+        state.runs.push({ ...entry, stopped: new Set(), prepared: new Map(),
+          selectionReceipts: new Set(entry.selectionReceipt ? [entry.selectionReceipt] : []) });
       }
     });
-    return { ...snapshot, value: snapshot.value.runs, fence: snapshot.value.fence };
+    return { ...snapshot, value: snapshot.value.runs, fence: snapshot.value.fence, stops: snapshot.value.stops };
   };
   const readBinding = (id) => {
     assert(safeId(id), 'Exact Factory run ID is required');
@@ -563,19 +600,45 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
     } };
   }
 
-  function inspectNativeReset(snapshot = roster()) {
+  function selectionView(binding, state) {
+    return binding.issues.map((issue, index) => {
+      const item = state.items.get(issue);
+      return { issue, ordinal: index + 1, item, state: item ? item.terminal ?? 'active' :
+        binding.stopped.has(issue) ? 'stopped' : binding.prepared.has(issue) ? 'preparing' : 'pending' };
+    });
+  }
+
+  function selectionStatus(binding, state, issue) {
+    const selected = selectionView(binding, state).filter((entry) => issue === undefined || entry.issue === issue);
+    const entries = (state) => selected.filter((item) => item.state === state).map(({ issue }) => issue);
+    const preparing = entries('preparing'), stopped = entries('stopped');
+    return { pending: entries('pending'), ...(preparing.length && { preparing }), ...(stopped.length && { stopped }) };
+  }
+
+  function inspectNativeReset(snapshot = roster(), allowStop = false) {
     if (snapshot.fence) return { status: 'blocked', reason: fenceReason(snapshot.fence), fence: snapshot.fence.id };
-    const owners = [];
+    const owners = [], tail = [], blockers = [], revisions = [];
     for (const binding of snapshot.value) {
       const { selection, limit } = binding.request ?? {};
       assert(['explicit', 'next', 'auto'].includes(selection) && Array.isArray(binding.issues) &&
         binding.issues.length && binding.issues.every(number) &&
         (selection !== 'auto' || number(limit) && binding.issues.length <= limit), 'Subagent admission cannot be verified');
-      const { items } = readState(binding).value;
-      const pending = binding.issues.filter((issue) => !items.has(issue));
+      const run = readState(binding);
+      const selected = selectionView(binding, run.value);
+      const pending = selected.filter((item) => item.state === 'pending').map(({ issue }) => issue);
       // Terminal records already require settled workers and no pending write/queue.
-      const active = binding.issues.filter((issue) => items.has(issue) && !items.get(issue).terminal);
+      const active = selected.filter((item) => ['active', 'preparing'].includes(item.state)).map(({ issue }) => issue);
       const automatic = selection === 'auto' && binding.issues.length < limit && !binding.selectionClosed;
+      const blocked = selected.filter((item) => item.state === 'blocked');
+      if (allowStop && binding.selectionStopProtocol === 1 && selection === 'explicit' && !active.length &&
+          pending.length && blocked.length && selected.slice(-pending.length).every(({ state }) => state === 'pending')) {
+        const ref = { host: binding.host, repository: binding.repository, runId: binding.id };
+        tail.push(...selected.filter(({ state }) => state === 'pending').map(({ issue, ordinal }) => ({ ...ref, issue, ordinal })));
+        blockers.push(...blocked.map(({ issue, ordinal, item }) => ({ ...ref, issue, ordinal, ...(item.pr && { pr: item.pr }),
+          headSha: item.headSha, baseSha: item.baseSha, receipt: item.blocker.receipt })));
+        revisions.push({ runId: binding.id, revision: run.revision, authority: binding.authority });
+        continue;
+      }
       if (pending.length || active.length || automatic) {
         owners.push({ runId: binding.id, ...(active.length && { active: active.slice(0, 8) }),
           ...(pending.length && { pending: pending.slice(0, 8) }), ...(automatic && { automatic }) });
@@ -583,14 +646,14 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
     }
     return owners.length ? { status: 'blocked', owners: owners.slice(0, 8), ownerCount: owners.length,
       reason: 'Regular subagent Factory ownership remains active, pending, or unsettled. Use Factory status or resume in the original session to reconcile it; no native jobs were changed.' } :
-      { status: 'clear', revision: snapshot.revision };
+      { status: 'clear', revision: snapshot.revision, ...(allowStop && { tail, blockers, revisions }) };
   }
 
   function ownership(target, rows, historical = []) {
     try {
       const fromNative = inspectNative(native, target);
       return { incomplete: fromNative.incomplete, owners: [...fromNative.owners,
-        ...rows.filter((row) => same(row, target) && row.issues.includes(target.issue))
+        ...rows.filter((row) => same(row, target) && row.issues.includes(target.issue) && !row.stopped.has(target.issue))
           .map(({ id }) => ({ route: 'subagent', runId: id })),
         ...historical.filter((row) => same(row, target) && row.issue === target.issue)
           .map((row) => ({ route: 'skill-led-legacy', ...(safeId(row.runId) && { runId: row.runId }) }))] };
@@ -648,11 +711,11 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
     if (target === undefined) return { status: 'overview', coverage: 'current native session; historical native overview is separate',
       ...(snapshot.fence && { hold: fenceReason(snapshot.fence), fence: snapshot.fence.id }),
       runs: rows.map((row) => {
-        const { items } = readState(row).value;
+        const state = readState(row).value;
         return { runId: row.id, repository: row.repository, host: row.host, endpoint: row.endpoint,
           ...(row.selectionClosed && { selection: 'exhausted' }),
-          items: [...items.values()].map(({ issue, events }) => ({ issue, latest: events.at(-1) })),
-          pending: row.issues.filter((issue) => !items.has(issue)) };
+          items: [...state.items.values()].map(({ issue, events }) => ({ issue, latest: events.at(-1) })),
+          ...selectionStatus(row, state) };
       }) };
     const exact = rows.find(({ id }) => id === target);
     if (exact) return { binding: exact };
@@ -663,13 +726,75 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
     const found = ownership(issue, rows, historical?.historicalOwners);
     if (found.incomplete || found.owners.length > 1) return { status: 'held', reason: 'Original Factory ownership is incomplete or ambiguous.' };
     const [owner] = found.owners;
-    if (!owner) return { status: 'not-found', reason: 'No owner was found in the verified session records.' };
+    if (!owner) {
+      const stopped = rows.filter((row) => same(row, issue) && row.stopped.has(issue.issue)).map(({ id }) => id);
+      return stopped.length ? { status: 'stopped', issue: issue.issue, runs: stopped, reason: 'The exact selection was stopped before admission.' } :
+        { status: 'not-found', reason: 'No owner was found in the verified session records.' };
+    }
     if (owner.route !== 'subagent') return { status: 'existing', ...owner, issue: issue.issue, host: issue.host,
       repository: issue.repository, reason: 'Use only the original owner’s compatibility status or resume path.' };
     return { binding: readBinding(owner.runId), issue: issue.issue };
   }
 
+  function readStop(id) {
+    const current = roster();
+    const found = current.stops.get(id);
+    if (!found) return;
+    return { status: found.native === 'unsettled' || found.nativeResult?.status === 'partial' ? 'partial' : 'stopped', ...found,
+      stopped: found.receipt.preview.selection.tail, ...(current.fence?.id === id && { fence: id }) };
+  }
+
+  const reset = createParentReset({ sessionId, host: resetHost, inspectSelection: () => inspectNativeReset(roster(), true),
+    readReceipt: readStop, async commit({ preview, fingerprint: id, confirmation, readNative, retireNative }) {
+      const before = roster();
+      const existing = readStop(id);
+      if (existing) return existing;
+      const verified = inspectNativeReset(before, true);
+      if (digest(verified) !== digest(preview.selection)) return { status: 'blocked', reason: 'Selection or run state changed after confirmation.' };
+      if ([...before.stops.values()].some(({ receipt }) => receipt.confirmation.requestId === confirmation.requestId ||
+          receipt.confirmation.resultId === confirmation.resultId)) {
+        return { status: 'blocked', reason: 'That human request or result already belongs to a different stop.' };
+      }
+      const reservation = reserveFence(before, 'stop', id);
+      if (!reservation) return { status: 'held', reason: 'The original roster changed; no stop was recorded.' };
+      const pending = { status: 'held', fence: id, reason: 'The exact stop outcome is unsettled; reconcile it read-only before another action.' };
+      const record = { version: 1, id, sessionId, capabilityProtocol: 1 };
+      let safeToRelease = true;
+      try {
+        const currentNative = await readNative();
+        const current = roster();
+        const selection = inspectNativeReset({ ...current, fence: null, revision: before.revision }, true);
+        if (current.fence?.id !== id || digest(selection) !== digest(preview.selection) ||
+            digest(currentNative ?? null) !== digest(preview.native)) {
+          return { status: 'blocked', reason: 'Selection or native ownership changed under the fence; no stop was recorded.' };
+        }
+        safeToRelease = false;
+        const stopReceipt = { fingerprint: id, preview, confirmation };
+        if (!records.claimAtomic(current.next, { ...record, stopReceipt }) ||
+            digest(readStop(id)?.receipt ?? null) !== digest(stopReceipt)) return pending;
+        if (preview.native.kind === 'owned') {
+          const nativeResult = await retireNative({ sessionId, fingerprint: id, preview: preview.native, stopReceipt });
+          if (!['reset', 'partial'].includes(nativeResult?.status) || !fingerprint(nativeResult.receipt)) return readStop(id) ?? pending;
+          if (!records.claimAtomic(roster().next, { ...record, nativeStopResult: {
+            status: nativeResult.status, receipt: nativeResult.receipt,
+            retired: nativeResult.retired, dropped: nativeResult.dropped, cancellation: nativeResult.cancellation,
+          } })) return readStop(id) ?? pending;
+          if (nativeResult.status === 'partial') return readStop(id) ?? pending;
+        }
+        safeToRelease = true;
+      } catch {
+        return safeToRelease ? { status: 'blocked', reason: 'Verified ownership was lost; no stop was recorded.' } : pending;
+      } finally {
+        if (safeToRelease) assert(reservation.release(), 'Stop fence release is unsettled; inspect the exact receipt without replaying it.');
+      }
+      return readStop(id) ?? pending;
+    },
+  });
+
   return {
+    reset,
+    stopReceipt: readStop,
+    inspectStopSelection: () => inspectNativeReset(roster(), true),
     inspectNativeReset,
     reserveNativeReset(revision, id) {
       assert(fingerprint(id), 'Exact native reset fingerprint is required');
@@ -689,14 +814,62 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
       }
       const id = randomUUID(), startedAt = now();
       assert(number(startedAt), 'Original run time is unavailable');
-      const binding = { version: 1, id, sessionId, capabilityProtocol: 1, startedAt, ...bound };
-      try { initializeGlobal(); }
-      catch { return { status: 'held', reason: 'Global Factory defaults could not be initialized safely; no run was claimed.' }; }
-      if (!records.claimAtomic(snapshot.next, binding)) {
+      const fence = digest([sessionId, snapshot.revision, id, summary.intakeFingerprint]);
+      const reservation = reserveFence(snapshot, 'admission', fence);
+      if (!reservation) {
         return { status: 'held', reason: 'A concurrent admission won the original roster revision; inspect ownership before acting.' };
       }
-      return { ...summary, status: 'claimed', runId: id, capabilityProtocol: binding.capabilityProtocol,
-        authority: binding.authority, capacity: binding.allocation.pin.aggregateLimit, startedAt };
+      try {
+        let profile;
+        try {
+          initializeGlobal();
+          profile = resolveProfile({ host: bound.host, repository: bound.repository, baseSha: bound.baseSha }, input.capabilities);
+        } catch { return { status: 'held', reason: 'The exact global/profile selection could not be verified; no run was claimed.' }; }
+        if (profile?.capabilitiesChecked !== true || profile.configFingerprint !== bound.profile.configFingerprint ||
+            profile.profileSource?.sha256 !== bound.profile.profileSource.sha256) {
+          return { status: 'held', reason: 'The selected model profile changed; use a new read-only preview before claiming the run.' };
+        }
+        const binding = { version: 1, id, sessionId, capabilityProtocol: 1, selectionStopProtocol: 1,
+          startedAt, ...bound, profile, claimFence: fence };
+        const current = roster();
+        if (current.fence?.id !== fence || !records.claimAtomic(current.next, binding)) {
+          return { status: 'held', reason: 'Run admission is unsettled; reconcile its exact ownership without retrying.' };
+        }
+        return { ...summary, profile: { ...summary.profile, source: profile.profileSource }, status: 'claimed', runId: id,
+          capabilityProtocol: binding.capabilityProtocol, authority: binding.authority,
+          capacity: binding.allocation.pin.aggregateLimit, startedAt };
+      } finally {
+        assert(reservation.release(), 'The original claim fence could not be released; inspect this transition without replaying it');
+      }
+    },
+    prepare(input) {
+      const snapshot = roster();
+      if (snapshot.fence) return { status: 'held', reason: fenceReason(snapshot.fence) };
+      const binding = snapshot.value.find(({ id }) => id === input.runId);
+      assert(binding && !binding.prepared.has(input.issue), 'Exact issue preparation is already reserved or unknown');
+      const run = readState(binding);
+      const action = normalizeAction(binding, run.value, { ...input, kind: 'admit' }, now());
+      applyAction(binding, run.value, action, run.revision);
+      const destination = digest([action.worktree, action.branch, action.checkout]);
+      const receipt = digest([binding.id, snapshot.revision, action.issue, action.slot, action.generation, destination]);
+      const prepared = { issue: action.issue, slot: action.slot, generation: action.generation, destination, receipt };
+      return records.claimAtomic(snapshot.next, { version: 1, id: binding.id, sessionId, capabilityProtocol: 1, prepared }) ?
+        { status: 'reserved', receipt } : { status: 'held', reason: 'The roster changed before preparation. Do not prepare the checkout.' };
+    },
+    settlePreparation(input) {
+      const snapshot = roster();
+      if (snapshot.fence) return { status: 'held', reason: fenceReason(snapshot.fence) };
+      const binding = snapshot.value.find(({ id }) => id === input.runId);
+      assert(binding, 'Factory run does not belong to this session');
+      checkExpected(binding, input);
+      const current = binding.prepared.get(input.issue);
+      assert(input.owner === binding.sessionId && current && current.slot === input.slot &&
+        current.generation === input.generation && current.receipt === input.preparation &&
+        !readState(binding).value.items.has(input.issue) && input.outcome === 'verified-no-effect' && fingerprint(input.evidence),
+      'Verify that the exact outstanding preparation settled without an effect');
+      return records.claimAtomic(snapshot.next, { version: 1, id: binding.id, sessionId, capabilityProtocol: 1,
+        preparationAborted: { issue: current.issue, receipt: current.receipt, evidence: input.evidence } }) ?
+        { status: 'settled' } : { status: 'held', reason: 'The roster changed before preparation settlement.' };
     },
     selectNext(input) {
       const snapshot = roster();
@@ -756,14 +929,26 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
           return { status: 'observed', event: previous.event };
         }
       }
+      let admissionSnapshot;
       if (action.kind === 'admit') {
-        const competing = ownership({ host: binding.host, repository: binding.repository, issue: input.issue }, roster().value);
+        admissionSnapshot = roster();
+        if (admissionSnapshot.fence) return { status: 'held', reason: fenceReason(admissionSnapshot.fence) };
+        const current = admissionSnapshot.value.find(({ id }) => id === binding.id);
+        const prepared = current.prepared.get(action.issue);
+        assert(!current.stopped.has(action.issue) && (prepared ?
+          prepared.receipt === action.preparation && prepared.slot === action.slot && prepared.generation === action.generation &&
+          prepared.destination === digest([action.worktree, action.branch, action.checkout]) : current.selectionStopProtocol !== 1),
+        'Verify the exact preparation reservation; a stopped selection cannot be admitted');
+        const competing = ownership({ host: binding.host, repository: binding.repository, issue: input.issue }, admissionSnapshot.value);
         assert(!competing.incomplete && competing.owners.length === 1 && competing.owners[0].runId === binding.id,
           'Competing or incomplete ownership holds admission');
       }
       const result = applyAction(binding, snapshot.value, action, snapshot.revision);
       let recovery;
-      if (action.kind === 'reopen') {
+      if (admissionSnapshot) {
+        recovery = reserveFence(admissionSnapshot, 'admission', digest([binding.id, action.issue, snapshot.revision, action.preparation ?? null]));
+        if (!recovery) return { status: 'held', reason: 'The roster changed before admission; reconcile the original preparation.' };
+      } else if (action.kind === 'reopen') {
         const current = roster();
         if (current.fence) return { status: 'held', reason: fenceReason(current.fence) };
         recovery = reserveFence(current, 'recovery', digest([binding.id, action.issue, action.blocker, action.evidence]));
@@ -774,7 +959,7 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
           return { status: 'held', reason: 'A concurrent transition won; read the exact recorded attempt before any action.' };
         }
       } finally {
-        if (recovery) assert(recovery.release(), 'The original recovery fence could not be released; inspect this transition without replaying it');
+        if (recovery) assert(recovery.release(), 'The original roster fence could not be released; inspect this transition without replaying it');
       }
       const item = caseInfo(snapshot.value, action.issue), event = item.events.at(-1);
       const stamp = new Date(item.startedAt).toISOString().replaceAll(':', '-');
@@ -793,7 +978,7 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
         endpoint: binding.endpoint, ...(binding.selectionClosed && { selection: 'exhausted' }),
         items: list.map((item) => ({ issue: item.issue, event: item.events.at(-1),
           report: formatSubagentProgress(item.events.at(-1)) })),
-        pending: binding.issues.filter((candidate) => (issue === undefined || issue === candidate) && !state.items.has(candidate)) };
+        ...selectionStatus(binding, state, issue) };
     },
     resume(input = {}) {
       const selected = select(input.target, input);
@@ -802,7 +987,8 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
       const items = [...readState(binding).value.items.values()].filter((item) => (!item.terminal || item.terminal === 'blocked') &&
         (issue === undefined || item.issue === issue));
       if (!items.length) return { status: 'waiting', runId: binding.id, reason: 'No live owned attempt found; inspect pending items and the exact batch cursor.' };
-      return { status: 'observe-only', runId: binding.id, items: items.map((item) => ({ issue: item.issue,
+      return { status: 'observe-only', runId: binding.id, ...(binding.stopped.size && { stopped: binding.issues.filter((id) => binding.stopped.has(id)) }),
+        items: items.map((item) => ({ issue: item.issue,
         ...recoverAttempt(binding, item, Array.isArray(input.agents) ? input.agents : undefined) })) };
     },
   };
@@ -811,8 +997,8 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   try {
     const [action, ...extra] = process.argv.slice(2);
-    assert(['preflight', 'claim', 'selectNext', 'closeSelection', 'record', 'status', 'resume'].includes(action) && !extra.length,
-      'Use subagents.mjs preflight|claim|selectNext|closeSelection|record|status|resume with bounded JSON on stdin');
+    assert(['preflight', 'claim', 'prepare', 'settlePreparation', 'selectNext', 'closeSelection', 'record', 'status', 'resume', 'resetPreview'].includes(action) && !extra.length,
+      'Use subagents.mjs preflight|claim|prepare|settlePreparation|selectNext|closeSelection|record|status|resume|resetPreview with bounded JSON on stdin');
     const chunks = [];
     let bytes = 0;
     for await (const chunk of process.stdin) {
@@ -823,7 +1009,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     assert(input && typeof input === 'object', 'Factory input must be an object');
     const factory = createSubagentFactory({ workspace: input.workspace, sessionId: input.sessionId });
-    console.log(JSON.stringify(factory[action](input)));
+    console.log(JSON.stringify(action === 'resetPreview' ? await factory.reset({ action: 'preflight', request: input.request }) : factory[action](input)));
   } catch (error) {
     console.error(error instanceof assert.AssertionError ? error.message : 'Factory session evidence could not be verified; do not replay work.');
     process.exitCode = 1;

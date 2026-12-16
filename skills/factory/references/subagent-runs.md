@@ -43,10 +43,16 @@ coordinator receipts. Only the bound coordinator applies its phase receipts.
 3. **`record`:** Every call carries `runId`, `sessionId`, `protocol` (the
    original capability pin), numeric `issue`, `slot`, `generation`, and
    `owner` (parent session ID for item/coordinator records; exact coordinator
-   agent ID for worker records). Reserve the slot in the parent state, then
-   prepare the authorized checkout using the existing ownership checks.
+   agent ID for worker records). Before the first checkout preparation
+   effect, use `prepare` with the same item binding and the intended
+   `worktree`, `branch`, `checkout` fingerprint, `headSha` and `baseSha`.
+   Prepare only that reserved checkout using the existing ownership checks.
    Record `kind: "admit"` with `worktree`, `branch`, `checkout` (verified
-   destination fingerprint), `headSha` and `baseSha`. Do not launch an agent
+   destination fingerprint), `headSha`, `baseSha`, and the returned
+   `preparation` receipt. `settlePreparation` may record an exact verified
+   `outcome: "verified-no-effect"` for an unadmitted reservation only with
+   its owner binding, `preparation`, and independently verified `evidence`.
+   Unknown preparation remains held. Do not launch an agent
    before the admission is recorded.
 4. Record `reserved` with `attempt`, `phaseGeneration`, `role`, exact
    `headSha` and `baseSha`, and (for workers) `executor` (coordinator ID).
@@ -115,14 +121,36 @@ fresh `start` and the reopening evidence. Do not send an old start or replay
 an earlier effect. Where no coordinator ever launched, use the normal first
 launch after verifying the original no-effect disposition.
 
-`--reset` and `--reset --dry-run` hold while this session has active,
-pending or unverifiable regular subagent ownership. Verified quiescence
-does not require a successful delivery. Closed auto selection with all
-known items settled does not hold reset. Native reset can abandon only its
-own tracking after a clear preview and confirmed scope, preserving regular
-history and recovery. Reset and reopen share the exact roster fence with
-fresh claims. If a fence remains unsettled, inspect the original owner
-rather than replaying the operation or bypassing the fence.
+### Stop a never-admitted explicit tail
+
+The original parent derives the stop preview from the exact selected order,
+admitted blocker/candidate receipts, and current roster and run revisions.
+It can offer to stop a nonempty explicit tail behind a quiescent blocker,
+not work that is active, preparing, or uncertain. Old runs without tracked
+preparation cannot prove that their missing item records mean no effects;
+they hold. Auto selection still uses its separate verified exhaustion
+operation. A terminal blocker is not delivery.
+
+The extension-independent `createSubagentFactory(...).reset` parent entry
+requires an independently bound host adapter for a complete native ownership
+read and genuine interactive confirmation. The trusted adapter receives the
+exact preview in `requestHuman` and reads the native response for that
+request ID using `readHumanResult`. Do not pass an answer as CLI arguments,
+copy a digest from chat, or substitute tool approval. If there is no supported
+operation or verified result, report the hold. `resetPreview` in the
+standalone helper reads the ledger without changing it; host evidence still
+needs the original parent. Verified native-only work retains its native reset
+owner. Mixed scopes use one preview and one confirmation of both rosters;
+without a verified native continuation owner and human-result adapter, hold
+both. No absent extension or empty local directory proves native absence.
+
+Reset, explicit stop, preparation, claims, and reopen use the same roster
+fence. The stop receipt records exact ordered issues; it does not cancel
+workers, advance delivery, return budget, or remove original history. Stop
+once and reconcile the same receipt on recovery. Report unverified native
+retirement or a stranded fence separately; do not clear it by time or replay
+an unknown write. Reopening the admitted blocker never revives its stopped
+tail.
 
 Use the returned `report` for live and terminal updates. Record `progress`
 with a stable `observation` ID and bounded `code` (`waiting`, `revising`,
