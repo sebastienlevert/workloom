@@ -44,7 +44,7 @@ one user-configured collection without requiring a Factory or Copilot session.
 | [investigate](skills/investigate/SKILL.md) | Trace a failure and establish its root cause. |
 | [test-plan](skills/test-plan/SKILL.md) | Plan focused, risk-based verification. |
 | [implement](skills/implement/SKILL.md) | Verify a full-plan comment on the work issue first, then deliver validated code and a draft PR. |
-| [prototype](skills/prototype/SKILL.md) | Test one product assumption with a clearly labeled interactive slice. |
+| [prototype](skills/prototype/SKILL.md) | Test one product assumption with a clearly labeled, app-faithful offline HTML prototype: static, click-through or fixture-backed. |
 | [factory](skills/factory/SKILL.md) | Coordinate sequential or explicitly capped parallel feature executors; use Flight Deck when selected/in use with one bounded parent checkpoint, regular subagents and native notifications otherwise. |
 | [pr](skills/pr/SKILL.md) | Assess readiness or publish with Conventional Commit subjects/titles and real closing issues. |
 | [review](skills/review/SKILL.md) | Review code, contracts, and follow-up fixes. |
