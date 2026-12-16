@@ -170,6 +170,12 @@ the next due gate; a verified partial checkpoint goes to Address on the same
 checkout and uses the original repair budget. A checkpoint never replaces
 Plan acceptance, Test, or delivery evidence.
 
+Candidate reviewers receive a bounded controller-owned Test receipt for the
+exact head and base. It lists only completed commands and explicitly distinguishes
+missing exhaustive-suite and packaged-entry-point evidence; a quick smoke command
+does not imply either. Safe reviewer blocker details can be shown without
+disclosing private Plan or review excerpts, local paths, or credentials.
+
 If a write crossed its dispatch fence without a verifiable outcome, Factory
 preserves any changes and reports the missing evidence. An unchanged HEAD,
 a clean checkout or a stopped worker alone does not permit another write.
