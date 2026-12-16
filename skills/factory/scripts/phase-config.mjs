@@ -14,14 +14,19 @@ const defaultPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'conf
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const processSignals = Object.freeze(['concurrency', 'lifecycle', 'process-boundary']);
 export const modelFamilies = Object.freeze(['claude', 'gemini', 'openai', 'microsoft', 'xai']);
-export const microsoftModels = Object.freeze(['mai-code-2-flash', 'mai-code-2', 'mai-code-2.1']);
+export const microsoftModels = Object.freeze(['mai-code-2-flash', 'mai-code-2', 'avocet']);
+const microsoftModelNames = Object.freeze({
+  'mai-code-2-flash': 'MAI Code 2 Flash',
+  'mai-code-2': 'MAI Code 2',
+  avocet: 'MAI Code 2.1',
+});
 const microsoftPreferences = Object.freeze({
-  coordinator: ['mai-code-2-flash', 'mai-code-2', 'mai-code-2.1'],
-  delivery: ['mai-code-2-flash', 'mai-code-2', 'mai-code-2.1'],
-  implementation: ['mai-code-2', 'mai-code-2.1', 'mai-code-2-flash'],
-  proof: ['mai-code-2', 'mai-code-2.1', 'mai-code-2-flash'],
-  planning: ['mai-code-2.1', 'mai-code-2', 'mai-code-2-flash'],
-  review: ['mai-code-2.1', 'mai-code-2', 'mai-code-2-flash'],
+  coordinator: ['mai-code-2-flash', 'mai-code-2', 'avocet'],
+  delivery: ['mai-code-2-flash', 'mai-code-2', 'avocet'],
+  implementation: ['mai-code-2', 'avocet', 'mai-code-2-flash'],
+  proof: ['mai-code-2', 'avocet', 'mai-code-2-flash'],
+  planning: ['avocet', 'mai-code-2', 'mai-code-2-flash'],
+  review: ['avocet', 'mai-code-2', 'mai-code-2-flash'],
 });
 const familyAliases = { anthropic: 'claude', google: 'gemini', openai: 'openai', microsoft: 'microsoft', xai: 'xai' };
 
@@ -81,7 +86,8 @@ function modelFamily(model) {
   const id = typeof model.id === 'string' ? model.id.toLowerCase() : '';
   if (explicit === 'microsoft') return microsoftModels.includes(model.id) ? 'microsoft' : undefined;
   if (explicit) return explicit;
-  if (id.startsWith('mai-')) return microsoftModels.includes(model.id) ? 'microsoft' : undefined;
+  if (microsoftModels.includes(model.id)) return 'microsoft';
+  if (id.startsWith('mai-')) return;
   if (id.startsWith('claude-')) return 'claude';
   if (id.startsWith('gemini-')) return 'gemini';
   if (id.startsWith('gpt-') || id.startsWith('openai-')) return 'openai';
@@ -362,7 +368,8 @@ export function factoryConfigSchema(capabilities = {}, config = readFactoryConfi
   return { version: 1, modelFamilies, efforts, phases, settings, familyModels: {
     microsoft: microsoftModels.map((id) => {
       const model = advertised.find((entry) => entry?.id === id);
-      return { id, available: Boolean(model), ...(model?.reasoningEfforts && { reasoningEfforts: model.reasoningEfforts }) };
+      return { id, name: microsoftModelNames[id], available: Boolean(model),
+        ...(model?.reasoningEfforts && { reasoningEfforts: model.reasoningEfforts }) };
     }),
   } };
 }

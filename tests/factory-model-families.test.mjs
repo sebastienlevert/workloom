@@ -36,7 +36,7 @@ test('#187 families resolve deterministically from compatible advertised models'
   config.phases.implementation.model = { family: 'microsoft' };
   const native = catalog([
     model('claude-sonnet-5.5'), model('claude-opus-5.5'), model('claude-haiku-5.5'),
-    model('mai-code-2'), model('mai-code-2-flash'), model('mai-code-2.1'),
+    model('mai-code-2'), model('mai-code-2-flash'), model('avocet'),
     ...Object.values(config.phases).filter((entry) => typeof entry.model === 'string' && !['claude'].includes(entry.model))
       .map(({ model: id }) => model(id)),
   ]);
@@ -58,40 +58,44 @@ test('#353 Microsoft family restricts membership and applies phase-specific fall
   const config = readFactoryConfig();
   for (const phase of Object.keys(config.phases)) config.phases[phase].model = 'microsoft';
   const native = catalog([
-    model('mai-code-2-flash'), model('mai-code-2'), model('mai-code-2.1'),
-    model('mai-code-other', { provider: 'Microsoft' }), model('gpt-6.2-sol'),
+    model('mai-code-2-flash'), model('mai-code-2'), model('avocet'),
+    model('mai-code-other', { provider: 'Microsoft' }), model('mai-code-2.1', { provider: 'Microsoft' }),
+    model('gpt-6.2-sol'),
   ]);
   const resolved = resolveFactoryProfile(config, native);
   assert.deepEqual(Object.fromEntries(Object.entries(resolved.phases).map(([phase, entry]) => [phase, entry.model])), {
-    coordinator: 'mai-code-2-flash', planning: 'mai-code-2.1', implementation: 'mai-code-2',
-    review: 'mai-code-2.1', proof: 'mai-code-2', delivery: 'mai-code-2-flash',
+    coordinator: 'mai-code-2-flash', planning: 'avocet', implementation: 'mai-code-2',
+    review: 'avocet', proof: 'mai-code-2', delivery: 'mai-code-2-flash',
   });
-  const absent = catalog([model('mai-code-2-flash'), model('mai-code-2'), model('mai-code-other', { provider: 'Microsoft' })]);
+  const absent = catalog([model('mai-code-2-flash'), model('mai-code-2'),
+    model('mai-code-other', { provider: 'Microsoft' }), model('mai-code-2.1', { provider: 'Microsoft' })]);
   const fallback = resolveFactoryProfile(config, absent);
   assert.equal(fallback.phases.planning.model, 'mai-code-2');
   assert.equal(fallback.phases.review.model, 'mai-code-2');
   assert.equal(fallback.phases.coordinator.model, 'mai-code-2-flash');
   const incompatible = catalog([
-    model('mai-code-2-flash'), model('mai-code-2'), model('mai-code-2.1', { reasoningEfforts: ['high'] }),
+    model('mai-code-2-flash'), model('mai-code-2'), model('avocet', { reasoningEfforts: ['high'] }),
   ]);
   assert.equal(resolveFactoryProfile(config, incompatible).phases.planning.model, 'mai-code-2');
   assert.throws(() => resolveFactoryProfile(config, catalog([model('mai-code-other', { provider: 'Microsoft' })])),
     /family microsoft has no compatible/);
   assert.throws(() => resolveFactoryProfile(config, catalog([model('mai-code-2', { provider: 'OpenAI' })])),
     /family microsoft has no compatible/);
-  assert.throws(() => resolveFactoryProfile(config, { models: [...native.models, model('mai-code-2.1')] }),
+  assert.throws(() => resolveFactoryProfile(config, catalog([model('avocet', { provider: 'OpenAI' })])),
+    /family microsoft has no compatible/);
+  assert.throws(() => resolveFactoryProfile(config, { models: [...native.models, model('avocet')] }),
     /planning: family microsoft has an ambiguous model/);
   const schema = factoryConfigSchema(absent);
   assert.deepEqual(schema.familyModels.microsoft.map(({ id, available }) => [id, available]),
-    [['mai-code-2-flash', true], ['mai-code-2', true], ['mai-code-2.1', false]]);
+    [['mai-code-2-flash', true], ['mai-code-2', true], ['avocet', false]]);
   assert.deepEqual(factoryConfigSchema(native).familyModels.microsoft.at(-1),
-    { id: 'mai-code-2.1', available: true, reasoningEfforts: efforts });
+    { id: 'avocet', name: 'MAI Code 2.1', available: true, reasoningEfforts: efforts });
 });
 
 test('#353 native profile pins Microsoft phase models and family provenance', async () => {
   const config = readFactoryConfig();
   for (const phase of Object.keys(config.phases)) config.phases[phase].model = { family: 'microsoft' };
-  const models = [model('mai-code-2-flash'), model('mai-code-2'), model('mai-code-2.1'), model('gpt-6.2-sol')];
+  const models = [model('mai-code-2-flash'), model('mai-code-2'), model('avocet'), model('gpt-6.2-sol')];
   const api = {
     list: async () => ({ list: models }),
     getSelectionPolicy: async () => ({ ready: true, models: models.map(({ id: modelId }) =>
@@ -99,8 +103,8 @@ test('#353 native profile pins Microsoft phase models and family provenance', as
   };
   const pinned = await pinProfile(api, config);
   assert.deepEqual(Object.fromEntries(Object.entries(pinned.selections).map(([phase, entry]) => [phase, entry.model])), {
-    coordinator: 'mai-code-2-flash', planning: 'mai-code-2.1', implementation: 'mai-code-2',
-    review: 'mai-code-2.1', proof: 'mai-code-2', delivery: 'mai-code-2-flash',
+    coordinator: 'mai-code-2-flash', planning: 'avocet', implementation: 'mai-code-2',
+    review: 'avocet', proof: 'mai-code-2', delivery: 'mai-code-2-flash',
   });
   assert.ok(Object.values(pinned.modelSelections).every((selection) => selection.family === 'microsoft'));
 });

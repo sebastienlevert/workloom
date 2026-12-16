@@ -30,10 +30,11 @@ form. Other families resolve deterministically: highest version, known tier, the
 lexicographic ID, filtered by all configured efforts. The resolved exact ID
 and family provenance are pinned; unavailable or ambiguous families hold.
 The Microsoft family is restricted to `mai-code-2-flash`, `mai-code-2`, and
-`mai-code-2.1`. The fallback order is Flash, MAI Code 2, MAI Code 2.1 for
-coordinator/delivery; MAI Code 2, MAI Code 2.1, Flash for implementation/proof;
-and MAI Code 2.1, MAI Code 2, Flash for planning/review. Factory filters all
-configured efforts before applying that order and never crosses providers.
+`avocet` (MAI Code 2.1). The fallback order is Flash, MAI Code 2, `avocet` for
+coordinator/delivery; MAI Code 2, `avocet`, Flash for implementation/proof;
+and `avocet`, MAI Code 2, Flash for planning/review. Factory filters all
+configured efforts before applying that order and never crosses providers. It
+does not infer `mai-code-2.1` from the display name.
 
 Run the resolver under normal tool permissions. It uses host-qualified `gh`
 reads and, only when applicable, the authenticated user's home. It never reads
