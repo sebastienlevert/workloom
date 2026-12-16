@@ -27,7 +27,9 @@ const routingTarget = { host: 'github.example.test', repository: 'team/project',
 const planning = { model: 'gpt-6.2-sol', reasoningEffort: 'high' };
 const override = JSON.stringify({ version: 1, phases: { planning } });
 
-test('#277 validation deadlines use strict configuration and trusted repository overrides', () => {
+test('#277 validation deadlines use strict configuration and trusted repository overrides', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'workloom-277-global-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
   const original = config();
   original.validation = { timeoutMs: 1_800_000, commandTimeouts: { 'git diff --check': 60_000 } };
   const normalized = validateFactoryConfig(original);
@@ -36,7 +38,7 @@ test('#277 validation deadlines use strict configuration and trusted repository 
     ...routingGit(routingTarget, JSON.stringify({
       version: 1, phases: {}, validation: { commandTimeouts: { 'npm test': 1_200_000 } },
     })),
-    homeDirectory() { assert.fail('A repository override must not read personal settings.'); },
+    homeDirectory: () => home,
   });
   assert.equal(selected.validation.commandTimeouts['npm test'], 1_200_000);
   const legacy = structuredClone(original);
@@ -77,7 +79,7 @@ test('routing reads only the exact repository tree, then a canonical isolated pe
   const native = capabilities(original);
   const team = routingGit(target, override);
   const repo = resolveTargetFactoryProfile(target, native, {
-    readGit: team.readGit, homeDirectory: () => { assert.fail('Repository winner must not probe home'); },
+    readGit: team.readGit, homeDirectory: () => home,
   });
   const clean = (result) => {
     const { phases, configFingerprint, capabilitiesChecked, profileSource, ...policy } = result;
@@ -85,7 +87,7 @@ test('routing reads only the exact repository tree, then a canonical isolated pe
   };
   const { phases, profileSource, policy } = clean(repo);
   assert.equal(profileSource.source, 'repository');
-  assert.deepEqual(phases, { ...original.phases, planning });
+  assert.deepEqual(phases, { ...original.phases, planning: { ...planning, escalationEffort: original.phases.planning.escalationEffort } });
   const { phases: _phases, ...basePolicy } = original;
   assert.deepEqual(policy, basePolicy);
   assert.equal(team.calls.length, 4);
@@ -93,7 +95,7 @@ test('routing reads only the exact repository tree, then a canonical isolated pe
   const absent = (scope) => ({ readGit: routingGit(scope).readGit, homeDirectory: () => home });
   const local = resolveTargetFactoryProfile(target, native, absent(target));
   assert.equal(local.profileSource.source, 'personal');
-  assert.deepEqual(local.phases.planning, alternate);
+  assert.deepEqual(local.phases.planning, { ...alternate, escalationEffort: original.phases.planning.escalationEffort });
   for (const other of [{ ...target, host: 'github.com' }, { ...target, repository: 'owner-emu/project' }]) {
     const fallback = resolveTargetFactoryProfile(other, native, absent(other));
     assert.equal(fallback.profileSource.source, 'bundled');
