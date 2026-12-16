@@ -154,6 +154,7 @@ Capability protocol <capabilityProtocol pinned in the verified admission>.
 Original request/consent <reference, actor/access, scope and selected endpoint>.
 Remaining/consumed corrections <counts>; usage <original start and native binding>.
 Evidence <receipt references/findings/input hashes>; return route <coordinator>.
+Optional shared context (only for a supported host): after start, use workloom:communicate for <authorized issue/session scope or record refs>, within <existing access limit>.
 Load this phase contract and required owners. Report ready; make no writes before start.
 ```
 
@@ -175,16 +176,10 @@ read-only. Only the coordinator applies verified phase results to its item/Ship
 record, and only the Factory parent changes admission/cursor/merge-turn records.
 Every worker returns to the coordinator, not another feature or the parent cursor.
 
-If a current, verified handoff includes specifically authorized local
-second-brain references and the host offers an approved local entry point,
-resolve them through the shared
-[second-brain capability](../../../docs/second-brain.md#capability-discovery-and-access).
-Use `--read-only` for read-only work. Propose a write to the coordinator
-instead of opening a writable client unless the existing started scope
-already authorizes that write. A worker without the entry point reports it
-unsupported and continues its ordinary role. Do not probe or copy the
-collection automatically, grant more tools, or treat store access as a phase
-prerequisite or delivery receipt.
+Use [workloom:communicate](../../communicate/SKILL.md) to select the references
+and access limit for the optional line. Omit it for tool-less workers. A
+read-only phase stays read-only, and source-write authority does not grant
+communication writes.
 
 Return exact phase/coordinator/worker identities and generations, profile/model/
 effort, candidate, action/result receipts, finding dispositions, consumed repairs,

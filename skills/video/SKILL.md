@@ -185,3 +185,9 @@ and aliases, reference the glossary in artifacts and retain its term map/revisio
 Consultation is read-only; missing terms do not authorize document writes unless
 those writes are already authorized. Standalone video editing does not create a
 repository, issue, PR or delivery workflow unless requested.
+
+## Shared communication
+
+When relevant and authorized, use [workloom:communicate](../communicate/SKILL.md)
+within this skill's existing authority and tool access. Loading this skill does
+not trigger storage calls.

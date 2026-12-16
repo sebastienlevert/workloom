@@ -1004,7 +1004,7 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
           ...planner.modelOpts, statusLabel: `Drafting plan (${round + priorRounds}/${maximum + priorRounds})`, usage: 'pending', record: false,
         });
         const prompt = checkPrompt(plannerPrompt({
-          issue, repository: scope.repository, base: scope.base, baseSha: binding.baseSha, worktree: scope.worktree,
+          issue, repository: scope.repository, host: scope.host, base: scope.base, baseSha: binding.baseSha, worktree: scope.worktree,
           endpoint: scope.endpoint ?? 'draft', discovery: binding.discovery, priorPlan: prior?.snapshot.plan,
           open, preflightCorrection, guidance: planner.guidance, feedback, handoffProtocol,
           responseIssues: prior?.snapshot.responseIssues,

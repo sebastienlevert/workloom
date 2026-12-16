@@ -182,3 +182,9 @@ Select the profile for each output, not the skill: technical for instructions
 and technical records; conversational for replies, papers and research.
 Reuse the guide when unchanged. Preserve facts, identifiers, source text,
 requirement force, uncertainty and authority; follow project language and formats.
+
+## Shared communication
+
+When relevant and authorized, use [workloom:communicate](../communicate/SKILL.md)
+within this skill's existing authority and tool access. Loading this skill does
+not trigger storage calls.

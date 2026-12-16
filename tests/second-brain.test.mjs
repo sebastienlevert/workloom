@@ -382,15 +382,18 @@ test('shared capability discovers the foundation independently and honors the op
     import { createSecondBrainClient } from ${JSON.stringify(library)};
     const { operations, request } = JSON.parse(readFileSync(0, 'utf8'));
     const call = createSecondBrainClient({ operations });
-    process.stdout.write(JSON.stringify([call(request), call({ action: 'memoryAdd', id: 'no', text: 'No.' })]));
+    process.stdout.write(JSON.stringify([call(request), call({ action: 'memoryAdd', id: 'no', text: 'No.' }),
+      call({ action: 'noteCreate', scope: { kind: 'session', sessionId: 'limited' },
+        id: 'no', type: 'finding', producer: 'Limited caller', text: 'No.' })]));
   `], { env, input: JSON.stringify({ operations: foundation, request: discover }), encoding: 'utf8' });
   assert.ifError(child.error);
   assert.equal(child.stderr, '');
   assert.equal(child.status, 0);
-  const [available, unsupported] = JSON.parse(child.stdout);
+  const [available, unsupported, unsupportedHandoff] = JSON.parse(child.stdout);
   assert.deepEqual(available, { status: 'ok', version: 1, access: 'read-write', operations: foundation,
     requested: { operation: 'memoryAdd', status: 'unsupported-operation' } });
   assert.equal(unsupported.error, 'unsupported-operation');
+  assert.equal(unsupportedHandoff.error, 'unsupported-operation');
   assert(!existsSync(join(root, 'Workloom')));
   const full = call(discover);
   assert.equal(full.requested.status, 'available');
@@ -402,29 +405,58 @@ test('shared capability discovers the foundation independently and honors the op
   assert.equal(call({ action: 'doesNotExist' }).error, 'invalid-request');
 });
 
-test('shared capability passes scoped records between script, standalone skill, and local Factory callers', (t) => {
+test('Workloom Communicate passes a scoped handoff between independent CLI callers', (t) => {
   const { configure, call, a } = fixture(t);
-  configure();
+  const owner = fileURLToPath(new URL('../skills/communicate/SKILL.md', import.meta.url));
   const skill = fileURLToPath(new URL('../skills/investigate/', import.meta.url));
   const coordinator = fileURLToPath(new URL('../skills/factory/', import.meta.url));
   const worker = join(coordinator, 'references');
   for (const path of [join(skill, 'SKILL.md'), join(coordinator, 'SKILL.md'), join(worker, 'phase-contract.md')]) {
-    assert.match(readFileSync(path, 'utf8'), /\]\((?:\.\.\/){2,3}docs\/second-brain\.md#capability-discovery-and-access\)/);
+    assert.match(readFileSync(path, 'utf8'), /\[workloom:communicate\]\((?:\.\.\/){1,2}communicate\/SKILL\.md\)/);
   }
+  const kickoff = readFileSync(join(coordinator, 'SKILL.md'), 'utf8');
+  assert.match(kickoff, /receiving host has a supported entry point[\s\S]*?Optional shared context: after start, use workloom:communicate for <authorized issue scope or record refs>, within <existing access limit>\./);
+  const launch = readFileSync(join(worker, 'phase-contract.md'), 'utf8');
+  assert.match(launch, /Phase readiness:[\s\S]*?Optional shared context \(only for a supported host\): after start, use workloom:communicate for <authorized issue\/session scope or record refs>, within <existing access limit>\./);
+  assert.match(readFileSync(owner, 'utf8'), /`scripts\/second-brain-cli\.mjs`/);
   const narrowed = ['--read-only'];
+  assert.equal(call({ action: 'discover' }, skill, narrowed).status, 'disabled');
+  configure();
+  const consult = call({ action: 'discover' }, skill, narrowed);
+  assert.equal(consult.access, 'read-only');
+  assert(consult.operations.includes('noteRead'));
+  assert(!consult.operations.includes('noteCreate'));
+  assert.equal(call({ action: 'discover', operation: 'noteCreate' }, coordinator).requested.status, 'available');
   const document = call({ action: 'create', path: 'Workloom/reproduction.md', text: 'Independent reproduction.' }, a);
   assert.equal(document.status, 'ok');
   assert.equal(call({ action: 'read', path: document.path }, skill, narrowed).revision, document.revision);
   assert.equal(call({ action: 'memoryAdd', id: 'lesson', text: 'A durable lesson.' }, a).status, 'ok');
   assert.deepEqual(call({ action: 'memoryRead' }, skill, narrowed).entries, [{ id: 'lesson', text: 'A durable lesson.' }]);
-  const note = call({ ...noteRequest, scope: issueNotes }, coordinator);
-  assert.equal(note.status, 'ok');
-  assert.equal(call({ action: 'noteRead', ref: note.ref }, worker, narrowed).text, noteRequest.text);
+  const prior = call({ ...noteRequest, scope: issueNotes }, a);
+  const { items, complete } = call({ action: 'noteList', scope: issueNotes, limit: 1, maxEntries: 10 }, skill, narrowed);
+  assert.equal(complete, true);
+  const [{ ref, revision }] = items;
+  assert.deepEqual(ref, prior.ref);
+  assert.equal(call({ action: 'noteRead', ref, expectedRevision: revision }, skill, narrowed).text, noteRequest.text);
+  const handoff = { action: 'noteCreate', scope: issueNotes, id: 'next-step', type: 'handoff', producer: 'Coordinator',
+    links: [ref], handoff: { verified: 'Fixture replay passed.', reported: 'None.', pending: 'Review the scoped finding.' } };
+  const note = call(handoff, coordinator);
+  assert.equal(note.unchanged, false);
+  assert.deepEqual(call(handoff, a), { ...note, unchanged: true });
+  assert.equal(call({ ...handoff, handoff: { ...handoff.handoff, pending: 'Other work.' } }, coordinator).error, 'conflict');
+  const later = call({ action: 'noteRead', ref: note.ref, expectedRevision: note.revision }, worker, narrowed);
+  assert.deepEqual(later.links, [prior.ref]);
+  assert.equal(later.producer.provenance, 'caller-reported');
+  assert.match(later.text, /Review the scoped finding\./);
+  assert(!later.text.includes(prior.path) && !later.text.includes(noteRequest.text));
+  const limited = call({ action: 'noteList', scope: issueNotes, limit: 1, maxEntries: 10 }, worker, narrowed);
+  assert.equal(limited.items.length, 1);
+  assert.equal(limited.complete, false);
   const post = call(openingPost, a);
   assert.equal(post.status, 'ok');
-  const forWorker = call({ action: 'boardList', recipient: boardRole, scope: issueNotes }, coordinator);
+  const forWorker = call({ action: 'boardList', recipient: boardRole, scope: issueNotes, limit: 1, maxEntries: 10 }, coordinator);
   assert.equal(forWorker.items[0].threadId, post.threadId);
-  assert.equal(call({ action: 'boardRead', threadId: forWorker.items[0].threadId }, worker, narrowed).post.revision, post.revision);
+  assert.equal(call({ action: 'boardRead', threadId: forWorker.items[0].threadId, limit: 1, maxEntries: 10 }, worker, narrowed).post.revision, post.revision);
 });
 
 test('shared capability refuses worker writes and distinguishes unavailable storage without effect', (t) => {
@@ -447,6 +479,9 @@ test('shared capability refuses worker writes and distinguishes unavailable stor
   const unavailable = call({ action: 'discover' }, a, access);
   assert.equal(unavailable.status, 'unavailable');
   assert.deepEqual(unavailable.operations, []);
+  assert.equal(call(openingPost, a).status, 'unavailable');
+  assert(!existsSync(root));
+  assert(!existsSync(join(workspace, 'moved', 'Workloom')));
 });
 
 test('second brain rejects invalid configuration and never substitutes another root', (t) => {

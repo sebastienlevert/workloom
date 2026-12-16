@@ -223,3 +223,9 @@ include needed edits in the task's existing plan/worktree/PR.
 <!-- workloom:github-target:v1 -->
 Use the [verified GitHub target](../setup-repo/references/github-target.md)
 for all review publication and readback, with explicit `gh api --hostname`.
+
+## Shared communication
+
+When relevant and authorized, use [workloom:communicate](../communicate/SKILL.md)
+within this skill's existing authority and tool access. Loading this skill does
+not trigger storage calls.
