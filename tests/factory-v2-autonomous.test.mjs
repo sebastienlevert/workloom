@@ -8,9 +8,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test, { describe } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
+import { createController as createCurrentController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
-import { checkFreshV2Admission, createV2RequestAuthority, factoryCommandName, guardV2Delivery, handleV2Action, observeV2Request, v2IssueKey }
+import { checkFreshV2Admission, createV2RequestAuthority as createCurrentAuthority, factoryCommandName, guardV2Delivery, handleV2Action, observeV2Request, v2IssueKey }
   from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
 import { issueAcceptance } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
 import { createFeedbackLedger } from '../com.github.copilot/extensions/factory-draft-runner/v2/feedback.mjs';
@@ -29,6 +29,9 @@ import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageW
   from '../com.github.copilot/extensions/factory-draft-runner/v2/candidate-store.mjs';
 import { defineAutonomousWorkflow as currentWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
 import { createV2Reporter } from '../com.github.copilot/extensions/factory-draft-runner/v2/progress.mjs';
+
+const createController = (options) => createCurrentController({ nativeRecovery: false, ...options });
+const createV2RequestAuthority = (journal, options) => createCurrentAuthority(journal, { nativeRecovery: false, ...options });
 import { PlanHold } from '../com.github.copilot/extensions/factory-draft-runner/v2/plan.mjs';
 import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
 import manifest from '../com.github.copilot/extensions/factory-draft-runner/extension.json' with { type: 'json' };

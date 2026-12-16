@@ -174,7 +174,7 @@ still apply. Real blockers pause new admissions while admitted work may settle.
 Shared-branch merge/queue submission uses one parent-granted exclusive turn,
 with refreshed target and normal Ship/policy/native gates.
 
-On the skill-led route, Factory stays the orchestrator; **one feature coordinator per issue**
+On the regular subagent route, Factory stays the orchestrator; **one feature coordinator per issue**
 retains the lifecycle while separate phase agents perform planning,
 implementation, review, proof and delivery. It uses one Flight Deck coordinator
 session per worktree when selected or verified in use, otherwise a host coordinator subagent;
@@ -201,20 +201,23 @@ Confirmation piggybacks on existing reads/replies, not another approval prompt,
 heartbeat loop or worker. An unavailable old-session adapter is reported, not
 silently fixed by reinstalling the plugin or restarting a session.
 
-**One entry point:** `/workloom:factory` uses native delivery for supported
-explicit issue starts. Use `--dry-run` to see the chosen route and endpoint
-without launching work. Factory can select skill-led delivery for a known
-capability gap before admission, but never after a denial or uncertain start.
-An existing run keeps its original owner. Legacy `--runner` flags and the
-`/workloom-factory` shortcut remain compatibility inputs.
+**One entry point:** `/workloom:factory` uses regular subagents for fresh
+starts on a capable host, without requiring the native workflow engine.
+Use `--dry-run` to preview scope and endpoint. Unsupported nesting, model
+selection or ownership holds rather than changing engines. Run `--status`
+or `#123 --resume` in the original session to recover a bound run. Existing
+native runs keep their original receipts and recovery owner.
+[Subagent progress and local logs](skills/factory/references/subagent-runs.md#status-recovery-and-reporting)
+distinguish waiting from blocked, show verified links and model/usage
+coverage, and never infer host restart survival.
 
 For a [native sequential merge batch](skills/factory/references/autonomous-runner-v2.md#sequential-merge-batches),
 Factory checks prerequisites and waits for verified merge and issue closure
 before advancing. Use `status <batch-id>` or `--continue` with an original member
 in the owning session rather than entering the list again.
-Explicit [`--runner --merge`](skills/factory/references/merge-runner.md) adds
-an independent readiness check, existing guarded Ship gates, and final merge
-verification. It works in Autopilot without turning that mode into merge consent.
+An existing native [`--runner --merge`](skills/factory/references/merge-runner.md)
+admission keeps its independent readiness check, guarded Ship gates, and final
+merge verification. Autopilot does not supply merge consent.
 To continue an already verified draft in its original session, use
 [`--runner --promote --merge`](skills/factory/references/merge-runner.md#promote-a-verified-draft).
 This selects guarded merge for the same PR without rerunning implementation or

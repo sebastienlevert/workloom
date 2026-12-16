@@ -1,0 +1,281 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { createController } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
+import { createV2RequestAuthority, factoryCommandName } from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
+import { readFactoryConfig, resolveFactoryProfile } from '../skills/factory/scripts/phase-config.mjs';
+import { digest, openRecords } from '../skills/factory/scripts/session-records.mjs';
+import { createSubagentFactory } from '../skills/factory/scripts/subagents.mjs';
+
+const target = { host: 'github.com', repository: 'org/project' };
+const baseSha = 'a'.repeat(40), proof = 'b'.repeat(64), headSha = 'c'.repeat(40);
+const sessionId = 'original-session';
+const config = readFactoryConfig();
+const capabilities = { launch: true, message: true, observe: true, maxDepth: 2, maxConcurrent: 4,
+  models: [...new Set(Object.values(config.phases).map(({ model }) => model))]
+    .map((id) => ({ id, reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] })) };
+const args = (original = '#30', overrides) => ({ original, checkout: target, capabilities, ...overrides });
+const gh = { base: 'main', baseSha, actor: 'owner', access: 'admin' };
+const profile = (caps) => ({ ...resolveFactoryProfile(config, caps), profileSource: { source: 'bundled', sha256: proof } });
+const cli = fileURLToPath(new URL('../skills/factory/scripts/subagents.mjs', import.meta.url));
+
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'workloom-subagents-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const workspace = join(root, 'session'), logs = join(root, 'home', 'logs');
+  mkdirSync(workspace);
+  mkdirSync(join(root, 'home'));
+  let time = Date.UTC(2026, 11, 12, 12, 0);
+  const reports = [];
+  const setup = { workspace, sessionId, logs, now: () => time++, emit: (report) => reports.push(report),
+    readTarget: () => gh, resolveProfile: (_scope, caps) => profile(caps) };
+  return { root, workspace, logs, reports, setup, factory: createSubagentFactory(setup) };
+}
+
+function claim(f, input = args()) {
+  const preview = f.factory.preflight(input);
+  assert.equal(preview.status, 'ready', preview.reason);
+  assert.equal(preview.route, 'subagent');
+  const result = f.factory.claim({ ...input, intakeFingerprint: preview.intakeFingerprint });
+  assert.equal(result.status, 'claimed', result.reason);
+  return result.runId;
+}
+
+const member = (runId, issue = 30, slot = 1, generation = 1) => ({ runId, issue, slot, generation, sessionId, protocol: 1 });
+function admit(f, item) {
+  return f.factory.record({ ...item, owner: sessionId, kind: 'admit', checkout: proof, headSha: baseSha, baseSha,
+    worktree: join(f.root, `checkout-${item.issue}`), branch: `feat/issue-${item.issue}` });
+}
+
+function handoff(factory, item, role, owner = sessionId, extras = {}) {
+  const attempt = `${role}-${extras.phaseGeneration ?? 1}`;
+  const agentId = `agent-${item.issue}-${attempt}`, start = `${attempt}-start`;
+  const input = { ...item, owner, attempt, phaseGeneration: 1, ...extras };
+  const reserved = factory.record({ ...input, kind: 'reserved', role, headSha: extras.headSha ?? baseSha, baseSha });
+  const readyArgs = { ...input, handoff: reserved.handoff, agentId };
+  factory.record({ ...readyArgs, kind: 'launched', receipt: proof });
+  factory.record({ ...readyArgs, kind: 'ready', receipt: proof,
+    native: { agentId, model: reserved.model.id, acceptedEffort: reserved.model.effort } });
+  factory.record({ ...readyArgs, kind: 'starting', start, evidence: proof });
+  factory.record({ ...readyArgs, kind: 'running', start, receipt: proof });
+  return { ...readyArgs, model: reserved.model.id, start };
+}
+
+const settle = (f, attempt) => f.factory.record({ ...attempt, kind: 'settled', quiescent: true, receipt: proof });
+const observe = (attempt) => ({ agentId: attempt.agentId, handoff: attempt.handoff, model: attempt.model, status: 'idle' });
+
+test('ordinary intake works without a workflow host; flags, dry runs, and absent capabilities never dispatch', (t) => {
+  const f = fixture(t);
+  for (const original of ['#30', '30-31 --merge', '30 31 --parallel --max-agents 2 --ready', '#30 --skill-led']) {
+    assert.equal(f.factory.preflight(args(original)).route, 'subagent');
+  }
+  for (const original of ['#30 --runner', '#30 --runner --v2', '#30 --force --merge']) {
+    assert.match(f.factory.preflight(args(original)).reason, /recovery-only/);
+  }
+  for (const override of [{ maxDepth: 1 }, { maxConcurrent: 1 }, { message: false }, { models: [] }]) {
+    const result = f.factory.preflight(args('#30', { capabilities: { ...capabilities, ...override } }));
+    assert.equal(result.status, 'blocked');
+  }
+  const dry = args('#30 --dry-run');
+  const preview = f.factory.preflight(dry);
+  assert.equal(f.factory.claim({ ...dry, intakeFingerprint: preview.intakeFingerprint }).status, 'held');
+  assert.deepEqual(readdirSync(f.workspace), []);
+  const run = claim(f);
+  assert.equal(f.factory.preflight(args('#30 --merge')).runId, run);
+  const remote = { ...target, repository: 'org/other' };
+  const second = claim(f, args('org/other#30', { checkout: remote }));
+  assert.notEqual(second, run);
+  assert.equal(f.factory.status({ target: 'org/project#30' }).runId, run);
+  assert.equal(f.factory.status({ target: 'org/other#30' }).runId, second);
+  // The actual command uses no SDK provider and can read persisted status in a separate process.
+  const status = spawnSync(process.execPath, [cli, 'status'], {
+    input: JSON.stringify({ workspace: f.workspace, sessionId, target: run }), encoding: 'utf8',
+  });
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).runId, run);
+});
+
+test('native preflight, direct v1/v2/batch starts and the shortcut cannot create new native runs', async () => {
+  const calls = [];
+  const session = { sessionId, getEvents: async () => [], log: async (message) => calls.push(message),
+    workflow: { start: async () => assert.fail('native workflow start') }, send: async () => assert.fail('native kickoff enqueue') };
+  const journal = { read: () => undefined, keysWithPrefix: () => [] };
+  const handle = createController({ session, journal, workflow: 'v1', workflowV2: 'v2',
+    resolveCheckout: async () => ({ target, repoDir: 'unused' }) });
+  const invocation = { sessionId };
+  for (const request of ['#30', '#30 --runner', '#30 --runner --v2', '#30 #31 --merge']) {
+    const preview = await handle({ action: 'preflight', request }, invocation);
+    assert.equal(preview.status, 'blocked');
+    assert.match(preview.reason, /recovery-only/);
+    assert.equal((await handle({ action: 'dispatch', request, intakeFingerprint: proof }, invocation)).status, 'blocked');
+  }
+  for (const action of [{ action: 'start' }, { action: 'start', engine: 'v2' }, { action: 'start', engine: 'v2', batch: true }]) {
+    assert.match((await handle(action, invocation)).reason, /recovery-only/);
+  }
+  await createV2RequestAuthority(journal).command(session, {
+    sessionId, args: '#30 --merge', commandName: factoryCommandName, command: `/${factoryCommandName} #30 --merge`,
+  });
+  assert.match(calls[0], /new subagent work/);
+});
+
+test('existing native reservations and incomplete ownership never become fresh subagent claims', (t) => {
+  const f = fixture(t);
+  const native = openRecords(f.workspace, 'workloom-draft-runner-v1');
+  native.claim('kickoff:org/project#30', { fingerprint: proof, binding: { scope: { ...target, issue: 30 } } });
+  native.claim('v2:kickoff:org/project#31:attempt-1:reserve', { scope: { ...target, issue: 31 } });
+  const batchId = 'e'.repeat(64);
+  native.claim(`v2:batch:${batchId}`, { ...target, issues: [{ ...target, issue: 32 }] });
+  assert.equal(f.factory.preflight(args('#30')).route, 'native-v1');
+  assert.equal(f.factory.resume({ target: 'org/project#31' }).route, 'native-v2');
+  assert.equal(f.factory.status({ target: 'org/project#32' }).batchId, batchId);
+  assert.equal(f.factory.preflight(args('#33', { ownershipIncomplete: true })).status, 'blocked');
+  writeFileSync(native.pathFor('kickoff:org/project#30'), '{truncated');
+  assert.match(f.factory.preflight(args('#33')).reason, /incomplete/);
+});
+
+test('two competing claims cannot both win after seeing the same empty ownership snapshot', (t) => {
+  const f = fixture(t);
+  const input = args();
+  const preview = f.factory.preflight(input);
+  let winner;
+  const competing = createSubagentFactory({ ...f.setup, readTarget: () => {
+    winner = f.factory.claim({ ...input, intakeFingerprint: preview.intakeFingerprint });
+    return gh;
+  } });
+  const loser = competing.claim({ ...input, intakeFingerprint: preview.intakeFingerprint });
+  assert.equal(winner.status, 'claimed');
+  assert.match(loser.reason, /concurrent admission/);
+  assert.deepEqual(f.factory.status().runs.map(({ runId }) => runId), [winner.runId]);
+});
+
+test('exact handoffs tolerate missing display fields, not missing required ownership or a substituted model', (t) => {
+  const f = fixture(t);
+  const item = member(claim(f));
+  admit(f, item);
+  const coordinator = handoff(f.factory, item, 'coordinator');
+  const slot = { ...item, owner: coordinator.agentId, attempt: 'private-plan', phaseGeneration: 1 };
+  const reserve = { ...slot, kind: 'reserved', role: 'planning', executor: coordinator.agentId, headSha: baseSha, baseSha };
+  assert.throws(() => f.factory.record({ ...reserve, executor: 'foreign' }), /coordinator/);
+  const phase = f.factory.record(reserve);
+  const packet = { ...slot, handoff: phase.handoff, agentId: 'native-planning' };
+  assert.throws(() => f.factory.record(reserve), /fresh ID/);
+  assert.equal(f.factory.resume({ target: item.runId, agents: [observe(coordinator)] }).items[0].status, 'held');
+  f.factory.record({ ...packet, kind: 'launched', receipt: proof });
+  assert.throws(() => f.factory.record({ ...packet, kind: 'ready', receipt: proof,
+    native: { agentId: packet.agentId, model: 'fallback-model', acceptedEffort: 'high' } }), /substitute/);
+  f.factory.record({ ...packet, kind: 'ready', receipt: proof,
+    native: { agentId: packet.agentId, model: phase.model.id, acceptedEffort: phase.model.effort } });
+  assert.throws(() => f.factory.record({ ...packet, kind: 'starting', start: 'one-start' }), /current owner gates/);
+  f.factory.record({ ...packet, kind: 'starting', start: 'one-start', evidence: proof });
+  assert.throws(() => f.factory.record({ ...packet, kind: 'starting', start: 'one-start', evidence: proof }), /separate start/);
+  assert.equal(f.factory.resume({ target: item.runId }).items[0].status, 'held');
+  const running = { ...packet, start: 'one-start' };
+  f.factory.record({ ...running, kind: 'running', receipt: proof });
+  assert.equal(f.factory.record({ ...running, kind: 'progress', observation: 'first-wait', code: 'waiting' }).event.state, 'waiting');
+  assert.equal(f.factory.resume({ target: item.runId, agents: [observe(coordinator),
+    observe({ ...running, model: phase.model.id })] }).items[0].status, 'reconciled');
+  assert.equal(createSubagentFactory({ ...f.setup, resolveProfile: () => assert.fail('resume must keep the original profile') })
+    .status({ target: item.runId }).status, 'found');
+});
+
+test('the verified draft retains one writer, a recoverable log, and sanitized progress', (t) => {
+  const f = fixture(t);
+  const item = member(claim(f, args('#30 #31 --parallel --max-agents 2')));
+  admit(f, item);
+  assert.throws(() => admit(f, member(item.runId, 31)), /slot is still occupied/);
+  admit(f, member(item.runId, 31, 2));
+  const coordinator = handoff(f.factory, item, 'coordinator');
+  for (const role of ['planning', 'review', 'proof', 'delivery']) {
+    const attempt = handoff(f.factory, item, role, coordinator.agentId, { executor: coordinator.agentId });
+    const event = f.factory.record({ ...attempt, kind: 'progress', observation: 'waiting-1', code: 'waiting',
+      message: 'private\\path', links: { proof: 'https://other.invalid/token' } }).event;
+    assert.equal(event.usage.coverage, 'unavailable');
+    assert.equal(event.model.id, config.phases[role].model);
+    if (role === 'delivery') assert.throws(() => f.factory.record({ ...attempt, kind: 'intent', effect: 'merge', effectId: 'not-authorized' }), /endpoint/);
+    settle(f, attempt);
+  }
+  const implement = handoff(f.factory, item, 'implementation', coordinator.agentId, { executor: coordinator.agentId });
+  f.factory.record({ ...implement, kind: 'intent', effect: 'pull-request', effectId: 'publish' });
+  assert.equal(f.factory.resume({ target: item.runId }).items[0].status, 'held');
+  assert.throws(() => settle(f, implement), /pending effects/);
+  const pr = 'https://github.com/org/project/pull/42';
+  f.factory.record({ ...implement, kind: 'effect-settled', effectId: 'publish', outcome: 'verified', receipt: proof,
+    pr: 42, headSha, baseSha, links: { pr, review: 'https://github.com/user/private/pull/42#issuecomment-1' } });
+  assert.throws(() => f.factory.record({ ...implement, kind: 'intent', effect: 'pull-request', effectId: 'publish' }), /pending/);
+  const before = f.factory.record({ ...implement, kind: 'progress', observation: 'validation-1', code: 'validation-pending',
+    usage: { state: 'measured', scope: 'phase', source: 'copilot-native', asOf: 1, coverage: 'partial', nanoAiu: 0 } });
+  const log = join(f.logs, before.logging.fileName);
+  appendFileSync(log, '{"unexpected":"foreign tail"}');
+  const result = settle(f, implement);
+  assert.equal(result.logging.status, 'unavailable');
+  assert.equal(result.event.state, 'settled');
+  assert.equal(before.event.usage.aic, 0);
+  assert.ok(!f.reports.join('\n').includes('private'));
+  settle(f, coordinator);
+  const terminal = f.factory.record({ ...item, owner: sessionId, kind: 'terminal', code: 'draft', evidence: proof });
+  assert.equal(terminal.event.links.pr, pr);
+  assert.equal(f.factory.status({ target: 'org/project#30' }).items[0].event.state, 'draft');
+});
+
+test('verified torn JSONL data is repaired without replaying progress or adding cumulative usage twice', (t) => {
+  const f = fixture(t);
+  const item = member(claim(f));
+  admit(f, item);
+  const coordinator = handoff(f.factory, item, 'coordinator');
+  const meter = { state: 'measured', scope: 'feature', source: 'copilot-native', asOf: 1, coverage: 'partial', nanoAiu: 1e9 };
+  const checkIn = { ...coordinator, kind: 'progress', observation: 'wait-1', code: 'waiting', usage: meter };
+  const first = f.factory.record(checkIn);
+  const path = join(f.logs, first.logging.fileName);
+  const bytes = readFileSync(path);
+  writeFileSync(path, bytes.subarray(0, bytes.length - 4));
+  const reopened = createSubagentFactory(f.setup);
+  reopened.status({ target: item.runId });
+  assert.equal(reopened.record(checkIn).status, 'observed');
+  assert.throws(() => reopened.record({ ...checkIn, code: 'revising' }), /Conflicting observation/);
+  const second = reopened.record({ ...checkIn, observation: 'revision-1', code: 'revising' });
+  assert.equal(second.logging.status, 'written');
+  const events = readFileSync(path, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
+  assert.equal(new Set(events.map(({ eventId }) => eventId)).size, events.length);
+  assert.equal(events.at(-1).usage.aic, 1);
+  assert.ok(events.every(({ issue, runId }) => issue === 30 && runId === item.runId));
+});
+
+test('automatic selection rereads the same bounded source after each verified slot settlement', (t) => {
+  const f = fixture(t);
+  const runId = claim(f, args('org/project --auto --limit 2', { selected: [30], selectionSource: proof, selectionReceipt: proof }));
+  const item = member(runId);
+  const next = { ...item, owner: sessionId, issue: 31, selectionSource: proof, selectionReceipt: 'c'.repeat(64) };
+  assert.throws(() => f.factory.selectNext(next), /capacity/);
+  admit(f, item);
+  assert.throws(() => f.factory.selectNext(next), /capacity/);
+  assert.throws(() => f.factory.selectNext({ ...next, selectionSource: digest('foreign source') }), /original/);
+  const coordinator = handoff(f.factory, item, 'coordinator');
+  const worker = { executor: coordinator.agentId };
+  const build = handoff(f.factory, item, 'implementation', coordinator.agentId, worker);
+  f.factory.record({ ...build, kind: 'intent', effect: 'pull-request', effectId: 'draft-first' });
+  f.factory.record({ ...build, kind: 'effect-settled', effectId: 'draft-first', outcome: 'verified', receipt: proof,
+    pr: 43, links: { pr: 'https://github.com/org/project/pull/43' } });
+  settle(f, build);
+  const deliver = handoff(f.factory, item, 'delivery', coordinator.agentId, worker);
+  const turn = { ...item, owner: sessionId, turn: 'one-merge-turn', executor: coordinator.agentId, headSha: baseSha, baseSha,
+    pr: 43, evidence: proof };
+  const queue = { ...deliver, kind: 'intent', effect: 'queue', effectId: 'queue-first', turn: turn.turn };
+  assert.throws(() => f.factory.record(queue), /endpoint/);
+  f.factory.record({ ...turn, kind: 'grant-merge' });
+  f.factory.record(queue);
+  f.factory.record({ ...deliver, kind: 'effect-settled', effectId: queue.effectId, outcome: 'verified', receipt: proof });
+  settle(f, deliver);
+  settle(f, coordinator);
+  const end = { ...item, owner: sessionId, kind: 'terminal', code: 'merged', evidence: proof };
+  assert.throws(() => f.factory.record(end), /selected endpoint/);
+  assert.throws(() => f.factory.record({ ...turn, kind: 'release-merge', quiescent: true }), /Reconcile queue/);
+  f.factory.record({ ...turn, kind: 'release-merge', quiescent: true, outcome: 'verified' });
+  f.factory.record(end);
+  assert.equal(f.factory.selectNext(next).status, 'claimed');
+  assert.equal(admit(f, member(runId, 31, 1, 2)).event.issue, 31);
+  assert.throws(() => f.factory.selectNext({ ...next, issue: 32 }), /finite limit/);
+});

@@ -12,7 +12,7 @@ if (args.length && (args.length !== 1 || args[0] !== '--ci')) {
 
 const ci = args[0] === '--ci';
 const directory = fileURLToPath(new URL('../tests/', import.meta.url));
-const contracts = ['factory-config.test.mjs', 'glossary.test.mjs', 'ship-consent.test.mjs', 'writing.test.mjs'];
+const contracts = ['factory-config.test.mjs', 'factory-subagents.test.mjs', 'glossary.test.mjs', 'ship-consent.test.mjs', 'writing.test.mjs'];
 const lifecycle = [
   'v2 happy path: private Plan, compact logs through a retry, and verified draft despite a throwing sink',
   'v2 happy path: publishPlan=true publishes plan comment and merge mode merges exact HEAD',

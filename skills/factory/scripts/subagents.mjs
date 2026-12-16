@@ -1,0 +1,669 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { lstatSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { ghApiArgs, githubHost, githubRoot, storedGitHubHost } from '../../setup-repo/scripts/github-target.mjs';
+import { issueSelector, normalizeFactoryStart, routeFactoryStart } from './intake.mjs';
+import { modelPanelGrant, modelPanelGrants, pinPanelScheduling } from './panel-scheduling.mjs';
+import { resolveTargetFactoryProfile } from './phase-config.mjs';
+import { digest, openRecords } from './session-records.mjs';
+import { defaultLogDirectory, flushSubagentLog, formatSubagentProgress, progressCodes,
+  projectProgress, safeId, safeLinks, safeUsage, whole } from './subagent-progress.mjs';
+
+const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const fingerprint = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const number = (value) => whole(value) && value > 0;
+const roles = ['coordinator', 'planning', 'implementation', 'review', 'proof', 'delivery'];
+const effects = ['checkout', 'plan-comment', 'source', 'push', 'pull-request', 'review-comment', 'ready', 'queue', 'merge'];
+const prerequisites = ['launch', 'nesting', 'capacity', 'model', 'effort', 'acceptance', 'plan', 'writer', 'candidate',
+  'review', 'proof', 'policy', 'validation', 'queue', 'credentials'];
+const progress = new Set(progressCodes.filter((code) => !['admitted', 'reserved', 'launched', 'ready', 'starting',
+  'running', 'settled', 'draft', 'ready_pr', 'merged', 'blocked'].includes(code)));
+const same = (left, right) => left?.host === right?.host && left?.repository === right?.repository;
+const nativeKey = (target) => {
+  const stored = storedGitHubHost(target.host);
+  return `kickoff:${stored ? `host-${digest([stored, target.repository])}` : target.repository}#${target.issue}`;
+};
+const batchMember = (target) => `v2:batch-member:${digest(`${target.host}/${target.repository}#${target.issue}`)}`;
+const runPrefix = 'event:';
+const rosterPrefix = 'roster:';
+const seqKey = (index) => String(index).padStart(6, '0');
+const idCompare = (a, b) => a.localeCompare(b);
+
+function assertWorkspace(path) {
+  assert(typeof path === 'string' && isAbsolute(path) && lstatSync(path).isDirectory(), 'Verified native session workspace is required');
+  const actual = realpathSync(path);
+  for (let dir = actual; ; dir = dirname(dir)) {
+    assert(!lstatSync(join(dir, '.git'), { throwIfNoEntry: false }), 'Factory state must be outside any source checkout');
+    if (dirname(dir) === dir) break;
+  }
+  return actual;
+}
+
+function sequence(records, prefix, base, reduce) {
+  const { entries, incomplete } = records.scanEntries((key) => key.startsWith(prefix));
+  assert(!incomplete, 'Factory control records are incomplete; reconcile the original owner');
+  entries.sort((a, b) => idCompare(a.key, b.key));
+  assert(entries.length < 999_999, 'Factory control records exceed the bounded sequence');
+  for (let i = 0; i < entries.length; i++) {
+    const { key, value } = entries[i];
+    assert(key === `${prefix}${seqKey(i)}`, 'Factory control sequence has a missing or foreign record');
+    reduce(base, value, i);
+  }
+  return { value: base, next: `${prefix}${seqKey(entries.length)}`, revision: entries.length };
+}
+
+function inspectNative(records, target) {
+  const key = nativeKey(target), v2 = `v2:${key}`, member = batchMember(target);
+  const { entries, incomplete } = records.scanEntries((name) => name === key || name.startsWith(`${key}:`) ||
+    name === v2 || name.startsWith(`${v2}:`) || name === member || name.startsWith(`${member}:after:`) ||
+    /^batch:kickoff:/.test(name) || /^v2:batch:[a-f0-9]{64}$/.test(name));
+  const matches = (scope) => scope?.issue === target.issue && scope.repository === target.repository &&
+    githubHost(scope.host) === target.host;
+  const owners = new Map();
+  for (const { key: name, value } of entries) {
+    if (name.startsWith(`batch:kickoff:`)) {
+      if (value.binding?.batch?.issues?.some(matches)) owners.set('native-v1', { route: 'native-v1' });
+    } else if (name.startsWith('v2:batch:')) {
+      if (same({ host: githubHost(value.host), repository: value.repository }, target) &&
+          (value.issues?.includes(target.issue) || value.issues?.some(matches) ||
+            value.items?.some(matches) || value.slots?.some(({ scope }) => matches(scope)))) {
+        owners.set('native-v2', { route: 'native-v2', batchId: name.slice(9) });
+      }
+    } else if (name === member || name.startsWith(`${member}:after:`)) {
+      owners.set('native-v2', { route: 'native-v2', ...(fingerprint(value.batchId) && { batchId: value.batchId }) });
+    } else if (name === v2 || name.startsWith(`${v2}:`)) {
+      owners.set('native-v2', { route: 'native-v2', ...(safeId(value.runId) && { runId: value.runId }) });
+    } else {
+      owners.set('native-v1', { route: 'native-v1' });
+    }
+  }
+  return { owners: [...owners.values()], incomplete };
+}
+
+function findNativeTarget(records, target, sessionId) {
+  if (!safeId(target)) return null;
+  const { entries, incomplete } = records.scanEntries((name) => name.startsWith('v2:kickoff:') ||
+    name.endsWith(':native') || name === `v2:batch:${target}`);
+  if (incomplete) return { status: 'held', reason: 'Existing native owner records are incomplete.' };
+  const found = entries.flatMap(({ key, value }) => {
+    if (key === `v2:batch:${target}` && value.request?.sessionId === sessionId) {
+      return [{ route: 'native-v2', batchId: target }];
+    }
+    if (value.runId !== target) return [];
+    if (key.startsWith('v2:kickoff:') && value.admission?.request?.sessionId === sessionId) {
+      return [{ route: 'native-v2', runId: target }];
+    }
+    if (/^(?:batch:)?kickoff:.*:native$/.test(key)) return [{ route: 'native-v1', runId: target }];
+    return [];
+  });
+  if (!found.length) return null;
+  if (new Set(found.map(digest)).size > 1) return { status: 'held', reason: 'Multiple existing native owners match this target.' };
+  return { status: 'existing', ...found[0], reason: 'Use only the original owner’s compatibility status or resume path.' };
+}
+
+function selectIssues(request, selected) {
+  if (request.selection === 'explicit') {
+    assert(selected === undefined, 'Explicit Factory selectors cannot be replaced by triage results');
+    return request.issues;
+  }
+  assert(Array.isArray(selected) && selected.length === 1 && number(selected[0]), 'Verify the bounded triaged issue selection first');
+  return selected.map((issue) => ({ ...request.target, issue }));
+}
+
+function defaultTargetRead(target, issues) {
+  const read = (endpoint) => JSON.parse(execFileSync('gh', ghApiArgs(target, endpoint, '--method', 'GET'),
+    { encoding: 'utf8', timeout: 45_000, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }));
+  const root = `repos/${target.repository}`;
+  const repo = read(root), actor = read('user');
+  assert(repo.full_name?.toLowerCase() === target.repository && repo.html_url?.toLowerCase() === githubRoot(target) &&
+    repo.permissions?.push === true && safeId(actor.login), 'Verify the canonical GitHub target and original writer');
+  const base = repo.default_branch;
+  assert(typeof base === 'string' && base.length <= 200 && !/[\s\\?#%]/.test(base), 'Verify the actual base branch');
+  const ref = read(`${root}/branches/${encodeURIComponent(base)}`);
+  assert(ref.name === base && sha(ref.commit?.sha), 'Verify the actual base commit');
+  for (const { issue } of issues) {
+    const record = read(`${root}/issues/${issue}`);
+    assert(record.number === issue && record.state === 'open' && !record.pull_request &&
+      record.html_url?.toLowerCase() === `${githubRoot(target)}/issues/${issue}`, 'Verify the exact open Factory issue');
+  }
+  return { base, baseSha: ref.commit.sha, actor: actor.login, access: repo.permissions.admin === true ? 'admin' :
+    repo.permissions.maintain === true ? 'maintain' : 'write' };
+}
+
+function checkHost(capabilities, maxAgents) {
+  assert(capabilities?.launch === true && capabilities?.message === true && capabilities?.observe === true &&
+    number(capabilities.maxDepth) && capabilities.maxDepth >= 2 &&
+    number(capabilities.maxConcurrent) && capabilities.maxConcurrent >= maxAgents * 2,
+  'Verify native agent launch, messaging, observation, nesting depth and coordinator/phase capacity');
+}
+
+function caseInfo(state, issue) {
+  const item = state.items.get(issue);
+  assert(item, 'Factory issue has no admitted item in this run');
+  return item;
+}
+
+function checkExpected(context, act) {
+  assert(act.protocol === context.capabilityProtocol && act.sessionId === context.sessionId &&
+    act.runId === context.id, 'Foreign session, run or capability protocol');
+}
+
+function pinnedModel(act, pending) {
+  const native = act.native;
+  assert(native?.agentId === pending.agentId && native.model === pending.model.id &&
+    (native.effectiveEffort === undefined || native.effectiveEffort === pending.model.effort) &&
+    (native.effectiveEffort !== undefined || native.acceptedEffort === pending.model.effort),
+  'Reconcile the exact native agent and pinned model/effort; do not substitute another selection');
+  return { ...pending.model, selection: native.effectiveEffort === undefined ? 'accepted' : 'observed' };
+}
+
+function observationFingerprint(act) {
+  const { at, usage, ...rest } = act;
+  return digest([rest, usage?.state === 'measured' ? usage : usage?.state ?? null]);
+}
+
+function applyAction(binding, state, act, id, replay = false) {
+  checkExpected(binding, act);
+  assert(number(act.at) && act.at >= binding.startedAt && act.at >= state.lastAt, 'Factory timestamps must not move backwards');
+  state.lastAt = act.at;
+  if (act.kind === 'admit') {
+    assert(act.owner === binding.sessionId && !state.items.has(act.issue) && binding.issues[state.items.size] === act.issue,
+      'Only admit the next authorized issue; do not replace a retained member');
+    assert(![...state.items.values()].some((item) => item.terminal === 'blocked'),
+      'An earlier admitted issue is blocked; do not advance the batch');
+    assert(number(act.slot) && act.slot <= binding.maxAgents && number(act.generation) &&
+      sha(act.baseSha) && sha(act.headSha) && fingerprint(act.checkout) && act.worktree && act.branch,
+      'Verify the exact checkout, candidate and reserved slot');
+    const checkoutKey = (value) => process.platform === 'win32' ? resolve(value).toLowerCase() : resolve(value);
+    assert(![...state.items.values()].some((row) => row.branch.toLowerCase() === act.branch.toLowerCase() ||
+      checkoutKey(row.worktree) === checkoutKey(act.worktree)), 'Another issue owns this worktree or branch');
+    const prior = [...state.items.values()].findLast((item) => item.slot === act.slot);
+    assert(prior ? prior.terminal && prior.generation + 1 === act.generation : act.generation === 1,
+      'The original slot is still occupied or the generation is wrong');
+    const item = { issue: act.issue, ordinal: state.items.size + 1, slot: act.slot, generation: act.generation,
+      startedAt: act.at, baseSha: act.baseSha, headSha: act.headSha, checkout: act.checkout,
+      worktree: act.worktree, branch: act.branch,
+      phases: new Map(), corrections: 0, events: [], usage: new Map() };
+    state.items.set(act.issue, item);
+    item.events.push(projectProgress(binding, item, { id, kind: act.kind, at: act.at, code: 'admitted' }));
+    return;
+  }
+  const item = caseInfo(state, act.issue);
+  assert(item.slot === act.slot && item.generation === act.generation && !item.terminal, 'Foreign or settled Factory slot');
+  const coordinator = [...item.phases.values()].find(({ role }) => role === 'coordinator');
+  const activeWorkers = [...item.phases.values()].filter(({ role, status }) => role !== 'coordinator' && status !== 'settled');
+  if (['grant-merge', 'release-merge'].includes(act.kind)) {
+    assert(binding.endpoint === 'merge' && act.owner === binding.sessionId && act.executor === coordinator?.agentId &&
+      item.pr && act.pr === item.pr && act.headSha === item.headSha && act.baseSha === item.baseSha &&
+      safeId(act.turn) && fingerprint(act.evidence), 'Merge turn requires current candidate, original executor and verified evidence');
+    if (act.kind === 'grant-merge') {
+      assert(!state.turn && !item.queuePending, 'The original merge turn is still occupied');
+      state.turn = { issue: act.issue, id: act.turn, executor: act.executor };
+    } else {
+      assert(state.turn?.id === act.turn && state.turn.issue === act.issue && act.quiescent === true &&
+        !activeWorkers.some((worker) => worker.effect) &&
+        (!item.queuePending || act.outcome === 'verified'), 'Reconcile queue or merge effects before releasing the exact turn');
+      item.queuePending = false;
+      state.turn = null;
+    }
+    item.events.push(projectProgress(binding, item, { id, kind: act.kind, at: act.at,
+      code: 'running', links: item.links, usage: item.usage.get('feature') }));
+    return;
+  }
+  if (act.kind === 'terminal') {
+    assert(act.owner === binding.sessionId && activeWorkers.length === 0 &&
+      (coordinator?.status === 'settled' || !coordinator && act.code === 'blocked') &&
+      ['draft', 'ready_pr', 'merged', 'blocked'].includes(act.code) && fingerprint(act.evidence) &&
+      !item.queuePending && state.turn?.issue !== item.issue &&
+      (act.code === 'blocked' || item.links?.pr && act.code === ({ draft: 'draft', ready: 'ready_pr', merge: 'merged' })[binding.endpoint]),
+      'Verify the selected endpoint and settle the exact worker and coordinator before releasing this slot');
+    item.terminal = act.code;
+    const last = [...item.phases.values()].findLast((phase) => phase.role !== 'coordinator') ?? coordinator;
+    item.events.push(projectProgress(binding, item, { id, kind: act.kind, at: act.at, code: act.code, links: item.links,
+      ...(last && { phase: last.role, attempt: last.id, model: last.model, phaseStart: last.since }),
+      usage: item.usage.get('feature') }));
+    return;
+  }
+  assert(safeId(act.attempt), 'Exact phase attempt is required');
+  let phase = item.phases.get(act.attempt);
+  assert(act.owner === ((phase?.role ?? act.role) === 'coordinator' ? binding.sessionId : coordinator?.agentId),
+    'Foreign executor or parent');
+  let code = act.kind;
+  if (act.kind === 'reserved') {
+    assert(!phase && roles.includes(act.role) && number(act.phaseGeneration) && act.headSha === item.headSha &&
+      act.baseSha === item.baseSha, 'Attempt must bind a fresh ID, role, generation and exact candidate');
+    const prior = [...item.phases.values()].filter(({ role }) => role === act.role);
+    if (act.role === 'coordinator') {
+      assert(!coordinator && act.phaseGeneration === 1, 'Only one coordinator is allowed per issue');
+    } else {
+      assert(coordinator?.status === 'running' && act.executor === coordinator.agentId && !coordinator.effect,
+        'Verify the running coordinator and settle its pending effects first');
+      const slots = modelPanelGrant(binding.allocation, { allocationFingerprint: binding.grantFingerprint, slot: String(item.slot),
+        generation: item.generation, ...(item.generation > 1 && { prior: {
+          allocationFingerprint: binding.grantFingerprint, slot: String(item.slot), generation: item.generation - 1,
+          status: 'settled', source: 'verified prior item settlement',
+        } }) });
+      assert(act.lens ? act.role === 'review' && safeId(act.lens) && activeWorkers.every((row) => row.lens && row.lens !== act.lens) &&
+        activeWorkers.length < slots.length : activeWorkers.length === 0, 'Another phase or review panel owns this feature');
+      assert(act.phaseGeneration === prior.length + 1, 'Do not replay or skip a phase generation');
+    }
+    const pinned = binding.profile.phases[act.role];
+    assert(!act.escalate || pinned.escalationEffort, 'No escalation is pinned for this role');
+    const model = { id: pinned.model, effort: act.escalate ? pinned.escalationEffort : pinned.reasoningEffort, selection: 'requested' };
+    const handoff = digest([binding.id, act.issue, act.slot, act.generation, act.protocol, binding.profile.configFingerprint,
+      binding.authority, item.checkout, act.attempt, act.role, act.phaseGeneration, act.lens ?? null,
+      act.baseSha, act.headSha, act.executor ?? null, model]);
+    phase = { id: act.attempt, role: act.role, generation: act.phaseGeneration, owner: act.owner, model,
+      handoff, since: act.at, status: 'reserved', ...(act.lens && { lens: act.lens }) };
+    item.phases.set(act.attempt, phase);
+  } else {
+    assert(phase && act.phaseGeneration === phase.generation && act.handoff === phase.handoff,
+      'Verify the exact phase generation and handoff before recording activity');
+    if (act.kind === 'aborted') {
+      assert(['reserved', 'launched', 'ready', 'starting'].includes(phase.status) && act.agentId === phase.agentId &&
+        act.start === phase.start && act.quiescent === true && fingerprint(act.receipt),
+        'Require verified settlement of the exact attempt and no start or write effect');
+      phase.status = 'settled';
+      code = 'settled';
+    } else if (act.kind === 'launched') {
+      assert(phase.status === 'reserved' && safeId(act.agentId) && fingerprint(act.receipt) &&
+        ![...state.items.values()].some((row) => [...row.phases.values()].some((p) => p.agentId === act.agentId)),
+      'Reconcile the reserved launch through the exact native agent receipt');
+      Object.assign(phase, { status: 'launched', agentId: act.agentId });
+    } else {
+      assert(act.agentId === phase.agentId, 'Foreign native agent');
+      if (act.kind === 'ready') {
+        assert(phase.status === 'launched' && fingerprint(act.receipt), 'Readiness must corroborate the one native launch');
+        Object.assign(phase, { status: 'ready', model: pinnedModel(act, phase) });
+      } else if (act.kind === 'starting') {
+        assert(phase.status === 'ready' && safeId(act.start) && fingerprint(act.evidence), 'Bind the separate start and current owner gates');
+        Object.assign(phase, { status: 'starting', start: act.start });
+      } else {
+        assert(act.start === phase.start && phase.start, 'Verify the separate bound start');
+        switch (act.kind) {
+          case 'running':
+            assert(phase.status === 'starting' && fingerprint(act.receipt), 'Verify native start delivery; do not resend uncertain work');
+            phase.status = 'running';
+            break;
+          case 'intent':
+            assert(phase.status === 'running' && !phase.effect && effects.includes(act.effect) && safeId(act.effectId) &&
+              !item.effectIds?.has(act.effectId) && !phase.lens &&
+              ({ checkout: 'coordinator', 'plan-comment': 'planning', source: 'implementation', push: 'implementation',
+                'pull-request': 'implementation', 'review-comment': 'review', ready: 'delivery', queue: 'delivery',
+                merge: 'delivery' })[act.effect] === phase.role &&
+              (phase.role !== 'coordinator' || activeWorkers.length === 0) &&
+              (act.effect !== 'ready' || binding.endpoint !== 'draft') &&
+              (!['queue', 'merge'].includes(act.effect) || binding.endpoint === 'merge' && !item.queuePending &&
+                state.turn?.issue === item.issue && state.turn.id === act.turn),
+              'Another write is pending, the effect is outside the endpoint, or this is a read-only lens');
+            (item.effectIds ??= new Set()).add(act.effectId);
+            phase.effect = { kind: act.effect, id: act.effectId };
+            code = 'running';
+            break;
+          case 'effect-settled':
+            assert(phase.status === 'running' && phase.effect?.id === act.effectId &&
+              ['verified', 'verified-no-effect'].includes(act.outcome) && fingerprint(act.receipt),
+              'Reconcile the exact previous effect with positive evidence, not an idle agent or an absent reply');
+            if (act.headSha !== undefined || act.baseSha !== undefined) {
+              assert(act.outcome === 'verified' && phase.role === 'implementation' && sha(act.headSha) && sha(act.baseSha),
+                'Only the implementation owner can advance the exact candidate');
+              if (act.headSha !== item.headSha || act.baseSha !== item.baseSha) {
+                for (const kind of ['commit', 'validation', 'review', 'proof']) delete item.links?.[kind];
+              }
+              Object.assign(item, { headSha: act.headSha, baseSha: act.baseSha });
+            }
+            if (number(act.pr)) {
+              assert((item.pr === undefined || item.pr === act.pr) && act.outcome === 'verified',
+                'A phase cannot replace the original verified PR');
+              item.pr = act.pr;
+            }
+            if (phase.effect.kind === 'queue' && act.outcome === 'verified') item.queuePending = true;
+            if (act.repair === true) {
+              assert(phase.role === 'implementation' && phase.effect.kind === 'source' &&
+                item.corrections < binding.profile.limits.correctionCycles, 'Corrections must keep the original limit');
+              item.corrections++;
+            }
+            phase.effect = null;
+            code = 'running';
+            break;
+          case 'progress':
+            assert(phase.status === 'running' && progress.has(act.code) && safeId(act.observation) &&
+              !phase.observations?.has(act.observation), 'Unknown progress state, duplicate observation or inactive phase');
+            code = act.code;
+            break;
+          case 'settled':
+            assert(phase.status === 'running' && !phase.effect && act.quiescent === true && fingerprint(act.receipt) &&
+              (phase.role !== 'coordinator' || activeWorkers.length === 0),
+              'Settle the exact worker, commands and pending effects before releasing capacity');
+            phase.status = 'settled';
+            break;
+          default: assert.fail('Unknown Factory action');
+        }
+      }
+    }
+  }
+  const links = safeLinks({ ...binding, issue: item.issue }, act.links, item.pr);
+  if (Object.keys(links).length) {
+    assert(fingerprint(act.linkEvidence) || act.kind === 'effect-settled', 'Links must have current verification evidence');
+    item.links = { ...item.links, ...links };
+  }
+  let usage = act.usage;
+  if (usage?.state === 'measured') {
+    const key = usage.scope === 'feature' ? 'feature' : phase.id;
+    const prior = item.usage.get(key);
+    if (usage.scope === 'feature' && phase.role !== 'coordinator' || prior &&
+      (usage.asOf <= prior.asOf || usage.nanoAiu < prior.nanoAiu)) usage = undefined;
+    if (usage && safeUsage(usage, act.at).state === 'measured') item.usage.set(key, usage);
+    else usage = prior;
+  }
+  const event = projectProgress(binding, item, { id, kind: act.kind, at: act.at, code, phase: phase.role,
+    attempt: act.attempt, model: phase.model, phaseStart: phase.since, links: item.links, usage, prerequisite: act.prerequisite });
+  item.events.push(event);
+  if (act.kind === 'progress') (phase.observations ??= new Map()).set(act.observation, { fingerprint: observationFingerprint(act), event });
+  if (replay) return;
+  return { handoff: phase.handoff, ...(phase.lens && { lens: phase.lens }), model: phase.model };
+}
+
+const actionFields = Object.freeze({
+  admit: ['checkout', 'headSha', 'baseSha', 'worktree', 'branch'],
+  'grant-merge': ['pr', 'turn', 'executor', 'headSha', 'baseSha', 'evidence'],
+  'release-merge': ['pr', 'turn', 'executor', 'headSha', 'baseSha', 'evidence', 'quiescent', 'outcome'],
+  reserved: ['attempt', 'phaseGeneration', 'role', 'lens', 'headSha', 'baseSha', 'executor', 'escalate'],
+  aborted: ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'quiescent', 'receipt'],
+  launched: ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'receipt'],
+  ready: ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'receipt', 'native'],
+  starting: ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'evidence'],
+  running: ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'receipt'],
+  intent: ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'effect', 'effectId', 'turn'],
+  'effect-settled': ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'effectId', 'outcome', 'receipt',
+    'pr', 'headSha', 'baseSha', 'repair', 'links'],
+  progress: ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'code', 'observation', 'links', 'linkEvidence', 'usage', 'prerequisite'],
+  settled: ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'quiescent', 'receipt'],
+  terminal: ['code', 'evidence'],
+});
+const idFields = ['owner', 'attempt', 'agentId', 'start', 'effectId', 'executor', 'lens', 'turn', 'observation'];
+const hashFields = ['checkout', 'handoff', 'receipt', 'evidence', 'linkEvidence'];
+const allowedOutcomes = ['verified', 'verified-no-effect'];
+const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+const selectionOnly = (request) => ({ route: request.route, target: request.target, scope: request.issues.map(({ issue }) => issue),
+  endpoint: request.endpoint, ship: request.ship, selection: request.selection, limit: request.limit ?? null,
+  mode: request.mode, maxAgents: request.maxAgents, reviewLensConcurrency: request.reviewLensConcurrency ?? null });
+
+function normalizeAction(binding, state, input, at) {
+  const { kind } = input;
+  assert(Object.hasOwn(actionFields, kind) && safeId(input.owner), 'Unknown Factory action or missing owner');
+  checkExpected(binding, input);
+  const result = { kind, at };
+  for (const key of ['sessionId', 'runId', 'protocol', 'issue', 'slot', 'generation', 'owner', ...actionFields[kind]]) {
+    const value = input[key];
+    if (value === undefined) continue;
+    if (idFields.includes(key)) assert(safeId(value), 'Invalid Factory identity');
+    else if (hashFields.includes(key)) assert(fingerprint(value), 'Expected a bounded evidence fingerprint');
+    else if (key === 'role') assert(roles.includes(value), 'Unknown phase role');
+    else if (key === 'code') assert(progressCodes.includes(value), 'Unknown progress state');
+    else if (key === 'prerequisite') assert(prerequisites.includes(value), 'Unknown reported prerequisite');
+    else if (key === 'effect') assert(effects.includes(value), 'Unknown effect');
+    else if (key === 'outcome') assert(allowedOutcomes.includes(value), 'Unknown effect outcome');
+    else if (['pr', 'issue', 'slot', 'generation', 'phaseGeneration', 'protocol'].includes(key)) assert(number(value), 'Invalid Factory ordinal');
+    else if (['quiescent', 'escalate', 'repair'].includes(key)) assert(typeof value === 'boolean', 'Expected a Boolean');
+    else if (['headSha', 'baseSha'].includes(key)) assert(sha(value), 'Invalid candidate revision');
+    else if (key === 'worktree') assert(typeof value === 'string' && value.length <= 2048 &&
+      isAbsolute(value) && !/[\x00-\x1f]/.test(value), 'Expected the isolated worktree path');
+    else if (key === 'branch') assert(typeof value === 'string' && value.length <= 160 &&
+      /^[a-z\d][a-z\d/_-]*$/i.test(value), 'Expected the isolated task branch');
+    if (key === 'links') {
+      result[key] = safeLinks({ ...binding, issue: input.issue }, value, input.pr ?? state.items.get(input.issue)?.pr);
+    } else if (key === 'usage') {
+      result[key] = safeUsage(value, at);
+    } else if (key === 'native') {
+      const { agentId, model, acceptedEffort, effectiveEffort } = value ?? {};
+      assert(safeId(agentId) && safeId(model) && [acceptedEffort, effectiveEffort].every((v) => v == null || efforts.includes(v)),
+        'Expected bounded native model selection evidence');
+      result[key] = { agentId, model, ...(acceptedEffort && { acceptedEffort }), ...(effectiveEffort && { effectiveEffort }) };
+    } else result[key] = value;
+  }
+  return result;
+}
+
+function recoverAttempt(binding, item, host) {
+  if (item.terminal) return { status: 'settled', reason: 'Observe the retained endpoint; no replay.' };
+  const active = [...item.phases.values()].filter(({ status }) => status !== 'settled');
+  if (!active.length) return { status: 'waiting', reason: 'Verify the admitted checkout before reserving its coordinator.' };
+  if (active.some(({ status, effect }) => status === 'reserved' || status === 'starting' || effect)) {
+    return { status: 'held', reason: 'Reconcile the exact pending launch, start or write against native and Git/GitHub state; never resend it.' };
+  }
+  if (!host || active.some(({ agentId, model, handoff }) => !host.some((entry) => entry?.agentId === agentId &&
+    entry.handoff === handoff && entry.model === model.id && ['running', 'idle'].includes(entry.status) &&
+    (entry.effectiveEffort == null || entry.effectiveEffort === model.effort)))) {
+    return { status: 'held', reason: 'Original native agent handle or pinned model is unavailable. Restart survival is not assumed.' };
+  }
+  return { status: 'reconciled', route: 'subagent', runId: binding.id,
+    actions: active.map(({ agentId, handoff, id, status }) => ({ agentId, handoff, attempt: id, status })),
+    reason: 'Use only the original live agents; reverify the exact candidate and owner gates before any next action.' };
+}
+
+export function createSubagentFactory({ workspace, sessionId, readTarget = defaultTargetRead, resolveProfile = resolveTargetFactoryProfile,
+  logs = defaultLogDirectory(), now = Date.now, emit = () => {} }) {
+  assert(safeId(sessionId), 'An exact native session identity is required');
+  const path = assertWorkspace(workspace);
+  const records = openRecords(path, 'workloom-subagents-v1');
+  const native = openRecords(path, 'workloom-draft-runner-v1');
+  const roster = () => sequence(records, rosterPrefix, [], (rows, entry) => {
+    assert(entry.version === 1 && entry.sessionId === sessionId && entry.capabilityProtocol === 1 &&
+      safeId(entry.id), 'Foreign or invalid Factory admission');
+    const prior = rows.find(({ id }) => id === entry.id);
+    if (entry.member) {
+      assert(prior?.request.selection === 'auto' && entry.source === prior.selectionSource &&
+        fingerprint(entry.receipt) && number(entry.member) && !prior.issues.includes(entry.member) &&
+        prior.issues.length < prior.request.limit, 'Foreign or stale auto selection');
+      prior.issues.push(entry.member);
+    } else {
+      assert(!prior, 'Duplicate original Factory admission');
+      rows.push(entry);
+    }
+  });
+  const readBinding = (id) => {
+    assert(safeId(id), 'Exact Factory run ID is required');
+    const binding = roster().value.find((row) => row.id === id);
+    assert(binding, 'Factory run does not belong to this session');
+    return binding;
+  };
+  const runRecords = (id) => openRecords(path, `workloom-subagents-${id}-v1`);
+  const readState = (binding) => sequence(runRecords(binding.id), runPrefix, { items: new Map(), lastAt: binding.startedAt },
+    (state, act, revision) => applyAction(binding, state, act, revision, true));
+
+  function ownership(target, rows, historical = []) {
+    try {
+      const fromNative = inspectNative(native, target);
+      return { incomplete: fromNative.incomplete, owners: [...fromNative.owners,
+        ...rows.filter((row) => same(row, target) && row.issues.includes(target.issue))
+          .map(({ id }) => ({ route: 'subagent', runId: id })),
+        ...historical.filter((row) => same(row, target) && row.issue === target.issue)
+          .map((row) => ({ route: 'skill-led-legacy', ...(safeId(row.runId) && { runId: row.runId }) }))] };
+    } catch { return { incomplete: true, owners: [] }; }
+  }
+
+  function preflight(input, currentRoster) {
+    const request = normalizeFactoryStart(input.original, input.checkout);
+    const issues = selectIssues(request, input.selected);
+    assert(request.selection === 'explicit' || fingerprint(input.selectionSource) && fingerprint(input.selectionReceipt),
+      'Verify the frozen Triage source and exact selected-issue receipt');
+    const { target } = request;
+    const owners = issues.map((issue) => ownership(issue, currentRoster.value, input.historicalOwners));
+    const distinct = new Map(owners.flatMap(({ owners }) => owners).map((owner) => [digest(owner), owner]));
+    const selection = routeFactoryStart(request, { ownership: {
+      owners: [...distinct.values()], incomplete: owners.some((row) => row.incomplete) || input.ownershipIncomplete === true,
+    }, hostReady: true });
+    const summary = { ...selection, ...selectionOnly(request), ...(selection.route && { route: selection.route }),
+      scope: issues.map(({ issue }) => issue), dryRun: request.dryRun };
+    if (summary.status !== 'ready') return { summary };
+    let remote, profile, allocation, grantFingerprint;
+    try {
+      checkHost(input.capabilities, request.maxAgents);
+      remote = readTarget(target, issues);
+      assert(sha(remote.baseSha) && typeof remote.base === 'string' && remote.base.length <= 200 &&
+        safeId(remote.actor) && ['admin', 'maintain', 'write'].includes(remote.access), 'GitHub target or current write access cannot be verified');
+      profile = resolveProfile({ ...target, baseSha: remote.baseSha }, input.capabilities);
+      assert(profile.capabilitiesChecked === true && fingerprint(profile.configFingerprint) &&
+        fingerprint(profile.profileSource?.sha256), 'The trusted phase profile could not be pinned');
+      const pin = pinPanelScheduling(request.reviewLensConcurrency, input.capabilities.maxConcurrent, 'subagent');
+      allocation = { id: digest([sessionId, input.original, target]).slice(0, 40), pin, coordinatorSlots: request.maxAgents,
+        slots: Array.from({ length: request.maxAgents }, (_, index) => String(index + 1)) };
+      grantFingerprint = modelPanelGrants(allocation).fingerprint;
+    } catch (error) {
+      const reason = /^Verify native agent/.test(error.message) ? error.message :
+        /unavailable or ambiguous|reasoning effort is unavailable/.test(error.message) ? error.message :
+          'Verify the canonical GitHub actor, open issue and live base, then resolve the trusted model profile.';
+      return { summary: { ...summary, status: 'blocked', reason } };
+    }
+    const bound = { ...target, ...remote, request: selectionOnly(request), issues: summary.scope, mode: request.mode,
+      endpoint: request.endpoint, maxAgents: request.maxAgents, profile, allocation, grantFingerprint,
+      ...(request.selection !== 'explicit' && { selectionSource: input.selectionSource, selectionReceipt: input.selectionReceipt }),
+      authority: digest([sessionId, input.original, remote.actor, request.endpoint, target, summary.scope]) };
+    return { bound, summary: { ...summary, base: remote.base, baseSha: remote.baseSha, actor: remote.actor,
+      profile: { fingerprint: profile.configFingerprint, source: profile.profileSource, phases: profile.phases },
+      intakeFingerprint: digest(bound) } };
+  }
+
+  function select(target, historical) {
+    const rows = roster().value;
+    if (target === undefined) return { status: 'overview', coverage: 'current native session; historical native overview is separate',
+      runs: rows.map((row) => {
+        const { items } = readState(row).value;
+        return { runId: row.id, repository: row.repository, host: row.host, endpoint: row.endpoint,
+          items: [...items.values()].map(({ issue, events }) => ({ issue, latest: events.at(-1) })),
+          pending: row.issues.filter((issue) => !items.has(issue)) };
+      }) };
+    const exact = rows.find(({ id }) => id === target);
+    if (exact) return { binding: exact };
+    const issue = issueSelector(target, historical?.checkout);
+    if (!issue) return findNativeTarget(native, target, sessionId) ??
+      { status: 'not-found', reason: 'Use an exact recorded run ID or a canonical issue reference.' };
+    if (historical?.ownershipIncomplete === true) return { status: 'held', reason: 'Original Factory ownership is incomplete.' };
+    const found = ownership(issue, rows, historical?.historicalOwners);
+    if (found.incomplete || found.owners.length > 1) return { status: 'held', reason: 'Original Factory ownership is incomplete or ambiguous.' };
+    const [owner] = found.owners;
+    if (!owner) return { status: 'not-found', reason: 'No owner was found in the verified session records.' };
+    if (owner.route !== 'subagent') return { status: 'existing', ...owner, issue: issue.issue, host: issue.host,
+      repository: issue.repository, reason: 'Use only the original owner’s compatibility status or resume path.' };
+    return { binding: readBinding(owner.runId), issue: issue.issue };
+  }
+
+  return {
+    preflight(input) { return preflight(input, roster()).summary; },
+    claim(input) {
+      const snapshot = roster();
+      const { summary, bound } = preflight(input, snapshot);
+      if (!bound || summary.dryRun || input.intakeFingerprint !== summary.intakeFingerprint) {
+        return { ...summary, ...(bound && { status: 'held', reason: 'Dry run or changed preflight; no ownership was claimed.' }) };
+      }
+      const id = randomUUID(), startedAt = now();
+      assert(number(startedAt), 'Original run time is unavailable');
+      const binding = { version: 1, id, sessionId, capabilityProtocol: 1, startedAt, ...bound };
+      if (!records.claimAtomic(snapshot.next, binding)) {
+        return { status: 'held', reason: 'A concurrent admission won the original roster revision; inspect ownership before acting.' };
+      }
+      return { ...summary, status: 'claimed', runId: id, capabilityProtocol: binding.capabilityProtocol,
+        authority: binding.authority, capacity: binding.allocation.pin.aggregateLimit, startedAt };
+    },
+    selectNext(input) {
+      const snapshot = roster();
+      const binding = snapshot.value.find(({ id }) => id === input.runId);
+      assert(binding, 'Factory run does not belong to this session');
+      checkExpected(binding, input);
+      assert(input.owner === binding.sessionId && binding.request.selection === 'auto' &&
+        binding.selectionSource === input.selectionSource && fingerprint(input.selectionReceipt) &&
+        number(input.issue) && binding.issues.length < binding.request.limit,
+      'Keep the original automatic selection source, receipt and finite limit');
+      const state = readState(binding).value;
+      assert(binding.issues.length === state.items.size &&
+        ![...state.items.values()].some((item) => item.terminal === 'blocked') &&
+        [...state.items.values()].filter((item) => !item.terminal).length < binding.maxAgents,
+      'No verified automatic admission capacity is available');
+      const target = { host: binding.host, repository: binding.repository, issue: input.issue };
+      const found = ownership(target, snapshot.value, input.historicalOwners);
+      assert(!found.incomplete && input.ownershipIncomplete !== true && found.owners.length === 0,
+        'The next triaged issue has an existing or incomplete Factory owner');
+      const remote = readTarget(target, [target]);
+      assert(remote.actor === binding.actor && remote.base === binding.base && sha(remote.baseSha),
+        'Original actor, target base or issue readiness no longer matches');
+      const entry = { version: 1, id: binding.id, sessionId, capabilityProtocol: 1,
+        member: input.issue, receipt: input.selectionReceipt, source: input.selectionSource };
+      return records.claimAtomic(snapshot.next, entry) ? { status: 'claimed', issue: input.issue, baseSha: remote.baseSha } :
+        { status: 'held', reason: 'A concurrent claim won; inspect the original owner before any admission.' };
+    },
+    record(input) {
+      const binding = readBinding(input.runId);
+      const snapshot = readState(binding);
+      const at = now();
+      const action = normalizeAction(binding, snapshot.value, input, at);
+      if (action.kind === 'progress') {
+        const previous = snapshot.value.items.get(action.issue)?.phases.get(action.attempt)?.observations?.get(action.observation);
+        if (previous) {
+          assert(previous.fingerprint === observationFingerprint(action), 'Conflicting observation for the original phase');
+          return { status: 'observed', event: previous.event };
+        }
+      }
+      if (action.kind === 'admit') {
+        const competing = ownership({ host: binding.host, repository: binding.repository, issue: input.issue }, roster().value);
+        assert(!competing.incomplete && competing.owners.length === 1 && competing.owners[0].runId === binding.id,
+          'Competing or incomplete ownership holds admission');
+      }
+      const result = applyAction(binding, snapshot.value, action, snapshot.revision);
+      if (!runRecords(binding.id).claimAtomic(snapshot.next, action)) {
+        return { status: 'held', reason: 'A concurrent transition won; read the exact recorded attempt before any action.' };
+      }
+      const item = caseInfo(snapshot.value, action.issue), event = item.events.at(-1);
+      const stamp = new Date(item.startedAt).toISOString().replaceAll(':', '-');
+      const logging = flushSubagentLog(logs, `${stamp}-${item.issue}-${binding.id}.jsonl`, item.events);
+      const report = formatSubagentProgress(event);
+      try { emit(report); } catch { /* Reporting cannot decide or undo control actions. */ }
+      return { status: 'recorded', ...result, event, report, logging };
+    },
+    status(input = {}) {
+      const selected = select(input.target, input);
+      if (!selected.binding) return selected;
+      const { binding, issue } = selected;
+      const state = readState(binding).value;
+      const list = [...state.items.values()].filter((item) => issue === undefined || item.issue === issue);
+      return { status: 'found', route: 'subagent', runId: binding.id, profileFingerprint: binding.profile.configFingerprint,
+        endpoint: binding.endpoint, items: list.map((item) => ({ issue: item.issue, event: item.events.at(-1),
+          report: formatSubagentProgress(item.events.at(-1)) })),
+        pending: binding.issues.filter((candidate) => (issue === undefined || issue === candidate) && !state.items.has(candidate)) };
+    },
+    resume(input = {}) {
+      const selected = select(input.target, input);
+      if (!selected.binding) return selected;
+      const { binding, issue } = selected;
+      const items = [...readState(binding).value.items.values()].filter((item) => !item.terminal && (issue === undefined || item.issue === issue));
+      if (!items.length) return { status: 'waiting', runId: binding.id, reason: 'No live owned attempt found; inspect pending items and the exact batch cursor.' };
+      return { status: 'observe-only', runId: binding.id, items: items.map((item) => ({ issue: item.issue,
+        ...recoverAttempt(binding, item, Array.isArray(input.agents) ? input.agents : undefined) })) };
+    },
+  };
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  try {
+    const [action, ...extra] = process.argv.slice(2);
+    assert(['preflight', 'claim', 'selectNext', 'record', 'status', 'resume'].includes(action) && !extra.length,
+      'Use subagents.mjs preflight|claim|selectNext|record|status|resume with bounded JSON on stdin');
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of process.stdin) {
+      bytes += chunk.length;
+      assert(bytes <= 64 * 1024, 'Factory input exceeds its bound');
+      chunks.push(chunk);
+    }
+    const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    assert(input && typeof input === 'object', 'Factory input must be an object');
+    const factory = createSubagentFactory({ workspace: input.workspace, sessionId: input.sessionId });
+    console.log(JSON.stringify(factory[action](input)));
+  } catch (error) {
+    console.error(error instanceof assert.AssertionError ? error.message : 'Factory session evidence could not be verified; do not replay work.');
+    process.exitCode = 1;
+  }
+}

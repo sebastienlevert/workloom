@@ -3,10 +3,9 @@ name: factory
 description: >
   Deliver an ordered list of GitHub issues or a bounded --auto triaged backlog
   (default at most five admissions). Run sequentially unless explicit --parallel
-  --max-agents N is selected. Use Flight Deck coordinator sessions when selected
-  or verified in use on the skill-led route, otherwise use subagents.
-  Supported ordinary starts select the native runner through one shared intake.
-  Legacy --runner remains a compatibility option. Manual mode defaults to one
+  --max-agents N is selected. Fresh runs use regular subagents by default.
+  Keep an explicitly selected or already bound Flight Deck coordinator route.
+  The native runner is for existing work only. Manual mode defaults to one
   issue and a draft PR. Select --mode draft or --mode ready for
   non-merging delivery. --ship delegates the remaining lifecycle to Ship and
   defaults to gated merge unless a non-merging endpoint is selected. Use --merge
@@ -48,15 +47,11 @@ the [executor contract](references/executor-contract.md), not another batch.
 /workloom:factory resume <batch-id>
 ```
 
-These are skill-request options, not executable CLI commands. Route a bare
-`/workloom:factory --status` (or `/factory --status`) directly to the packaged
-`workloom_factory_runner` with only `{ "action": "overview" }`, before resolving
-any repository, issue or delivery options. Return its compact report. It lists
-verified native Factory workflows in this CLI session: running, waiting for
-input, awaiting approval, and native paused, halted or error runs that can
-resume. It excludes completed, cancelled, nonresumable and superseded runs.
-Report incomplete or unavailable coverage as such; do not start, resume or
-watch work. Do not add an issue or batch ID. Targeted status forms are unchanged.
+These are skill-request options, not executable CLI commands. For bare
+`--status`, read the current session's subagent roster before resolving a
+repository or endpoint. Include the separate native `overview` only for
+historical native work when its reader is available; label incomplete coverage.
+Never start, resume, or watch work from status.
 For other requests, resolve the exact repository, ordered issue references,
 selected endpoint and explicit finite limits.
 
@@ -72,13 +67,13 @@ a recovery attempt or proof that old effects settled.
 Do not retry uncertain cancellation, change the issue queue elsewhere, remove
 project artifacts, or start replacement work.
 
-For exactly one issue reference, exact v2 run ID, or batch ID followed by `--resume` or `--continue`, call
-`workloom_factory_runner` with only `{ "action": "resume", "continuationTarget": "<target>" }`.
-Pass the target as written; do not ask for an opaque batch ID when the user gives
-any original member issue. An issue already delivered, pending, active, or still
-linked after release selects the existing batch at its **current** position.
-Do not generate runner flags, an endpoint, or a new start. Report a missing
-or ambiguous target without launching work. Explicit checkpoint adoption
+For `--resume` or `--continue`, resolve the exact target in the original
+session with the [subagent run contract](references/subagent-runs.md).
+An exact issue, run or batch keeps its recorded owner and endpoint.
+Only for a verified native owner, pass the target as written to the packaged
+runner as `{ "action": "resume", "continuationTarget": "<target>" }`. A native
+batch member still selects its original batch's current position. Never
+translate missing or ambiguous ownership into a new start. Explicit checkpoint adoption
 (`--runner --continue [--merge]`) and v2 decision requests with a request ID keep
 their existing routes.
 
@@ -108,40 +103,30 @@ original endpoint (for example, `#123 --ship --force`). It preserves the
 batch's completed and pending members; it never skips a slot or changes the
 authority for later issues.
 
-For a fresh start, preserve the exact arguments as written, without the slash
-command. Discover `workloom_factory_runner` and call
-`{ "action": "preflight", "request": "<original arguments>" }`. This resolves
-and normalizes the selection, endpoint, execution mode and bounds without
-launching work. A verified checkout origin is required for bare issue numbers
-and ranges. The native route supports a single explicit issue (draft, ready,
-or merge), or an explicit sequential merge batch. It does not support dynamic
-selection, parallel issues, or explicit panel concurrency through this intake.
-Before any fresh dispatch, reconcile known skill-led ownership as well. A
-known or possibly admitted skill-led run keeps its owner regardless of a
-native preview.
+For a fresh start, preserve the exact arguments without the slash command.
+Verify the checkout origin for bare numbers and ranges. Resolve explicit
+selectors with [intake.mjs](scripts/intake.mjs); obtain the bounded triaged
+selection for a repository-only or `--auto` request. Do not rewrite an explicit
+selection. Preserve an explicitly selected or already bound Flight Deck route
+under its own executor contract; verify the exact issue's existing ownership
+first. Do not infer this selection from an installed plugin.
+For ordinary starts, run subagent `preflight` in the
+[session-local run protocol](references/subagent-runs.md), not the native runner.
+Use current host evidence for launch, same-task messaging, observation, nesting,
+capacity and the configured model/effort. A missing capability is a hold.
 
-- `ready` with `native-v2`: report target, selected work, endpoint and route
-  reason. Call `dispatch` once with the original `request` and the returned
-  `intakeFingerprint`. The runner rechecks the request and obtains native
-  confirmation only where the host lacks exact original arguments. Do not
-  construct a scope, reroute to a different backend, or synthesize another slash
-  invocation. Report actual phase/run/PR and hold reason when known.
-- `unsupported` with `skill-led`, `ready` with `skill-led`, or confirmed
-  absence of the native tool before any admission: proceed below only if the
-  skill-led path can honor the same request and the original authorization.
-  Check the existing session ownership first; if ownership is unavailable,
-  hold rather than assume nothing ran. Normalize using the shared
-  [intake parser](scripts/intake.mjs), `node <installed intake.mjs>
-  "<original arguments>" <verified host> <verified owner/repo>`, and pin that
-  selection, endpoint, limits and literal original authority in the existing
-  parent record. Report the selected route and reason before any admission.
-  `--skill-led` is an explicit compatibility override, not a recovery operation.
-- `existing`, blocked, a denied tool call, missing verification, or unknown
-  admission: report the exact owner or blocker and use only read/status or the
-  original authorized continuation. Never fall back after possible admission.
-  `--dry-run` and plan-only always stop after read-only normalization/preflight.
-- `ready` with `native-v1`: use the explicit legacy compatibility contract below
-  with the same normalized input; do not send a v2 dispatch.
+- If `ready`, report the resolved scope, endpoint, bounds and backend.
+  For a real authorized start, `claim` the unchanged preflight once and
+  bind the original invocation and actor in the parent state. Persist the
+  returned run/issue identities and each subsequent reservation. Native
+  `task`, `read_agent` and `write_agent` perform the actual subagent actions;
+  the ledger is not a launcher or a substitute for their receipts.
+- If existing, blocked or uncertain, report the exact owner or missing fact.
+  Do not admit a competing run, retry an unknown action or switch engines.
+- A dry run or plan-only request stops after read-only checks. `--skill-led`
+  remains an alias for the regular fresh route, not a recovery operation.
+  `--runner`, `--runner --v2` and the legacy shortcut do not admit fresh native
+  runs. The shortcut directs the user to this skill.
 
 Status and resume use the original owner's recorded contract and receipts even
 if the host's available routes changed; they do not select a new backend.
@@ -150,10 +135,11 @@ without a legacy engine override uses the existing owner lookup, not intake.
 
 ### Compatibility routes and recovery
 
-The explicit legacy `--runner` route uses the [trusted-base delivery default](references/ready-runner.md)
-for new starts, falling back to draft when no default is declared. Discover the
-packaged `workloom_factory_runner` tool to run these operations. Fresh runner
-starts use [agentic coordination](references/runner-coordination.md). At a real
+The packaged `workloom_factory_runner` is a compatibility owner for already
+admitted native work, not a prerequisite for fresh subagent work. The
+[trusted-base delivery default](references/ready-runner.md) and
+[agentic coordination](references/runner-coordination.md) below describe
+original native admissions and their preserved recovery. At a real
 fork the workflow coordinator uses its pinned model. When it cannot choose, the
 runner can ask the developer to select an eligible action and continue the same
 run without waiving gates. An explicit
@@ -182,13 +168,13 @@ It does not reset the budget or authorize a new plan comment. Use explicit
 [batch runner](references/batch-runner.md) for multiple explicit issues in
 order, sequentially or with `--parallel --max-agents N`. For `--checkpoint`
 or `--continue`, follow the [shared checkpoint contract](references/shared-checkpoint.md).
-The selected [autonomous runner v2](references/autonomous-runner-v2.md) uses
+The historical [autonomous runner v2](references/autonomous-runner-v2.md) uses
 deterministic Git/GitHub/validation/policy checks in controller code, private
 Planner/Critic loops, one independent reviewer covering the configured lenses
 per new review panel, automatic base-drift/test/review/CI self-healing, and
-immediate blocker settlement. The `--runner --v2` spelling and
-`/workloom-factory` shortcut use the same intake as compatibility inputs.
-For advanced v2 starts, retain the exact [runner contract](references/autonomous-runner-v2.md)
+immediate blocker settlement. The `--runner --v2` spelling identifies this
+existing compatibility owner.
+For advanced v2 recoveries, retain the exact [runner contract](references/autonomous-runner-v2.md)
 for configuration such as `reviewTopology: "separate"` required by a repository.
 Do not change review topology for work already admitted.
 For explicit sequential merge lists (including ranges), the native

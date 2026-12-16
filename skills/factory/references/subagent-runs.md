@@ -1,0 +1,131 @@
+# Regular subagent runs
+
+The Factory parent and feature coordinator use native agent tools. They do
+not need the Copilot workflow engine, the runner extension, Flight Deck or a
+second CLI session. The [ledger helper](../scripts/subagents.mjs) checks
+correlation and records bounded receipts. It does not launch agents, post to
+GitHub, grant authority or attest that a caller's evidence is true.
+
+## Admit and run
+
+Run `node <installed subagents.mjs> <operation>` with one JSON object on
+stdin. Use the actual host-assigned `workspace` (the current native session's
+artifact directory **root**, outside the checkout) and `sessionId` for all
+operations. Never guess a workspace, use another session's credentials or
+read raw session history. Only the original parent applies roster and
+coordinator receipts. Only the bound coordinator applies its phase receipts.
+
+1. **`preflight`:** Send the exact `original` arguments, verified `checkout`
+   `{host, repository}` for bare selectors, and native `capabilities`
+   `{launch, message, observe, maxDepth, maxConcurrent, models}` with the
+   phase resolver's selectable model and effort catalog. Never infer support
+   from the helper's input schema. For a repository selection supply
+   `selected: [issue]`, `selectionSource` and `selectionReceipt` (SHA-256 of
+   the original Triage binding and exact selection receipt, respectively).
+   Confirm the same scope in GitHub and reconcile prior session ownership.
+   The helper reads the existing v1/v2 journal bytes without the native engine.
+   Supply verified prior skill-led receipts as `historicalOwners`
+   (`{host, repository, issue, runId?}`); flag `ownershipIncomplete: true` if
+   original ownership cannot be checked. A missing native extension is not
+   evidence that a known old admission did not happen. Dry runs stop here.
+2. **`claim`:** For an actual authorized start only, send the same input and
+   `intakeFingerprint`. Persist the returned run ID and authority together
+   with the original scoped invocation. The roster claim is atomic within this
+   session; verify no competing worktree, branch or PR before first effects.
+   For `--auto`, use `selectNext` only after a fresh Triage receipt from the
+   same `selectionSource` and confirmed capacity, with the original
+   `runId`, `sessionId`, `protocol`, `owner` (root session ID), selected
+   `issue` and `selectionReceipt`. Do not cache a future automatic queue.
+3. **`record`:** Every call carries `runId`, `sessionId`, `protocol` (the
+   original capability pin), numeric `issue`, `slot`, `generation`, and
+   `owner` (parent session ID for item/coordinator records; exact coordinator
+   agent ID for worker records). Reserve the slot in the parent state, then
+   prepare the authorized checkout using the existing ownership checks.
+   Record `kind: "admit"` with `worktree`, `branch`, `checkout` (verified
+   destination fingerprint), `headSha` and `baseSha`. Do not launch an agent
+   before the admission is recorded.
+4. Record `reserved` with `attempt`, `phaseGeneration`, `role`, exact
+   `headSha` and `baseSha`, and (for workers) `executor` (coordinator ID).
+   A granted review lens also carries `lens`. Use the returned `handoff`
+   and pinned model/effort to launch exactly once through the native host.
+   Subsequent records include `attempt`, `phaseGeneration` and `handoff`.
+   Record `launched` with `agentId` and the native launch `receipt` digest;
+   include the same `agentId` thereafter. Record `ready` only with the
+   exact native readiness `receipt` and observed `native` selection
+   `{agentId, model, acceptedEffort?, effectiveEffort?}`. If effective effort
+   is absent, independently verify accepted effort and report it as accepted,
+   not observed. Substituted models or efforts hold.
+5. After current owner gates pass, record `starting` with a unique `start`
+   and the digest of the gate `evidence`. Send that bound start exactly
+   once; record `running` only after confirming native delivery (`receipt`).
+   Further records carry the original `start`. The worker verifies its
+   binding before writing; a local receipt alone cannot establish
+   authorization, process convergence, a full plan, review, proof or checks.
+6. Reserve each due write with `intent` (`effect`, unique `effectId`, and
+   current merge `turn` when applicable). Apply `effect-settled` only with
+   positive matching evidence (`effectId`, `outcome`, `receipt`); retain
+   verified candidate changes (`headSha`, `baseSha`), original `pr` and
+   current verified `links`. Use `repair: true` for a coherent corrective
+   source batch under the original budget. For merge the original parent
+   records `grant-merge` and `release-merge` with exact `turn`, `executor`,
+   `pr`, candidate and `evidence`; release requires `quiescent: true` and
+   verified disposition of any queue entry. Ship and GitHub still enforce
+   current review, validation, proof, permissions and merge-policy gates.
+7. Record `settled` with verified `quiescent: true` and `receipt` after
+   native work, validation commands, delivery and pending effects settle.
+   For a verified pre-start abort, `aborted` requires the exact known
+   agent/start (if any), quiescence and positive no-effect `receipt`.
+   The parent verifies the selected outcome separately; record `terminal`
+   with the digest of that evidence and `code: "draft"`, `"ready_pr"`,
+   `"merged"` or `"blocked"`. A queue entry or idle agent is not a terminal
+   merge. Unknown outcome or cleanup retains the slot.
+
+## Status, recovery and reporting
+
+`status` without a target lists the current session's runs and pending members.
+Use `target` for an exact run ID, a canonical issue reference or a bare issue
+with its verified `checkout`. A native selection returns the compatibility
+owner; follow that owner's existing status/resume contract, not `claim`.
+Use `resume` with the same target and an `agents` array of observations from
+the exact native handles (`agentId`, `handoff`, `model`, `status`, and
+`effectiveEffort` if genuinely observed). A read identifies existing attempts;
+it never launches or sends. Compare the candidate and Git/GitHub state before
+following the same attempt. Hold if the host lost a native handle or cannot
+verify an earlier launch, start, comment, push, PR or merge. Positive evidence
+can settle the original effect; a timeout, missing reply or idle turn cannot.
+Durable control state does not guarantee the host's in-memory agents survive
+a restart. A corrupt control record is not repaired from a log.
+
+Use the returned `report` for live and terminal updates. Record `progress`
+with a stable `observation` ID and bounded `code` (`waiting`, `revising`,
+`resumed` after same-attempt verification, `queued`, `capability-unavailable`,
+`effect-unknown`, `evidence-missing`, `validation-pending`, `validation-failed`
+or `review-pending`), and optionally `links` with a verification
+`linkEvidence` fingerprint. For a hold, report the exact bounded
+`prerequisite` where known (for example `nesting`, `acceptance`, `validation`
+or `queue`). Emit final status from the same projection, not
+raw prompts, commands, results or private receipts. Meter values are optional:
+`usage` may declare `pending`, `unavailable`, `no-model-call`, or `measured`.
+Measured usage needs `source: "copilot-native"`, integer `nanoAiu`, Unix
+milliseconds `asOf`, `scope: "phase"` or `"feature"`, and `coverage:
+"complete"`, `"partial"` or `"stale"`. Retain the latest cumulative reading
+per scope, not the sum of overlapping parent/child snapshots; missing
+measurements never equal zero. One billion nano-AIU equals one AIC.
+
+Each admitted issue writes one append-only UTF-8 JSONL in `~/.workloom/logs`:
+`<issue-admission-UTC>-<issue>-<run-id>.jsonl`, with colons replaced by dashes
+and a run suffix to prevent same-millisecond collisions. The same run keeps
+the same file after resume. Version 1 entries have `eventId`, `runId`, `host`,
+`repository`, `issue`, `timestamp`, `type`, `state`, `detail`, `next`,
+`endpoint`, `corrections`, `featureElapsedMs`, and when known phase/attempt,
+phase elapsed, model/effort provenance, verified links and usage. For example:
+
+```json
+{"version":1,"eventId":"run:6","runId":"run","host":"github.com","repository":"owner/repo","issue":123,"timestamp":"2026-12-11T00:49:22.238Z","type":"progress","state":"waiting","phase":"planning","attempt":"plan-1","phaseElapsedMs":3920,"featureElapsedMs":7210,"usage":{"coverage":"unavailable","asOf":1796950162238}}
+```
+
+The log is for local analysis, not an authority or control-state source.
+Duplicate observations and an exact torn prefix are reconciled on the next
+record. Unknown content or an unavailable log directory produces a warning,
+not a failed phase. The helper does not upload logs or promise global
+discovery or retention beyond the original session and local Workloom home.

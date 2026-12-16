@@ -9,12 +9,12 @@
   bounded issue selection and normalizes the delivery endpoint independently of
   execution mode. The default is one issue and draft; ready stops at ready;
   `--merge` and merge-selecting `--ship` require the original actor and
-  conditional consent. The installed native runner handles supported fresh
-  single issues and sequential merge lists. Explicit capped parallel and
-  unsupported modes can use eligible skill-led routes. A known pre-admission
-  limitation is not the same as denied or uncertain admission: no fallback
-  may launch a competing run. See [shared intake](https://github.com/sebastienlevert/workloom/blob/1379e8c2da44efd3940cfc78b2716c142b1148f5/skills/factory/scripts/intake.mjs)
-  and [PR #261](https://github.com/sebastienlevert/workloom/pull/261).
+  conditional consent. Fresh requests use the regular subagent intake,
+  including sequential lists and explicit capped parallel modes. A denied,
+  unsupported or uncertain capability holds, never selects native workflow
+  execution. Existing native admissions keep their original engine and
+  recovery. See [shared intake](../skills/factory/scripts/intake.mjs) and the
+  [subagent run contract](../skills/factory/references/subagent-runs.md).
 - **Isolate each issue.** Skill-led Factory retains one feature coordinator per
   assigned worktree; it uses Flight Deck when explicitly selected or verified
   in use and a supported host subagent route otherwise. Fresh workers perform
@@ -46,6 +46,12 @@
   batch advances on verified attributable merge, closure and settlement, not
   draft, green CI, or queue admission. See
   [reset implementation](https://github.com/sebastienlevert/workloom/blob/1379e8c2da44efd3940cfc78b2716c142b1148f5/com.github.copilot/extensions/factory-draft-runner/v2/reset.mjs).
+- **Project observability separately.** Regular subagent control records live
+  in the original session and bind each reservation, launch/start and effect
+  to the exact run/item/attempt. Live, status, terminal and durable JSONL use
+  the same sanitized projection. Missing optional telemetry remains
+  unavailable; missing ownership or evidence for a required effect holds.
+  Logs do not grant authority or reconstruct damaged control state.
 
 ## Verification and limits
 

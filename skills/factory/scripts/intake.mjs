@@ -121,7 +121,26 @@ export function normalizeFactoryStart(text, checkout) {
   return { ...options, target, selection: 'explicit', batch: issues.size > 1 || legacyBatch, issues: [...issues.values()] };
 }
 
-export function routeFactoryStart(request, { availability, owner, checkout } = {}) {
+export const nativeRecoveryOnly = 'Native Factory is recovery-only. Use /workloom:factory for a fresh subagent run.';
+
+export function routeFactoryStart(request, { ownership, hostReady } = {}) {
+  if (!ownership || !Array.isArray(ownership.owners) || ownership.incomplete || ownership.owners.length > 1) {
+    return { status: 'blocked', reason: 'Factory ownership is incomplete or ambiguous; inspect the original session records.' };
+  }
+  if (ownership.owners.length === 1) {
+    return { status: 'existing', ...ownership.owners[0], reason: 'Use status or resume with the recorded owner.' };
+  }
+  if (request.restart || ['native-v1', 'native-v2'].includes(request.route)) {
+    return { status: 'blocked', reason: nativeRecoveryOnly };
+  }
+  if (hostReady !== true) {
+    return { status: 'blocked', reason: 'Verify the selected subagent host supports nested phase workers, messaging, capacity and the pinned model/effort.' };
+  }
+  return { status: 'ready', route: 'subagent', reason: 'Fresh Factory work uses regular subagents.' };
+}
+
+// Original request matching for already admitted native work is not fresh routing.
+export function routeHistoricalFactoryStart(request, { availability, owner, checkout } = {}) {
   if (owner) return { status: 'existing', route: owner, reason: 'Issue already has a Factory owner; use status or resume.' };
   if (!['available', 'absent'].includes(availability)) {
     return { status: 'blocked', reason: 'Native runner capability is unknown or denied; do not start another backend.' };

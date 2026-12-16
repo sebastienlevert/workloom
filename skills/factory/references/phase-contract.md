@@ -168,6 +168,10 @@ and effective model/effort, and readiness receipt. Then send one bound start.
 Unknown creation or start remains reserved; reconcile the exact ID/receipt
 before another launch.
 Do not automatically replay, replace or adopt an uncertain attempt.
+For a regular subagent run, the coordinator uses the
+[session ledger](subagent-runs.md) to record phase intent and observations.
+It never uses a log entry, an inferred model setting or an optional display
+field as evidence for ownership or action authority.
 
 Only the started worker owns its bounded phase actions; coordinator and siblings
 must not simultaneously write the feature. Worker input/parent records are
