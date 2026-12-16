@@ -5,7 +5,7 @@ description: >
   (default at most five admissions). Run sequentially unless explicit --parallel
   --max-agents N is selected. Fresh runs use regular subagents by default.
   Keep an explicitly selected or already bound Flight Deck coordinator route.
-  The native runner is for existing work only. Manual mode defaults to one
+  Use --runner only for existing native runs. Manual mode defaults to one
   issue and a draft PR. Select --mode draft or --mode ready for
   non-merging delivery. --ship delegates the remaining lifecycle to Ship and
   defaults to gated merge unless a non-merging endpoint is selected. Use --merge
