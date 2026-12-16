@@ -67,9 +67,17 @@ Use an exact model ID or a family selector such as `claude`, `gemini`,
 `openai`, `microsoft`, or `xai`. The explicit object form is also supported:
 `{"model":{"family":"claude"},"reasoningEffort":"high"}`. Factory filters the
 current host catalog to that family and to models supporting every configured
-effort. It selects the highest numeric version, then a known tier preference
+effort. Other families select the highest numeric version, then a known tier preference
 (for example Opus over Sonnet/Haiku), then the lexicographically first ID.
 An unavailable or ambiguous family blocks; Factory never switches providers.
+
+The `microsoft` family is limited to `mai-code-2-flash`, `mai-code-2`, and
+`mai-code-2.1`. The fallback order is Flash, MAI Code 2, MAI Code 2.1 for
+coordinator/delivery; MAI Code 2, MAI Code 2.1, Flash for implementation/proof;
+and MAI Code 2.1, MAI Code 2, Flash for planning/review. Factory filters out
+models that are absent or cannot support all configured efforts, then applies
+that order without crossing providers. The configuration schema reports
+availability for each member; an unadvertised model is not selected.
 
 This complete example shows all six roles. Check the native host's advertised
 selectable model catalog and supported reasoning levels before using these
