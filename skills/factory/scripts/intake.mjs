@@ -51,19 +51,21 @@ export function factoryStartOptions(text) {
         `Invalid Factory option value: ${token}.`);
       flags.set(token, value);
     } else {
-      assert(['--ship', '--runner', '--v2', '--skill-led', '--sequential', '--parallel', '--auto', '--dry-run', '--plan-only',
+      assert(['--configure', '--ship', '--runner', '--v2', '--skill-led', '--sequential', '--parallel', '--auto', '--dry-run', '--plan-only',
         '--restart', '--force'].includes(token),
         `Unsupported Factory option: ${token}.`);
       flags.set(token, true);
     }
   }
   const auto = flags.has('--auto'), parallel = flags.has('--parallel');
+  const configure = flags.has('--configure');
   const route = flags.has('--skill-led') ? 'skill-led' : flags.has('--runner') ? flags.has('--v2') ? 'native-v2' : 'native-v1' : 'auto';
   const restart = flags.has('--force') ? 'force' : flags.has('--restart') ? 'confirm' : undefined;
+  assert(!configure || tokens.length === 1, '--configure is standalone and does not start a Factory run.');
   assert(!restart || !auto && !parallel && selectors.length === 1 && ['auto', 'native-v2'].includes(route) &&
     !flags.has('--review-lens-concurrency') && !(flags.has('--force') && flags.has('--restart')),
   'Start over requires one exact native v2 issue; choose either --restart or --force.');
-  assert(selectors.length, 'Supply an issue or repository.');
+  assert(configure || selectors.length, 'Supply an issue or repository.');
   assert(!flags.has('--v2') || flags.has('--runner'), '--v2 is an advanced --runner option.');
   assert(route !== 'skill-led' || !flags.has('--runner'), 'Choose either --runner or --skill-led.');
   assert((parallel ? !flags.has('--sequential') : true) && parallel === flags.has('--max-agents'),
@@ -75,6 +77,7 @@ export function factoryStartOptions(text) {
   return {
     ...(restart && { restart }),
     selectors, route, endpoint: selected, endpointExplicit: Boolean(endpoint || auto || flags.has('--ship')),
+    ...(configure && { configure }),
     ship: flags.has('--ship') || selected === 'merge', auto, dryRun: flags.has('--dry-run') || flags.has('--plan-only'),
     mode: parallel ? 'parallel' : 'sequential', maxAgents: flags.get('--max-agents') ?? 1,
     ...(auto && { limit: flags.get('--limit') ?? 5, ...(flags.has('--project') && { project: flags.get('--project') }) }),
@@ -86,6 +89,7 @@ export function factoryStartOptions(text) {
 export function normalizeFactoryStart(text, checkout) {
   const { selectors, ...options } = factoryStartOptions(text);
   const checked = checkout?.host && repositoryRef(checkout.host, checkout.repository);
+  if (options.configure) return { ...options, target: checked, selection: 'configure', batch: false, issues: [] };
   const repoOnly = selectors.length === 1 && /^(?:https:\/\/([^/]+)\/)?([a-z\d_-]+\/[a-z\d_.-]+)\/?$/i.exec(selectors[0]);
   if (repoOnly) {
     assert(!options.restart, 'Start over requires one exact issue, not a repository.');
@@ -124,6 +128,7 @@ export function normalizeFactoryStart(text, checkout) {
 export const nativeRecoveryOnly = 'Native Factory is recovery-only. Use /workloom:factory for a fresh subagent run.';
 
 export function routeFactoryStart(request, { ownership, hostReady } = {}) {
+  if (request.configure) return { status: 'ready', route: 'skill-led', reason: 'Factory configuration is guided and starts no run.' };
   if (!ownership || !Array.isArray(ownership.owners) || ownership.incomplete || ownership.owners.length > 1) {
     return { status: 'blocked', reason: 'Factory ownership is incomplete or ambiguous; inspect the original session records.' };
   }

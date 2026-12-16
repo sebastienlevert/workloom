@@ -762,6 +762,12 @@ function defaultModels() {
   }
 }
 
+function profileModels(profile) {
+  if (!profile?.selections) return;
+  return Object.fromEntries(Object.entries(profile.selections).map(([phase, selection]) =>
+    [phase, { model: selection.model, reasoningEffort: selection.reasoningEffort }]));
+}
+
 const validPhaseNames = new Set(['plan', 'build', 'test', 'review', 'address', 'prove', 'deliver']);
 const validEfforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
@@ -891,7 +897,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   observeRequest = observeV2Request,
   verifyActor = (scope, signal) => realityFactory(scope).readDeliveryActor({ signal }),
   batchAdmission, batchPolicyPin, batchRecovery, foreignOwner = () => false,
-  renewRequest, observeBatch, automatic = false, selectedRun, listedRevision, restartAdmission, prepareRescue = false,
+  renewRequest, observeBatch, automatic = false, selectedRun, listedRevision, restartAdmission, prepareRescue = false, resolveProfile,
 }) {
   const action = args.action;
   assert(['start', 'status', 'resume', 'adopt-source', 'promote', 'continue'].includes(action), `Unsupported Factory v2 action "${action}"`);
@@ -1105,6 +1111,21 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     }
     invocation?.signal?.throwIfAborted();
     const admission = request ? { attempt: nextAttempt, request, actor } : undefined;
+    let profile = predecessor?.profile ?? previousItem?.profile;
+    if (resolveProfile && (!predecessor || restartAdmission) && !promoting) {
+      try { profile = await resolveProfile(scope, { initializeGlobal: true }); }
+      catch (error) {
+        invocation?.signal?.throwIfAborted();
+        const detail = /^[a-z]+: (?:family|model|configured reasoning)/.test(error?.message)
+          ? ` ${error.message}` : '';
+        return { engine: 'v2', status: 'blocked', issue: `${githubRoot(scope)}/issues/${scope.issue}`,
+          endpoint: endpointOf(scope), reason: `Could not verify the trusted Factory routing source and advertised model/effort selections before admission.${detail}` };
+      }
+    }
+    if (repairItem && !previousItem && profile?.config?.limits) {
+      repairItem.maximum = resolveCorrectionBudget(profile.config,
+        args.maxIterations === undefined ? {} : { maximum: args.maxIterations, consumed: 0 }).maximum;
+    }
     const promotion = promoting ? { runId: predecessor.runId, result: prior.result } : predecessor?.promotion;
     let batchPlanRecovery = predecessor?.batchPlanRecovery;
     if (batchRecovery && !batchPlanRecovery && !predecessor.planSettings?.handoffProtocol &&
@@ -1123,7 +1144,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       }
     }
     const validationSettings = predecessor ? predecessor.validationSettings : {
-      version: 1, defaults: readFactoryConfig().validation ?? { timeoutMs: 1_800_000 },
+      version: 1, defaults: profile?.config?.validation ?? readFactoryConfig().validation ?? { timeoutMs: 1_800_000 },
     };
     if (validationSettings !== undefined) {
       assert(validationSettings?.version === 1, 'Unsupported admitted validation protocol.');
@@ -1138,6 +1159,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const supersededPr = restartAdmission?.priorPr ?? predecessor?.supersededPr;
     const binding = {
       scope,
+      ...(profile && { profile }),
       ...(validationSettings && { validationSettings }),
       ...(supersededPr && { supersededPr }),
       ...(admission ? { admission } : {}),
@@ -1213,6 +1235,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     }
 
     const phaseSettings = normalizedPhases ?? previousItem?.phaseSettings;
+    const effectiveModels = profileModels(profile) ?? (predecessor?.workflowArgs?.models ?? undefined);
     const workflowArgs = {
       ...binding,
       ...(args.repoDir ? { repoDir: args.repoDir } : {}),
@@ -1228,7 +1251,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       ...(reviewLenses !== undefined ? { reviewLenses } : {}),
       planReviewLenses: planSettings.lenses,
       ...(phaseSettings ? { phases: phaseSettings } : {}),
-      models: models ?? defaultModels(),
+      models: { ...(effectiveModels ?? defaultModels()), ...(models ?? {}) },
       ...(predecessor?.workflowArgs?.productDecisionRunId && { productDecisionRunId: predecessor.workflowArgs.productDecisionRunId }),
     };
     assert(batchAdmission ? verifyBatchMember(journal, scope, request, batchRecovery?.released) : !batchForMember(journal, scope),

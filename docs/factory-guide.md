@@ -58,26 +58,35 @@ Fresh runs resolve their phase profile in this order:
 
 1. `.workloom/factory.json` at the exact trusted base commit of the target
    repository. Commit this file to the target base to share it with the team.
-2. `~/.workloom/<host>/<owner>/<repo>/factory.json`, only when the repository
-   file is verified absent. Use the canonical hostname and repository names,
+2. `~/.workloom/<host>/<owner>/<repo>/factory.json`, for personal repository
+   overrides. Use the canonical hostname and repository names,
    for example `~/.workloom/github.com/owner/repo/factory.json`.
-3. The [bundled defaults](../skills/factory/config.json), only when both
-   locations are verified absent.
+3. `~/.workloom/factory.json`, for global Workloom defaults.
+4. The [bundled defaults](../skills/factory/config.json).
 
-Factory never creates either file. The sources do not mix, and an unsafe,
-unreadable or invalid file blocks rather than falling back. Omit any role to
-keep its bundled entry. A role you supply replaces that whole entry: include
-`model` and `reasoningEffort`, and omit `escalationEffort` if the role should not
-have an escalation. This partial example replaces only `planning`:
+The first actual Factory run seeds the global file from bundled defaults if it
+is absent. Status, dry runs, and canceled configuration do not write it.
+Repository and personal files are never created automatically. Sources merge
+per setting: a higher-priority file overrides only the fields it supplies.
+Unsafe, unreadable or invalid files block rather than falling back. Omit a role
+or field to inherit it. This partial example changes only planning's model:
 
 ```json
 {
   "version": 1,
   "phases": {
-    "planning": { "model": "gpt-6.2-sol", "reasoningEffort": "high" }
+    "planning": { "model": "gpt-6.2-sol" }
   }
 }
 ```
+
+Use an exact model ID or a family selector such as `claude`, `gemini`,
+`openai`, `microsoft`, or `xai`. The explicit object form is also supported:
+`{"model":{"family":"claude"},"reasoningEffort":"high"}`. Factory filters the
+current host catalog to that family and to models supporting every configured
+effort. It selects the highest numeric version, then a known tier preference
+(for example Opus over Sonnet/Haiku), then the lexicographically first ID.
+An unavailable or ambiguous family blocks; Factory never switches providers.
 
 This complete example shows all six roles. Check the native host's advertised
 selectable model catalog and supported reasoning levels before using these
@@ -105,6 +114,24 @@ are not additional configuration keys. The file configures routing and the
 optional native Test deadlines below, never permissions, delivery, process
 policy or correction budgets. Factory pins the chosen
 profile before launch. Edits affect new runs, not a resumed run's selections.
+
+Use `/workloom:factory --configure` for guided global or repository edits.
+It shows current and inherited values, previews the exact destination, and
+writes only after confirmation. The helper's `--schema` output is generated
+from the same settings and host catalog used by routing. Repository edits
+must be committed to the trusted base separately; configuration does not
+commit, push, or start a Factory run.
+To reset one field to its inherited value, send `null` for that field in the
+patch; the helper removes the override rather than writing a null setting.
+
+The helper is also available directly:
+
+```text
+node <workloom>\skills\factory\scripts\config-editor.mjs schema
+node <workloom>\skills\factory\scripts\config-editor.mjs inspect --scope global
+node <workloom>\skills\factory\scripts\config-editor.mjs preview --scope global --input <patch.json>
+node <workloom>\skills\factory\scripts\config-editor.mjs apply --scope global --input <patch.json> --expected <revision> --confirm
+```
 
 If the deterministic runner cannot launch a worker with its pinned model and
 reasoning level, it pauses instead of substituting another pair. Once the pair

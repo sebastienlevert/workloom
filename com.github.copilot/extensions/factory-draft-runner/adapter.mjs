@@ -665,19 +665,25 @@ async function selectableModels(modelApi) {
   assert(policy.ready === true && Array.isArray(list) && Array.isArray(policy.models), 'Model catalog not ready');
   const models = policy.models.filter((model) => model.needsEnablement === false &&
     list.filter((entry) => entry?.id === model.modelId).length === 1)
-    .map(({ modelId: id, reasoningEfforts }) => ({ id, reasoningEfforts }));
+    .map(({ modelId: id, reasoningEfforts, family, provider }) => {
+      const listed = list.find((entry) => entry?.id === id);
+      return { id, reasoningEfforts, ...(family && { family }), ...(provider && { provider }),
+        ...(!family && listed?.family && { family: listed.family }),
+        ...(!provider && listed?.provider && { provider: listed.provider }) };
+    });
   return { list, models };
 }
 
-export async function pinProfile(modelApi, config, { target, readGit, homeDirectory } = {}) {
+export async function pinProfile(modelApi, config, { target, readGit, homeDirectory, initializeGlobal = false } = {}) {
   const { list, models } = await selectableModels(modelApi);
   const original = target ? undefined : config ?? readFactoryConfig();
-  const { configFingerprint, capabilitiesChecked, profileSource, ...effective } = target
-    ? resolveTargetFactoryProfile(target, { models }, { readGit, homeDirectory })
+  const { configFingerprint, capabilitiesChecked, profileSource, modelSelections, ...effective } = target
+    ? resolveTargetFactoryProfile(target, { models }, { readGit, homeDirectory, initializeGlobal })
     : resolveFactoryProfile(original, { models });
   assert(effective.process && capabilitiesChecked, 'Current Factory process policy is required');
   return { config: original ?? effective, configFingerprint, selections: effective.phases,
     ...(profileSource ? { profileSource } : {}),
+    ...(modelSelections ? { modelSelections } : {}),
     modelNames: Object.fromEntries(list.flatMap((entry) => {
       const { id, name, displayName } = entry ?? {};
       const label = [displayName, name].find((value) => typeof value === 'string' &&
@@ -2349,7 +2355,9 @@ export async function prepareV2Batch(realityFactory, signal, cwd) {
 }
 
 export function createController({ session, journal, workflow, workflowV2,
-  profileReaders, resolveProfile = (target) => pinProfile(session.rpc?.model, undefined, { ...profileReaders, target }),
+  profileReaders, resolveProfile = (target, options = {}) =>
+    pinProfile(session.rpc?.model, undefined, { ...profileReaders, target, ...options }),
+  v2ResolveProfile,
   feedbackProtocol = 1, panelProtocol = 1, privateCritiqueProtocol = critiqueRoundsVersion, phaseStartProtocol = 1,
   baseMovement = baseMovementVersion, workerRecoveryProtocol = workerRecoveryVersion, capabilityProtocol = capabilityVersion,
   schedulePanels = true, coordinationEnabled = true, nativeAssessmentSupport, v2RequestObserver, v2VerifyActor, v2RenewRequest,
@@ -2395,7 +2403,7 @@ export function createController({ session, journal, workflow, workflowV2,
       session, journal, workflowV2, batchAdmission: batch, batchPolicyPin: policyPin, batchRecovery,
       realityFactory: v2RealityFactory, boundedPlan: v2BoundedPlan,
       args: { action: 'start', scope, repoDir: batch.repoDir },
-      invocation: { signal }, verifyActor: (target, signal) => v2RealityFactory(target).readDeliveryActor({ signal }),
+      invocation: { signal }, resolveProfile: v2ResolveProfile, verifyActor: (target, signal) => v2RealityFactory(target).readDeliveryActor({ signal }),
       observeRequest: () => v2BatchObserver({ session, batch, original: batch.request }),
     }),
   });
@@ -2405,7 +2413,8 @@ export function createController({ session, journal, workflow, workflowV2,
     observeBatch: (input) => v2BatchObserver({ session, ...input }),
     start: ({ scope, repoDir, authority, literal, invocation, operationKey, priorPr, batch, policyPin }) =>
       handleV2Action({ session, journal, workflowV2, args: { action: 'start', scope, repoDir }, invocation,
-        realityFactory: v2RealityFactory, boundedPlan: v2BoundedPlan, verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
+        realityFactory: v2RealityFactory, boundedPlan: v2BoundedPlan, resolveProfile: v2ResolveProfile,
+        verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
         restartAdmission: { operationKey, priorPr }, batchAdmission: batch, batchPolicyPin: policyPin,
         observeRequest: async (input) => {
           await observeV2RestartRequest({ ...input, original: authority, expectedInvocation: literal });
@@ -2487,6 +2496,9 @@ export function createController({ session, journal, workflow, workflowV2,
       let request;
       try { request = normalizeFactoryStart(args.request, checkout); }
       catch (error) { throw new BatchHold(error.message); }
+      if (request.configure) {
+        return { status: 'blocked', reason: 'Use standalone /workloom:factory --configure; configuration does not start a runner.' };
+      }
       const { target, issues, endpoint, selection, mode, maxAgents } = request;
       if (request.restart) {
         if (legacyOwner(issues[0]) || !workflowV2 || typeof session.workflow?.start !== 'function' ||
@@ -2579,7 +2591,8 @@ export function createController({ session, journal, workflow, workflowV2,
       const scope = { ...target, ...destination, baseSha, actor: prepared.actor.login, backend: 'subagent',
         authorityRef, endpoint, ...(endpoint === 'merge' && { mergeConsent: '--runner --merge' }) };
       const result = await handleV2Action({ session, journal, workflowV2, args: { action: 'start', scope, repoDir: prepared.repoDir },
-        invocation, realityFactory: v2RealityFactory, boundedPlan: v2BoundedPlan, verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
+        invocation, realityFactory: v2RealityFactory, boundedPlan: v2BoundedPlan, resolveProfile: v2ResolveProfile,
+        verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
         observeRequest: (input) => (v2RequestObserver ?? observeV2Request)({ ...input, expectedInvocation }),
       });
       return { ...preview, ...result, status: result.status ?? result.nativeStatus ?? 'unknown', phase: 'admission' };
@@ -2639,7 +2652,8 @@ export function createController({ session, journal, workflow, workflowV2,
       return { status: 'blocked', reason: 'This issue already belongs to a Factory v2 batch; use its status or resume.' };
     }
     const v2Options = { session, journal, workflowV2, args, invocation, foreignOwner: legacyOwner,
-      observeRequest: v2RequestObserver, renewRequest: v2RenewRequest, verifyActor: v2VerifyActor, realityFactory: v2RealityFactory };
+      observeRequest: v2RequestObserver, renewRequest: v2RenewRequest, verifyActor: v2VerifyActor, realityFactory: v2RealityFactory,
+      resolveProfile: v2ResolveProfile };
     if (adoptSource) v2Options.observeBatch = (input) => v2BatchObserver({ session, ...input });
     if (args?.engine === 'v2' || args?.engine === undefined && args?.action === 'promote' &&
         findV2Record(journal, v2Target) && !journal.read(issueKey(v2Target))) {
@@ -3040,7 +3054,8 @@ export function createController({ session, journal, workflow, workflowV2,
     if (hold) return hold;
     invocation.signal?.throwIfAborted();
     let profile;
-    try { profile = privateRecovery || implementRecovery || recoveryMovement ? existing.binding.profile : await resolveProfile(target); }
+    try { profile = privateRecovery || implementRecovery || recoveryMovement ? existing.binding.profile
+      : await resolveProfile(target, { initializeGlobal: Boolean(start) }); }
     catch {
       return { status: 'blocked', reason: 'Could not verify the trusted Factory routing source and advertised model/effort selections before admission.' };
     }

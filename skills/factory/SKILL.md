@@ -35,6 +35,7 @@ the [executor contract](references/executor-contract.md), not another batch.
 /workloom:factory owner/repo --auto --limit 3
 /workloom:factory owner/repo#123 --dry-run
 /workloom:factory --status
+/workloom:factory --configure
 /workloom:factory --reset
 /workloom:factory --reset --dry-run
 /workloom:factory #227 --continue
@@ -54,6 +55,15 @@ historical native work when its reader is available; label incomplete coverage.
 Never start, resume, or watch work from status.
 For other requests, resolve the exact repository, ordered issue references,
 selected endpoint and explicit finite limits.
+
+`/workloom:factory --configure` is a standalone guided configuration request.
+It does not start Factory or call the native runner. Ask whether to edit global
+Workloom settings or the current repository, then use the shared
+[configuration helper](scripts/config-editor.mjs) and its schema. Inspect current
+and inherited values, preview the exact destination and changes, and save only
+after explicit confirmation. A canceled interview, status, or dry run never
+creates or changes configuration. Repository edits take effect only after
+they are committed to the trusted base; do not commit or push from configuration.
 
 For an exact `/workloom:factory --reset` or `--reset --dry-run`, use the
 packaged runner's `{ "action": "preflight", "request": "<original arguments>" }`
@@ -302,8 +312,13 @@ Before launching a new model-coordinated run, resolve the canonical target and
 trusted base commit. Run the [shared `phase-config.mjs` target resolver](references/phase-contract.md#one-editable-model-profile)
 with that host, repository, base SHA and the authorized host's advertised
 selectable model/effort catalog. It checks `.workloom/factory.json` at the exact
-base, then `~/.workloom/<host>/<owner>/<repo>/factory.json` only on verified
-absence, then the [bundled config](config.json). A read error or invalid winning
+base, then `~/.workloom/<host>/<owner>/<repo>/factory.json`,
+then `~/.workloom/factory.json`, then the [bundled config](config.json).
+The sources merge per field. A regular subagent `claim` seeds global defaults
+only for an actual new start. Owners using the resolver directly may use
+`--initialize` only for an actual new start; status, dry run and resume never
+seed global settings.
+A read error or invalid winning
 file is a hold, not permission to fall back. Resolve compatible batch scope
 once. The deterministic runner uses the same resolver before reservation.
 

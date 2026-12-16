@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { ghApiArgs, githubHost, githubRoot, storedGitHubHost } from '../../setup-repo/scripts/github-target.mjs';
 import { issueSelector, normalizeFactoryStart, routeFactoryStart } from './intake.mjs';
 import { modelPanelGrant, modelPanelGrants, pinPanelScheduling } from './panel-scheduling.mjs';
-import { resolveTargetFactoryProfile } from './phase-config.mjs';
+import { initializeFactoryGlobalDefaults, resolveTargetFactoryProfile } from './phase-config.mjs';
 import { digest, openRecords } from './session-records.mjs';
 import { defaultLogDirectory, flushSubagentLog, formatSubagentProgress, progressCodes,
   projectProgress, safeId, safeLinks, safeUsage, whole } from './subagent-progress.mjs';
@@ -501,7 +501,7 @@ function recoverAttempt(binding, item, host) {
 }
 
 export function createSubagentFactory({ workspace, sessionId, readTarget = defaultTargetRead, resolveProfile = resolveTargetFactoryProfile,
-  logs = defaultLogDirectory(), now = Date.now, emit = () => {} }) {
+  initializeGlobal = initializeFactoryGlobalDefaults, logs = defaultLogDirectory(), now = Date.now, emit = () => {} }) {
   assert(safeId(sessionId), 'An exact native session identity is required');
   const path = assertWorkspace(workspace);
   const records = openRecords(path, 'workloom-subagents-v1');
@@ -599,6 +599,7 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
 
   function preflight(input, currentRoster) {
     const request = normalizeFactoryStart(input.original, input.checkout);
+    if (request.configure) return { summary: { ...routeFactoryStart(request), selection: 'configure' } };
     if (currentRoster.fence) return { summary: { status: 'blocked', reason: fenceReason(currentRoster.fence) } };
     const issues = selectIssues(request, input.selected);
     assert(request.selection === 'explicit' || fingerprint(input.selectionSource) && fingerprint(input.selectionReceipt),
@@ -636,7 +637,8 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
       ...(request.selection !== 'explicit' && { selectionSource: input.selectionSource, selectionReceipt: input.selectionReceipt }),
       authority: digest([sessionId, input.original, remote.actor, request.endpoint, target, summary.scope]) };
     return { bound, summary: { ...summary, base: remote.base, baseSha: remote.baseSha, actor: remote.actor,
-      profile: { fingerprint: profile.configFingerprint, source: profile.profileSource, phases: profile.phases },
+      profile: { fingerprint: profile.configFingerprint, source: profile.profileSource, phases: profile.phases,
+        ...(profile.modelSelections && { modelSelections: profile.modelSelections }) },
       intakeFingerprint: digest(bound) } };
   }
 
@@ -688,6 +690,8 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
       const id = randomUUID(), startedAt = now();
       assert(number(startedAt), 'Original run time is unavailable');
       const binding = { version: 1, id, sessionId, capabilityProtocol: 1, startedAt, ...bound };
+      try { initializeGlobal(); }
+      catch { return { status: 'held', reason: 'Global Factory defaults could not be initialized safely; no run was claimed.' }; }
       if (!records.claimAtomic(snapshot.next, binding)) {
         return { status: 'held', reason: 'A concurrent admission won the original roster revision; inspect ownership before acting.' };
       }

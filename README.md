@@ -289,8 +289,9 @@ was dispatched or the original outcome is uncertain.
 
 The bundled [Factory config](skills/factory/config.json) supplies phase routing,
 correction-budget and Flight Deck continuation defaults. Teams can override
-routing from the target's exact trusted base, and developers can configure a
-personal fallback for one repository. See the
+routing from the target's exact trusted base, and developers can configure
+global defaults or a personal fallback for one repository. Exact models and
+model families are supported. See the
 [configuration examples](docs/factory-guide.md#configure-phase-routing) and
 [phase contract](skills/factory/references/phase-contract.md). The shared
 resolver validates advertised model/effort pairs and pins the source and

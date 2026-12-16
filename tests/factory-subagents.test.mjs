@@ -33,7 +33,7 @@ function fixture(t) {
   let time = Date.UTC(2026, 11, 12, 12, 0);
   const reports = [];
   const setup = { workspace, sessionId, logs, now: () => time++, emit: (report) => reports.push(report),
-    readTarget: () => gh, resolveProfile: (_scope, caps) => profile(caps) };
+    readTarget: () => gh, resolveProfile: (_scope, caps) => profile(caps), initializeGlobal() {} };
   return { root, workspace, logs, reports, setup, factory: createSubagentFactory(setup) };
 }
 
@@ -132,6 +132,36 @@ test('ordinary intake works without a workflow host; flags, dry runs, and absent
   assert.equal(JSON.parse(status.stdout).runId, run);
 });
 
+test('ordinary Factory does not admit --configure and pins model families only after a real start', (t) => {
+  const f = fixture(t);
+  const configured = readFactoryConfig();
+  configured.phases.planning.model = { family: 'claude' };
+  const advertised = { ...capabilities, models: [...capabilities.models,
+    { id: 'claude-opus-5.5', family: 'claude', reasoningEfforts: ['high', 'xhigh'] }] };
+  let seeds = 0;
+  f.factory = createSubagentFactory({ ...f.setup, initializeGlobal() { seeds++; },
+    resolveProfile: (_scope, models) => ({ ...resolveFactoryProfile(configured, models),
+      profileSource: { source: 'bundled', sha256: proof } }) });
+  const configure = args('--configure');
+  assert.equal(f.factory.preflight(configure).selection, 'configure');
+  assert.equal(f.factory.claim(configure).runId, undefined);
+  const dry = args('#30 --dry-run', { capabilities: advertised });
+  assert.equal(f.factory.preflight(dry).profile.phases.planning.model, 'claude-opus-5.5');
+  f.factory.claim(dry);
+  assert.equal(seeds, 0);
+  assert.deepEqual(readdirSync(f.workspace), []);
+  const input = args('#30', { capabilities: advertised });
+  const runId = claim(f, input);
+  assert.equal(seeds, 1);
+  const item = member(runId);
+  admit(f, item);
+  const coordinator = handoff(f.factory, item, 'coordinator');
+  const planning = handoff(f.factory, item, 'planning', coordinator.agentId, { executor: coordinator.agentId });
+  assert.equal(planning.model, 'claude-opus-5.5');
+  assert.equal(f.factory.claim(input).status, 'existing');
+  assert.equal(seeds, 1);
+});
+
 test('native preflight, direct v1/v2/batch starts and the shortcut cannot create new native runs', async () => {
   const calls = [];
   const session = { sessionId, getEvents: async () => [], log: async (message) => calls.push(message),
@@ -140,6 +170,7 @@ test('native preflight, direct v1/v2/batch starts and the shortcut cannot create
   const handle = createController({ session, journal, workflow: 'v1', workflowV2: 'v2',
     resolveCheckout: async () => ({ target, repoDir: 'unused' }) });
   const invocation = { sessionId };
+  assert.match((await handle({ action: 'preflight', request: '--configure' }, invocation)).reason, /standalone/);
   for (const request of ['#30', '#30 --runner', '#30 --runner --v2', '#30 #31 --merge']) {
     const preview = await handle({ action: 'preflight', request }, invocation);
     assert.equal(preview.status, 'blocked');
