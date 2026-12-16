@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createController } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
+import { openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { createV2RequestAuthority, factoryCommandName } from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
 import { readFactoryConfig, resolveFactoryProfile } from '../skills/factory/scripts/phase-config.mjs';
 import { digest, openRecords } from '../skills/factory/scripts/session-records.mjs';
@@ -68,6 +69,38 @@ function handoff(factory, item, role, owner = sessionId, extras = {}) {
 const settle = (f, attempt) => f.factory.record({ ...attempt, kind: 'settled', quiescent: true, receipt: proof });
 const observe = (attempt) => ({ agentId: attempt.agentId, handoff: attempt.handoff, model: attempt.model, status: 'idle' });
 
+function nativeResetFixture(f, { duringConfirm, duringCancel } = {}) {
+  const journal = openJournal(f.workspace);
+  const key = 'v2:kickoff:org/project#91:attempt-1';
+  const pin = { version: 2, attempt: 1, scope: { ...target, issue: 91 },
+    admission: { request: { sessionId } } };
+  const runId = 'existing-native-run';
+  journal.claim(`${key}:reserve`, pin);
+  journal.claim(`${key}:native`, { ...pin, runId });
+  let state = { runId, workflowName: 'workloom-factory-v2', status: 'running', attempt: 1, liveAgentCount: 1, canResume: false };
+  const actions = [];
+  const session = { sessionId, workspacePath: f.workspace, workflow: {
+    async listRuns() { return { runs: [state], omittedOlder: 0 }; },
+    async getRun() { return state; },
+    async getRunDetail() { return state; },
+    async cancel(id) {
+      actions.push(id);
+      duringCancel?.();
+      state = { ...state, status: 'cancelled', liveAgentCount: 0 };
+    },
+  } };
+  const controller = createController({ session, journal,
+    confirmReset: async () => {
+      actions.push('confirmed');
+      duringConfirm?.();
+      return { state: 'answered', selection: 'reset' };
+    } });
+  return { journal, actions,
+    preview: (request = '--reset') => controller({ action: 'preflight', request }, { sessionId }),
+    reset: (intakeFingerprint) => controller({ action: 'dispatch', request: '--reset', intakeFingerprint }, { sessionId }),
+  };
+}
+
 test('ordinary intake works without a workflow host; flags, dry runs, and absent capabilities never dispatch', (t) => {
   const f = fixture(t);
   for (const original of ['#30', '30-31 --merge', '30 31 --parallel --max-agents 2 --ready', '#30 --skill-led']) {
@@ -120,6 +153,58 @@ test('native preflight, direct v1/v2/batch starts and the shortcut cannot create
     sessionId, args: '#30 --merge', commandName: factoryCommandName, command: `/${factoryCommandName} #30 --merge`,
   });
   assert.match(calls[0], /new subagent work/);
+});
+
+test('native reset holds pending, active and unreadable subagent ownership without changing either roster', async (t) => {
+  const f = fixture(t);
+  const native = nativeResetFixture(f);
+  const empty = await native.preview('--reset --dry-run');
+  assert.equal(empty.status, 'preview');
+  assert.equal(f.factory.inspectNativeReset().revision, 0);
+  const item = member(claim(f, args('#30 #31')));
+  const pending = await native.preview('--reset --dry-run');
+  assert.equal(pending.status, 'blocked');
+  assert.deepEqual(pending.held[0].owners, [{ runId: item.runId, pending: [30, 31] }]);
+  admit(f, item);
+  const blocked = await native.reset(empty.intakeFingerprint);
+  assert.equal(blocked.status, 'blocked');
+  assert.deepEqual(blocked.held[0].owners, [{ runId: item.runId, active: [30], pending: [31] }]);
+  const records = openRecords(f.workspace, `workloom-subagents-${item.runId}-v1`);
+  writeFileSync(records.pathFor('event:000000'), '{truncated');
+  assert.match((await native.preview()).reason, /ownership cannot be verified/);
+  assert.deepEqual(native.actions, []);
+  assert.deepEqual(native.journal.keysWithPrefix('v2:reset:'), []);
+});
+
+test('native reset refuses a subagent claim that arrives while its preview is being confirmed', async (t) => {
+  const f = fixture(t);
+  let runId;
+  const native = nativeResetFixture(f, { duringConfirm: () => { runId = claim(f); } });
+  const preview = await native.preview();
+  const result = await native.reset(preview.intakeFingerprint);
+  assert.equal(result.status, 'blocked');
+  assert.deepEqual(result.held[0].owners, [{ runId, pending: [30] }]);
+  assert.deepEqual(native.actions, ['confirmed']);
+  assert.deepEqual(native.journal.keysWithPrefix('v2:reset:'), []);
+  assert.equal(f.factory.status().runs[0].runId, runId);
+});
+
+test('native-only reset fences fresh claims during cancellation and releases the fence after settlement', async (t) => {
+  const f = fixture(t);
+  const input = args();
+  const preflight = f.factory.preflight(input);
+  let during;
+  const native = nativeResetFixture(f, { duringCancel: () => {
+    during = f.factory.claim({ ...input, intakeFingerprint: preflight.intakeFingerprint });
+  } });
+  const preview = await native.preview();
+  const result = await native.reset(preview.intakeFingerprint);
+  assert.equal(during.status, 'blocked');
+  assert.match(during.reason, /native Factory reset is in progress/);
+  assert.equal(result.status, 'reset');
+  assert.deepEqual(result.cancellation, [{ runId: 'existing-native-run', issue: 91, status: 'cancelled' }]);
+  assert.equal(f.factory.status().runs.length, 0);
+  assert.ok(claim(f, input));
 });
 
 test('existing native reservations and incomplete ownership never become fresh subagent claims', (t) => {

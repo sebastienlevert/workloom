@@ -499,11 +499,13 @@ test('#267 local cleanup protects outside refs and untracked or ignored work in 
   assert.equal(git('rev-parse', 'refs/heads/main'), base);
 });
 
-function resetFixture({ cancelSettles = true, confirm = 'reset' } = {}) {
+function resetFixture(t, { cancelSettles = true, confirm = 'reset' } = {}) {
   const journal = memoryJournal();
+  const workspacePath = mkdtempSync(join(tmpdir(), 'workloom-native-reset-'));
+  t.after(() => rmSync(workspacePath, { recursive: true, force: true }));
   const states = new Map(), cancelled = [], confirmations = [], remoteReads = [];
   const sessionId = 'reset-fixture';
-  const session = { sessionId, getEvents: async () => [], rpc: { mode: { get: async () => 'interactive' } },
+  const session = { sessionId, workspacePath, getEvents: async () => [], rpc: { mode: { get: async () => 'interactive' } },
     workflow: {
       listRuns: async () => ({ runs: [...states.values()], omittedOlder: 0 }),
       getRun: async (id) => states.get(id),
@@ -577,8 +579,8 @@ function resetFixture({ cancelSettles = true, confirm = 'reset' } = {}) {
   return { journal, states, cancelled, confirmations, sessionId, target, prs, remoteReads, add, call, reset, makeController };
 }
 
-test('#272 reset stops owned runs, drops the pending batch and permits a new admission', async () => {
-  const fx = resetFixture();
+test('#272 reset stops owned runs, drops the pending batch and permits a new admission', async (t) => {
+  const fx = resetFixture(t);
   const batchId = digest([fx.sessionId, 'original']);
   const job = fx.add(42, 'running', { batchId });
   fx.add(44, 'halted');
@@ -616,8 +618,8 @@ test('#272 reset stops owned runs, drops the pending batch and permits a new adm
   assert.equal(fx.journal.read(`${v2IssueKey(job.scope)}:attempt-2:native`).repairItem.admission, 2);
 });
 
-test('#291 reset retires tracking without replaying uncertain effects and isolates a live writer', async () => {
-  const fx = resetFixture({ cancelSettles: false });
+test('#291 reset retires tracking without replaying uncertain effects and isolates a live writer', async (t) => {
+  const fx = resetFixture(t, { cancelSettles: false });
   const job = fx.add(42, 'running');
   const unsettled = fx.add(43, 'cancelled');
   deliveryLedger(fx.journal, unsettled.scope).reserve({ nodeId: 'pr43', operation: 'merge', authority: 'original' });
@@ -648,8 +650,8 @@ test('#291 reset retires tracking without replaying uncertain effects and isolat
   assert.deepEqual(fx.cancelled, [job.id]);
 });
 
-test('#272 reset preserves a verified open PR and fresh admission does not duplicate it', async () => {
-  const fx = resetFixture();
+test('#272 reset preserves a verified open PR and fresh admission does not duplicate it', async (t) => {
+  const fx = resetFixture(t);
   const job = fx.add(42, 'cancelled');
   const live = { number: 255, nodeId: 'old-pr', state: 'open', headSha: HEAD_SHA_1, baseSha: BASE_SHA,
     baseRef: job.scope.base, headRef: job.scope.branch, baseRepoFullName: job.scope.repository, headRepoFullName: job.scope.repository };
@@ -662,8 +664,8 @@ test('#272 reset preserves a verified open PR and fresh admission does not dupli
   assert.equal(fx.states.size, 1);
 });
 
-test('#272 repeating the same start command after reset selects a distinct destination', async () => {
-  const fx = resetFixture();
+test('#272 repeating the same start command after reset selects a distinct destination', async (t) => {
+  const fx = resetFixture(t);
   const start = async () => {
     const preview = await fx.call({ action: 'preflight', request: '42' });
     assert.equal(preview.status, 'ready');
@@ -679,14 +681,14 @@ test('#272 repeating the same start command after reset selects a distinct desti
   assert.equal(next.repairItem.admission, first.repairItem.admission + 1);
 });
 
-test('#291 decline and interruption cannot partially discard the confirmed roster', async () => {
-  const declined = resetFixture({ confirm: 'hold' });
+test('#291 decline and interruption cannot partially discard the confirmed roster', async (t) => {
+  const declined = resetFixture(t, { confirm: 'hold' });
   const keep = declined.add(42, 'running');
   await assert.rejects(declined.reset(), /not confirmed/);
   assert.equal(resetRunFence(declined.journal, keep.id), undefined);
   assert.deepEqual(declined.cancelled, []);
 
-  const fx = resetFixture();
+  const fx = resetFixture(t);
   const job = fx.add(42, 'cancelled');
   const claim = fx.journal.claim;
   fx.journal.claim = (key, value) => {
@@ -713,8 +715,8 @@ test('#291 decline and interruption cannot partially discard the confirmed roste
   assert.equal((await reconnected({ action: 'resume', continuationTarget: job.id })).status, 'reset');
 });
 
-test('#291 reset abandons an unacknowledged reservation and a late worker cannot start', async () => {
-  const fx = resetFixture();
+test('#291 reset abandons an unacknowledged reservation and a late worker cannot start', async (t) => {
+  const fx = resetFixture(t);
   const scope = makeScope({ ...fx.target, actor: 'alice', issue: 42 });
   const admission = { attempt: 1, request: { sessionId: fx.sessionId, id: 'lost-start' } };
   fx.journal.claim(`${v2IssueKey(scope)}:attempt-1:reserve`, { scope, admission, attempt: 1, version: 2 });
@@ -3347,8 +3349,7 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
 }
 
 function dependencyBatchFixture(t, selection, options = {}) {
-  const workspace = join(process.cwd(), `.factory-batch-fixture-${randomUUID()}`);
-  mkdirSync(workspace);
+  const workspace = mkdtempSync(join(tmpdir(), 'workloom-batch-fixture-'));
   let journal = openJournal(workspace);
   let controller, observation, authority, tip = BASE_SHA;
   const runs = new Map(), byIssue = new Map(), issues = options.issues ?? [227, 228, 229, 230, 231];
@@ -3563,7 +3564,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
     }),
   });
   const session = {
-    sessionId: 'batch-owner', getEvents: async () => options.eventLog?.full?.(events) ?? events,
+    sessionId: 'batch-owner', workspacePath: workspace, getEvents: async () => options.eventLog?.full?.(events) ?? events,
     rpc: { mode: { get: async () => 'autopilot' },
       ...(options.eventLog && { eventLog: { read: (args) => options.eventLog.read(events, args) } }) },
     capabilities: { ui: { elicitation: true } }, ui: { async elicitation(form) {

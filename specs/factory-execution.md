@@ -41,9 +41,10 @@
   `resume` or `--continue` reuses its identity, worktree, budget and endpoint.
   A lost write reply is reconciled, not blindly replayed. An explicit release
   can free a settled member without marking it delivered. `--reset --dry-run`
-  previews native jobs; confirmed reset fences only owned runs and preserves
-  issues, PRs, worktrees and history. Uncertain effects remain held. A native
-  batch advances on verified attributable merge, closure and settlement, not
+  previews native jobs only after verifying no active, pending or unknown
+  regular subagent owners. Confirmed reset fences fresh claims during native
+  abandonment and preserves issues, PRs, worktrees and history. Uncertain
+  effects remain held. A native batch advances on verified attributable merge, closure and settlement, not
   draft, green CI, or queue admission. See
   [reset implementation](https://github.com/sebastienlevert/workloom/blob/1379e8c2da44efd3940cfc78b2716c142b1148f5/com.github.copilot/extensions/factory-draft-runner/v2/reset.mjs).
 - **Project observability separately.** Regular subagent control records live

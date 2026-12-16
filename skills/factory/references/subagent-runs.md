@@ -96,6 +96,14 @@ can settle the original effect; a timeout, missing reply or idle turn cannot.
 Durable control state does not guarantee the host's in-memory agents survive
 a restart. A corrupt control record is not repaired from a log.
 
+`--reset` and `--reset --dry-run` hold while this session has active,
+pending or unverifiable regular subagent ownership. Use status or resume
+to reconcile the original owners. The native reset can abandon only its own
+tracking, after a clear preview and confirmed scope. While it changes native
+tracking, the exact roster fence prevents fresh subagent claims. If the
+fence remains unsettled, inspect the original reset rather than replaying
+it or bypassing the fence.
+
 Use the returned `report` for live and terminal updates. Record `progress`
 with a stable `observation` ID and bounded `code` (`waiting`, `revising`,
 `resumed` after same-attempt verification, `queued`, `capability-unavailable`,

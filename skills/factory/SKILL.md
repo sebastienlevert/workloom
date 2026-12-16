@@ -55,15 +55,18 @@ Never start, resume, or watch work from status.
 For other requests, resolve the exact repository, ordered issue references,
 selected endpoint and explicit finite limits.
 
-For an exact `/workloom:factory --reset` or `--reset --dry-run`, use only the
-packaged runner, with `{ "action": "preflight", "request": "<original arguments>" }`.
-Report the exact session-scoped job and batch preview. For a non-dry-run reset,
-call `dispatch` once with the unchanged `request` and the returned
-`intakeFingerprint`; the runner obtains confirmation for that roster. Report
-which runs were retired, which pending entries were dropped, and any holds.
-Distinguish discarded tracking from verified cancellation and any preserved
-PRs or unresolved effects. A confirmed reset disowns the roster; it is not
-a recovery attempt or proof that old effects settled.
+For an exact `/workloom:factory --reset` or `--reset --dry-run`, use the
+packaged runner's `{ "action": "preflight", "request": "<original arguments>" }`
+to check regular subagent ownership and preview eligible native jobs.
+Active, pending or unverifiable subagent owners hold the entire reset.
+Use status or resume in the original session to reconcile them; do not
+interpret a hold or missing runner as a completed reset. A dry run changes
+nothing. For a clear native preview, `dispatch` once with the unchanged
+request and `intakeFingerprint`; the runner confirms that roster and
+fences new subagent admissions until native reset settles. Report retired
+native jobs, dropped native entries, and any holds. Distinguish abandoned
+tracking from verified cancellation, preserved PRs and unresolved effects.
+A reset does not retire regular subagent history or prove old effects settled.
 Do not retry uncertain cancellation, change the issue queue elsewhere, remove
 project artifacts, or start replacement work.
 

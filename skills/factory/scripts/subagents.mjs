@@ -29,6 +29,7 @@ const nativeKey = (target) => {
 const batchMember = (target) => `v2:batch-member:${digest(`${target.host}/${target.repository}#${target.issue}`)}`;
 const runPrefix = 'event:';
 const rosterPrefix = 'roster:';
+const resetFenceReason = 'An exact native Factory reset is in progress or unsettled; reconcile it in the original session before admitting subagents.';
 const seqKey = (index) => String(index).padStart(6, '0');
 const idCompare = (a, b) => a.localeCompare(b);
 
@@ -451,20 +452,35 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
   const path = assertWorkspace(workspace);
   const records = openRecords(path, 'workloom-subagents-v1');
   const native = openRecords(path, 'workloom-draft-runner-v1');
-  const roster = () => sequence(records, rosterPrefix, [], (rows, entry) => {
-    assert(entry.version === 1 && entry.sessionId === sessionId && entry.capabilityProtocol === 1 &&
-      safeId(entry.id), 'Foreign or invalid Factory admission');
-    const prior = rows.find(({ id }) => id === entry.id);
-    if (entry.member) {
-      assert(prior?.request.selection === 'auto' && entry.source === prior.selectionSource &&
-        fingerprint(entry.receipt) && number(entry.member) && !prior.issues.includes(entry.member) &&
-        prior.issues.length < prior.request.limit, 'Foreign or stale auto selection');
-      prior.issues.push(entry.member);
-    } else {
-      assert(!prior, 'Duplicate original Factory admission');
-      rows.push(entry);
-    }
-  });
+  const roster = () => {
+    const snapshot = sequence(records, rosterPrefix, { runs: [], reset: null }, (state, entry) => {
+      assert(entry.version === 1 && entry.sessionId === sessionId && entry.capabilityProtocol === 1 &&
+        safeId(entry.id), 'Foreign or invalid Factory admission');
+      if (entry.reset !== undefined) {
+        assert(fingerprint(entry.id), 'Invalid native reset fence');
+        if (entry.reset === 'reserve') {
+          assert(!state.reset, 'Another native reset owns the roster fence');
+          state.reset = entry.id;
+        } else {
+          assert(entry.reset === 'release' && state.reset === entry.id, 'Foreign native reset release');
+          state.reset = null;
+        }
+        return;
+      }
+      assert(!state.reset, 'Subagent admission overlaps a native reset fence');
+      const prior = state.runs.find(({ id }) => id === entry.id);
+      if (entry.member) {
+        assert(prior?.request.selection === 'auto' && entry.source === prior.selectionSource &&
+          fingerprint(entry.receipt) && number(entry.member) && !prior.issues.includes(entry.member) &&
+          prior.issues.length < prior.request.limit, 'Foreign or stale auto selection');
+        prior.issues.push(entry.member);
+      } else {
+        assert(!prior, 'Duplicate original Factory admission');
+        state.runs.push(entry);
+      }
+    });
+    return { ...snapshot, value: snapshot.value.runs, reset: snapshot.value.reset };
+  };
   const readBinding = (id) => {
     assert(safeId(id), 'Exact Factory run ID is required');
     const binding = roster().value.find((row) => row.id === id);
@@ -474,6 +490,29 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
   const runRecords = (id) => openRecords(path, `workloom-subagents-${id}-v1`);
   const readState = (binding) => sequence(runRecords(binding.id), runPrefix, { items: new Map(), lastAt: binding.startedAt },
     (state, act, revision) => applyAction(binding, state, act, revision, true));
+
+  function inspectNativeReset(snapshot = roster()) {
+    if (snapshot.reset) return { status: 'blocked', reason: resetFenceReason };
+    const owners = [];
+    for (const binding of snapshot.value) {
+      const { selection, limit } = binding.request ?? {};
+      assert(['explicit', 'next', 'auto'].includes(selection) && Array.isArray(binding.issues) &&
+        binding.issues.length && binding.issues.every(number) &&
+        (selection !== 'auto' || number(limit) && binding.issues.length <= limit), 'Subagent admission cannot be verified');
+      const { items } = readState(binding).value;
+      const pending = binding.issues.filter((issue) => !items.has(issue));
+      const active = binding.issues.filter((issue) => items.has(issue) &&
+        !['draft', 'ready_pr', 'merged'].includes(items.get(issue).terminal));
+      const automatic = selection === 'auto' && binding.issues.length < limit;
+      if (pending.length || active.length || automatic) {
+        owners.push({ runId: binding.id, ...(active.length && { active: active.slice(0, 8) }),
+          ...(pending.length && { pending: pending.slice(0, 8) }), ...(automatic && { automatic }) });
+      }
+    }
+    return owners.length ? { status: 'blocked', owners: owners.slice(0, 8), ownerCount: owners.length,
+      reason: 'Regular subagent Factory ownership remains active, pending, or unsettled. Use Factory status or resume in the original session to reconcile it; no native jobs were changed.' } :
+      { status: 'clear', revision: snapshot.revision };
+  }
 
   function ownership(target, rows, historical = []) {
     try {
@@ -488,6 +527,7 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
 
   function preflight(input, currentRoster) {
     const request = normalizeFactoryStart(input.original, input.checkout);
+    if (currentRoster.reset) return { summary: { status: 'blocked', reason: resetFenceReason } };
     const issues = selectIssues(request, input.selected);
     assert(request.selection === 'explicit' || fingerprint(input.selectionSource) && fingerprint(input.selectionReceipt),
       'Verify the frozen Triage source and exact selected-issue receipt');
@@ -553,6 +593,22 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
   }
 
   return {
+    inspectNativeReset,
+    reserveNativeReset(revision, id) {
+      assert(fingerprint(id), 'Exact native reset fingerprint is required');
+      const snapshot = roster();
+      const inspected = inspectNativeReset(snapshot);
+      if (inspected.status !== 'clear') return inspected;
+      const record = { version: 1, sessionId, capabilityProtocol: 1, id };
+      // Share the atomic next roster entry with fresh and automatic claims.
+      if (revision !== snapshot.revision || !records.claimAtomic(snapshot.next, { ...record, reset: 'reserve' })) {
+        return { status: 'blocked', reason: 'Subagent ownership changed after preview; inspect the original session before resetting.' };
+      }
+      return { status: 'reserved', release() {
+        const current = roster();
+        return current.reset === id && records.claimAtomic(current.next, { ...record, reset: 'release' });
+      } };
+    },
     preflight(input) { return preflight(input, roster()).summary; },
     claim(input) {
       const snapshot = roster();
@@ -571,6 +627,7 @@ export function createSubagentFactory({ workspace, sessionId, readTarget = defau
     },
     selectNext(input) {
       const snapshot = roster();
+      if (snapshot.reset) return { status: 'held', reason: resetFenceReason };
       const binding = snapshot.value.find(({ id }) => id === input.runId);
       assert(binding, 'Factory run does not belong to this session');
       checkExpected(binding, input);

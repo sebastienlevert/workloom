@@ -174,6 +174,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
 
   const session = {
     ...human, sessionId: invoker.sessionId, rpc: { model, mode: { get: async () => mode }, eventLog },
+    workspacePath: path,
     workflow: {
       start: async (definition, options) => {
         assert.equal(definition, workflow);

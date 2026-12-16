@@ -1,4 +1,5 @@
 import { digest } from '../journal.mjs';
+import { createSubagentFactory } from '../../../../skills/factory/scripts/subagents.mjs';
 import { BatchHold, batchForMember, readBatchPosition } from './batch.mjs';
 import { readBaseIntegrations } from './base-integration.mjs';
 import { v2IssueKey, readDecision } from './decision.mjs';
@@ -17,6 +18,10 @@ const reservationKey = /^(v2:kickoff:[^:#]+#[1-9]\d*):attempt-([1-9]\d*):reserve
 const nativeKey = /^v2:kickoff:[^:#]+#[1-9]\d*(?::attempt-[1-9]\d*:native)?$/;
 const restartKey = /^v2:kickoff:[^:#]+#[1-9]\d*:start-over:[a-f0-9]{64}$/;
 const isV2Batch = (key) => /^v2:batch:[a-f0-9]{64}$/.test(key);
+const unknownSubagents = () => ({ status: 'blocked',
+  reason: 'Regular subagent ownership cannot be verified. Inspect the original session workspace before resetting; no native jobs were changed.' });
+const subagentHold = ({ reason, owners, ownerCount }) => ({ status: 'blocked', reason, retired: [], dropped: [],
+  held: [{ reason, ...(owners && { owners, ownerCount }) }] });
 
 async function nativeInventory(workflow, signal) {
   const runs = new Map();
@@ -118,7 +123,7 @@ export function createFactoryReset({ session, journal, confirm }) {
   const workflow = session.workflow;
   const sessionId = session.sessionId;
 
-  async function inspect(signal) {
+  async function inspect(signal, subagentRevision) {
     const inventory = await nativeInventory(workflow, signal);
     const entries = groupedJournal(journal);
     const runs = [], batches = [], restarts = [], held = [], effects = [];
@@ -198,8 +203,8 @@ export function createFactoryReset({ session, journal, confirm }) {
       repository: scope.repository, issue: scope.issue, runId, batchId, status,
     }));
     const fingerprint = digest([sessionId, ordinal, runs.map(({ key }) => key), refs.map(({ status: _status, ...ref }) => ref),
-      batches, restarts, held]);
-    return { fingerprint, ordinal, runs, refs, batches, restarts, held, effects };
+      batches, restarts, held, subagentRevision]);
+    return { fingerprint, ordinal, runs, refs, batches, restarts, held, effects, subagentRevision };
   }
 
   async function dispatch(preview, signal) {
@@ -210,7 +215,7 @@ export function createFactoryReset({ session, journal, confirm }) {
         catch { signal?.throwIfAborted(); }
       }
     }
-    const current = await inspect(signal);
+    const current = await inspect(signal, preview.subagentRevision);
     hold(current.fingerprint === preview.fingerprint, 'The reset roster changed before abandonment. No jobs were changed.');
     const attempts = Object.fromEntries(current.runs.map(({ key, runId, status }) => {
       const native = natives.get(runId);
@@ -253,6 +258,12 @@ export function createFactoryReset({ session, journal, confirm }) {
   }
 
   return async ({ signal, fingerprint, dryRun = false }) => {
+    let gate, subagents;
+    try {
+      gate = createSubagentFactory({ workspace: session.workspacePath, sessionId });
+      subagents = gate.inspectNativeReset();
+    } catch { return subagentHold(unknownSubagents()); }
+    if (subagents.status !== 'clear') return subagentHold(subagents);
     if (!dryRun && fingerprint) {
       const committed = resetReceipt(journal, sessionId, fingerprint);
       if (committed) {
@@ -261,9 +272,16 @@ export function createFactoryReset({ session, journal, confirm }) {
         return { ...committed, cancellation };
       }
     }
-    const preview = await inspect(signal);
+    const preview = await inspect(signal, subagents.revision);
+    try { subagents = gate.inspectNativeReset(); }
+    catch { return subagentHold(unknownSubagents()); }
+    if (subagents.status !== 'clear') return subagentHold(subagents);
+    if (subagents.revision !== preview.subagentRevision) {
+      return subagentHold({ reason: 'Subagent ownership changed during preview. Inspect the original session before resetting.' });
+    }
     const result = { status: 'preview', intakeFingerprint: preview.fingerprint, jobs: preview.refs, batches: preview.batches,
-      held: preview.held, effects: preview.effects, scope: 'Owned native Factory tracking in this session; no project artifacts are changed.' };
+      held: preview.held, effects: preview.effects,
+      scope: 'Owned native Factory tracking in this session; regular subagent history and project artifacts are preserved.' };
     if (fingerprint === undefined) return result;
     hold(!dryRun && fingerprint === preview.fingerprint, 'The reset roster changed after preview. No jobs were changed.');
     if (!preview.refs.length && !preview.batches.length && !preview.restarts.length) {
@@ -279,6 +297,15 @@ export function createFactoryReset({ session, journal, confirm }) {
     ]);
     hold(answer.state === 'answered' && answer.selection === 'reset', 'Factory reset was not confirmed. No jobs were changed.');
     signal?.throwIfAborted();
-    return dispatch(preview, signal);
+    let reservation;
+    try { reservation = gate.reserveNativeReset(preview.subagentRevision, preview.fingerprint); }
+    catch { return subagentHold(unknownSubagents()); }
+    if (reservation.status !== 'reserved') return subagentHold(reservation);
+    try { return await dispatch(preview, signal); }
+    finally {
+      let released;
+      try { released = reservation.release(); } catch { /* Do not release or repeat uncertain work. */ }
+      hold(released, 'Native reset may have changed jobs, but its original roster fence could not be released. Reconcile this reset in the original session without replaying it.');
+    }
   };
 }
