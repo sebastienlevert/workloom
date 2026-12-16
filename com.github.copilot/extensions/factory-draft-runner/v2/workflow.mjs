@@ -34,6 +34,7 @@ import { historicalReview, preparedReview, reviewIntentKey, reviewIntentPrefix a
 import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
 import { createReality, PlanDiscoveryError } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
+import { safeReviewDetail, validationForReview } from './review-evidence.mjs';
 import { createPlanReview, PlanHold } from './plan.mjs';
 import { digest, journalRecordFits } from '../journal.mjs';
 import {
@@ -1858,7 +1859,7 @@ export function defineAutonomousWorkflow({
         { statusLabel: existingPr ? 'Reusing open PR' : 'Worktree ready', elapsedMs: now() - discoverStart }
       );
 
-      async function runCandidatePanel({ labelPrefix, plan, prObj, headSha, baseSha, diff, lenses, history, reviewScope, dispatch, index }) {
+      async function runCandidatePanel({ labelPrefix, plan, prObj, headSha, baseSha, diff, lenses, history, reviewScope, dispatch, index, validation }) {
         ctx.phase('Review');
         const cfg = phaseCfg('review');
         const started = now();
@@ -1926,6 +1927,7 @@ export function defineAutonomousWorkflow({
               sectionReview,
               inlineContext,
               pagedEvidence: versioned,
+              validation,
             });
             let normalized;
             let newFindings = [];
@@ -3501,7 +3503,7 @@ export function defineAutonomousWorkflow({
           panel = await runCandidatePanel({
             labelPrefix: item ? `v2:review:panel-${itemEvidence.panels.at(-1).sequence}:${headSha}` : `v2:review:iter-${iter}`,
             plan: acceptedPlan, prObj: pr, headSha, baseSha, diff, lenses: reviewLenses, history: reviewHistory,
-            reviewScope: panelScope, dispatch: currentPanel, index,
+            reviewScope: panelScope, dispatch: currentPanel, index, validation: validationForReview(validation, headSha, baseSha),
           });
           if (item) refreshEvidence();
           if (panel.hold) candidateHold(panel.hold);
@@ -3599,7 +3601,11 @@ export function defineAutonomousWorkflow({
         })();
         // Reviewers who saw the private Plan cannot author public prose, even indirectly.
         const privateReview = Boolean(acceptedPlan);
-        const detail = (text) => privateReview ? 'Details retained in the private review evidence.' : text;
+        const privateReviewEvidence = [acceptedPlan, planReview.handoff?.open, planReview.handoff?.reviewGaps, ...reviewHistory];
+        const detail = (text) => privateReview
+          ? safeReviewDetail(text, privateReviewEvidence) ??
+            'Details retained in the private review evidence.'
+          : text;
         const reviewLines = [
           `## Factory v2 Independent Review (head \`${headSha}\`, base \`${baseSha}\`)`,
           ...(item ? [`Scope: ${panelScope?.mode ?? baseline?.mode}.`] : []),
