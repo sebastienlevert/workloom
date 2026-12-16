@@ -398,6 +398,7 @@ export function selectFactoryPhase(config, phase, { capabilities, escalate = fal
     phase, model: selected.model,
     reasoningEffort: escalate ? selected.escalationEffort : selected.reasoningEffort,
     configFingerprint: profile.configFingerprint, capabilitiesChecked: true,
+    ...(profile.modelSelections?.[phase] && { family: profile.modelSelections[phase].family }),
   };
 }
 

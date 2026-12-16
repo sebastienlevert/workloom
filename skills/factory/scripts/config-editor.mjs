@@ -111,6 +111,7 @@ export function configureFactory({ action, scope, patch = {}, expectedRevision, 
     const bundled = readFactoryConfig();
     const global = scope === 'repository' ? readGlobalProfile(homeDirectory) : undefined;
     const inherited = global ? mergeSettings(bundled, JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(global))) : bundled;
+    validateFactoryConfig(inherited);
     return { scope, destination: label, revision, config: scope === 'global' ? mergeSettings(bundled, value) :
       value ?? { version: 1, phases: {} }, inherited, ...(value && { stored: value }) };
   }

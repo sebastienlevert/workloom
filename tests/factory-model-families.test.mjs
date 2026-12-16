@@ -50,6 +50,8 @@ test('#187 families resolve deterministically from compatible advertised models'
   const incompatible = structuredClone(config);
   incompatible.phases.planning.escalationEffort = 'max';
   assert.throws(() => resolveFactoryProfile(incompatible, native), /planning: family claude has no compatible/);
+  const ambiguous = { models: [...native.models, model('claude-opus-5.5')] };
+  assert.throws(() => resolveFactoryProfile(config, ambiguous), /planning: family claude has an ambiguous model/);
 });
 
 test('#187 global, personal and repository settings merge per field with explicit precedence', (t) => {
@@ -129,6 +131,7 @@ test('#187 configuration editor previews and applies only confirmed revisions', 
   const inspected = configureFactory({ action: 'inspect', scope: 'global', homeDirectory: () => home });
   assert.equal(inspected.stored.phases.planning.model, undefined);
   assert.equal(inspected.config.phases.planning.model, readFactoryConfig().phases.planning.model);
+  assert.equal(inspected.inherited.phases.planning.model, readFactoryConfig().phases.planning.model);
   const schema = factoryConfigSchema(catalog([model('claude-opus-5.5')]));
   assert.ok(schema.settings.some(({ path, options }) => path === 'phases.planning.model' && options.includes('claude')));
   const dynamic = factoryConfigSchema({}, { version: 1, phases: {}, custom: { newSetting: true } });
