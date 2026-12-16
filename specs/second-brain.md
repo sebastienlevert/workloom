@@ -27,10 +27,12 @@
   data, not message dispatch or participant/session control. The
   [guide](https://github.com/sebastienlevert/workloom/blob/1379e8c2da44efd3940cfc78b2716c142b1148f5/docs/second-brain.md)
   owns request fields, status codes and examples.
-- **Optional context.** Eligible callers opt in and share bounded references.
-  Read-only workers can propose writes, not acquire permission to execute them.
-  Store absence does not block ordinary Factory work. Collection content and
-  producer metadata do not establish delivery or tool authority.
+- **Optional context.** All bundled skills reference
+  [Workloom Communicate](../skills/communicate/SKILL.md) for consulting records
+  and leaving deliberate handoffs. Eligible callers opt in and share bounded
+  references. Read-only workers can propose writes, not acquire permission to
+  execute them. Store absence does not block ordinary skill work. Collection
+  content and producer metadata do not establish delivery or tool authority.
 
 ## Verification and limits
 

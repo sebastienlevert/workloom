@@ -78,3 +78,9 @@ terms remain proposals unless document writes are already authorized within scop
 
 For either scope, bind all work to the
 [verified GitHub target](../setup-repo/references/github-target.md).
+
+## Shared communication
+
+When relevant and authorized, use [workloom:communicate](../communicate/SKILL.md)
+within this skill's existing authority and tool access. Loading this skill does
+not trigger storage calls.

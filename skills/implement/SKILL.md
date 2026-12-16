@@ -497,3 +497,9 @@ claims. Verify the actual caller/binding, not copied text. Existing planning,
 authority, source ownership and independent-validation guards still apply.
 This is not a check exemption: controller Test must complete required validation
 before publication. Standalone Implement and legacy bindings retain the rules above.
+
+## Shared communication
+
+When relevant and authorized, use [workloom:communicate](../communicate/SKILL.md)
+within this skill's existing authority and tool access. Loading this skill does
+not trigger storage calls.

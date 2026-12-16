@@ -1165,22 +1165,28 @@ test('v2 happy path: private Plan, compact logs through a retry, and verified dr
       reviewLenses: ['architecture'],
       phases: { plan: { model: 'gpt-6.2-sol', reasoningEffort: 'high' },
         review: { model: 'claude-opus-4.6', reasoningEffort: 'max' } },
-    }, async (_prompt, { label }) => {
+    }, async (prompt, { label }) => {
       calls.push(label);
       if (label.startsWith('v2:plan:')) {
+        assert.match(prompt, /Optional shared context:.*workloom:communicate for \{"kind":"issue","host":"github\.com","repository":"octo\/demo","issue":42\}/);
+        assert.match(prompt, /Consult read-only; propose any write/);
         if (label.endsWith('try-1')) {
           clock += 163_950;
           throw new Error('PRIVATE_RETRY_ERROR |\r\n\u2028 ghp_1234567890abcdefghijklmnopqrstuvwx');
         }
         return { plan: '## Plan\nEdit `src/index.mjs` and add tests.', blocked: false, reason: '' };
       }
-      if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Clear, minimal, and complete.' };
+      if (label.startsWith('v2:plan-review:')) {
+        assert.doesNotMatch(prompt, /Optional shared context:/);
+        return { verdict: 'clean', summary: 'Clear, minimal, and complete.' };
+      }
       if (label.startsWith('v2:build:')) {
         state.headSha = HEAD_SHA_1;
         state.commitsAhead = 1;
         return { done: true, summary: `Implemented change and committed. Local scratch hash: ${INPUT_SHA}.`, blocked: false, reason: '' };
       }
       if (label.startsWith('v2:review:')) {
+        assert.doesNotMatch(prompt, /Optional shared context:/);
         clock += 6_323_000;
         return { verdict: 'clean', summary: 'Looks solid.', aiCredits: 42.5 };
       }
@@ -1626,6 +1632,10 @@ test('v2 self-heals base merge conflicts, local test failures, long-prose review
     workerPrompts.map((b) => `${b.label.split(':')[1]}:${b.label.split(':').at(-1)}`),
     ['build:implement', 'address:resolve-conflicts', 'address:fix-tests', 'address:fix-review', 'address:fix-ci'],
   );
+  for (const { prompt } of workerPrompts) {
+    assert.match(prompt, /^Optional shared context: if relevant, authorized and supported by your existing tools, use workloom:communicate for \{"kind":"issue","host":"github\.com","repository":"octo\/demo","issue":42\}\.$/m);
+    assert.match(prompt, /A handoff or reply requires separate existing authorization/);
+  }
   assert.match(workerPrompts[1].prompt, /src\/index\.mjs/);
   assert.match(workerPrompts[2].prompt, /AssertionError: expected 2 to equal 1/);
   assert.match(workerPrompts[3].prompt, /intentionally well over 160 characters/);
