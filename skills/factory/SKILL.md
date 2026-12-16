@@ -67,6 +67,9 @@ fences new subagent admissions until native reset settles. Report retired
 native jobs, dropped native entries, and any holds. Distinguish abandoned
 tracking from verified cancellation, preserved PRs and unresolved effects.
 A reset does not retire regular subagent history or prove old effects settled.
+A verified quiescent blocker does not itself hold native reset or count as
+delivery. To resume that issue after its blocker clears, reopen the exact
+item with current evidence and bind a fresh start to the original owner.
 Do not retry uncertain cancellation, change the issue queue elsewhere, remove
 project artifacts, or start replacement work.
 
@@ -574,8 +577,9 @@ For automatic mode, use this sequence:
    mode, for one current eligible issue. Pass frozen criteria/source, finite
    candidate bound and admitted/completed exclusions. Require its schemaVersion
    1 ready receipt with complete or proven-prefix coverage. Pass all admitted
-   and completed exclusions. Empty complete selection ends new admission, not
-   unfinished workers; finish only after all admitted items settle. Blocked/
+   and completed exclusions. Record verified complete exhaustion with
+   `closeSelection` on the original automatic run. This ends new admission,
+   not unfinished workers; finish only after all admitted items settle. Blocked/
    unknown/truncated evidence pauses admission; admitted-prerequisite waits
    are not invented exhaustion.
    A recommendation of several issues is not a pre-authorized pending queue.

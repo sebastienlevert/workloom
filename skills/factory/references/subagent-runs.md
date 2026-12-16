@@ -36,6 +36,10 @@ coordinator receipts. Only the bound coordinator applies its phase receipts.
    same `selectionSource` and confirmed capacity, with the original
    `runId`, `sessionId`, `protocol`, `owner` (root session ID), selected
    `issue` and `selectionReceipt`. Do not cache a future automatic queue.
+   Record verified exhaustion with `closeSelection` using the same owner,
+   session, run, protocol and source, the exact new `selectionReceipt`, and
+   `outcome: "empty"`, `coverage: "complete"`. This closes selection, not
+   admitted work or its original recovery authority.
 3. **`record`:** Every call carries `runId`, `sessionId`, `protocol` (the
    original capability pin), numeric `issue`, `slot`, `generation`, and
    `owner` (parent session ID for item/coordinator records; exact coordinator
@@ -78,7 +82,9 @@ coordinator receipts. Only the bound coordinator applies its phase receipts.
    The parent verifies the selected outcome separately; record `terminal`
    with the digest of that evidence and `code: "draft"`, `"ready_pr"`,
    `"merged"` or `"blocked"`. A queue entry or idle agent is not a terminal
-   merge. Unknown outcome or cleanup retains the slot.
+   merge. Unknown outcome or cleanup retains the slot. A verified blocked
+   result records quiescence, not delivery; it keeps the original item and
+   does not advance the batch.
 
 ## Status, recovery and reporting
 
@@ -96,13 +102,27 @@ can settle the original effect; a timeout, missing reply or idle turn cannot.
 Durable control state does not guarantee the host's in-memory agents survive
 a restart. A corrupt control record is not repaired from a log.
 
+For a quiescent blocker, `resume` returns the exact item and `blocker`
+receipt instead of treating it as missing. After independently resolving the
+blocker and verifying live candidate and ownership, the original parent
+records `reopen` with the returned `blocker`, exact `headSha`/`baseSha`, fresh
+`evidence` digest and, if already launched, `native` observation of the
+same idle coordinator (`agentId`, `handoff`, `model`, `status`, and effective
+effort where observed). A known missing handle is a hold, not permission to
+replace its owner. Reopening retains budget, PR, previous effects and slot.
+For an existing coordinator, record a new `starting` and `running` using a
+fresh `start` and the reopening evidence. Do not send an old start or replay
+an earlier effect. Where no coordinator ever launched, use the normal first
+launch after verifying the original no-effect disposition.
+
 `--reset` and `--reset --dry-run` hold while this session has active,
-pending or unverifiable regular subagent ownership. Use status or resume
-to reconcile the original owners. The native reset can abandon only its own
-tracking, after a clear preview and confirmed scope. While it changes native
-tracking, the exact roster fence prevents fresh subagent claims. If the
-fence remains unsettled, inspect the original reset rather than replaying
-it or bypassing the fence.
+pending or unverifiable regular subagent ownership. Verified quiescence
+does not require a successful delivery. Closed auto selection with all
+known items settled does not hold reset. Native reset can abandon only its
+own tracking after a clear preview and confirmed scope, preserving regular
+history and recovery. Reset and reopen share the exact roster fence with
+fresh claims. If a fence remains unsettled, inspect the original owner
+rather than replaying the operation or bypassing the fence.
 
 Use the returned `report` for live and terminal updates. Record `progress`
 with a stable `observation` ID and bounded `code` (`waiting`, `revising`,

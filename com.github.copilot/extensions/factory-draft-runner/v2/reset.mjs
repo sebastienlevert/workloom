@@ -20,8 +20,8 @@ const restartKey = /^v2:kickoff:[^:#]+#[1-9]\d*:start-over:[a-f0-9]{64}$/;
 const isV2Batch = (key) => /^v2:batch:[a-f0-9]{64}$/.test(key);
 const unknownSubagents = () => ({ status: 'blocked',
   reason: 'Regular subagent ownership cannot be verified. Inspect the original session workspace before resetting; no native jobs were changed.' });
-const subagentHold = ({ reason, owners, ownerCount }) => ({ status: 'blocked', reason, retired: [], dropped: [],
-  held: [{ reason, ...(owners && { owners, ownerCount }) }] });
+const subagentHold = ({ reason, owners, ownerCount, fence }) => ({ status: 'blocked', reason, retired: [], dropped: [],
+  held: [{ reason, ...(owners && { owners, ownerCount }), ...(fence && { fence }) }] });
 
 async function nativeInventory(workflow, signal) {
   const runs = new Map();

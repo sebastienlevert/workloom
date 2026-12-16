@@ -207,6 +207,102 @@ test('native-only reset fences fresh claims during cancellation and releases the
   assert.ok(claim(f, input));
 });
 
+test('complete auto exhaustion permits native reset for a quiescent blocker without losing the original item', async (t) => {
+  const f = fixture(t);
+  const runId = claim(f, args('org/project --auto --limit 3', { selected: [30], selectionSource: proof, selectionReceipt: proof }));
+  const item = member(runId);
+  admit(f, item);
+  f.factory.record({ ...item, owner: sessionId, kind: 'terminal', code: 'blocked', evidence: proof });
+  const native = nativeResetFixture(f);
+  const earlier = await native.preview();
+  assert.equal(earlier.status, 'blocked');
+  assert.deepEqual(earlier.held[0].owners, [{ runId, automatic: true }]);
+  const closure = { ...item, owner: sessionId, selectionSource: proof, selectionReceipt: digest('complete empty Triage') };
+  assert.throws(() => f.factory.closeSelection({ ...closure, outcome: 'empty', coverage: 'bounded' }), /complete exhaustion/);
+  assert.throws(() => f.factory.closeSelection({ ...closure, selectionReceipt: proof, outcome: 'empty', coverage: 'complete' }),
+    /new receipt/);
+  const closed = spawnSync(process.execPath, [cli, 'closeSelection'], {
+    input: JSON.stringify({ ...closure, workspace: f.workspace, outcome: 'empty', coverage: 'complete' }), encoding: 'utf8',
+  });
+  assert.equal(closed.status, 0, closed.stderr);
+  assert.equal(JSON.parse(closed.stdout).status, 'closed');
+  assert.throws(() => f.factory.selectNext({ ...closure, issue: 31 }), /original automatic selection/);
+  const preview = await native.preview();
+  assert.equal((await native.reset(preview.intakeFingerprint)).status, 'reset');
+  assert.equal(f.factory.status({ target: runId }).selection, 'exhausted');
+  const { blocker } = f.factory.resume({ target: runId }).items[0];
+  assert.equal(f.factory.record({ ...item, owner: sessionId, kind: 'reopen', blocker, baseSha, headSha: baseSha,
+    evidence: digest('original blocker cleared without a launched agent') }).status, 'recorded');
+  assert.equal(f.factory.status({ target: runId }).selection, 'exhausted');
+});
+
+function quiescentRecovery(f) {
+  const item = member(claim(f));
+  admit(f, item);
+  const coordinator = handoff(f.factory, item, 'coordinator');
+  const worker = handoff(f.factory, item, 'implementation', coordinator.agentId, { executor: coordinator.agentId });
+  const write = { ...worker, kind: 'intent', effect: 'source', effectId: 'original-write' };
+  f.factory.record(write);
+  assert.throws(() => settle(f, worker), /pending effects/);
+  assert.equal(f.factory.inspectNativeReset().status, 'blocked');
+  assert.equal(f.factory.resume({ target: item.runId }).items[0].status, 'held');
+  f.factory.record({ ...worker, kind: 'effect-settled', effectId: write.effectId, outcome: 'verified-no-effect', receipt: proof });
+  settle(f, worker);
+  settle(f, coordinator);
+  f.factory.record({ ...item, owner: sessionId, kind: 'terminal', code: 'blocked', evidence: proof });
+  assert.equal(f.factory.inspectNativeReset().status, 'clear');
+  assert.equal(f.factory.resume({ target: item.runId }).items[0].status, 'held');
+  const native = observe(coordinator);
+  const resume = f.factory.resume({ target: item.runId, agents: [native] }).items[0];
+  assert.equal(resume.status, 'recoverable');
+  return { item, coordinator, reopen: { ...item, owner: sessionId, kind: 'reopen', blocker: resume.blocker,
+    headSha: resume.headSha, baseSha: resume.baseSha, evidence: digest('current eligibility and exact clean checkout'), native } };
+}
+
+test('a quiescent blocker renews only the original coordinator and cannot replay a start or write', (t) => {
+  const f = fixture(t);
+  const { item, coordinator, reopen } = quiescentRecovery(f);
+  for (const change of [{ blocker: proof }, { headSha }, { evidence: proof }, { native: { ...reopen.native, agentId: 'wrong' } }]) {
+    assert.throws(() => f.factory.record({ ...reopen, ...change }), /exact blocked item|same live/);
+  }
+  const result = f.factory.record(reopen);
+  assert.equal(result.agentId, coordinator.agentId);
+  assert.equal(result.handoff, coordinator.handoff);
+  assert.throws(() => f.factory.record(reopen), /blocked item/);
+  assert.throws(() => f.factory.record({ ...coordinator, kind: 'starting', evidence: reopen.evidence }), /fresh separate start/);
+  const fresh = { ...coordinator, start: 'original-coordinator-continued' };
+  f.factory.record({ ...fresh, kind: 'starting', evidence: reopen.evidence });
+  f.factory.record({ ...fresh, kind: 'running', receipt: proof });
+  const worker = handoff(f.factory, item, 'implementation', coordinator.agentId, { executor: coordinator.agentId, phaseGeneration: 2 });
+  assert.throws(() => f.factory.record({ ...worker, kind: 'intent', effect: 'source', effectId: 'original-write' }), /pending/);
+  assert.equal(f.factory.status({ target: item.runId }).runId, item.runId);
+  assert.equal(f.factory.inspectNativeReset().status, 'blocked');
+});
+
+test('native reset and reopening the same quiescent item cannot both win the roster fence', async (t) => {
+  for (const winner of ['native reset', 'same-item recovery']) {
+    await t.test(winner, async (nested) => {
+      const f = fixture(nested);
+      const { item, reopen } = quiescentRecovery(f);
+      let recovered;
+      const attempt = () => { recovered = f.factory.record(reopen); };
+      const native = nativeResetFixture(f, winner === 'native reset' ? { duringCancel: attempt } : { duringConfirm: attempt });
+      const preview = await native.preview();
+      const reset = await native.reset(preview.intakeFingerprint);
+      if (winner === 'native reset') {
+        assert.equal(reset.status, 'reset');
+        assert.match(recovered.reason, /native Factory reset is in progress/);
+        assert.equal(f.factory.status({ target: item.runId }).items[0].event.state, 'blocked');
+        assert.equal(f.factory.record(reopen).status, 'recorded');
+      } else {
+        assert.equal(recovered.status, 'recorded');
+        assert.equal(reset.status, 'blocked');
+        assert.deepEqual(native.actions, ['confirmed']);
+      }
+    });
+  }
+});
+
 test('existing native reservations and incomplete ownership never become fresh subagent claims', (t) => {
   const f = fixture(t);
   const native = openRecords(f.workspace, 'workloom-draft-runner-v1');
