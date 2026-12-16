@@ -207,8 +207,9 @@ the same file after resume. Version 1 entries have `eventId`, `runId`, `host`,
 `endpoint`, `corrections`, `featureElapsedMs`, and when known phase/attempt,
 phase elapsed, model/effort provenance, verified links and usage. Ledger
 projection version 3 also exposes the opaque resolution subject. Replay
-preserves the original JSONL projection of versionless, version 1, and
-version 2 ledger records, and accepts already-committed version 2 resolutions.
+preserves the original JSONL bytes for versionless and version 1 ledgers and
+both historical version 2 encodings. Either version 2 resolution format is
+accepted only on replay. The JSONL file never supplies control facts.
 For example:
 
 ```json

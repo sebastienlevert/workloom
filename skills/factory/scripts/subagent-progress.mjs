@@ -63,18 +63,23 @@ export function safeUsage(value, time) {
     asOf: value.asOf, nanoAiu: value.nanoAiu, aic: value.nanoAiu / 1e9 };
 }
 
+const priorLogProjection = new WeakMap();
+
 export function projectProgress(binding, item, { id, kind, at, code, phase, attempt, model, phaseStart, links, usage, prerequisite, blocker }) {
   const carried = isProgressBlocker(blocker?.code) ? blocker : undefined;
   const [detail, next] = reason[carried?.code ?? code] ?? reason['evidence-missing'];
   const needed = carried?.prerequisite ?? prerequisite;
-  return { version: 1, eventId: `${binding.id}:${id}`, runId: binding.id, host: binding.host, repository: binding.repository,
+  const event = { version: 1, eventId: `${binding.id}:${id}`, runId: binding.id, host: binding.host, repository: binding.repository,
     issue: item.issue, issueUrl: `${githubRoot(binding)}/issues/${item.issue}`, timestamp: new Date(at).toISOString(),
     type: kind, state: code, detail, next, endpoint: binding.endpoint, corrections: item.corrections,
     featureElapsedMs: Math.max(0, at - item.startedAt),
     ...(phase && { phase, attempt, phaseElapsedMs: Math.max(0, at - phaseStart) }),
     ...(model && { model }), ...(links && { links: { ...links } }), ...(needed && { prerequisite: needed }),
     ...(carried && { blocker: { code: carried.code, phase: carried.phase, attempt: carried.attempt,
-      ...(carried.resolution && { resolution: carried.resolution }) } }), usage: safeUsage(usage, at) };
+      ...(carried.projection === 3 && { resolution: carried.resolution }) } }), usage: safeUsage(usage, at) };
+  if (carried?.projection === 2) priorLogProjection.set(event,
+    { ...event, blocker: { ...event.blocker, resolution: carried.resolution } });
+  return event;
 }
 
 export function formatSubagentProgress(event) {
@@ -108,7 +113,9 @@ export function flushSubagentLog(directory, fileName, events) {
     lockPath = `${path}.lock`;
     lock = openSync(lockPath, 'wx', 0o600);
     writeFileSync(lock, events[0]?.runId ?? '');
-    const expected = Buffer.from(events.map((event) => `${JSON.stringify(event)}\n`).join(''));
+    const encode = (event) => Buffer.from(`${JSON.stringify(event)}\n`);
+    const rows = events.map((event) => [encode(event), priorLogProjection.has(event) ? encode(priorLogProjection.get(event)) : null]);
+    const expected = Buffer.concat(rows.map(([row]) => row));
     assert(expected.length <= maxBytes);
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) {
@@ -126,12 +133,30 @@ export function flushSubagentLog(directory, fileName, events) {
         assert(got > 0);
         n += got;
       }
-      // Only our exact durable prefix, including a torn last record, may be repaired.
-      assert(actual.length <= expected.length && actual.equals(expected.subarray(0, actual.length)));
-      while (n < expected.length) {
-        const wrote = writeSync(fd, expected, n, expected.length - n, n);
+      // Both draft v2 encodings used the same ledger marker. Match only byte-exact
+      // projections derived from that ledger; the log never supplies control facts.
+      let offset = 0;
+      const suffix = [];
+      for (const [canonical, alternate] of rows) {
+        if (offset >= n) {
+          suffix.push(canonical);
+          continue;
+        }
+        const remaining = n - offset;
+        const matches = (row) => row && actual.subarray(offset, offset + row.length)
+          .equals(row.subarray(0, Math.min(remaining, row.length)));
+        const row = matches(canonical) ? canonical : matches(alternate) ? alternate : null;
+        assert(row);
+        if (remaining < row.length) suffix.push(row.subarray(remaining));
+        offset += row.length;
+      }
+      assert(offset >= n && n + suffix.reduce((size, row) => size + row.length, 0) <= maxBytes);
+      const append = Buffer.concat(suffix);
+      let written = 0;
+      while (written < append.length) {
+        const wrote = writeSync(fd, append, written, append.length - written, n + written);
         assert(wrote > 0);
-        n += wrote;
+        written += wrote;
       }
     }
     fsyncSync(fd);

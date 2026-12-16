@@ -875,32 +875,37 @@ test('versionless and version 1 terminal events keep their original JSONL prefix
   });
 });
 
-test('projection v2 blocker observations and resolutions replay without changing the existing log', (t) => {
-  const f = fixture(t);
+test('both projection v2 draft encodings replay without changing the existing log', async (t) => {
+  for (const withSubject of [false, true]) await t.test(withSubject ? 'opaque subject' : 'observation ID', (nested) => {
+  const f = fixture(nested);
   const item = member(claim(f));
   admit(f, item);
   const coordinator = handoff(f.factory, item, 'coordinator');
   const wait = f.factory.record({ ...coordinator, kind: 'progress', observation: 'before', code: 'waiting' });
   const log = join(f.logs, wait.logging.fileName);
   const records = openRecords(f.workspace, `workloom-subagents-${item.runId}-v1`);
-  function legacy(action) {
+  function legacy(action, alternate = false) {
     const revision = records.keysWithPrefix('event:').length;
     assert.ok(records.claimAtomic(`event:${String(revision).padStart(6, '0')}`,
       { ...coordinator, ...action, blockerProjection: 2, at: f.setup.now() }));
     const { event } = createSubagentFactory(f.setup).status({ target: item.runId }).items[0];
-    appendFileSync(log, `${JSON.stringify(event)}\n`);
-    return { revision, event };
+    const subject = digest([item.runId, item.issue, item.slot, item.generation, coordinator.attempt, action.observation, revision]);
+    const logged = alternate ? { ...event, blocker: { ...event.blocker, resolution: { revision, subject } } } : event;
+    appendFileSync(log, `${JSON.stringify(logged)}\n`);
+    return { revision, event, subject };
   }
-  const { revision, event } = legacy({ kind: 'progress', observation: 'old-format', code: 'validation-failed',
-    prerequisite: 'validation' });
+  const { revision, event, subject } = legacy({ kind: 'progress', observation: 'old-format', code: 'validation-failed',
+    prerequisite: 'validation' }, withSubject);
   assert.deepEqual(event.blocker, { code: 'validation-failed', phase: 'coordinator', attempt: coordinator.attempt });
-  const resolved = legacy({ kind: 'blocker-resolved', observation: 'old-format', code: 'validation-failed',
+  const resolved = legacy({ kind: 'blocker-resolved', ...(withSubject ? { blockerSubject: subject } : { observation: 'old-format' }),
+    code: 'validation-failed',
     blockerRevision: revision, prerequisite: 'validation', headSha: baseSha, baseSha, outcome: 'verified', receipt: proof });
   assert.equal(resolved.event.blocker, undefined);
   const prefix = readFileSync(log, 'utf8');
   const next = createSubagentFactory(f.setup).record({ ...coordinator, kind: 'progress', observation: 'after', code: 'waiting' });
   assert.equal(next.logging.status, 'written');
   assert.ok(readFileSync(log, 'utf8').startsWith(prefix));
+  });
 });
 
 test('verified torn JSONL data is repaired without replaying progress or adding cumulative usage twice', (t) => {

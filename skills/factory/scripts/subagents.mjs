@@ -197,7 +197,7 @@ function clearProgressBlockers(item, matches = () => true) {
 function retainedBlocker(item, projection) {
   // Replay accumulates facts independently of the projection chosen for each historical event.
   const fact = [...(item.progressFacts?.values() ?? [])].at(-1);
-  return projection === 3 && fact ? { ...fact, resolution: { revision: fact.revision, subject: fact.subject } } : fact;
+  return fact && { ...fact, resolution: { revision: fact.revision, subject: fact.subject }, projection };
 }
 
 function retireProgressFacts(item, matches) {
@@ -431,7 +431,7 @@ function applyAction(binding, state, act, id, replay = false) {
             break;
           case 'blocker-resolved': {
             const fact = item.progressFacts?.get(act.blockerRevision);
-            const legacy = replay && act.blockerProjection === 2;
+            const legacy = replay && act.blockerProjection === 2 && act.blockerSubject === undefined;
             assert(phase.status === 'running' && fact && fact.code !== 'effect-unknown' &&
               (legacy ? fact.observation === act.observation : fact.subject === act.blockerSubject) && fact.code === act.code &&
               fact.phase === phase.role && fact.lens === phase.lens &&
