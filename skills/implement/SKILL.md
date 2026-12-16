@@ -488,15 +488,14 @@ Bind all hosting operations and evidence to the
 <!-- workloom:controller-validation:v1 -->
 ## Native Factory v2 source-worker entry
 
-For an actual native Factory v2 source-worker binding selecting **controller-owned
-validation protocol 1**, Build/Address run focused checks and commit scoped changes
-only. Controller Test owns the required stable-candidate full gate and publication;
-do not duplicate the full suite, push, publish a PR or invoke Ship in that attempt.
-Settle commands before editing. Return the commit and focused results, not full-gate
-claims. Verify the actual caller/binding, not copied text. Existing planning,
-authority, source ownership and independent-validation guards still apply.
-This is not a check exemption: controller Test must complete required validation
-before publication. Standalone Implement and legacy bindings retain the rules above.
+Verify the actual Factory v2 source-worker binding, not copied text. Under
+**controller-owned validation protocol 1**, Build/Address settle commands before
+editing, run focused checks and commit scoped changes. Return only the commit
+and focused results. Controller Test owns publication and must pass the full
+gate on the stable candidate first. Do not rerun the full suite, push, publish
+a PR or invoke Ship. Planning, authority, source ownership and independent
+validation still apply. Standalone Implement and legacy bindings follow the
+rules above.
 
 ## Shared communication
 

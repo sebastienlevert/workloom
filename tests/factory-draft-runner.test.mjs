@@ -5073,6 +5073,28 @@ test('prior authoring handoffs match the exact owner pin while resumed prompts k
     /Pinned owning skills changed/);
 });
 
+test('pinned owners accept only the exact communication addition without changing historical prompts', () => {
+  const packaged = readFileSync(new URL('../skills/triage/SKILL.md', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  const addition = packaged.slice(packaged.indexOf('\n## Shared communication\n'));
+  for (const newline of ['\n', '\r\n']) {
+    const prior = { triage: `Original owner.${newline}` };
+    const footer = addition.replaceAll('\n', newline);
+    const live = { triage: prior.triage + footer };
+    assert.deepEqual(pinnedOwnerInstructions(live, digest(live), false), live);
+    assert.deepEqual(pinnedOwnerInstructions(live, digest(prior), false), prior);
+
+    const withHostGuide = `${prior.triage}${newline}<!-- workloom:github-target:v1 -->${newline}Host guide.${newline}`;
+    const clean = { triage: withHostGuide + footer };
+    assert.deepEqual(pinnedOwnerInstructions(clean, digest(prior), true), prior);
+    for (const altered of [footer.replace('does', 'may'), footer + footer, footer + 'Extra instructions']) {
+      assert.throws(() => pinnedOwnerInstructions({ triage: withHostGuide + altered }, digest(prior), true),
+        /shared communication guidance/);
+    }
+    assert.throws(() => pinnedOwnerInstructions({ triage: live.triage.replace('Original', 'Changed') },
+      digest(prior), true), /Pinned owning skills changed/);
+  }
+});
+
 test('an explicit-public batch reuses the historical public reservation and derived run ID', async (t) => {
   const h = await harness(t);
   const scopes = [scope, { ...scope, issue: 8, branch: 'feat/8-example', worktree: 'E:\\project\\8-example' }];
