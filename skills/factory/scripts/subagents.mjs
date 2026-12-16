@@ -172,7 +172,7 @@ function pinnedModel(act, pending) {
 }
 
 function observationFingerprint(act) {
-  const { at, usage, ...rest } = act;
+  const { at, usage, blockerProjection, ...rest } = act;
   return digest([rest, usage?.state === 'measured' ? usage : usage?.state ?? null]);
 }
 
@@ -192,6 +192,15 @@ function currentProgressBlocker(item) {
 
 function clearProgressBlockers(item, matches = () => true) {
   for (const phase of item.phases.values()) if (matches(phase)) delete phase.progressBlocker;
+}
+
+function retainedBlocker(item) {
+  // Replay accumulates facts independently of the projection chosen for each historical event.
+  return [...(item.progressFacts?.values() ?? [])].at(-1);
+}
+
+function retireProgressFacts(item, matches) {
+  for (const [revision, fact] of item.progressFacts ?? []) if (matches(fact)) item.progressFacts.delete(revision);
 }
 
 function applyAction(binding, state, act, id, replay = false) {
@@ -246,6 +255,7 @@ function applyAction(binding, state, act, id, replay = false) {
     (item.recoveryEvidence ??= new Set()).add(act.evidence);
     item.terminal = undefined;
     clearProgressBlockers(item);
+    item.progressFacts?.clear();
     item.events.push(projectProgress(binding, item, { id, kind: act.kind, at: act.at, code: 'resumed', links: item.links,
       usage: item.usage.get('feature') }));
     return coordinator?.agentId ? { handoff: coordinator.handoff, agentId: coordinator.agentId, attempt: coordinator.id,
@@ -266,7 +276,8 @@ function applyAction(binding, state, act, id, replay = false) {
       state.turn = null;
     }
     item.events.push(projectProgress(binding, item, { id, kind: act.kind, at: act.at,
-      code: 'running', links: item.links, usage: item.usage.get('feature') }));
+      code: 'running', links: item.links, usage: item.usage.get('feature'),
+      blocker: act.blockerProjection === 2 ? retainedBlocker(item) : undefined }));
     return;
   }
   if (act.kind === 'terminal') {
@@ -282,7 +293,8 @@ function applyAction(binding, state, act, id, replay = false) {
     const last = [...item.phases.values()].findLast((phase) => phase.role !== 'coordinator') ?? coordinator;
     item.events.push(projectProgress(binding, item, { id, kind: act.kind, at: act.at, code: act.code, links: item.links,
       ...(last && { phase: last.role, attempt: last.id, model: last.model, phaseStart: last.since }),
-      blocker: act.blockerProjection === 1 && act.code === 'blocked' ? currentProgressBlocker(item) : undefined,
+      blocker: act.code !== 'blocked' ? undefined : act.blockerProjection === 2 ? retainedBlocker(item) :
+        act.blockerProjection === 1 ? currentProgressBlocker(item) : undefined,
       usage: item.usage.get('feature') }));
     return;
   }
@@ -379,6 +391,8 @@ function applyAction(binding, state, act, id, replay = false) {
               if (act.headSha !== item.headSha || act.baseSha !== item.baseSha) {
                 for (const kind of ['commit', 'validation', 'review', 'proof']) delete item.links?.[kind];
                 clearProgressBlockers(item);
+                retireProgressFacts(item, (fact) => fact.candidate &&
+                  (fact.headSha !== act.headSha || fact.baseSha !== act.baseSha));
               }
               Object.assign(item, { headSha: act.headSha, baseSha: act.baseSha });
             }
@@ -396,6 +410,7 @@ function applyAction(binding, state, act, id, replay = false) {
             if (phase.progressBlocker?.code === 'effect-unknown' && phase.progressBlocker.effectId === act.effectId) {
               delete phase.progressBlocker;
             }
+            retireProgressFacts(item, (fact) => fact.code === 'effect-unknown' && fact.effectId === act.effectId);
             phase.effect = null;
             code = 'running';
             break;
@@ -406,8 +421,26 @@ function applyAction(binding, state, act, id, replay = false) {
             if (isProgressBlocker(code)) {
               phase.progressBlocker = { code, prerequisite: act.prerequisite, phase: phase.role, attempt: phase.id,
                 revision: id, effectId: phase.effect?.id };
+              (item.progressFacts ??= new Map()).set(id, { ...phase.progressBlocker, observation: act.observation,
+                lens: phase.lens, headSha: item.headSha, baseSha: item.baseSha,
+                candidate: code === 'validation-failed' ||
+                  (code === 'evidence-missing' && ['candidate', 'validation', 'review', 'proof'].includes(act.prerequisite)) });
             } else delete phase.progressBlocker;
             break;
+          case 'blocker-resolved': {
+            const fact = item.progressFacts?.get(act.blockerRevision);
+            assert(phase.status === 'running' && fact && fact.code !== 'effect-unknown' &&
+              fact.observation === act.observation && fact.code === act.code &&
+              fact.phase === phase.role && fact.lens === phase.lens &&
+              fact.prerequisite === act.prerequisite && fact.headSha === act.headSha && fact.baseSha === act.baseSha &&
+              item.headSha === act.headSha && item.baseSha === act.baseSha && act.outcome === 'verified' &&
+              fingerprint(act.receipt) && !item.progressResolutionReceipts?.has(act.receipt),
+            'Require the bound phase owner’s verified resolution of the exact blocker observation and candidate');
+            (item.progressResolutionReceipts ??= new Set()).add(act.receipt);
+            item.progressFacts.delete(act.blockerRevision);
+            code = 'running';
+            break;
+          }
           case 'settled':
             assert(phase.status === 'running' && !phase.effect && act.quiescent === true && fingerprint(act.receipt) &&
               (phase.role !== 'coordinator' || activeWorkers.length === 0),
@@ -433,9 +466,11 @@ function applyAction(binding, state, act, id, replay = false) {
     if (usage && safeUsage(usage, act.at).state === 'measured') item.usage.set(key, usage);
     else usage = prior;
   }
+  const blocker = act.blockerProjection === 2 ? retainedBlocker(item) :
+    act.blockerProjection === 1 && act.kind === 'settled' ? currentProgressBlocker(item) : undefined;
   const event = projectProgress(binding, item, { id, kind: act.kind, at: act.at, code, phase: phase.role,
-    attempt: act.attempt, model: phase.model, phaseStart: phase.since, links: item.links, usage, prerequisite: act.prerequisite,
-    blocker: act.blockerProjection === 1 && act.kind === 'settled' ? currentProgressBlocker(item) : undefined });
+    attempt: act.attempt, model: phase.model, phaseStart: phase.since, links: item.links, usage, blocker,
+    prerequisite: act.blockerProjection === 2 && blocker ? blocker.prerequisite : act.prerequisite });
   item.events.push(event);
   if (act.kind === 'progress') (phase.observations ??= new Map()).set(act.observation, { fingerprint: observationFingerprint(act), event });
   if (replay) return;
@@ -457,6 +492,8 @@ const actionFields = Object.freeze({
   'effect-settled': ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'effectId', 'outcome', 'receipt',
     'pr', 'headSha', 'baseSha', 'repair', 'links'],
   progress: ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'code', 'observation', 'links', 'linkEvidence', 'usage', 'prerequisite'],
+  'blocker-resolved': ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'blockerRevision', 'observation', 'code',
+    'prerequisite', 'headSha', 'baseSha', 'outcome', 'receipt'],
   settled: ['attempt', 'phaseGeneration', 'handoff', 'agentId', 'start', 'quiescent', 'receipt'],
   terminal: ['code', 'evidence'],
 });
@@ -473,7 +510,7 @@ function normalizeAction(binding, state, input, at) {
   assert(Object.hasOwn(actionFields, kind) && safeId(input.owner), 'Unknown Factory action or missing owner');
   checkExpected(binding, input);
   // Keep the historical JSONL prefix byte-for-byte unchanged on replay.
-  const result = { kind, at, ...(['settled', 'terminal'].includes(kind) && { blockerProjection: 1 }) };
+  const result = { kind, at, blockerProjection: 2 };
   for (const key of ['sessionId', 'runId', 'protocol', 'issue', 'slot', 'generation', 'owner', ...actionFields[kind]]) {
     const value = input[key];
     if (value === undefined) continue;
@@ -484,7 +521,7 @@ function normalizeAction(binding, state, input, at) {
     else if (key === 'prerequisite') assert(prerequisites.includes(value), 'Unknown reported prerequisite');
     else if (key === 'effect') assert(effects.includes(value), 'Unknown effect');
     else if (key === 'outcome') assert(allowedOutcomes.includes(value), 'Unknown effect outcome');
-    else if (['pr', 'issue', 'slot', 'generation', 'phaseGeneration', 'protocol'].includes(key)) assert(number(value), 'Invalid Factory ordinal');
+    else if (['pr', 'issue', 'slot', 'generation', 'phaseGeneration', 'protocol', 'blockerRevision'].includes(key)) assert(number(value), 'Invalid Factory ordinal');
     else if (['quiescent', 'escalate', 'repair'].includes(key)) assert(typeof value === 'boolean', 'Expected a Boolean');
     else if (['headSha', 'baseSha'].includes(key)) assert(sha(value), 'Invalid candidate revision');
     else if (key === 'worktree') assert(typeof value === 'string' && value.length <= 2048 &&

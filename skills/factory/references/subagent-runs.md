@@ -177,10 +177,16 @@ with a stable `observation` ID and bounded `code` (`waiting`, `revising`,
 or `review-pending`), and optionally `links` with a verification
 `linkEvidence` fingerprint. For a hold, report the exact bounded
 `prerequisite` where known (for example `nesting`, `acceptance`, `validation`
-or `queue`). Settlement and a blocked terminal result retain the current
-reported blocker and its next step from that same projection. A new
-candidate, verified reopen or superseding phase observation does not
-inherit a stale blocker. If no current actionable blocker was reported,
+or `queue`). Activity, worker starts and settlement retain unresolved
+blockers without changing the activity state. The latest applicable blocker
+by ledger revision supplies the reason and next step and identifies its
+originating attempt. A verified reopen clears the old facts; verified candidate
+movement clears candidate-specific facts only, and exact effect settlement
+clears uncertainty for that effect only. For same-candidate resolution, the
+bound owner verifies the underlying outcome and records `blocker-resolved`
+with the exact blocker revision, observation, code, prerequisite, candidate, and
+verified outcome receipt. A link or `resumed` report is not verification.
+Success never inherits a blocker. If no current actionable blocker was reported,
 the terminal report remains generic. Emit final status from the same projection, not
 raw prompts, commands, results or private receipts. Meter values are optional:
 `usage` may declare `pending`, `unavailable`, `no-model-call`, or `measured`.
@@ -196,9 +202,10 @@ and a run suffix to prevent same-millisecond collisions. The same run keeps
 the same file after resume. Version 1 entries have `eventId`, `runId`, `host`,
 `repository`, `issue`, `timestamp`, `type`, `state`, `detail`, `next`,
 `endpoint`, `corrections`, `featureElapsedMs`, and when known phase/attempt,
-phase elapsed, model/effort provenance, verified links and usage. New settled
-or blocked terminal events can include the blocker code and originating
-phase/attempt; old records keep their original projections on replay.
+phase elapsed, model/effort provenance, verified links and usage. Ledger
+projection version 2 reports the applicable blocker code and originating
+phase/attempt while preserving the original JSONL projection of versionless
+and version 1 ledger records on replay.
 For example:
 
 ```json
