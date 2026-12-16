@@ -14,6 +14,20 @@ const defaultPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'conf
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const processSignals = Object.freeze(['concurrency', 'lifecycle', 'process-boundary']);
 export const modelFamilies = Object.freeze(['claude', 'gemini', 'openai', 'microsoft', 'xai']);
+export const microsoftModels = Object.freeze(['mai-code-2-flash', 'mai-code-2', 'avocet']);
+const microsoftModelNames = Object.freeze({
+  'mai-code-2-flash': 'MAI Code 2 Flash',
+  'mai-code-2': 'MAI Code 2',
+  avocet: 'MAI Code 2.1',
+});
+const microsoftPreferences = Object.freeze({
+  coordinator: ['mai-code-2-flash', 'mai-code-2', 'avocet'],
+  delivery: ['mai-code-2-flash', 'mai-code-2', 'avocet'],
+  implementation: ['mai-code-2', 'avocet', 'mai-code-2-flash'],
+  proof: ['mai-code-2', 'avocet', 'mai-code-2-flash'],
+  planning: ['avocet', 'mai-code-2', 'mai-code-2-flash'],
+  review: ['avocet', 'mai-code-2', 'mai-code-2-flash'],
+});
 const familyAliases = { anthropic: 'claude', google: 'gemini', openai: 'openai', microsoft: 'microsoft', xai: 'xai' };
 
 function familyName(value) {
@@ -69,12 +83,14 @@ function modelValue(selector) {
 
 function modelFamily(model) {
   const explicit = familyName(model.family?.name ?? model.family ?? model.provider?.name ?? model.provider);
-  if (explicit) return explicit;
   const id = typeof model.id === 'string' ? model.id.toLowerCase() : '';
+  if (explicit === 'microsoft') return microsoftModels.includes(model.id) ? 'microsoft' : undefined;
+  if (explicit) return explicit;
+  if (microsoftModels.includes(model.id)) return 'microsoft';
+  if (id.startsWith('mai-')) return;
   if (id.startsWith('claude-')) return 'claude';
   if (id.startsWith('gemini-')) return 'gemini';
   if (id.startsWith('gpt-') || id.startsWith('openai-')) return 'openai';
-  if (id.startsWith('mai-')) return 'microsoft';
   if (id.startsWith('grok-')) return 'xai';
 }
 
@@ -93,6 +109,15 @@ function compareModels(a, b) {
     if (difference) return difference;
   }
   return right.tier - left.tier || left.id.localeCompare(right.id);
+}
+
+function compareFamilyModels(phase, family, a, b) {
+  if (family === 'microsoft') {
+    const order = microsoftPreferences[phase] ?? microsoftModels;
+    const difference = order.indexOf(a.id) - order.indexOf(b.id);
+    if (difference) return difference;
+  }
+  return compareModels(a, b);
 }
 
 function keys(value, allowed, label) {
@@ -216,7 +241,7 @@ export function resolveFactoryProfile(config, capabilities) {
       [entry.reasoningEffort, entry.escalationEffort].filter(Boolean).every((effort) => model.reasoningEfforts.includes(effort)));
     if (selector.family) {
       assert(compatible.length, `${phase}: family ${selector.family} has no compatible advertised model`);
-      compatible.sort(compareModels);
+      compatible.sort((a, b) => compareFamilyModels(phase, selector.family, a, b));
       assert(candidates.filter((model) => model.id === compatible[0].id).length === 1,
         `${phase}: family ${selector.family} has an ambiguous model`);
     } else {
@@ -339,7 +364,14 @@ export function factoryConfigSchema(capabilities = {}, config = readFactoryConfi
     }
   };
   walk(config);
-  return { version: 1, modelFamilies, efforts, phases, settings };
+  const advertised = capabilities.models ?? [];
+  return { version: 1, modelFamilies, efforts, phases, settings, familyModels: {
+    microsoft: microsoftModels.map((id) => {
+      const model = advertised.find((entry) => entry?.id === id);
+      return { id, name: microsoftModelNames[id], available: Boolean(model),
+        ...(model?.reasoningEfforts && { reasoningEfforts: model.reasoningEfforts }) };
+    }),
+  } };
 }
 
 export function initializeFactoryGlobalDefaults(homeDirectory) {

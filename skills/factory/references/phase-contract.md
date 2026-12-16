@@ -26,9 +26,15 @@ node <toolkit>\skills\factory\scripts\phase-config.mjs --target <host> <owner/re
 Add `--initialize` only for an actual new Factory start, not inspection or
 resume. A phase model can be an exact ID or a reserved family (`claude`,
 `gemini`, `openai`, `microsoft`, `xai`) in string or `{ "family": "claude" }`
-form. Family resolution is deterministic: highest version, known tier, then
+form. Other families resolve deterministically: highest version, known tier, then
 lexicographic ID, filtered by all configured efforts. The resolved exact ID
 and family provenance are pinned; unavailable or ambiguous families hold.
+The Microsoft family is restricted to `mai-code-2-flash`, `mai-code-2`, and
+`avocet` (MAI Code 2.1). The fallback order is Flash, MAI Code 2, `avocet` for
+coordinator/delivery; MAI Code 2, `avocet`, Flash for implementation/proof;
+and `avocet`, MAI Code 2, Flash for planning/review. Factory filters all
+configured efforts before applying that order and never crosses providers. It
+does not infer `mai-code-2.1` from the display name.
 
 Run the resolver under normal tool permissions. It uses host-qualified `gh`
 reads and, only when applicable, the authenticated user's home. It never reads
