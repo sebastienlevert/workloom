@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile, validateFactoryConfig } from '../../../skills/factory/scripts/phase-config.mjs';
-import { normalizeFactoryStart, routeFactoryStart } from '../../../skills/factory/scripts/intake.mjs';
+import { nativeRecoveryOnly, normalizeFactoryStart, routeHistoricalFactoryStart } from '../../../skills/factory/scripts/intake.mjs';
 import { githubHost, githubRepoArg, githubRoot, isCanonicalGitHubRepository, parseGitHubRemote, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyLens, consolidatePanel, isPanelHoldReason, lensFormatHold, panelBodyHold, panelBodyLimit, panelIntakeVersion,
   panelDispatchHold, panelFindingGuidance, panelHistoryHold, panelRecoveryHold } from '../../../skills/factory/scripts/review-panel.mjs';
@@ -2364,7 +2364,8 @@ export function createController({ session, journal, workflow, workflowV2,
   v2RealityFactory = createReality, v2PrepareBatch = prepareV2Batch, v2BatchObserver = observeV2BatchRequest,
   resolveCheckout = resolveFactoryCheckout,
   v2ConfirmBatch = async () => {}, v2RecoverBatch, v2BoundedPlan, v2BatchSleep, v2BatchSignal,
-  confirmReset = elicitFactoryDecision, confirmRestart = elicitFactoryDecision, now = Date.now }) {
+  confirmReset = elicitFactoryDecision, confirmRestart = elicitFactoryDecision, now = Date.now,
+  nativeRecovery = true }) {
   assert(phaseStartProtocol === 0 || phaseStartProtocol === 1, 'Unknown phase start protocol');
   assert([0, 1, privateCritiqueVersion, critiqueRoundsVersion].includes(privateCritiqueProtocol), 'Unknown private critique protocol');
   assert(workerRecoveryProtocol === 0 || workerRecoveryProtocol === workerRecoveryVersion, 'Unknown worker recovery protocol');
@@ -2495,6 +2496,9 @@ export function createController({ session, journal, workflow, workflowV2,
       let request;
       try { request = normalizeFactoryStart(args.request, checkout); }
       catch (error) { throw new BatchHold(error.message); }
+      if (request.configure) {
+        return { status: 'blocked', reason: 'Use standalone /workloom:factory --configure; configuration does not start a runner.' };
+      }
       const { target, issues, endpoint, selection, mode, maxAgents } = request;
       if (request.restart) {
         if (legacyOwner(issues[0]) || !workflowV2 || typeof session.workflow?.start !== 'function' ||
@@ -2525,10 +2529,17 @@ export function createController({ session, journal, workflow, workflowV2,
         ...(batchForMember(journal, issue) || hasV2Admission(journal, issue) ? ['native-v2'] : []),
         ...(legacyOwner(issue) ? ['native-v1'] : []),
       ]));
+      if (nativeRecovery) {
+        return { status: owners.size === 1 ? 'existing' : 'blocked',
+          ...(owners.size === 1 && { route: [...owners][0] }), target, issues: issues.map(({ issue }) => issue),
+          endpoint, mode, maxAgents, phase: 'intake',
+          reason: owners.size === 1 ? 'Use status or resume with the recorded owner.' :
+            owners.size > 1 ? 'Multiple Factory owners; inspect the exact existing run.' : nativeRecoveryOnly };
+      }
       const installed = typeof session.workflow?.start === 'function' &&
         (request.route === 'native-v1' ? workflow : workflowV2);
       const selected = owners.size > 1 ? { status: 'blocked', reason: 'Multiple Factory owners; inspect the exact existing run.' }
-        : routeFactoryStart(request, { availability: installed ? 'available' : 'absent', owner: [...owners][0], checkout });
+        : routeHistoricalFactoryStart(request, { availability: installed ? 'available' : 'absent', owner: [...owners][0], checkout });
       const expectedInvocation = args.request.trim();
       const intakeFingerprint = digest([session.sessionId, repoDir, checkout, expectedInvocation, request]);
       const legacyDefault = selected.route === 'native-v1' && !request.batch && !request.endpointExplicit;
@@ -2620,6 +2631,9 @@ export function createController({ session, journal, workflow, workflowV2,
     if (args?.action === 'overview') {
       assert(Object.keys(args).length === 1, 'Factory overview accepts no target or execution options');
       return overview(session.workflow, journal, invocation.signal, now);
+    }
+    if (nativeRecovery && args?.action === 'start') {
+      return { status: 'blocked', reason: nativeRecoveryOnly };
     }
     const v2Target = args?.action === 'promote' ? args.scope :
       { repository: args?.repository, issue: args?.issue, host: storedGitHubHost(args?.host) };

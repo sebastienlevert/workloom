@@ -374,6 +374,10 @@ export function factoryConfigSchema(capabilities = {}, config = readFactoryConfi
   } };
 }
 
+export function initializeFactoryGlobalDefaults(homeDirectory) {
+  return initializeGlobalProfile(readConfigBytes(defaultPath), homeDirectory);
+}
+
 export function resolveTargetFactoryProfile(scope, capabilities, { readGit, homeDirectory, initializeGlobal = false } = {}) {
   const target = profileTarget(scope);
   const repository = readRepositoryProfile(target, readGit);

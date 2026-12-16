@@ -67,6 +67,10 @@ completion or cursor movement does not revoke your valid binding. A released,
 missing or superseded slot blocks writes until a verified renewed same-item start.
 Keep lifecycle state in this coordinator; phase workers use only its reserved
 allowance and cannot add further agents/sessions to bypass the total bound.
+For a regular subagent run, apply its [run ledger](subagent-runs.md) operations
+and safe milestones using the original parent session's exact workspace and
+run ID. Write only the phase transitions you own, not the roster or a raw log.
+Old skill-led bindings without this ledger keep their original receipts.
 For a fresh [scheduling pin](review-scheduling.md), reserve and settle only
 the panel slots in the live parent grant for this admitted generation.
 Only the parent reassigns a feature slot after its old grant settles, without

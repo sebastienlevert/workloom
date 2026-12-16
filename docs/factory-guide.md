@@ -21,12 +21,11 @@ proposed workflow or unavailable backend is not supported execution.
 
 Use an open issue in a repository you can access. Factory verifies the target
 and eligibility, then coordinates planning, implementation, review and proof.
-With no delivery flags, it stops at a verified **draft PR**. The same command
-selects native v2 for supported explicit single-issue starts and sequential
-merge batches. `--dry-run` previews that selection without delivering. If a
-known preflight limitation requires skill-led delivery, Factory explains why
-and preserves the request. A policy denial, uncertain admission, or existing
-run never triggers a backend switch. Check the returned
+With no delivery flags, it stops at a verified **draft PR**. Fresh runs
+use regular subagents on hosts with the required model, nested agent and
+messaging capabilities. `--dry-run` previews that selection and does not
+deliver. Missing capability or uncertain ownership holds the run rather
+than falling back to native workflow execution. Check the returned
 batch ID, issue, plan comment, draft PR and validation evidence. A running
 executor or a pushed branch alone is not a completed item.
 
@@ -35,9 +34,37 @@ Git remote. Factory binds all [issue, PR and API operations](../skills/setup-rep
 to that host. GitHub.com and Enterprise runs can coexist without sharing
 reservations, including when their repository names and issue IDs match.
 
+## Observe and resume the same run
+
+```text
+/workloom:factory --status
+/workloom:factory status <run-id>
+/workloom:factory owner/repo#123 --resume
+```
+
+Use the original session. Progress and the final handoff identify the issue,
+verified PR, phase, next action, elapsed time, model/effort and measured AIC
+when the host exposes it. Unavailable usage is not a zero reading. Per-issue
+JSONL under `~/.workloom/logs` survives a resumed turn; the
+[subagent run contract](../skills/factory/references/subagent-runs.md#status-recovery-and-reporting)
+describes the schema and file name. Log failures do not change delivery.
+If an agent handle or write result cannot be recovered, stop and inspect the
+original effect. Do not start a replacement or assume agents survive a host
+restart. Old native runs continue through the compatibility owner.
+
+For a subagent-only batch, the stock `resetPreview` helper is read-only for
+both `--reset` and `--reset --dry-run`. It reports a hold when it cannot
+verify native inventory; an eligible tail is not a completed stop. A host
+with verified inventory still cannot stop the tail without a genuine human
+confirmation tied to that request. Inspect the recorded run in its original
+parent session and leave the tail pending unless that host can verify both.
+This accepted stock limitation is not reset consent. Offline tests of the
+[supported SDK adapter](../skills/factory/references/subagent-runs.md#stop-a-never-admitted-explicit-tail)
+do not establish stock CLI support.
+
 ## Configure phase routing
 
-Both Factory routes use the same order when a new run starts:
+Fresh runs resolve their phase profile in this order:
 
 1. `.workloom/factory.json` at the exact trusted base commit of the target
    repository. Commit this file to the target base to share it with the team.
@@ -148,7 +175,7 @@ Plan publication repeats, and the selected delivery endpoint does not change.
 
 ## Native Test ownership and deadlines
 
-New native v2 admissions pin controller-owned validation protocol 1. Build and
+Existing native v2 admissions can pin controller-owned validation protocol 1. Build and
 Address workers perform focused checks and commit scoped source changes; controller
 Test owns the required stable-candidate full gate and publication. Loading a source
 owner skill does not add another full-suite owner. Standalone Implement/Address and

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { createController, prepareV2Batch } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { declaredPrerequisites, parseBatchInvocation, readBatchGraph, stableDependencyOrder }
   from '../com.github.copilot/extensions/factory-draft-runner/v2/batch.mjs';
 import { createReality, defaultExec } from '../com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs';
-import { normalizeFactoryStart, routeFactoryStart } from '../skills/factory/scripts/intake.mjs';
+import { normalizeFactoryStart, routeHistoricalFactoryStart } from '../skills/factory/scripts/intake.mjs';
 
 const target = { host: 'github.com', repository: 'octo/demo' };
 const ref = (issue) => ({ ...target, issue });
@@ -61,7 +62,7 @@ test('#235 shared Factory intake preserves scope, endpoint, and finite execution
 });
 
 test('#235 separates a verified native capability gap from unknown authorization or ownership', () => {
-  const decide = (text, facts) => routeFactoryStart(normalizeFactoryStart(text, target), { checkout: target, ...facts });
+  const decide = (text, facts) => routeHistoricalFactoryStart(normalizeFactoryStart(text, target), { checkout: target, ...facts });
   const available = { availability: 'available' };
   for (const supported of ['#42', '#42 --mode ready', '#42 --merge', '42-43 --ship', '#42 --runner --v2']) {
     assert.equal(decide(supported, available).route, 'native-v2');
@@ -92,7 +93,7 @@ test('explicit prerequisite records ignore mentions, quotations and code; reject
 });
 
 test('native batch uses the real bare container and places new worktrees beside existing ones', async (t) => {
-  const cwd = mkdtempSync(join(process.cwd(), '.factory-batch-bare-'));
+  const cwd = mkdtempSync(join(tmpdir(), '.factory-batch-bare-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const git = (...args) => defaultExec('git', args, { cwd });
   const bare = join(cwd, '.bare');

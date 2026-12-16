@@ -4,7 +4,7 @@ import { isAbsolute, normalize, win32 } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { githubHost, githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { readFactoryConfig, resolveCorrectionBudget, validateValidationPolicy } from '../../../../skills/factory/scripts/phase-config.mjs';
-import { factoryStartOptions, normalizeFactoryStart, routeFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
+import { factoryStartOptions, normalizeFactoryStart, routeHistoricalFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
 import { digest } from '../journal.mjs';
 import { elicitFactoryDecision, executionModeHold } from '../human-input.mjs';
 import { workflowV2Name } from './workflow.mjs';
@@ -141,7 +141,7 @@ function requestSelection(raw, scope, unified = false) {
       const request = normalizeFactoryStart(raw, checkout);
       const [target] = request.issues;
       if (!request.batch && !request.dryRun && target?.issue === scope.issue &&
-          routeFactoryStart(request, { availability: 'available', checkout }).route === 'native-v2') {
+          routeHistoricalFactoryStart(request, { availability: 'available', checkout }).route === 'native-v2') {
         return { endpoint: request.endpoint, action: 'start' };
       }
     } catch { /* Recovery actions retain their original grammar and owner. */ }
@@ -355,7 +355,7 @@ class FactoryConfirmationMissing extends FactoryAuthorityHold {}
 
 export const factoryCommandName = 'workloom-factory';
 
-export function createV2RequestAuthority(journal, { now = Date.now, confirm = elicitFactoryDecision } = {}) {
+export function createV2RequestAuthority(journal, { now = Date.now, confirm = elicitFactoryDecision, nativeRecovery = true } = {}) {
   let nativeCommand;
   const supplemental = new Map();
   const recent = (time) => Number.isFinite(time) && now() >= time && now() - time <= 300_000;
@@ -422,6 +422,10 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
           !['auto', 'native-v2'].includes(options.route) || options.auto ||
           (batch && options.endpoint !== 'merge')) {
         throw new FactoryAuthorityHold('Use /workloom:factory for the exact issue selection and endpoint.');
+      }
+      if (nativeRecovery) {
+        await session.log('Use /workloom:factory with the original arguments for new subagent work. Use Factory status or resume for previously admitted runs.');
+        return;
       }
       const hold = await executionModeHold(session);
       if (hold) throw new FactoryAuthorityHold(hold.reason);

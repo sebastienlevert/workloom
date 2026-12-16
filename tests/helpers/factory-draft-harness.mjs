@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createController, defineDraftWorkflow, pinProfile } from '../../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
@@ -103,7 +104,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
   agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens,
   nativeAssessmentSupport, now } = {}) {
-  const path = mkdtempSync(join(process.cwd(), '.workloom-draft-runner-'));
+  const path = mkdtempSync(join(tmpdir(), '.workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
   const config = readFactoryConfig();
@@ -173,6 +174,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
 
   const session = {
     ...human, sessionId: invoker.sessionId, rpc: { model, mode: { get: async () => mode }, eventLog },
+    workspacePath: path,
     workflow: {
       start: async (definition, options) => {
         assert.equal(definition, workflow);
@@ -451,7 +453,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
       observeDecisionRoute, candidateEvidence: candidateEvidence ?? (async () => 'a'.repeat(64)), observeLens, now,
       nativeAssessmentSupport: assessmentSupport,
     });
-    controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
+    controller = createController({ session, journal, workflow, nativeRecovery: false, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       schedulePanels: observePanelCapacity, coordinationEnabled: agentic,
       privateCritiqueProtocol: privateProtocol,
       phaseStartProtocol: phaseStart ? 1 : 0,
