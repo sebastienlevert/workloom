@@ -1,6 +1,6 @@
 import { defineWorkflow, joinSession } from '@github/copilot-sdk/extension';
 import { openJournal } from './journal.mjs';
-import { createController, defineDraftWorkflow } from './adapter.mjs';
+import { createController, defineDraftWorkflow, pinProfile } from './adapter.mjs';
 import { nativeAssessmentVersion } from './phase-start.mjs';
 import { defineAutonomousWorkflow } from './v2/workflow.mjs';
 import { checkFreshV2Admission, createV2RequestAuthority, FactoryAuthorityHold, guardV2Delivery } from './v2/controller.mjs';
@@ -63,6 +63,7 @@ journal = openJournal(session.workspacePath);
 const batchObservation = new AbortController();
 session.on('session.shutdown', () => batchObservation.abort());
 handle = createController({ session, journal, workflow, workflowV2, nativeAssessmentSupport,
+  v2ResolveProfile: (target, options = {}) => pinProfile(session.rpc?.model, undefined, { target, ...options }),
   v2RequestObserver: authority.observe, v2BatchObserver: authority.observeBatch, v2ConfirmBatch: authority.confirmBatch,
   v2RecoverBatch: authority.recoverBatch, v2RenewRequest: authority.renew,
   v2BatchSignal: batchObservation.signal });
