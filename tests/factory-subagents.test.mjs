@@ -736,6 +736,94 @@ test('the verified draft retains one writer, a recoverable log, and sanitized pr
   assert.equal(f.factory.status({ target: 'org/project#30' }).items[0].event.state, 'draft');
 });
 
+test('a current validation blocker stays actionable through settlement, terminal status, and JSONL', (t) => {
+  const f = fixture(t);
+  const item = member(claim(f));
+  admit(f, item);
+  const coordinator = handoff(f.factory, item, 'coordinator');
+  const worker = handoff(f.factory, item, 'implementation', coordinator.agentId, { executor: coordinator.agentId });
+  const privateOutput = 'private-content-must-not-leak';
+  const live = f.factory.record({ ...worker, kind: 'progress', observation: 'validation-failure', code: 'validation-failed',
+    prerequisite: 'validation', detail: privateOutput, next: privateOutput, terminalOutput: privateOutput });
+  settle(f, worker);
+  const settled = settle(f, coordinator);
+  const terminal = f.factory.record({ ...item, owner: sessionId, kind: 'terminal', code: 'blocked', evidence: proof });
+  assert.equal(terminal.event.prerequisite, 'validation');
+  assert.equal(terminal.event.state, 'blocked');
+  assert.equal(terminal.event.detail, live.event.detail);
+  assert.equal(terminal.event.next, live.event.next);
+  assert.equal(terminal.event.blocker.attempt, worker.attempt);
+  assert.equal(settled.event.state, 'settled');
+  assert.equal(settled.event.prerequisite, 'validation');
+  assert.match(terminal.report, /Reconcile the failed check with the owning skill/);
+  const recovered = createSubagentFactory(f.setup).status({ target: item.runId }).items[0];
+  assert.deepEqual(recovered.event, terminal.event);
+  assert.equal(recovered.report, terminal.report);
+  const log = readFileSync(join(f.logs, terminal.logging.fileName), 'utf8');
+  assert.deepEqual(JSON.parse(log.trimEnd().split('\n').at(-1)), terminal.event);
+  assert.ok(!log.includes(privateOutput) && !f.reports.join('\n').includes(privateOutput));
+});
+
+test('a replaced candidate or phase observation cannot supply a stale terminal blocker', async (t) => {
+  for (const supersededBy of ['new candidate', 'same-attempt recovery', 'new worker attempt']) {
+    await t.test(supersededBy, (nested) => {
+      const f = fixture(nested);
+      const item = member(claim(f));
+      admit(f, item);
+      const coordinator = handoff(f.factory, item, 'coordinator');
+      const caller = { executor: coordinator.agentId };
+      const worker = handoff(f.factory, item, 'implementation', coordinator.agentId, caller);
+      f.factory.record({ ...worker, kind: 'progress', observation: 'old-failure', code: 'validation-failed', prerequisite: 'validation' });
+      if (supersededBy === 'new candidate') {
+        f.factory.record({ ...worker, kind: 'intent', effect: 'source', effectId: 'updated-candidate' });
+        f.factory.record({ ...worker, kind: 'effect-settled', effectId: 'updated-candidate', outcome: 'verified',
+          receipt: proof, headSha, baseSha });
+      } else if (supersededBy === 'same-attempt recovery') {
+        f.factory.record({ ...worker, kind: 'progress', observation: 'fixed-failure', code: 'resumed' });
+      }
+      settle(f, worker);
+      if (supersededBy === 'new worker attempt') {
+        const next = handoff(f.factory, item, 'implementation', coordinator.agentId, { ...caller, phaseGeneration: 2 });
+        settle(f, next);
+      }
+      settle(f, coordinator);
+      const end = f.factory.record({ ...item, owner: sessionId, kind: 'terminal', code: 'blocked', evidence: proof });
+      assert.equal(end.event.blocker, undefined);
+      assert.equal(end.event.prerequisite, undefined);
+      assert.equal(end.event.detail, 'Feature held');
+    });
+  }
+});
+
+test('versionless terminal events keep their original JSONL prefix when the run is reopened', (t) => {
+  const f = fixture(t);
+  const item = member(claim(f));
+  admit(f, item);
+  const coordinator = handoff(f.factory, item, 'coordinator');
+  f.factory.record({ ...coordinator, kind: 'progress', observation: 'legacy-failure', code: 'validation-failed',
+    prerequisite: 'validation' });
+  const settled = settle(f, coordinator);
+  const records = openRecords(f.workspace, `workloom-subagents-${item.runId}-v1`);
+  const recordId = `event:${String(records.keysWithPrefix('event:').length).padStart(6, '0')}`;
+  assert.ok(records.claimAtomic(recordId, { ...item, owner: sessionId, kind: 'terminal', code: 'blocked', evidence: proof,
+    at: f.setup.now() }));
+  const old = createSubagentFactory(f.setup);
+  const previous = old.status({ target: item.runId }).items[0].event;
+  assert.equal(previous.detail, 'Feature held');
+  assert.equal(previous.blocker, undefined);
+  const log = join(f.logs, settled.logging.fileName);
+  appendFileSync(log, `${JSON.stringify(previous)}\n`);
+  const originalPrefix = readFileSync(log, 'utf8');
+  const native = observe(coordinator);
+  const { blocker } = old.resume({ target: item.runId, agents: [native] }).items[0];
+  const resumed = old.record({ ...item, owner: sessionId, kind: 'reopen', blocker, baseSha, headSha: baseSha, native,
+    evidence: digest('verified resolution of the original blocker') });
+  assert.equal(resumed.logging.status, 'written');
+  const after = readFileSync(log, 'utf8');
+  assert.ok(after.startsWith(originalPrefix));
+  assert.equal(JSON.parse(after.trimEnd().split('\n').at(-1)).state, 'resumed');
+});
+
 test('verified torn JSONL data is repaired without replaying progress or adding cumulative usage twice', (t) => {
   const f = fixture(t);
   const item = member(claim(f));

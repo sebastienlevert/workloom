@@ -31,6 +31,8 @@ const reason = {
   blocked: ['Feature held', 'Resolve the recorded hold without replaying effects'],
 };
 export const progressCodes = Object.freeze(Object.keys(reason));
+const blockingCodes = new Set(['capability-unavailable', 'effect-unknown', 'evidence-missing', 'validation-failed']);
+export const isProgressBlocker = (code) => blockingCodes.has(code);
 
 export function safeLinks(target, links = {}, prNumber) {
   if (!links || typeof links !== 'object') return {};
@@ -61,14 +63,17 @@ export function safeUsage(value, time) {
     asOf: value.asOf, nanoAiu: value.nanoAiu, aic: value.nanoAiu / 1e9 };
 }
 
-export function projectProgress(binding, item, { id, kind, at, code, phase, attempt, model, phaseStart, links, usage, prerequisite }) {
-  const [detail, next] = reason[code] ?? reason['evidence-missing'];
+export function projectProgress(binding, item, { id, kind, at, code, phase, attempt, model, phaseStart, links, usage, prerequisite, blocker }) {
+  const carried = isProgressBlocker(blocker?.code) ? blocker : undefined;
+  const [detail, next] = reason[carried?.code ?? code] ?? reason['evidence-missing'];
+  const needed = carried?.prerequisite ?? prerequisite;
   return { version: 1, eventId: `${binding.id}:${id}`, runId: binding.id, host: binding.host, repository: binding.repository,
     issue: item.issue, issueUrl: `${githubRoot(binding)}/issues/${item.issue}`, timestamp: new Date(at).toISOString(),
     type: kind, state: code, detail, next, endpoint: binding.endpoint, corrections: item.corrections,
     featureElapsedMs: Math.max(0, at - item.startedAt),
     ...(phase && { phase, attempt, phaseElapsedMs: Math.max(0, at - phaseStart) }),
-    ...(model && { model }), ...(links && { links: { ...links } }), ...(prerequisite && { prerequisite }), usage: safeUsage(usage, at) };
+    ...(model && { model }), ...(links && { links: { ...links } }), ...(needed && { prerequisite: needed }),
+    ...(carried && { blocker: { code: carried.code, phase: carried.phase, attempt: carried.attempt } }), usage: safeUsage(usage, at) };
 }
 
 export function formatSubagentProgress(event) {
@@ -80,6 +85,7 @@ export function formatSubagentProgress(event) {
   const model = event.model ? ` | ${event.model.id}/${event.model.effort} (${event.model.selection})` : '';
   return `${event.issueUrl}${event.links?.pr ? ` | ${event.links.pr}` : ''} | ${event.phase ?? 'Factory'}: ${event.state} | ` +
     `${elapsed}${model} | ${usage} | ${event.detail}.` +
+    (event.blocker && event.blocker.attempt !== event.attempt ? ` Reported by ${event.blocker.phase}/${event.blocker.attempt}.` : '') +
     (event.prerequisite ? ` Needs: ${event.prerequisite}.` : '') + ` Next: ${event.next}. Endpoint: ${event.endpoint}.` +
     Object.entries(event.links ?? {}).filter(([kind]) => kind !== 'pr').map(([kind, url]) => ` ${kind}: ${url}`).join('');
 }

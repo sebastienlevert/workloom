@@ -177,7 +177,11 @@ with a stable `observation` ID and bounded `code` (`waiting`, `revising`,
 or `review-pending`), and optionally `links` with a verification
 `linkEvidence` fingerprint. For a hold, report the exact bounded
 `prerequisite` where known (for example `nesting`, `acceptance`, `validation`
-or `queue`). Emit final status from the same projection, not
+or `queue`). Settlement and a blocked terminal result retain the current
+reported blocker and its next step from that same projection. A new
+candidate, verified reopen or superseding phase observation does not
+inherit a stale blocker. If no current actionable blocker was reported,
+the terminal report remains generic. Emit final status from the same projection, not
 raw prompts, commands, results or private receipts. Meter values are optional:
 `usage` may declare `pending`, `unavailable`, `no-model-call`, or `measured`.
 Measured usage needs `source: "copilot-native"`, integer `nanoAiu`, Unix
@@ -192,7 +196,10 @@ and a run suffix to prevent same-millisecond collisions. The same run keeps
 the same file after resume. Version 1 entries have `eventId`, `runId`, `host`,
 `repository`, `issue`, `timestamp`, `type`, `state`, `detail`, `next`,
 `endpoint`, `corrections`, `featureElapsedMs`, and when known phase/attempt,
-phase elapsed, model/effort provenance, verified links and usage. For example:
+phase elapsed, model/effort provenance, verified links and usage. New settled
+or blocked terminal events can include the blocker code and originating
+phase/attempt; old records keep their original projections on replay.
+For example:
 
 ```json
 {"version":1,"eventId":"run:6","runId":"run","host":"github.com","repository":"owner/repo","issue":123,"timestamp":"2026-12-11T00:49:22.238Z","type":"progress","state":"waiting","phase":"planning","attempt":"plan-1","phaseElapsedMs":3920,"featureElapsedMs":7210,"usage":{"coverage":"unavailable","asOf":1796950162238}}
