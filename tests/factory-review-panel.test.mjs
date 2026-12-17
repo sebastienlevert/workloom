@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { modelPanelGrants } from '../skills/factory/scripts/panel-scheduling.mjs';
-import { consolidatePanel, lensFormatHold, modelPanelDispatch, panelBodyHold, panelIntakeVersion, reviewPanelAttempts, reviewPanelPolicy,
+import { consolidatePanel, lensFormatHold, modelPanelDispatch, panelBodyHold, panelFindingFeedback, panelIntakeVersion, reviewPanelAttempts, reviewPanelPolicy,
   verifyLens, verifyPanelPublication } from '../skills/factory/scripts/review-panel.mjs';
 
 const script = fileURLToPath(new URL('../skills/factory/scripts/review-panel.mjs', import.meta.url));
@@ -113,6 +113,51 @@ test('fresh evidence-rich panel publishes one finding and preserves inspected sc
     bodySha256: panel.bodySha256, url: 'https://github.com/example/project/pull/7#pullrequestreview-9' };
   assert.equal(verifyPanelPublication(panel, publication, 'maintainer'), publication.url);
   assert.throws(() => verifyPanelPublication(panel, { ...publication, bodySha256: clean.bodySha256 }, 'maintainer'), /foreign/);
+});
+
+test('rich panel consolidates replacement evidence and rejects conflicting public IDs', () => {
+  const candidate = { repository: 'example/project', pr: 7, head: 'b'.repeat(40), baseSha: 'a'.repeat(40) };
+  const input = { candidate, panel: reviewPanelPolicy(candidate.baseSha, null), intakeVersion: panelIntakeVersion };
+  const first = reviewPanelAttempts({ ...input, attempt: 'run:initial' });
+  const finding = { invariant: 'The caller caps retries', severity: 'P1', trigger: 'The fallback times out',
+    impact: 'Retry never terminates', correction: 'Apply the existing retry limit', evidence: 'The fallback skips the counter.' };
+  const second = { ...finding, trigger: 'The fallback returns an error' };
+  const receipt = ({ binding, lens }, report) => ({
+    version: 1, binding, lens: lens.id, candidate, summary: 'Followed the timeout path.',
+    verdict: report ? 'changes_requested' : 'clean', coverage: 'Traced the caller and fallback.',
+    assessment: 'Checked the retry counter.', checks: 'Examined the fixture.', ...(report && { finding: report }),
+  });
+  const ids = [...consolidatePanel(first, first.map((attempt, i) => receipt(attempt, [finding, second][i]))).body
+    .matchAll(/\*\*([a-f0-9]{64}) —/g)].map(([, id]) => id);
+  const attempts = reviewPanelAttempts({ ...input, attempt: 'run:replacement', priorFindings: ids.map((id) => ({ id })) });
+  const refined = { ...finding, trigger: 'The repeated fallback times out' };
+  const reports = attempts.map((attempt, i) => receipt(attempt, i === 2 ? undefined
+    : { ...refined, evidence: i ? 'The fixture never returns.' : refined.evidence }));
+  const replacement = (index, id, finding = reports[index].finding) => ({
+    ...reports[index], finding, replacesFindingId: id, dispositions: [{ id, state: 'open', evidence: 'Counter is still skipped.' }],
+  });
+  const panel = consolidatePanel(attempts, [reports[0], replacement(1, ids[0]), reports[2]]);
+  assert.deepEqual(panel.findings.map(({ id }) => id), [ids[0]]);
+  assert.deepEqual([...panel.body.matchAll(/\*\*([a-f0-9]{64}) —/g)].map(([, id]) => id), [ids[0]]);
+  assert.match(panel.body, /architecture, engineering.*fallback skips the counter.*fixture never returns/);
+  const followup = reviewPanelAttempts({ ...input, attempt: 'run:followup',
+    priorFindings: [{ id: ids[0], ...panelFindingFeedback(reports[0].finding) }] });
+  assert.deepEqual(consolidatePanel(followup, followup.map((attempt, i) => receipt(attempt, i ? undefined : reports[1].finding)))
+    .findings.map(({ id }) => id), [ids[0]]);
+  for (const pair of [
+    [replacement(0, ids[0]), replacement(1, ids[1])],
+    [replacement(0, ids[0]), replacement(1, ids[0], second)],
+    [receipt(attempts[0], finding), replacement(1, ids[0])],
+  ]) assert.throws(() => consolidatePanel(attempts, [...pair, reports[2]]), /conflicting finding identities/i);
+  const advisoryPolicy = reviewPanelPolicy(candidate.baseSha, Buffer.from('```workloom-review-panel\n[{"id":"security","required":false}]\n```'));
+  const advisoryAttempts = reviewPanelAttempts({ ...input, panel: advisoryPolicy, attempt: 'run:advisory',
+    priorFindings: [{ id: ids[0] }] });
+  const advisoryReports = [reports[0], replacement(1, ids[0]), receipt(advisoryAttempts[2], finding)]
+    .map((report, i) => ({ ...report, binding: advisoryAttempts[i].binding }));
+  const [actionable, advisory] = consolidatePanel(advisoryAttempts, advisoryReports).findings;
+  assert.equal(actionable.id, ids[0]);
+  assert.equal(advisory.actionable, false);
+  assert.notEqual(advisory.id, actionable.id);
 });
 
 test('consolidation holds when individually safe findings exceed the aggregate UTF-8 budget', () => {

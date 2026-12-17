@@ -18,6 +18,7 @@ const formatFields = new Set(['summary', 'finding', ...Object.keys(findingLimits
   'location', 'verdict', 'severity', 'disposition evidence']);
 const formatProblems = new Set(['missing', 'unsafe', 'over hard limit', 'insufficient']);
 export const panelBodyHold = 'The review panel exceeds its publication budget. Use the authorized review path to supply concise findings without removing their evidence.';
+export const panelFindingLinkHold = 'The review panel has conflicting finding identities. Verify the prior finding and its current independent evidence.';
 export const panelHistoryHold = 'Required reviewer ownership or native history could not be verified. Check the original read-only review evidence; no retry was authorized.';
 export const panelRecoveryHold = 'Required reviewer evidence did not qualify for bounded recovery. Check the original review evidence; no retry was authorized.';
 export const panelDispatchHold = 'A lens dispatch has unresolved native ownership or capacity. Verify the original settlement; no retry was authorized.';
@@ -33,7 +34,7 @@ class LensFormatError extends Error {
 export const lensFormatHold = (error) => error instanceof LensFormatError ? error.message : undefined;
 
 export function isPanelHoldReason(reason) {
-  if ([panelBodyHold, panelHistoryHold, panelRecoveryHold, panelDispatchHold].includes(reason)) return true;
+  if ([panelBodyHold, panelFindingLinkHold, panelHistoryHold, panelRecoveryHold, panelDispatchHold].includes(reason)) return true;
   if (typeof reason !== 'string' || reason.length > 176) return false;
   const match = /^Review lens ([a-z][a-z0-9-]{0,31}): ([a-z ]+) is ([a-z ]+)\. Supply concise, safe evidence through the authorized review path\.$/.exec(reason);
   return !!match && formatFields.has(match[2]) && formatProblems.has(match[3]);
@@ -221,26 +222,44 @@ export const panelFindingFeedback = (finding) => ({
   observation: `${finding.trigger}; ${finding.impact}`, expected: finding.invariant,
   correction: finding.correction, source: finding.evidence,
 });
-const findingId = (finding) => {
-  const { cause, observation, expected, correction } = panelFindingFeedback(finding);
-  return hash(JSON.stringify([cause, observation, expected, correction]));
-};
+const feedbackId = ({ cause, observation, expected, correction }) =>
+  hash(JSON.stringify([cause, observation, expected, correction]));
+const findingId = (finding) => feedbackId(panelFindingFeedback(finding));
 
-function renderRichPanel(candidate, attempts, receipts) {
-  const findings = new Map();
+function richFindingLinks(attempts, receipts) {
+  const prior = attempts[0].priorFindings ?? [];
+  const priorIds = new Set(prior.map(({ id }) => id));
+  const priorByRepair = new Map();
+  for (const { id, ...feedback } of prior) {
+    if (![feedback.cause, feedback.observation, feedback.expected, feedback.correction]
+      .every((value) => typeof value === 'string')) continue;
+    const repair = feedbackId(feedback);
+    assert(!priorByRepair.has(repair), panelFindingLinkHold);
+    priorByRepair.set(repair, id);
+  }
+  const repairs = new Set();
+  const links = new Map();
   for (const { binding: key, lens } of attempts) {
     const receipt = receipts.get(key);
-    if (!receipt?.finding) continue;
-    const finding = receipt.finding;
-    const id = receipt.replacesFindingId ?? findingId(finding);
-    const row = findings.get(id) ?? { finding, actionable: false, lenses: [], evidence: new Set(), severity: finding.severity };
-    row.actionable ||= lens.required;
-    row.lenses.push(lens.id);
-    row.evidence.add(finding.evidence);
-    if (finding.severity < row.severity) row.severity = finding.severity;
-    findings.set(id, row);
+    if (!lens.required || !receipt?.finding) continue;
+    const repair = findingId(receipt.finding);
+    repairs.add(repair);
+    const inherited = priorByRepair.get(repair);
+    const explicit = receipt.replacesFindingId;
+    assert(!inherited || !explicit || inherited === explicit, panelFindingLinkHold);
+    const id = explicit ?? inherited;
+    if (!id) continue;
+    assert((!links.has(repair) || links.get(repair) === id) &&
+      (!priorIds.has(repair) || repair === id), panelFindingLinkHold);
+    links.set(repair, id);
   }
-  const changes = [...findings.values()].some(({ actionable }) => actionable);
+  const ids = [...repairs].map((repair) => links.get(repair) ?? repair);
+  assert(new Set(ids).size === ids.length, panelFindingLinkHold);
+  return new Map([...links].filter(([repair, id]) => repair !== id));
+}
+
+function renderRichPanel(candidate, attempts, receipts, findings) {
+  const changes = findings.some(({ actionable }) => actionable);
   const lines = [
     `Workloom review panel v${panelVersion} on PR #${candidate.pr}, head ${candidate.head}, base ${candidate.baseSha}.`,
     changes ? 'Recommendation: changes recommended. Required lenses identified the actionable findings below.'
@@ -253,9 +272,12 @@ function renderRichPanel(candidate, attempts, receipts) {
     lines.push(row ? `- ${name}: ${row.verdict.replaceAll('_', ' ')}. Coverage: ${row.coverage} Assessment: ${row.assessment} Checks: ${row.checks}`
       : `- ${name}: unavailable; not assessed.`);
   }
-  if (findings.size) lines.push('', 'Findings:');
-  for (const [id, { finding, actionable, lenses, evidence, severity }] of findings) {
-    lines.push(`- **${id} — ${severity} ${actionable ? 'Actionable' : 'Advisory'}** (${lenses.join(', ')}): ${finding.invariant}` +
+  if (findings.length) lines.push('', 'Findings:');
+  for (const { id, actionable, reports } of findings) {
+    const [{ finding }] = reports;
+    const severity = reports.map(({ finding }) => finding.severity).sort()[0];
+    const evidence = new Set(reports.map(({ finding }) => finding.evidence));
+    lines.push(`- **${id} — ${severity} ${actionable ? 'Actionable' : 'Advisory'}** (${reports.map(({ lens }) => lens).join(', ')}): ${finding.invariant}` +
       `${finding.location ? ` (${finding.location})` : ''}. Trigger: ${finding.trigger}. Impact: ${finding.impact}. ` +
       `Correction: ${finding.correction}. Evidence: ${[...evidence].join('; ')}.`);
   }
@@ -279,12 +301,18 @@ export function consolidatePanel(attempts, receipts, ledger) {
   }
   const missing = attempts.filter((attempt) => !byBinding.has(attempt.binding));
   assert(!missing.some(({ lens }) => lens.required), 'Missing required review lens evidence');
+  const intake = attempts[0].intakeVersion;
+  const rich = intake === panelIntakeVersion;
+  const links = rich ? richFindingLinks(attempts, byBinding) : new Map();
+  const replacedIds = new Set(links.values());
   const groups = new Map();
   for (const attempt of attempts) {
     const finding = byBinding.get(attempt.binding)?.finding;
     if (!finding) continue;
-    const key = binding([finding.invariant, finding.trigger, finding.evidence].map((item) => item.trim().toLowerCase()));
+    const key = rich ? findingId(finding) : binding([finding.invariant, finding.trigger, finding.evidence].map((item) => item.trim().toLowerCase()));
     const group = groups.get(key) ?? { reports: [], actionable: false };
+    // Keep a distinct advisory report separate when its repair hash is reserved by a required replacement.
+    if (rich) group.id = links.get(key) ?? (replacedIds.has(key) ? hash(`advisory:${key}`) : key);
     group.reports.push({ lens: attempt.lens.id, finding });
     group.actionable ||= attempt.lens.required;
     groups.set(key, group);
@@ -298,13 +326,13 @@ export function consolidatePanel(attempts, receipts, ledger) {
   const { candidate } = attempts[0];
   const dispositions = attempts.flatMap((attempt) => (byBinding.get(attempt.binding)?.dispositions ?? [])
     .map(({ id, state, evidence }) => `- ${attempt.lens.id}: ${id.slice(0, 12)} ${state} - ${evidence}`));
-  const intake = attempts[0].intakeVersion;
-  const body = [...(intake === panelIntakeVersion ? renderRichPanel(candidate, attempts, byBinding)
+  const body = [...(rich ? renderRichPanel(candidate, attempts, byBinding, findings)
     : [`Workloom review panel v${panelVersion} on head ${candidate.head}, base ${candidate.baseSha}.`,
       ...summaries, '', ...(!findings.some(({ actionable }) => actionable) ? ['No actionable findings.'] : []), ...sections]),
     ...(dispositions.length ? ['', 'Prior finding dispositions:', ...dispositions] : [])].join('\n');
   if (intake !== undefined) assert(Buffer.byteLength(body) <= panelBodyLimit, panelBodyHold);
-  return { candidate, body, bodySha256: hash(body), findings };
+  return { candidate, body, bodySha256: hash(body), findings,
+    ...(links.size && { findingLinks: Object.fromEntries(links) }) };
 }
 
 export function verifyPanelPublication(panel, receipt, actor) {

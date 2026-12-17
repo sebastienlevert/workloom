@@ -9,7 +9,7 @@ import { readFactoryConfig, resolveFactoryProfile, resolveTargetFactoryProfile, 
 import { normalizeFactoryStart, routeFactoryStart } from '../../../skills/factory/scripts/intake.mjs';
 import { githubHost, githubRepoArg, githubRoot, isCanonicalGitHubRepository, parseGitHubRemote, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
 import { reviewPanelAttempts, verifyLens, consolidatePanel, isPanelHoldReason, lensFormatHold, panelBodyHold, panelBodyLimit, panelIntakeVersion,
-  panelDispatchHold, panelFindingFeedback, panelFindingGuidance, panelHistoryHold, panelRecoveryHold, panelReviewGuidance } from '../../../skills/factory/scripts/review-panel.mjs';
+  panelDispatchHold, panelFindingFeedback, panelFindingGuidance, panelFindingLinkHold, panelHistoryHold, panelRecoveryHold, panelReviewGuidance } from '../../../skills/factory/scripts/review-panel.mjs';
 import { createPanelWorkerBudget, pinPanelScheduling, runnerPanelCapacity } from '../../../skills/factory/scripts/panel-scheduling.mjs';
 import { digest } from './journal.mjs';
 import { coordinationPin, coordinationSnapshot, coordinatorRole, decide, decisionBalance,
@@ -566,7 +566,7 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection,
   let panel;
   try { panel = consolidatePanel(subjects, receipts); }
   catch (error) {
-    if (error.message === panelBodyHold) return block(panelBodyHold);
+    if ([panelBodyHold, panelFindingLinkHold].includes(error.message)) return block(error.message);
     throw error;
   }
   if (Buffer.byteLength(panel.body) > panelBodyLimit) return block(panelBodyHold);
@@ -576,13 +576,13 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection,
     const required = reports.filter(({ lens }) => requiredLenses.has(lens));
     return (usesWorkflowCoordinator(agentic?.pin.version) ? required : required.slice(0, 1)).map(({ finding }) => finding);
   });
-  const findingLinks = new Map();
+  const findingLinks = new Map(Object.entries(panel.findingLinks ?? {}));
   if (attempt.priorFindings?.length) {
     const requiredReceipts = receipts.filter(({ lens }) => requiredLenses.has(lens));
     const dispositions = requiredReceipts.flatMap((receipt) => receipt.dispositions ?? []);
     const current = new Set(actionableFindings.map(feedbackFor).map(repairIdentity));
     const claimedPredecessors = new Map();
-    for (const { replacesFindingId: prior, finding } of requiredReceipts) {
+    if (attempt.panelIntake !== panelIntakeVersion) for (const { replacesFindingId: prior, finding } of requiredReceipts) {
       if (!prior) continue;
       const next = repairIdentity(feedbackFor(finding));
       if (next === prior) continue;
@@ -592,7 +592,8 @@ async function collectPanel(ctx, journal, attempt, instructions, checkSelection,
       findingLinks.set(next, prior);
       claimedPredecessors.set(prior, next);
     }
-    if (attempt.priorFindings.some(({ id }) => !current.has(id) && !claimedPredecessors.has(id) &&
+    const publicIds = new Set([...current].map((repair) => findingLinks.get(repair) ?? repair));
+    if (attempt.priorFindings.some(({ id }) => !publicIds.has(id) &&
       (!dispositions.some((entry) => entry.id === id && entry.state === 'resolved') ||
         dispositions.some((entry) => entry.id === id && entry.state === 'open')))) return block(unresolvedReviewFinding);
   }

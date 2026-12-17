@@ -113,6 +113,12 @@ Keep all fields on one line. Insufficient required evidence holds; unavailable
 advisory evidence is visible as a gap. Do not start another review to fill
 missing fields or fit the publication budget.
 
+Consolidate corroborating reports under one public finding ID. An explicit
+replacement from a required lens retains the previous finding ID for that
+report, its corroborating lenses, and later dispositions. Conflicting
+required identity claims hold publication. Address still uses the current
+repair identity to distinguish corrections and detect repeated attempts.
+
 For fresh native v2 runs, the reviewer still uses the private accepted Plan.
 The controller publishes one deterministic summary using the exact reviewed
 comparison, verified coverage, a bounded sample of safe PR-relative paths,
