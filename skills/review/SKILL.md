@@ -275,3 +275,42 @@ include needed edits in the task's existing plan/worktree/PR.
 <!-- workloom:github-target:v1 -->
 Qualify the API reads, candidate and evidence with the
 [verified GitHub target](../setup-repo/references/github-target.md).
+<!-- workloom:review-output:v1 -->
+
+## Evidence-rich review output
+
+Use this format for the completed review in section 4, including a clean
+result. It changes the report, not the review scope or publication authority.
+
+```text
+Reviewed: <exact PR/head/base or local baseline and reviewed change set>.
+Recommendation: <ready / changes recommended / insufficient evidence> — <why>.
+Scope: <actual comparison and relevant authored surfaces>.
+Lens coverage: <lens — inspected contracts, paths, callers or failure modes;
+strongest objection assessed and its outcome, or coverage and its limits>.
+Findings: <deduplicated findings, or No actionable findings>.
+Checks and remaining uncertainty: <observed results, failures, unavailable
+evidence or behavior not tested>.
+Open decisions: <material decisions, if any>.
+```
+
+Give each actionable finding one stable ID, priority, file and line range when
+available, trigger, impact, supporting evidence and smallest correction.
+Distinguish suggestions, open decisions and missing verification from
+defects. A clean recommendation still needs a reason; do not make up an
+objection or imply tests ran from source inspection alone.
+
+Clean example: “Ready: the new cache fallback still uses the caller’s existing
+error path. Implementation traced the timeout branch in `cache.mjs` into
+`request.mjs`; it retains the caller’s retry limit. Architecture found no
+new owner for retry state. The timeout fixture passed; reconnect under load
+was not tested.”
+
+Actionable example: “Changes recommended: the fallback skips the caller’s
+retry limit. F1 — P1 — `cache.mjs:42`: on timeout, the new recursive fallback
+re-enters before decrementing the attempt counter. The repeated timeout test
+never reaches the configured stop. Decrement the counter before retrying,
+through the caller’s existing retry path.”
+
+Give Post this same decision and scope, coverage, findings and limits when
+publication is authorized. Do not start another review to populate the format.

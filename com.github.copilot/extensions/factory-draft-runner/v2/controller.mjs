@@ -23,6 +23,7 @@ import { pendingRestart } from './restart.mjs';
 import { activeStatus, providerDisconnected, readRecoveryAttempt, RecoveryHold, resumableStatus, resumeNativeAttempt,
   resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
 import { inlineRescueKey, ownerSourceAdoptionKey } from './source-recovery.mjs';
+import { publicReviewVersion } from './review-publication.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
 // Strict Git ref check (leading alphanumeric, no control chars, no option-like leading '-', no '..' or '.lock').
@@ -894,6 +895,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   verifyActor = (scope, signal) => realityFactory(scope).readDeliveryActor({ signal }),
   batchAdmission, batchPolicyPin, batchRecovery, foreignOwner = () => false,
   renewRequest, observeBatch, automatic = false, selectedRun, listedRevision, restartAdmission, prepareRescue = false, resolveProfile,
+  publicReviewSupport,
 }) {
   const action = args.action;
   assert(['start', 'status', 'resume', 'adopt-source', 'promote', 'continue'].includes(action), `Unsupported Factory v2 action "${action}"`);
@@ -1152,11 +1154,18 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       digest(record.validationSettings ?? null) === digest(validationSettings ?? null) &&
       digest(record.workflowArgs?.validationSettings ?? null) === digest(validationSettings ?? null)),
     'Retained validation settings disagree with the original admission.');
+    const publicReview = predecessor ? predecessor.publicReview : publicReviewSupport;
+    assert(publicReview === undefined || publicReview === publicReviewVersion && repairItem,
+      'Unsupported admitted public review protocol.');
+    assert(!predecessor || matching.every(({ reservation, record }) =>
+      reservation.publicReview === publicReview && record.publicReview === publicReview &&
+      record.workflowArgs?.publicReview === publicReview), 'Retained public review protocol differs from its admission.');
     const supersededPr = restartAdmission?.priorPr ?? predecessor?.supersededPr;
     const binding = {
       scope,
       ...(profile && { profile }),
       ...(validationSettings && { validationSettings }),
+      ...(publicReview !== undefined && { publicReview }),
       ...(supersededPr && { supersededPr }),
       ...(admission ? { admission } : {}),
       ...(batchAdmission && { batchPolicyPin }),
@@ -1359,7 +1368,10 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const attempt = latest.attempt + 1;
     const increment = answer.selection === 'grant-one' && request.kind === 'exhaustion' ? 1 : 0;
     const decisionSuccessor = { fromRunId: native.runId, requestId: request.id, increment, attempt };
-    const { scope, repairItem: priorItem, reviewLenses, planSettings, reviewTopology, phaseSettings } = latest.record;
+    const { scope, repairItem: priorItem, reviewLenses, planSettings, reviewTopology, phaseSettings, publicReview } = latest.record;
+    assert((publicReview === undefined || publicReview === publicReviewVersion && priorItem) &&
+      latest.reservation?.publicReview === publicReview && previousArgs.publicReview === publicReview,
+    'Decision successor public review protocol differs from its admission.');
     const repairItem = priorItem && { ...priorItem, predecessor: native.runId, attempt, maximum: priorItem.maximum + increment };
     const legacyMaximum = repairItem ? undefined : latest.record.legacyMaximum ?? request.budget.maximum;
     const legacyAllowance = repairItem ? undefined : (latest.record.legacyAllowance ?? 0) + increment;
@@ -1368,6 +1380,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       'Decision budget differs from its predecessor admission.');
     const admission = originalAdmission && { ...originalAdmission, attempt };
     const record = { scope, decisionSuccessor, ...(admission && { admission }), planSettings,
+      ...(publicReview !== undefined && { publicReview }),
       ...(reviewTopology && { reviewTopology }), ...(phaseSettings && { phaseSettings }),
       ...(repairItem ? { repairItem, reviewLenses }
       : { legacyMaximum, legacyAllowance, predecessorRunIds }) };
@@ -1398,9 +1411,12 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   const verifyOwner = () => {
     const current = latestV2Attempt(readV2Attempts(journal, baseKey));
     if (!latest.reservation || digest(current) !== digest(latest) || resetRunFence(journal, record.runId) ||
+        record.publicReview !== undefined && record.publicReview !== publicReviewVersion ||
+        native.args && native.args.publicReview !== record.publicReview ||
         ![latest.reservation, record].every((row) => digest(row.scope) === digest(scope) &&
           digest(row.admission ?? null) === digest(admission ?? null) &&
           digest(row.repairItem ?? null) === digest(record.repairItem ?? null) &&
+          row.publicReview === record.workflowArgs?.publicReview &&
           digest(row.validationSettings ?? null) === digest(record.workflowArgs?.validationSettings ?? null)) ||
         original?.sessionId !== session.sessionId || !Number.isSafeInteger(admission.actor?.id)) {
       throw new RecoveryHold('Original Factory reservation, authority or current owner could not be verified.');
