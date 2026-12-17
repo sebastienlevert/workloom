@@ -1170,7 +1170,9 @@ test('agentic runner selectively recovers one settled review lens and preserves 
       observeLens: scenario === 'native-unavailable' ? undefined : async (_session, { subject, observed }) => ({
         ...observed, complete: scenario !== 'unknown', readOnly: true, identity: 'c'.repeat(64),
         ...(scenario === 'recover' ? { reply: { version: 1, binding: subject.binding, candidate: subject.candidate,
-          lens: subject.lens.id, summary: 'Recovered exact native review.' } } : { unusable: true }),
+          lens: subject.lens.id, summary: 'Recovered exact native review.', verdict: 'clean',
+          coverage: 'Traced the recovered ownership evidence.', assessment: 'The native worker held the read-only scope.',
+          checks: 'Recovery fixture verified ownership.' } } : { unusable: true }),
         ...(scenario === 'substantive-hold' ? { reply: { status: 'blocked' } } : {}),
       }),
       decideAction(snapshot) {

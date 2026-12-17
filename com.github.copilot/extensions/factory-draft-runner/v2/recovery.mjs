@@ -136,7 +136,7 @@ export async function reconcileCandidatePublication({ journal, item, scope, io, 
   }
 }
 
-async function observeCommentPublications({ journal, item, scope, io, pr, native, evidence, signal, observations }) {
+async function observeCommentPublications({ journal, item, scope, io, pr, native, evidence, publicReview, signal, observations }) {
   const pattern = /^(plan-publication|review-intent|proof-intent):/;
   for (const key of journal.keysWithPrefix(`${item.key}:`)) {
     const kind = pattern.exec(key.slice(item.key.length + 1))?.[1]?.split('-')[0];
@@ -152,6 +152,7 @@ async function observeCommentPublications({ journal, item, scope, io, pr, native
     unresolved, 'unresolved-effect');
     if (kind === 'review' && historicalReview(journal, key, intent)) continue;
     const panel = kind === 'review' && validateReviewIntent(key.slice(item.key.length + 1), intent, evidence.panels);
+    if (panel) requireEvidence(panel.publicReview === publicReview, unresolved, 'unresolved-effect');
     const index = panel && evidence.candidatePanels.get(panel.sequence);
     const bound = panel && panel.pr === pr.number && pr.headSha === panel.headSha && ownsPr(scope, pr) &&
       pr.state === 'open' && pr.isDraft === true && index?.coverage && !index.corrupt;
@@ -249,7 +250,7 @@ export async function verifyRecoveryEffects({ journal, record, native, reality, 
       requireEvidence(!effect || unlaunchedIntegration(effect),
         'A base integration has an unresolved write; explicitly reconcile it.', 'unresolved-effect');
     }
-    await observeCommentPublications({ journal, item, scope, io, pr, native, evidence, signal, observations });
+    await observeCommentPublications({ journal, item, scope, io, pr, native, evidence, publicReview: record.publicReview, signal, observations });
     const firstPublication = journal.read(`${item.key}:batch-publication-intent`);
     if (firstPublication && !published) {
       const { headSha, baseSha } = firstPublication;

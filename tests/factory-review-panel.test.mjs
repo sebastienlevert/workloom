@@ -14,7 +14,7 @@ const script = fileURLToPath(new URL('../skills/factory/scripts/review-panel.mjs
 test('exact finding evidence survives the concise target and remains bounded and attributable', () => {
   const candidate = { host: 'github.com', repository: 'example/project', pr: 7, head: 'b'.repeat(40), baseSha: 'a'.repeat(40) };
   const input = { candidate, panel: reviewPanelPolicy(candidate.baseSha, null), attempt: 'run:review' };
-  const attempts = reviewPanelAttempts({ ...input, intakeVersion: panelIntakeVersion });
+  const attempts = reviewPanelAttempts({ ...input, intakeVersion: 2 });
   const receipts = attempts.map(({ binding, lens }) => ({ version: 1, binding, lens: lens.id, candidate, summary: 'Checked.' }));
   const finding = { invariant: 'Scope is fixed', trigger: 'A stale result arrives', impact: 'Wrong result', correction: 'Check scope' };
   const source = ' https://github.com/example/project/blob/main/src/review.mjs#L25';
@@ -73,12 +73,46 @@ test('exact finding evidence survives the concise target and remains bounded and
   }
   const id = 'a'.repeat(64);
   const [reReview] = reviewPanelAttempts({ ...input, attempt: 'run:re-review',
-    intakeVersion: panelIntakeVersion, priorFindings: [{ id }] });
+    intakeVersion: 2, priorFindings: [{ id }] });
   const reply = { ...receipts[0], binding: reReview.binding, dispositions: [{ id, state: 'open' }] };
   assert.throws(() => verifyLens(reReview, reply), (error) =>
     lensFormatHold(error)?.startsWith('Review lens architecture: disposition evidence is missing.'));
   assert.throws(() => verifyLens(reReview, { ...reply, dispositions: [{ ...reply.dispositions[0], foreign: true }] }),
     /Invalid prior finding dispositions/);
+});
+
+test('fresh evidence-rich panel publishes one finding and preserves inspected scope and gaps', () => {
+  const candidate = { repository: 'example/project', pr: 7, head: 'b'.repeat(40), baseSha: 'a'.repeat(40) };
+  const policy = Buffer.from('```workloom-review-panel\n[{"id":"security","required":false}]\n```\n');
+  const attempts = reviewPanelAttempts({ candidate, panel: reviewPanelPolicy(candidate.baseSha, policy),
+    attempt: 'run:rich', intakeVersion: panelIntakeVersion });
+  const example = { summary: 'Followed the timeout path.', verdict: 'clean',
+    coverage: 'Traced src/review.mjs to its caller.', assessment: 'The caller still limits timeout retries.',
+    checks: 'The timeout fixture passed. Load remains untested.' };
+  const receipts = attempts.slice(0, 2).map(({ binding, lens }) => ({
+    version: 1, binding, lens: lens.id, candidate, ...example,
+  }));
+  const clean = consolidatePanel(attempts, receipts);
+  assert.match(clean.body, /Recommendation: no actionable findings[\s\S]*Traced src\/review.mjs to its caller[\s\S]*Load remains untested[\s\S]*security.*unavailable/);
+  assert.throws(() => consolidatePanel(attempts, receipts.slice(0, 1)), /Missing required review lens evidence/);
+  assert.throws(() => verifyLens(attempts[0], { ...receipts[0], verdict: 'insufficient_evidence' }), /verdict is insufficient/);
+  for (const [field, value, problem] of [['coverage', 'x'.repeat(241), 'over hard limit'],
+    ['checks', 'Observed at C:\\private\\secret.txt', 'unsafe'], ['assessment', '', 'missing']]) {
+    assert.throws(() => verifyLens(attempts[0], { ...receipts[0], [field]: value }),
+      (error) => lensFormatHold(error)?.includes(`${field} is ${problem}`) && !error.message.includes(value || '\0'));
+  }
+  const finding = { invariant: 'The caller caps retries', severity: 'P1', location: 'src/review.mjs:25',
+    trigger: 'The fallback times out', impact: 'Retry never terminates', correction: 'Apply the existing retry limit' };
+  const reports = receipts.map((receipt, i) => ({ ...receipt, verdict: 'changes_requested',
+    finding: { ...finding, evidence: i ? 'The timeout fixture fails.' : 'The fallback skips the counter.' } }));
+  const panel = consolidatePanel(attempts, reports);
+  assert.match(panel.body, /Recommendation: changes recommended[\s\S]*P1 Actionable.*architecture, engineering[\s\S]*src\/review.mjs:25[\s\S]*fallback skips the counter.*timeout fixture fails/);
+  assert.equal(panel.body.split('Trigger: The fallback times out').length, 2);
+  assert.equal(consolidatePanel(attempts, reports.toReversed()).bodySha256, panel.bodySha256);
+  const publication = { version: 1, candidate, actor: 'maintainer', state: 'COMMENTED', id: 9,
+    bodySha256: panel.bodySha256, url: 'https://github.com/example/project/pull/7#pullrequestreview-9' };
+  assert.equal(verifyPanelPublication(panel, publication, 'maintainer'), publication.url);
+  assert.throws(() => verifyPanelPublication(panel, { ...publication, bodySha256: clean.bodySha256 }, 'maintainer'), /foreign/);
 });
 
 test('consolidation holds when individually safe findings exceed the aggregate UTF-8 budget', () => {
@@ -92,9 +126,12 @@ test('consolidation holds when individually safe findings exceed the aggregate U
   const input = { candidate, panel, attempt: { id: 'run:review', allocation, grant } };
   const attempts = reviewPanelAttempts({ ...input, intakeVersion: panelIntakeVersion });
   const legacy = reviewPanelAttempts(input);
-  const receipts = (subjects, char) => subjects.map(({ binding, lens }) => ({ version: 1, binding, lens: lens.id, candidate,
+  const receipts = (subjects, char) => subjects.map(({ binding, lens, intakeVersion }) => ({
+    version: 1, binding, lens: lens.id, candidate,
+    ...(intakeVersion === panelIntakeVersion && { verdict: 'changes_requested', coverage: char.repeat(240),
+      assessment: char.repeat(240), checks: char.repeat(180) }),
     summary: char.repeat(450), finding: { invariant: lens.id, trigger: char.repeat(160), impact: char.repeat(160),
-      correction: char.repeat(160), evidence: 'src/review.mjs:25' } }));
+      correction: char.repeat(160), evidence: 'src/review.mjs:25', ...(intakeVersion === panelIntakeVersion && { severity: 'P1' }) } }));
   const ledger = (subjects) => subjects.map(({ binding, lens: { id } }) => ({ binding, slot: 'worker-1', status: 'settled',
     agentId: `agent-${id}`, readyId: `ready-${id}`, startId: `start-${id}`, source: `settled-${id}` }));
   assert.equal(consolidatePanel(attempts, receipts(attempts, 'a'), ledger(attempts)).findings.length, 6);
