@@ -55,6 +55,10 @@ test('all finished layouts keep visible anchors, exact code copy and author-sele
     const value = fixture(t, 'research-and-investigation', { palette: 'forest', template });
     const context = await contextFor(browser);
     const result = await open(context, value.paper), { page } = result;
+    assert.equal(await page.title(), value.fields.TITLE);
+    assert.equal(await page.locator('#paper-title').innerText(), value.fields.TITLE);
+    assert.equal(await page.locator('meta[name="paper-title"]').getAttribute('content'), value.fields.TITLE);
+    assert.equal(await page.locator('meta[property="og:title"]').getAttribute('content'), value.fields.TITLE);
     assert.equal(await page.locator('#paper > section').count(), 5);
     assert.equal(await page.locator('.sidebar .contents-list a').count(), 5);
     assert.equal(await page.locator('meta[name="paper-default-palette"]').getAttribute('content'), 'forest');
@@ -72,6 +76,23 @@ test('all finished layouts keep visible anchors, exact code copy and author-sele
     assert.notEqual(await page.locator('html').getAttribute('data-theme'), previous);
     await clean(result);
     await context.close();
+  }
+});
+
+test('local browser tab keeps the authored title when a generated paper is opened under another filename', options, async (t) => {
+  const browser = await browserFor(t);
+  const title = 'What the evidence says & where it stops';
+  const value = fixture(t, 'evidence-and-recommendation', { template: 'decision-brief', fields: { TITLE: title } });
+  const copy = join(value.directory, '0007-generic-slug.html');
+  writeFileSync(copy, readFileSync(value.paper));
+  const context = await contextFor(browser, { javaScriptEnabled: false });
+  for (const file of [value.paper, copy]) {
+    const result = await open(context, file);
+    assert.equal(await result.page.title(), title);
+    assert.equal(await result.page.getByRole('heading', { name: title, exact: true }).count(), 1);
+    assert.equal(await result.page.locator('meta[property="og:title"]').getAttribute('content'), title);
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(result.requests, []);
   }
 });
 

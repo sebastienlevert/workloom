@@ -93,6 +93,10 @@ Creation is an unapproved draft; existing files require explicit `--overwrite`.
 When revising, preserve the selected paper rather than initializing over it.
 No tool setup, package installation, server or publication is a side effect.
 
+- Use a human-readable title for the heading, browser tab and title metadata.
+  Supply it via `--title` or the author slots. The filename is only a path:
+  preserve both the chosen title and file when revising unless asked to
+  change them. A new draft without a title uses its paper type as the fallback.
 - Use **at most five main `#paper > section` groups and five h2 headings**.
   Put actual semantic coverage under h3/h4. Each group has a useful overview.
 - Every paper defines actual terms in a native **`#terminology`** table with

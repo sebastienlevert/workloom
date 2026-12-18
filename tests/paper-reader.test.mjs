@@ -230,6 +230,10 @@ test('generation and read-only review reject ambiguous or nonsemantic terminolog
     ['<dl><dt>Fixture</dt><dd id="fixture-definition">A definition.</dd></dl>', 'semantic Term/Definition table'],
     ['<table><thead><tr><th>Word</th><th>Meaning</th></tr></thead><tbody><tr><td>Fixture</td><td id="fixture-definition">A definition.</td></tr></tbody></table>',
       'Term and Definition column headers'],
+    ['<table><thead><tr><th scope="col">Term</th><th scope="col">Definition</th></tr></thead><tbody><tr><th scope="row">Fixture</th><td id="fixture-definition">A definition.</td></tr></tbody>',
+      'Close the terminology table'],
+    ['<table><thead><tr><th scope="col">Term</th><th scope="col">Definition</th></tr></thead><tbody><tr><th scope="row">Fixture</th><td id="fixture-definition"><span hidden>A hidden definition.</span></td></tr></tbody></table>',
+      'both visible'],
   ]) {
     const revised = original.replace(pattern, (_, heading) => heading + replacement);
     writeFileSync(value.paper, revised);
@@ -244,8 +248,45 @@ test('generation and read-only review reject ambiguous or nonsemantic terminolog
   }
 });
 
+test('authored title, inline formatting and type fallback never come from the output filename', (t) => {
+  const value = fixture(t);
+  const cases = [
+    { file: 'p-019.html', fields: { TITLE: '', HERO_TITLE_HTML: '' }, label: 'Research and investigation draft' },
+    { file: 'renamed-a.html', fields: { TITLE: 'Evidence & limits', HERO_TITLE_HTML: '<em>Evidence</em><br> &amp; limits' },
+      label: 'Evidence &amp; limits', hero: '<em>Evidence</em><br> &amp; limits' },
+    { file: 'other.html', fields: { TITLE: '', HERO_TITLE_HTML: '<em>Product</em> direction' },
+      label: 'Product direction', hero: '<em>Product</em> direction' },
+    { file: 'paper.html', fields: { TITLE: 'Old title', HERO_TITLE_HTML: '<em>Old title</em>' },
+      override: 'New "explicit" title', label: 'New &quot;explicit&quot; title' },
+  ];
+  for (const { file, fields, override, label, hero } of cases) {
+    const output = join(value.directory, `draft-${file}`);
+    writeFileSync(value.input, JSON.stringify({ ...value.fields, ...fields }));
+    const created = runPaper('init', output, '--type', value.selected.id, '--content', value.input,
+      ...(override ? ['--title', override] : []));
+    assert.equal(created.status, 0, created.stdout);
+    const source = readFileSync(output, 'utf8');
+    assert(source.includes(`<title>${label}</title>`));
+    assert(source.includes(`<meta name="paper-title" content="${label}">`));
+    assert(source.includes(`<meta property="og:title" content="${label}">`));
+    assert(source.includes(`id="paper-title">${hero || label}</h1>`));
+    const checked = runPaper('review', output, '--structure-only');
+    assert.equal(checked.status, 0, checked.stdout);
+  }
+  writeFileSync(value.input, JSON.stringify({ ...value.fields, HERO_TITLE_HTML: '<em>Different title</em>' }));
+  const conflict = runPaper('init', join(value.directory, 'conflicting.html'), '--type', value.selected.id, '--content', value.input);
+  assert.match(conflict.data.error, /must express the same title/);
+  const original = readFileSync(value.paper, 'utf8');
+  const stale = original.replace('<title>Synthetic paper fixture</title>', '<title>paper.html</title>');
+  writeFileSync(value.paper, stale);
+  const revised = runPaper('review', value.paper, '--structure-only');
+  assert(revised.data.issues.some(issue => issue.includes('title metadata')));
+  assert.equal(readFileSync(value.paper, 'utf8'), stale);
+});
+
 test('switching a copied paper from its original slots preserves authored bytes and rejects stale review', (t) => {
   const value = fixture(t, 'product-vision', { fields: {
+    TITLE: 'A bounded direction',
     HERO_TITLE_HTML: 'A <span class="gradient-text">bounded direction</span>',
     DATE: '2025-03-17', AUDIENCE: 'Readers & reviewers', STATUS: 'Research by A. Example',
     SECTION_3_HTML: '<p>Scope remains visible.</p><div id="personas"><h3>Intended readers</h3><p>Synthetic readers use the fixture to verify linked evidence.</p></div>' +

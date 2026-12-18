@@ -83,6 +83,8 @@ class Document(HTMLParser):
         self.nodes.append(node)
         if tag not in VOID:
             self.stack.append(node)
+        elif tag == "br":
+            self.handle_data(" ")
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
@@ -104,9 +106,9 @@ class Document(HTMLParser):
     def by_id(self, identifier):
         return next((node for node in self.nodes if node.attrs.get("id") == identifier), None)
 
-    def metadata(self, name):
+    def metadata(self, name, attribute="name"):
         return next((node.attrs.get("content", "") for node in self.nodes
-                     if node.tag == "meta" and node.attrs.get("name") == name), "")
+                     if node.tag == "meta" and node.attrs.get(attribute) == name), "")
 
     def prose(self, node, overview=False):
         return " ".join(text for text, stack in self.data if node in stack and not any(
@@ -139,11 +141,29 @@ def direct_text(document, parent):
     return any(text.strip() for text, stack in document.data if (stack[-1] if stack else None) is parent)
 
 
-def node_text(node):
-    return "".join(node.text).strip()
+def plain_label(text):
+    return " ".join((text or "").split())
+
+
+def hidden_node(node):
+    attrs = node.attrs
+    return (node.tag in {"script", "style", "template", "noscript"} or "hidden" in attrs or "inert" in attrs
+            or (attrs.get("aria-hidden") or "").lower() == "true"
+            or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|"
+                         r"content-visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?)\s*(?:!important\s*)?(?:;|$)",
+                         attrs.get("style") or "", re.I))
+
+
+def visible_label(document, node=None):
+    return plain_label("".join(
+        text for text, stack in document.data
+        if (node is None or any(item is node for item in stack)) and not any(map(hidden_node, stack))))
 
 
 def term_table_issue(document, table):
+    table_nodes = {"table", "caption", "thead", "tbody", "tr", "th", "td"}
+    if any(node.tag in table_nodes and node.end == node.open_end and node.inside(table) for node in document.nodes):
+        return "Close the terminology table and each table element explicitly."
     groups = children(document, table)
     if groups and groups[0].tag == "caption":
         groups = groups[1:]
@@ -155,7 +175,7 @@ def term_table_issue(document, table):
         return "Use one terminology header row with Term and Definition columns."
     heading = header_rows[0]
     headers = children(document, heading)
-    if ([(cell.tag, cell.attrs.get("scope"), node_text(cell).casefold()) for cell in headers]
+    if ([(cell.tag, cell.attrs.get("scope"), visible_label(document, cell).casefold()) for cell in headers]
             != [("th", "col", "term"), ("th", "col", "definition")] or direct_text(document, heading)):
         return "Use Term and Definition column headers with scope=\"col\"."
     if not rows or direct_text(document, body):
@@ -164,8 +184,8 @@ def term_table_issue(document, table):
     for row in rows:
         cells = children(document, row)
         if (row.tag != "tr" or direct_text(document, row) or [cell.tag for cell in cells] != ["th", "td"]
-                or cells[0].attrs.get("scope") != "row" or any(not node_text(cell) for cell in cells)):
-            return "Each terminology row needs one nonempty term (scope=\"row\") and one nonempty definition."
+                or cells[0].attrs.get("scope") != "row" or any(not visible_label(document, cell) for cell in cells)):
+            return "Each terminology row needs one nonempty term (scope=\"row\") and one nonempty definition, both visible."
         structure.extend([row, *cells])
     if (any("hidden" in node.attrs or node.attrs.get("aria-hidden") == "true" or "role" in node.attrs
             or any(node.attrs.get(key, "1") != "1" for key in ("colspan", "rowspan")) for node in structure)
@@ -519,6 +539,10 @@ h1,h2,h3,h4{font-family:var(--paper-heading-font)}
     source = source.replace("Twelve visual themes, each with light/dark appearance.",
                             "Author-selected visual themes, each with light/dark appearance.")
     source = source.replace("{{TERMINOLOGY_HTML}}", TERM_TABLE_DRAFT)
+    if '<meta name="paper-title"' not in source:
+        source = source.replace("<title>{{TITLE}}</title>", '<title>{{TITLE}}</title>'
+                                '<meta name="paper-title" content="{{TITLE}}">'
+                                '<meta property="og:title" content="{{TITLE}}">', 1)
     style = f'<style id="paper-theme-presentation">\n{css}\n</style>'
     node = Document(source).by_id("paper-theme-presentation")
     source = source[:node.start] + style + source[node.end:] if node else source.replace("</head>", style + "</head>", 1)
@@ -613,7 +637,7 @@ def remote_css(value):
         for match in re.finditer(r"url\(([^)]*)\)", value, re.I))
 
 
-def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
+def scaffold(identifier, overrides=None, palette="azure", layout="enriched", title_override=None):
     selected = paper_type(identifier)
     if not selected:
         raise ValueError(f"Unknown paper type: {identifier}")
@@ -627,7 +651,7 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
     contract = json_script(source, "paper-template-contract")
     kinds = {slot["key"]: slot["kind"] for slot in contract["slots"]}
     fields = {
-        "TITLE": f"[Author: {selected['name']} title]",
+        "TITLE": "",
         "DESCRIPTION": selected["outcome"],
         "BRAND": "Paper",
         "DEK": f"[Author: State the reader outcome. {selected['goal']}]",
@@ -657,15 +681,25 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
     fields.update(overrides)
     if any(not isinstance(value, str) for value in fields.values()):
         raise ValueError("Template fields must be strings.")
-    if not fields["HERO_TITLE_HTML"]:
-        fields["HERO_TITLE_HTML"] = html.escape(fields["TITLE"], quote=True)
     for key, value in fields.items():
         if kinds[key] == "html":
             slot_guard(value)
     fields["TERMINOLOGY_HTML"] = normalize_terminology(fields["TERMINOLOGY_HTML"])
+    hero = Document(fields["HERO_TITLE_HTML"])
     if any(node.tag not in {"span", "em", "strong", "code", "br", "small", "sup", "sub", "b", "i"}
-           for node in Document(fields["HERO_TITLE_HTML"]).nodes):
+           for node in hero.nodes):
         raise ValueError("HERO_TITLE_HTML accepts inline title formatting only.")
+    rendered = visible_label(hero)
+    cli_title = plain_label(title_override)
+    authored_title = plain_label(fields["TITLE"])
+    if fields["HERO_TITLE_HTML"].strip() and not rendered:
+        raise ValueError("HERO_TITLE_HTML must contain a visible title.")
+    if not cli_title and authored_title and rendered and authored_title != rendered:
+        raise ValueError("TITLE and HERO_TITLE_HTML must express the same title.")
+    title = cli_title or authored_title or rendered or f"{selected['name']} draft"
+    fields["TITLE"] = title
+    if rendered != title:
+        fields["HERO_TITLE_HTML"] = html.escape(title, quote=True)
     # Keep legacy footer facts/links, but make them ordinary context in group five.
     if fields["FOOTER_HTML"]:
         fields["SECTION_5_HTML"] += "<footer>" + fields["FOOTER_HTML"] + "</footer>"
@@ -736,6 +770,12 @@ def review(source, suffix=".html", receipt=None):
     if not main or main.tag != "main":
         issues.append("Declare main#paper.")
         return result
+    heading = document.by_id("paper-title")
+    title = next((node for node in document.nodes if node.tag == "title" and node.parent and node.parent.tag == "head"), None)
+    name = visible_label(document, heading) if heading and heading.tag == "h1" and heading.inside(main) else ""
+    if not name or not title or any(name != plain_label(value) for value in (
+            "".join(title.text), document.metadata("paper-title"), document.metadata("og:title", "property"))):
+        issues.append("Use the same visible paper heading, HTML title and title metadata, independent of the filename.")
     body = [node for node in document.nodes if node.inside(main)]
     groups = [node for node in body if node.tag == "section" and node.parent is main]
     headings = [node for node in body if node.tag == "h2"]
@@ -909,9 +949,7 @@ def main():
             fields = json.loads(Path(args.content).read_text(encoding="utf-8")) if args.content else {}
             if not isinstance(fields, dict):
                 raise ValueError("Content must be a JSON object of template fields.")
-            if args.title:
-                fields["TITLE"] = args.title
-            write_new(args.output, scaffold(args.type, fields, args.palette, args.template), args.overwrite)
+            write_new(args.output, scaffold(args.type, fields, args.palette, args.template, args.title), args.overwrite)
             print(json.dumps({"status": "draft", "output": args.output, "type": args.type, "template": args.template}))
         elif args.command == "themes":
             sync_themes(args.check)

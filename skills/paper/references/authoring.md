@@ -67,10 +67,18 @@ summary/heading titles collapse to one while preserving both anchor IDs.
 Legacy `FOOTER_HTML` content moves to an ordinary Additional context subsection
 in the fifth group. The renderer never silently discards its facts or links.
 
-All six `--template` choices support each of the seven paper types. Optional
-`HERO_TITLE_HTML` accepts safe inline formatting,
-for example `A <span class="gradient-text">bounded direction</span>`; `TITLE`
-remains plain escaped metadata. No layout changes semantic coverage.
+All six `--template` choices support each of the seven paper types.
+Set a human-readable `TITLE` independently of the output filename.
+Use optional `HERO_TITLE_HTML` for the same title with safe inline formatting,
+for example `A <span class="gradient-text">bounded product direction</span>`.
+If only the formatted title is supplied, its visible text becomes the plain
+title. Conflicting author slots are rejected. An explicit `--title` overrides
+the slots; if its text differs, the old formatted title is not reused.
+Without an authored title, `init` uses the selected type's draft title, such
+as `Research and investigation draft`. The visible heading, HTML `<title>`,
+`paper-title` metadata and Open Graph title agree. Revising a selected paper
+does not rename the file, and the HTML title does not control any storage
+service's outer preview label. No layout changes semantic coverage.
 
 ## Choose a type, layout and theme
 
