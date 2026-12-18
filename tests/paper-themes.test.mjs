@@ -6,7 +6,7 @@ import { chromium } from 'playwright';
 import { pathToFileURL } from 'node:url';
 import { base, families, fixture, layouts } from './helpers/paper-fixture.mjs';
 
-test('six layouts and twelve themes keep the reading frame, both appearances, mobile fit and print', {
+test('six layouts and all themes keep the reading frame, both appearances, mobile fit and print', {
   skip: !process.env.PAPER_BROWSER, timeout: 180_000,
 }, async (t) => {
   const palettes = JSON.parse(readFileSync(join(base, 'references', 'theme-presets.json'), 'utf8')).presets;
@@ -36,6 +36,7 @@ test('six layouts and twelve themes keep the reading frame, both appearances, mo
           const geometry = await page.evaluate(() => {
             const box = (selector) => document.querySelector(selector).getBoundingClientRect();
             const heading = document.querySelector('#paper-section-2 h3');
+            const terms = document.querySelector('#terminology > table');
             return {
               viewport: innerWidth, overflow: document.documentElement.scrollWidth,
               brand: box('.brand').x, nav: box('.sidebar').x,
@@ -46,6 +47,7 @@ test('six layouts and twelve themes keep the reading frame, both appearances, mo
               prose: heading.nextElementSibling.getBoundingClientRect().x,
               headerDisplay: getComputedStyle(document.querySelector('.paper-head')).display,
               fontSize: parseFloat(getComputedStyle(document.body).fontSize),
+              terminologyFits: terms.getBoundingClientRect().right <= innerWidth && terms.scrollWidth <= terms.clientWidth,
               treatment: JSON.stringify({
                 body: getComputedStyle(document.body).fontFamily,
                 leading: getComputedStyle(document.body).lineHeight,
@@ -57,6 +59,7 @@ test('six layouts and twelve themes keep the reading frame, both appearances, mo
           });
           const label = `${template}/${palette}/${appearance}/${width}`;
           assert(geometry.overflow <= width, `${label}: overflow ${JSON.stringify(geometry)}`);
+          assert(geometry.terminologyFits, `${label}: terminology table fits the reading column`);
           assert(Math.abs(geometry.title - geometry.prose) < 1, `${label}: subsection offset ${JSON.stringify(geometry)}`);
           if (width > 900) assert(Math.abs(geometry.brand - geometry.nav) < 1, `${label}: header/nav offset`);
           if (width > 900) {

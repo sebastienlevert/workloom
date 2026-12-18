@@ -23,7 +23,7 @@ test('type starters regenerate from one atlas and preserve each outcome without 
   for (const selected of types) {
     const source = readFileSync(join(base, 'templates', `${selected.id}.html`), 'utf8');
     assert.equal((source.match(/<section id="paper-section-/g) || []).length, 5);
-    assert.match(source, /id="terminology"/);
+    assert.match(source, /id="terminology"[^>]*><h3 id="terminology-heading"[\s\S]*?<\/h3><table><thead><tr><th scope="col">Term<\/th><th scope="col">Definition<\/th>/);
     assert.doesNotMatch(source, /id="(?:paper-reader-persona|paper-palette|paper-use-default)"|<footer\b|<details\b/);
     assert.match(source, /class="heading-anchor" href="#[^"]+-heading"/);
     assert.doesNotMatch(source, /id="component-library"/);
@@ -41,6 +41,9 @@ test('template regeneration remains portable when Git checks out CRLF without at
   for (const path of [
     join(portable, 'assets', 'paper.html'),
     join(portable, 'assets', 'product-story.html'),
+    join(portable, 'assets', 'layout-comparison.html'),
+    join(portable, 'assets', 'enriched-example.html'),
+    join(portable, 'assets', 'product-story-example.html'),
     join(portable, 'assets', 'reading.css'),
     join(portable, 'assets', 'product-story.css'),
     ...families.flatMap((layout) => ['css', 'html'].map((suffix) => join(portable, 'assets', `${layout}.${suffix}`))),
@@ -159,8 +162,8 @@ test('structural holds catch local source links, duplicate/broken IDs, missing t
     assert(checked.data.issues.some((issue) => issue.includes(expected)), JSON.stringify(checked.data));
   }
   const value = fixture(t);
-  writeFileSync(value.paper, readFileSync(value.paper, 'utf8').replace(/<dt>Fixture<\/dt><dd>[^<]*<\/dd>/, ''));
-  assert(runPaper('review', value.paper).data.issues.some((issue) => issue.includes('terms')));
+  writeFileSync(value.paper, readFileSync(value.paper, 'utf8').replace('<td id="fixture-definition">A synthetic test input, not independent evidence or approval.</td>', '<td id="fixture-definition"></td>'));
+  assert(runPaper('review', value.paper).data.issues.some((issue) => issue.includes('nonempty definition')));
 });
 
 test('core budget includes the argument while leaving genuine visible technical reference available', (t) => {
@@ -185,7 +188,8 @@ test('all six layouts preserve each outcome, IDs, fragments and definitions acro
       assert.equal(checked.status, 0, `${label}: ${JSON.stringify(checked.data)}`);
       assert.equal(checked.data.status, 'needs-author-review');
       assert.equal(source.match(/<section id="paper-section-/g).length, 5);
-      assert.match(source, /<dt>Fixture<\/dt><dd>A synthetic test input/);
+      assert.match(source, /<th scope="row" id="fixture-term">Fixture<\/th><td id="fixture-definition">A synthetic test input/);
+      assert.match(source, /href="#fixture-definition"/);
       assert.match(source, /href="#deep-target"/);
       assert.doesNotMatch(source, /id="(?:component-library|paper-reader-persona|paper-palette|paper-use-default)"|Where the hold happens|<footer\b|<details\b/);
       if (template !== 'enriched') assert(source.includes(`data-template-variant="${template}"`));
@@ -194,6 +198,49 @@ test('all six layouts preserve each outcome, IDs, fragments and definitions acro
       if (originalIds) assert.deepEqual(ids, originalIds, label);
       else originalIds = ids;
     }
+  }
+});
+
+test('terminology tables preserve authored markup and normalize explicit legacy and indented entries', (t) => {
+  const table = '<table id="exact-terms">\n <thead><tr><th scope="col">Term</th><th scope="col">Definition</th></tr></thead>\n ' +
+    '<tbody><tr><th scope="row" id="term-proof">Proof</th><td id="proof-limit">Read &amp; verify.</td></tr></tbody>\n</table>';
+  for (const [input, expected] of [
+    [table, table],
+    ['<dl id="terms-old"><div id="entry"><dt id="term-proof">Proof</dt><dd id="proof-limit">Read &amp; <a href="#term-proof">verify</a>.</dd></div></dl>',
+      '<tr id="entry"><th scope="row" id="term-proof">Proof</th><td id="proof-limit">Read &amp; <a href="#term-proof">verify</a>.</td></tr>'],
+    ['<p id="term-proof">Proof</p><blockquote id="proof-limit"><p>Read &amp; verify.</p></blockquote>',
+      '<th scope="row" id="term-proof">Proof</th><td><blockquote id="proof-limit"><p>Read &amp; verify.</p></blockquote></td>'],
+    ['Proof\n  Read & verify.\n  Keep the limit.\nSource\n\tUse the original.',
+      '<tr><th scope="row">Proof</th><td>Read &amp; verify. Keep the limit.</td></tr><tr><th scope="row">Source</th><td>Use the original.</td></tr>'],
+  ]) {
+    const value = fixture(t, 'product-vision', { fields: { TERMINOLOGY_HTML: input } });
+    const source = readFileSync(value.paper, 'utf8');
+    assert(source.includes(expected));
+    const checked = runPaper('review', value.paper, '--structure-only');
+    assert.equal(checked.status, 0, checked.stdout);
+    if (input.includes('terms-old')) assert(source.includes('<table id="terms-old">'));
+  }
+});
+
+test('generation and read-only review reject ambiguous or nonsemantic terminology', (t) => {
+  const value = fixture(t);
+  const original = readFileSync(value.paper, 'utf8');
+  const pattern = /(<div class="paper-terminology" id="terminology">[\s\S]*?<\/h3>)<table>[\s\S]*?<\/table>/;
+  for (const [replacement, expected] of [
+    ['<dl><dt>Fixture</dt><dd id="fixture-definition">A definition.</dd></dl>', 'semantic Term/Definition table'],
+    ['<table><thead><tr><th>Word</th><th>Meaning</th></tr></thead><tbody><tr><td>Fixture</td><td id="fixture-definition">A definition.</td></tr></tbody></table>',
+      'Term and Definition column headers'],
+  ]) {
+    const revised = original.replace(pattern, (_, heading) => heading + replacement);
+    writeFileSync(value.paper, revised);
+    assert(runPaper('review', value.paper, '--structure-only').data.issues.some(issue => issue.includes(expected)));
+    assert.equal(readFileSync(value.paper, 'utf8'), revised, 'review never migrates a saved paper');
+  }
+  for (const input of ['<dl><dd>Unpaired.</dd><dt>Proof</dt></dl>', 'Term without an indented definition']) {
+    writeFileSync(value.input, JSON.stringify({ ...value.fields, TERMINOLOGY_HTML: input }));
+    const output = join(value.directory, 'invalid-terms.html');
+    assert.equal(runPaper('init', output, '--type', value.selected.id, '--content', value.input).status, 1);
+    assert(!existsSync(output));
   }
 });
 
@@ -246,11 +293,15 @@ test('switching a copied paper from its original slots preserves authored bytes 
 });
 
 test('bundled comparisons come from the same labelled authored slots and are not author-approved', (t) => {
-  for (const template of families) {
+  const bridge = /<script id="paper-chooser-preview">[\s\S]*?<\/script>/;
+  for (const template of layouts) {
     const value = fixture(t, 'research-and-investigation', { template, fields: example, exactFields: true });
-    const file = join(base, 'assets', `${template}.html`);
+    const file = join(base, 'assets', `${template}${families.includes(template) ? '' : '-example'}.html`);
     const source = readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
-    assert.equal(source, readFileSync(value.paper, 'utf8'));
+    const generated = readFileSync(value.paper, 'utf8');
+    assert.match(source, bridge);
+    assert.doesNotMatch(generated, bridge);
+    assert(source.replace(bridge, '') === generated, `${template}: the chooser bridge is the only preview-specific markup`);
     assert.match(source, /Synthetic example/);
     assert.equal(runPaper('review', file, '--structure-only').data.status, 'needs-author-review');
   }

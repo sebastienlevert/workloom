@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
-import { atlas, base, example, families, fixture, layouts, root } from './helpers/paper-fixture.mjs';
+import { atlas, base, example, families, fixture, layouts, root, types } from './helpers/paper-fixture.mjs';
 
 const options = { skip: !process.env.PAPER_BROWSER, timeout: 120_000 };
 
@@ -59,7 +59,7 @@ test('all finished layouts keep visible anchors, exact code copy and author-sele
     assert.equal(await page.locator('.sidebar .contents-list a').count(), 5);
     assert.equal(await page.locator('meta[name="paper-default-palette"]').getAttribute('content'), 'forest');
     assert.equal(await page.locator('html').getAttribute('data-palette'), 'forest');
-    assert.equal(await page.locator('#paper-palette,#paper-reader-persona,#paper-use-default,details,footer,.reader-section-controls').count(), 0);
+    assert.equal(await page.locator('#paper-palette,#paper-reader-persona,#paper-use-default,#paper-chooser-preview,details,footer,.reader-section-controls').count(), 0);
     assert.equal(await page.locator('#depth-one').evaluate((node) => node.tagName), 'SECTION');
     assert(await page.locator('#deep-target').isVisible());
     await page.locator('a[href="#deep-target"]').click();
@@ -84,12 +84,12 @@ test('author-only previews export defaults and browser-saved copies reopen twice
     const result = await open(context, source), { page } = result;
     assert.equal(await page.locator('.topbar select').count(), 0);
     await reveal(page, '#paper-default-palette');
-    await page.locator('#paper-default-palette').selectOption('indigo');
+    await page.locator('#paper-default-palette').selectOption('festival');
     await page.locator('#paper-set-default').click();
     await reveal(page, '#paper-palette');
     await page.locator('#paper-palette').selectOption('rose');
     await page.locator('#paper-use-default').click();
-    assert.equal(await page.locator('#paper-palette').inputValue(), 'indigo');
+    assert.equal(await page.locator('#paper-palette').inputValue(), 'festival');
     await reveal(page, '#paper-download-default');
     const pending = page.waitForEvent('download');
     await page.locator('#paper-download-default').click();
@@ -99,7 +99,7 @@ test('author-only previews export defaults and browser-saved copies reopen twice
     let file = exported, previous;
     for (let pass = 0; pass < 3; pass++) {
       const current = await open(context, file);
-      assert.equal(await current.page.locator('html').getAttribute('data-palette'), 'indigo');
+      assert.equal(await current.page.locator('html').getAttribute('data-palette'), 'festival');
       assert.equal(await current.page.locator('#paper > section').count(), 5);
       const counts = await current.page.evaluate(() => ({
         headings: document.querySelectorAll('.heading-anchor').length,
@@ -220,7 +220,12 @@ test('native content and source permalinks work without JavaScript; keyboard and
   for (const template of layouts) {
     const value = fixture(t, 'delivery-roadmap', { palette: 'forest', template });
     const plain = await open(await contextFor(browser, { javaScriptEnabled: false, viewport: { width: 320, height: 740 } }), value.paper);
-    assert.equal(await plain.page.locator('#terminology dt').count(), 1);
+    const termTable = plain.page.locator('#terminology').getByRole('table');
+    assert.deepEqual(await termTable.getByRole('columnheader').allInnerTexts(), ['Term', 'Definition']);
+    assert.equal(await termTable.getByRole('rowheader').getAttribute('id'), 'fixture-term');
+    assert.equal(await termTable.getByRole('cell').getAttribute('id'), 'fixture-definition');
+    assert(await termTable.evaluate(node => node.getBoundingClientRect().right <= innerWidth &&
+      node.scrollWidth <= node.clientWidth));
     assert(await plain.page.locator('#deep-target').isVisible());
     await plain.page.locator('a[href="#deep-target"]').click();
     assert.equal(new URL(plain.page.url()).hash, '#deep-target');
@@ -230,9 +235,13 @@ test('native content and source permalinks work without JavaScript; keyboard and
     assert.equal(await result.page.locator(':focus').getAttribute('href'), '#paper');
     await result.page.keyboard.press('Enter');
     assert.equal(new URL(result.page.url()).hash, '#paper');
+    await result.page.getByRole('link', { name: 'Fixture definition' }).focus();
+    await result.page.keyboard.press('Enter');
+    assert.equal(new URL(result.page.url()).hash, '#fixture-definition');
     await result.page.emulateMedia({ media: 'print' });
     assert(await result.page.locator('#paper').isVisible());
     assert(await result.page.locator('#deep-target').isVisible());
+    assert(await result.page.locator('#terminology').getByRole('table').isVisible());
     await clean(result);
   }
 });
@@ -249,21 +258,112 @@ test('Product story examples use working keyboard tabs and stay labelled as synt
   await clean(result);
 });
 
-test('the offline author chooser opens the four matched finished examples', options, async (t) => {
+function screenshotDirectory(setting) {
+  if (!process.env[setting]) return undefined;
+  const output = resolve(root, process.env[setting]);
+  const path = relative(root, output);
+  assert(path && path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path), 'Keep screenshots inside this checkout.');
+  mkdirSync(output, { recursive: true });
+  return output;
+}
+
+test('the offline chooser selects all types and layouts and applies one theme across six previews', options, async (t) => {
   const browser = await browserFor(t);
-  const result = await open(await contextFor(browser), join(base, 'assets', 'layout-comparison.html'));
-  assert.equal(await result.page.locator('iframe').count(), families.length);
-  for (const template of families) {
-    const selector = `iframe[src="${template}.html"]`;
-    await result.page.locator(selector).scrollIntoViewIfNeeded();
-    const frame = result.page.frameLocator(selector);
-    await frame.locator('#paper-title').waitFor();
-    assert.equal(await frame.locator('#paper-title').innerText(), example.TITLE);
-    assert.equal(await frame.locator('html').getAttribute('data-template-variant'), template);
-    assert.equal(await frame.locator('#component-library').count(), 0);
-    assert.deepEqual(await frame.locator('html').evaluate(() => window.__paperErrors), []);
+  async function chooser(colorScheme) {
+    const context = await contextFor(browser, { colorScheme, reducedMotion: 'reduce' });
+    const result = await open(context, join(base, 'assets', 'layout-comparison.html')), { page } = result;
+    const frames = layouts.map(template => {
+      const sample = page.locator(`#layout-${template}`);
+      return { sample, frame: sample.frameLocator('iframe'), template };
+    });
+    return {
+      result, page, frames, theme: page.getByLabel('Theme for all previews'),
+      type: page.getByLabel('Paper type'), layout: page.getByLabel('Visual layout'), command: page.locator('#draft-command'),
+    };
   }
-  await clean(result);
+  const light = await chooser('light');
+  const { page, theme, type, layout, command, frames } = light;
+  const themes = JSON.parse(readFileSync(join(base, 'references', 'theme-presets.json'), 'utf8')).presets;
+  const screenshots = screenshotDirectory('PAPER_CHOOSER_SCREENSHOTS');
+  assert.deepEqual(await theme.locator('option').evaluateAll(nodes => nodes.map(node => node.value)), themes.map(item => item.id));
+  assert.equal(await type.locator('option').count(), types.length);
+  assert.equal(await layout.locator('option').count(), layouts.length);
+  assert.equal(await page.locator('iframe').count(), layouts.length);
+  await page.keyboard.press('Tab');
+  assert.equal(await page.locator(':focus-visible').getAttribute('id'), 'chooser-theme');
+  assert.equal(await theme.evaluate(node => getComputedStyle(node).outlineStyle), 'solid');
+  await page.keyboard.press('End');
+  assert.equal(await theme.inputValue(), 'citrus');
+  for (const item of types) {
+    await type.selectOption(item.id);
+    assert.equal(await type.locator('option:checked').innerText(), item.name);
+    assert.equal(await page.locator('#type-outcome').innerText(), item.outcome);
+    assert.match(await command.innerText(), new RegExp(`--type ${item.id} `));
+  }
+  const sampleText = new Set();
+  for (const { template, sample, frame } of frames) {
+    await layout.selectOption(template);
+    assert.match(await command.innerText(), new RegExp(`--template ${template} `));
+    assert.equal(await page.locator('.sample[data-selected]').getAttribute('id'), `layout-${template}`);
+    await sample.locator('iframe').scrollIntoViewIfNeeded();
+    await frame.locator('html[data-palette="citrus"]').waitFor();
+    assert.equal(await frame.locator('#paper-title').innerText(), example.TITLE);
+    sampleText.add((await frame.locator('#paper').textContent()).replace(/\s+/g, ' ').trim());
+    assert.equal(await frame.locator('html').getAttribute('data-template-variant'), template === 'enriched' ? null : template);
+    assert.equal(await frame.locator('meta[name="paper-default-palette"]').getAttribute('content'), 'azure');
+    assert.equal(await frame.locator('#component-library,#paper-palette').count(), 0);
+  }
+  assert.equal(sampleText.size, 1, 'compare the same content in all six previews');
+  const dark = await chooser('dark');
+  for (const { sample, frame } of dark.frames) {
+    await sample.locator('iframe').scrollIntoViewIfNeeded();
+    await frame.locator('html[data-theme="dark"]').waitFor();
+  }
+  for (const [appearance, current] of [['light', light], ['dark', dark]]) {
+    const { result, page, theme, command, frames } = current;
+    const newPaint = new Set();
+    for (const palette of themes) {
+      await theme.selectOption(palette.id);
+      assert.match(await command.innerText(), new RegExp(`--palette ${palette.id}$`));
+      for (const { frame } of frames) {
+        await frame.locator(`html[data-palette="${palette.id}"][data-theme="${appearance}"]`).waitFor();
+        if (palette[appearance]) {
+          const actual = await frame.locator('html').evaluate((node) =>
+            getComputedStyle(node).getPropertyValue('--cp-bg').trim());
+          assert.equal(actual, palette[appearance].bg);
+          newPaint.add(actual);
+          for (const selector of ['#paper-title', '.dek', '#sources a[href="#route-matrix"]']) {
+            assert((await signatureContrast(frame, selector)) >= 4.5, `${palette.id}/${appearance}: ${selector} contrast`);
+          }
+        }
+      }
+    }
+    assert.equal(newPaint.size, themes.filter(palette => palette[appearance]).length);
+    const currentTheme = appearance === 'light' ? 'electric' : 'festival';
+    await theme.selectOption(currentTheme);
+    for (const { frame } of frames) {
+      await frame.locator(`html[data-palette="${currentTheme}"][data-theme="${appearance}"]`).waitFor();
+      await clean(result, frame.locator('html'));
+    }
+    await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+    if (screenshots) await page.screenshot({ animations: 'disabled', path: join(screenshots, `chooser-${appearance}-desktop.png`) });
+  }
+
+  await dark.page.setViewportSize({ width: 320, height: 780 });
+  assert(await dark.page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches));
+  assert.equal(await dark.page.evaluate(() => document.documentElement.scrollWidth), 320);
+  const positions = await dark.page.locator('.sample').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect()));
+  assert(positions.every((node, i) => !i || (node.x === positions[0].x && node.y >= positions[i - 1].bottom)));
+  if (screenshots) await dark.page.screenshot({ animations: 'disabled', path: join(screenshots, 'chooser-dark-phone.png') });
+
+  const link = frames.find(({ template }) => template === 'evidence-atlas').sample.getByRole('link', { name: 'Inspect the exhibits' });
+  await link.click();
+  assert.equal(new URL(page.url()).hash, '#exhibit-pair');
+  assert.equal(await page.locator('html').getAttribute('data-palette'), 'azure');
+  assert.equal(await page.locator('#chooser-theme,#paper-palette').count(), 0);
+  assert(await page.locator('#exhibit-pair').isVisible());
+  await clean(light.result);
+  await clean(dark.result);
 });
 
 const signatures = {
@@ -318,12 +418,7 @@ test('matched finished papers have four distinct compositions, with visible stat
   const viewport = { width: 1440, height: 900 }, phone = { width: 390, height: 844 };
   const context = await contextFor(browser, { viewport, colorScheme: 'light', reducedMotion: 'reduce' });
   const staticContext = await contextFor(browser, { viewport: phone, javaScriptEnabled: false });
-  const output = process.env.PAPER_SCREENSHOTS && resolve(root, process.env.PAPER_SCREENSHOTS);
-  if (output) {
-    const path = relative(root, output);
-    assert(path && path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path), 'Keep screenshots inside this checkout.');
-    mkdirSync(output, { recursive: true });
-  }
+  const output = screenshotDirectory('PAPER_SCREENSHOTS');
   const comparisons = {}, screenshots = [];
   let originalText, originalAnchors;
   for (const template of families) {

@@ -3,44 +3,210 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Paper layout comparison</title>
+<title>Paper chooser · Workloom</title>
 <style>
-  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
-  body { margin: 0; padding: 28px clamp(16px, 4vw, 64px); }
-  main { max-width: 1780px; margin: auto; }
-  h1, h2, p { margin: 0 0 12px; }
-  .samples { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 560px), 1fr)); gap: 24px; }
-  section { min-width: 0; border-top: 3px double; padding-top: 12px; }
-  iframe { display: block; width: 100%; height: 560px; border: 0; }
-  a:focus-visible { outline: 3px solid currentColor; outline-offset: 3px; }
+  :root {
+    color-scheme: light dark;
+    --canvas: #edf2fa; --panel: #fff; --text: #152440; --muted: #43536e;
+    --line: #91a1bb; --accent: #244eb4; --tint: #e3ecff; --code: #172541; --code-text: #f0f5ff;
+    font: 16px/1.5 system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --canvas: #111827; --panel: #1b2537; --text: #edf4ff; --muted: #b6c5dc;
+      --line: #697d9d; --accent: #a7c7ff; --tint: #263a59; --code: #0e1625; --code-text: #f0f5ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 28px clamp(16px, 4vw, 56px) 48px; color: var(--text); background: var(--canvas); }
+  main { max-width: 1540px; margin: auto; }
+  h1, h2, h3, p { margin: 0; }
+  .eyebrow { color: var(--accent); font-size: .78rem; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
+  h1 { margin-block: 4px 8px; font-size: clamp(2.25rem, 5vw, 4rem); line-height: 1.05; letter-spacing: -.05em; }
+  h2 { font-size: 1.35rem; }
+  .intro { max-width: 65ch; color: var(--muted); }
+  .choices {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px;
+    min-width: 0; margin: 20px 0; padding: 0; border: 0;
+  }
+  .choice, .theme-choice { min-width: 0; padding: 14px 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+  .theme-choice { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 290px) 1fr; gap: 8px 20px; align-items: end; border: 2px solid var(--accent); background: var(--tint); }
+  label { display: grid; gap: 4px; font-weight: 700; }
+  select {
+    width: 100%; min-height: 44px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
+    font: inherit; color: var(--text); background: var(--panel);
+  }
+  .hint { margin-top: 5px; font-size: .91rem; color: var(--muted); }
+  .command { margin-bottom: 24px; }
+  .command code { display: block; margin-top: 6px; padding: 9px 14px; border-radius: 8px; color: var(--code-text); background: var(--code); overflow-wrap: anywhere; }
+  .samples { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 530px), 1fr)); gap: 18px; margin-top: 12px; }
+  .sample { min-width: 0; overflow: hidden; border: 2px solid var(--line); border-radius: 12px; background: var(--panel); }
+  .sample[data-selected] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--tint); }
+  .sample-heading { padding: 12px 16px; }
+  .sample-heading h3 { display: inline-block; margin-right: 8px; font-size: 1.1rem; }
+  .sample-heading code { color: var(--muted); overflow-wrap: anywhere; }
+  .sample-heading p { margin-top: 4px; }
+  a { color: var(--accent); text-underline-offset: .15em; }
+  iframe { display: block; width: 100%; height: 420px; border: 0; border-top: 1px solid var(--line); background: var(--canvas); }
+  :is(a, select, iframe):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+  iframe:focus-visible { outline-offset: -4px; }
+  @media (max-width: 620px) {
+    .choices, .theme-choice { grid-template-columns: minmax(0, 1fr); }
+    iframe { height: 370px; }
+  }
 </style>
 </head>
 <body>
 <main>
-  <h1>One paper, four ways to read it</h1>
-  <p>Identical synthetic facts, text, source table, and Azure palette. This author-only comparison runs from disk; open any full example for its reader controls and all five sections.</p>
-  <div class="samples">
-    <section>
-      <h2><a href="editorial-journal.html">Editorial journal</a></h2>
-      <p>Lead with the argument. Give up some density for a longer narrative rhythm and a margin aside. <a href="editorial-journal.html#scope">Read the aside</a>.</p>
-      <iframe src="editorial-journal.html" title="Editorial journal opening" sandbox="allow-scripts" loading="lazy"></iframe>
-    </section>
-    <section>
-      <h2><a href="evidence-atlas.html">Evidence atlas</a></h2>
-      <p>Make comparison easy to inspect. Use a compact opening and allow room for exhibits and their limits. <a href="evidence-atlas.html#exhibit-pair">Inspect the exhibits</a>.</p>
-      <iframe src="evidence-atlas.html" title="Evidence atlas opening" sandbox="allow-scripts" loading="lazy"></iframe>
-    </section>
-    <section>
-      <h2><a href="decision-brief.html">Decision brief</a></h2>
-      <p>Frame a choice and its implications clearly. Avoid squeezing a long argument into bands. <a href="decision-brief.html#route-options">Compare the options</a>.</p>
-      <iframe src="decision-brief.html" title="Decision brief opening" sandbox="allow-scripts" loading="lazy"></iframe>
-    </section>
-    <section>
-      <h2><a href="field-notes.html">Field notes</a></h2>
-      <p>Trace a sequence or boundary. Use the extra labels only when a reader needs the steps. <a href="field-notes.html#route-trace">Follow the trace</a>.</p>
-      <iframe src="field-notes.html" title="Field notes opening" sandbox="allow-scripts" loading="lazy"></iframe>
-    </section>
+  <header>
+    <p class="eyebrow">Workloom Paper · Author tools</p>
+    <h1>Choose your paper</h1>
+    <p class="intro">Pick the outcome your reader needs, then compare how different layouts and themes present the same fictional parcel-routing case.</p>
+  </header>
+
+  <fieldset class="choices" aria-label="Paper draft choices" disabled>
+    <div class="theme-choice">
+      <label for="chooser-theme">Theme for all previews
+        <select id="chooser-theme" aria-describedby="theme-hint">
+          <option value="azure" data-character="Balanced product paper with familiar sans serif and a wide left-aligned reading frame.">Azure</option>
+          <option value="forest" data-character="Editorial Georgia prose with a relaxed rhythm and the shared wide left rail.">Forest</option>
+          <option value="plum" data-character="Studio proposal: Cambria prose, Georgia headings and soft rounded panels.">Plum</option>
+          <option value="ember" data-character="Briefing: strong sans headlines, left-aligned copy and a desktop metadata rail.">Ember</option>
+          <option value="slate" data-character="Operations sheet: Arial, compact spacing, wider tables and a metadata rail.">Slate</option>
+          <option value="rose" data-character="Journal-style Palatino prose and Georgia headings with generous section spacing.">Rose</option>
+          <option value="ocean" data-character="Atlas: wider narrative and data space, open spacing and a broad navigation column.">Ocean</option>
+          <option value="indigo" data-character="Technical reference: sans body, monospace headings and a left-aligned reading column.">Indigo</option>
+          <option value="olive" data-character="Field guide: Georgia body, quiet sans headings and a compact book-like reading measure.">Olive</option>
+          <option value="terracotta" data-character="Essay: Palatino body, Cambria headings and left-aligned prose with roomy section breaks.">Terracotta</option>
+          <option value="graphite" data-character="Engineering brief: Arial body, monospace headings, tight tables and a metadata rail.">Graphite</option>
+          <option value="sand" data-character="Book-style Cambria prose and Georgia headings with a calm, left-aligned opening.">Sand</option>
+          <option value="electric" data-character="Saturated cobalt with a lime stripe, tight sans headings and cool surfaces.">Electric Cobalt</option>
+          <option value="festival" data-character="Magenta ink, tangerine accents and bold rounded headings.">Festival Magenta</option>
+          <option value="executive" data-character="Charcoal type on ivory, with restrained gold rules and formal serif headings.">Executive Gold</option>
+          <option value="midnight" data-character="Deep navy with muted blue accents, quiet typography and cool, low-glare dark surfaces.">Midnight Navy</option>
+          <option value="citrus" data-character="Lemon and orange highlights, green ink and generous rounded panels.">Playful Citrus</option>
+        </select>
+      </label>
+      <div id="theme-hint">
+        <p id="theme-character"></p>
+        <p class="hint">Changes every preview together. Never changes saved papers or defaults.</p>
+      </div>
+    </div>
+    <div class="choice">
+      <label for="chooser-type">Paper type
+        <select id="chooser-type" aria-describedby="type-outcome">
+          <option value="research-and-investigation" data-outcome="The reader can understand the subject, distinguish fact from inference and identify the limits of the answer.">Research and investigation</option>
+          <option value="product-vision" data-outcome="The reader understands who benefits, what changes, the shared foundation and the direction to endorse.">Product vision</option>
+          <option value="strategy-and-investment" data-outcome="The decision maker can accept a concrete investment and its tradeoff, or choose the condition for not proceeding.">Strategy and investment</option>
+          <option value="architecture-and-convergence" data-outcome="Implementers know the chosen interfaces, ownership/reuse boundaries and proof needed to converge safely.">Architecture and convergence</option>
+          <option value="evidence-and-recommendation" data-outcome="The decision owner can take a bounded action justified by the evidence and understands what it does not authorize.">Evidence and recommendation</option>
+          <option value="delivery-roadmap" data-outcome="Owners can commit or revise a coherent delivery slice and see how scope or dependency changes threaten the targets.">Delivery roadmap</option>
+          <option value="adoption-and-operating-model" data-outcome="The reader knows how users reach value, how it is measured and who runs routine operation without the author as a dependency.">Adoption and operating model</option>
+        </select>
+      </label>
+      <p class="hint" id="type-outcome" aria-live="polite"></p>
+    </div>
+    <div class="choice">
+      <label for="chooser-layout">Visual layout
+        <select id="chooser-layout" aria-describedby="layout-hint">
+          <option value="enriched">Enriched</option>
+          <option value="product-story">Product story</option>
+          <option value="editorial-journal">Editorial journal</option>
+          <option value="evidence-atlas">Evidence atlas</option>
+          <option value="decision-brief">Decision brief</option>
+          <option value="field-notes">Field notes</option>
+        </select>
+      </label>
+      <p class="hint" id="layout-hint">Changes the layout in your draft command, not the paper type. All six previews stay visible for comparison.</p>
+    </div>
+  </fieldset>
+  <noscript><p>Enable JavaScript to change the preview theme or choose draft options. The default previews and full examples still work from disk.</p></noscript>
+  <div class="command">
+    <p><strong>Start a new draft.</strong> Run from the Paper skill directory. Use a new output path and add your own content.</p>
+    <code id="draft-command">python scripts/paper.py init paper.html --type research-and-investigation --template enriched --palette azure</code>
+  </div>
+
+  <h2>Six layouts, one synthetic example</h2>
+  <p class="intro">The examples keep the same facts, text and evidence. Open any full example to see its reader controls and stable section links.</p>
+  <div class="samples" id="chooser-samples">
+    <article class="sample" id="layout-enriched" aria-labelledby="name-enriched">
+      <header class="sample-heading">
+        <h3 id="name-enriched"><a href="enriched-example.html">Enriched</a></h3>
+        <code>enriched</code>
+        <p>A flexible reading shell for general-purpose papers. Use optional components only when they help. <a href="enriched-example.html#sources">Inspect the sources</a>.</p>
+      </header>
+      <iframe src="enriched-example.html" title="Enriched paper preview" sandbox="allow-scripts" loading="lazy"></iframe>
+    </article>
+    <article class="sample" id="layout-product-story" aria-labelledby="name-product-story">
+      <header class="sample-heading">
+        <h3 id="name-product-story"><a href="product-story-example.html">Product story</a></h3>
+        <code>product-story</code>
+        <p>Lead with a product concept and the experience it changes. Use this when the concept matters more than a formal decision. <a href="product-story-example.html#summary">Read the overview</a>.</p>
+      </header>
+      <iframe src="product-story-example.html" title="Product story paper preview" sandbox="allow-scripts" loading="lazy"></iframe>
+    </article>
+    <article class="sample" id="layout-editorial-journal" aria-labelledby="name-editorial-journal">
+      <header class="sample-heading">
+        <h3 id="name-editorial-journal"><a href="editorial-journal.html">Editorial journal</a></h3>
+        <code>editorial-journal</code>
+        <p>Lead with the argument. Give up some density for a longer narrative rhythm and a margin aside. <a href="editorial-journal.html#scope">Read the aside</a>.</p>
+      </header>
+      <iframe src="editorial-journal.html" title="Editorial journal paper preview" sandbox="allow-scripts" loading="lazy"></iframe>
+    </article>
+    <article class="sample" id="layout-evidence-atlas" aria-labelledby="name-evidence-atlas">
+      <header class="sample-heading">
+        <h3 id="name-evidence-atlas"><a href="evidence-atlas.html">Evidence atlas</a></h3>
+        <code>evidence-atlas</code>
+        <p>Make comparison easy to inspect. Use a compact opening and allow room for exhibits and their limits. <a href="evidence-atlas.html#exhibit-pair">Inspect the exhibits</a>.</p>
+      </header>
+      <iframe src="evidence-atlas.html" title="Evidence atlas paper preview" sandbox="allow-scripts" loading="lazy"></iframe>
+    </article>
+    <article class="sample" id="layout-decision-brief" aria-labelledby="name-decision-brief">
+      <header class="sample-heading">
+        <h3 id="name-decision-brief"><a href="decision-brief.html">Decision brief</a></h3>
+        <code>decision-brief</code>
+        <p>Frame a choice and its implications clearly. Avoid squeezing a long argument into bands. <a href="decision-brief.html#route-options">Compare the options</a>.</p>
+      </header>
+      <iframe src="decision-brief.html" title="Decision brief paper preview" sandbox="allow-scripts" loading="lazy"></iframe>
+    </article>
+    <article class="sample" id="layout-field-notes" aria-labelledby="name-field-notes">
+      <header class="sample-heading">
+        <h3 id="name-field-notes"><a href="field-notes.html">Field notes</a></h3>
+        <code>field-notes</code>
+        <p>Trace a sequence or boundary. Use the extra labels only when a reader needs the steps. <a href="field-notes.html#route-trace">Follow the trace</a>.</p>
+      </header>
+      <iframe src="field-notes.html" title="Field notes paper preview" sandbox="allow-scripts" loading="lazy"></iframe>
+    </article>
   </div>
 </main>
+<script>
+  const choices = document.querySelector('.choices');
+  const theme = document.getElementById('chooser-theme');
+  const type = document.getElementById('chooser-type');
+  const layout = document.getElementById('chooser-layout');
+  const samples = [...document.querySelectorAll('.sample')];
+  const frames = samples.map(sample => sample.querySelector('iframe'));
+
+  function applyTheme(frame) {
+    // Local sandboxed frames have opaque origins. Only the palette ID is sent.
+    frame.contentWindow?.postMessage({ type: 'workloom-paper-preview-theme', palette: theme.value }, '*');
+  }
+  function showChoices() {
+    document.getElementById('theme-character').textContent = theme.selectedOptions[0].dataset.character;
+    document.getElementById('type-outcome').textContent = type.selectedOptions[0].dataset.outcome;
+    document.getElementById('draft-command').textContent =
+      `python scripts/paper.py init paper.html --type ${type.value} --template ${layout.value} --palette ${theme.value}`;
+    for (const sample of samples) sample.toggleAttribute('data-selected', sample.id === `layout-${layout.value}`);
+  }
+
+  for (const frame of frames) frame.addEventListener('load', () => applyTheme(frame));
+  choices.addEventListener('change', event => {
+    showChoices();
+    if (event.target === theme) frames.forEach(applyTheme);
+  });
+  choices.disabled = false;
+  showChoices();
+  frames.forEach(applyTheme);
+</script>
 </body>
 </html>

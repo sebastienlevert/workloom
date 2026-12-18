@@ -6,7 +6,7 @@ description: >
   evidence/recommendation, delivery roadmaps, and adoption/operating models.
   Always use the bundled HTML templates, at most five major sections,
   terminology and native linked depth. Includes six layouts, a full optional
-  component library, twelve CSS themes, responsive SVG diagrams and a
+  component library, seventeen CSS themes, responsive SVG diagrams and a
   lightweight type-aware review before delivery. No Markdown paper
   replacement, automatic publication, implementation or review-agent cast.
 ---
@@ -68,9 +68,13 @@ palette. All six share the reading shell and runtime:
 | [`decision-brief`](assets/decision-brief.html) | Assess options and consequences in a compact choice hierarchy. |
 | [`field-notes`](assets/field-notes.html) | Follow a procedure or boundary through numbered steps and annotations. |
 
-[Compare the four new layouts offline](assets/layout-comparison.html) using
-the same synthetic case. The seven standalone starters in `templates/`
-use `enriched`; every layout supports all seven semantic types. Read
+[Open the bundled offline Paper chooser](assets/layout-comparison.html)
+to pick a paper type by its reader outcome, compare all six layouts on the same
+synthetic case, and apply one theme to every preview. Open the HTML directly
+from the installed skill directory; no server or publication is required.
+The chooser shows a command for a new draft without changing existing papers
+or defaults. The seven standalone starters in `templates/` use `enriched`;
+every layout supports all seven semantic types. Read
 [the authoring contract](references/authoring.md) before copying components.
 Keep the templates' structure and reader behavior instead of inventing an
 unrelated shell.
@@ -91,8 +95,10 @@ No tool setup, package installation, server or publication is a side effect.
 
 - Use **at most five main `#paper > section` groups and five h2 headings**.
   Put actual semantic coverage under h3/h4. Each group has a useful overview.
-- Every paper has actual definitions in **`#terminology`**, including meaningful
-  distinctions and limits. Definitions do not prove stakeholder agreement.
+- Every paper defines actual terms in a native **`#terminology`** table with
+  **Term** and **Definition** column headers and one term row header per entry.
+  Keep meaningful distinctions, limits and existing anchors. Definitions do
+  not prove stakeholder agreement.
 - Use visible native h3/h4 subsections, stable source-level IDs and `#` links.
   Remove collapsibles, persona/theme dropdowns, depth/reset controls and footers.
   Retain light/dark, print/PDF, progress, back-to-top and mobile Contents.

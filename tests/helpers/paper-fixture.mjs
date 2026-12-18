@@ -39,7 +39,7 @@ export function fixture(t, identifier = 'research-and-investigation', options = 
     AUDIENCE: 'Test readers',
     SIDEBAR_NOTE: selected.goal,
     FOOTER_HTML: '<p>This is a synthetic verification fixture.</p>',
-    TERMINOLOGY_HTML: '<dl><dt>Fixture</dt><dd>A synthetic test input, not independent evidence or approval.</dd></dl>',
+    TERMINOLOGY_HTML: '<dl><dt id="fixture-term">Fixture</dt><dd id="fixture-definition">A synthetic test input, not independent evidence or approval.</dd></dl>',
   };
   if (!options.exactFields) selected.mainSections.forEach((group, index) => {
     fields[`SECTION_${index + 1}_HEADING`] = group.title;
@@ -59,6 +59,9 @@ export function fixture(t, identifier = 'research-and-investigation', options = 
     '<text x="35" y="85" fill="var(--cp-text)">Local definition</text><path d="M282 77h64" stroke="var(--cp-link)"></path>' +
     '<rect x="346" y="12" width="280" height="130" rx="8" fill="var(--cp-surface-soft)" stroke="var(--cp-border)"></rect>' +
     '<text x="365" y="85" fill="var(--cp-text)">Synthetic processing</text></svg></div><figcaption>Illustration only; nothing is transmitted.</figcaption></figure>';
+  if (!options.exactFields && !options.fields?.TERMINOLOGY_HTML) {
+    fields.SECTION_1_HTML += '<p><a href="#fixture-definition">Fixture definition</a></p>';
+  }
   if (!options.exactFields) Object.assign(fields, options.fields);
   const input = join(directory, 'fields.json');
   const paper = join(directory, 'paper.html');
