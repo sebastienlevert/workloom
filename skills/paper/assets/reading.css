@@ -36,6 +36,11 @@ html[data-palette] {
  border-top:1px solid var(--cp-border);padding-top:20px;margin-top:24px
 }
 #paper .paper-native-subsection>:is(h3,h4)>.heading-anchor{opacity:.55}
+#paper #terminology{scroll-margin-top:var(--cp-nav-offset,98px)}
+#paper #terminology>table{width:100%;table-layout:fixed;margin:12px 0 0}
+#paper #terminology :is(th,td){min-width:0;width:auto;overflow-wrap:anywhere}
+#paper #terminology thead th:first-child{width:32%}
+#paper #terminology td>blockquote{margin:0}
 #paper :is(h3,h4):hover>.heading-anchor,
 #paper :is(h3,h4):focus-within>.heading-anchor{opacity:1}
 .paper-head h1{overflow-wrap:anywhere}
@@ -69,5 +74,6 @@ html[data-palette][data-theme="dark"]{
   --syntax-keyword:#7950a9;--syntax-comment:#586b7c
  }
  #paper .paper-native-subsection{break-inside:auto}
+ #paper #terminology tr{break-inside:avoid}
  #paper h4{break-after:avoid;font-size:11pt}
 }

@@ -119,6 +119,98 @@
       "lineHeight": "1.9",
       "sectionSpace": "54px",
       "radius": "4px"
+    },
+    {
+      "id": "electric",
+      "name": "Electric Cobalt",
+      "character": "Saturated cobalt with a lime stripe, tight sans headings and cool surfaces.",
+      "titleWeight": "800",
+      "headingTracking": "-.04em",
+      "sectionSpace": "38px",
+      "radius": "2px",
+      "accent": "#c7f600",
+      "light": {
+        "bg": "#e9f1ff", "surface": "#f7faff", "surface-soft": "#dce8ff", "border": "#9cb6ed",
+        "text": "#111c43", "text-muted": "#334676", "text-soft": "#3a4b70", "link": "#193dbd"
+      },
+      "dark": {
+        "bg": "#101a39", "surface": "#172549", "surface-soft": "#1d2e57", "border": "#536d9c",
+        "text": "#f0f5ff", "text-muted": "#bacbf2", "text-soft": "#c2d1f6", "link": "#b6d0ff"
+      }
+    },
+    {
+      "id": "festival",
+      "name": "Festival Magenta",
+      "character": "Magenta ink, tangerine accents and bold rounded headings.",
+      "headingFont": "Verdana, \"Segoe UI\", sans-serif",
+      "titleWeight": "780",
+      "sectionSpace": "48px",
+      "radius": "16px",
+      "accent": "#ff762e",
+      "light": {
+        "bg": "#ffe5f2", "surface": "#fff7fb", "surface-soft": "#fbd7ea", "border": "#db9cba",
+        "text": "#372037", "text-muted": "#684760", "text-soft": "#73465e", "link": "#8f165e"
+      },
+      "dark": {
+        "bg": "#36172e", "surface": "#412039", "surface-soft": "#492642", "border": "#835275",
+        "text": "#fff0f9", "text-muted": "#e4bccf", "text-soft": "#e5bed5", "link": "#ffb5df"
+      }
+    },
+    {
+      "id": "executive",
+      "name": "Executive Gold",
+      "character": "Charcoal type on ivory, with restrained gold rules and formal serif headings.",
+      "headingFont": "Georgia, \"Times New Roman\", serif",
+      "titleWeight": "700",
+      "sectionSpace": "40px",
+      "radius": "0px",
+      "header": "rail",
+      "accent": "#b98b32",
+      "light": {
+        "bg": "#eee8da", "surface": "#fffaf0", "surface-soft": "#f2ead8", "border": "#b7a577",
+        "text": "#28251e", "text-muted": "#544a36", "text-soft": "#605235", "link": "#69501b"
+      },
+      "dark": {
+        "bg": "#211f1a", "surface": "#2b2821", "surface-soft": "#383225", "border": "#74664a",
+        "text": "#f7efdb", "text-muted": "#d8cbb1", "text-soft": "#dfd0ad", "link": "#f2cc7b"
+      }
+    },
+    {
+      "id": "midnight",
+      "name": "Midnight Navy",
+      "character": "Deep navy with muted blue accents, quiet typography and cool, low-glare dark surfaces.",
+      "headingFont": "Arial, Helvetica, sans-serif",
+      "titleWeight": "620",
+      "lineHeight": "1.72",
+      "sectionSpace": "42px",
+      "radius": "5px",
+      "accent": "#7895c2",
+      "light": {
+        "bg": "#dfe8f3", "surface": "#f3f6fb", "surface-soft": "#e6edf7", "border": "#a0b0c9",
+        "text": "#182838", "text-muted": "#45586f", "text-soft": "#4b5c75", "link": "#315786"
+      },
+      "dark": {
+        "bg": "#101a2b", "surface": "#1b263a", "surface-soft": "#253148", "border": "#465674",
+        "text": "#e9effb", "text-muted": "#b7c7df", "text-soft": "#bfcae0", "link": "#a9c5ed"
+      }
+    },
+    {
+      "id": "citrus",
+      "name": "Playful Citrus",
+      "character": "Lemon and orange highlights, green ink and generous rounded panels.",
+      "headingFont": "\"Trebuchet MS\", \"Segoe UI\", sans-serif",
+      "titleWeight": "750",
+      "sectionSpace": "46px",
+      "radius": "18px",
+      "accent": "#ffc247",
+      "light": {
+        "bg": "#fcf2bf", "surface": "#fffbea", "surface-soft": "#f9edb7", "border": "#c7b672",
+        "text": "#273418", "text-muted": "#4a5627", "text-soft": "#515824", "link": "#40601e"
+      },
+      "dark": {
+        "bg": "#242a17", "surface": "#2e351d", "surface-soft": "#3a4126", "border": "#656e40",
+        "text": "#faf3d1", "text-muted": "#dbd8af", "text-soft": "#e0dbaa", "link": "#cced90"
+      }
     }
   ]
 }

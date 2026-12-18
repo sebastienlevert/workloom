@@ -5,8 +5,8 @@ description: >
   product vision, strategy/investment, architecture/convergence,
   evidence/recommendation, delivery roadmaps, and adoption/operating models.
   Always use the bundled HTML templates, at most five major sections,
-  terminology and progressive reader personas. Includes a full optional
-  component library, twelve CSS themes, responsive SVG diagrams and a
+  terminology and native linked depth. Includes six layouts, a full optional
+  component library, seventeen CSS themes, responsive SVG diagrams and a
   lightweight type-aware review before delivery. No Markdown paper
   replacement, automatic publication, implementation or review-agent cast.
 ---
@@ -56,10 +56,25 @@ brand, role or authority into a reusable skill or a shareable paper.
 Do not produce a Markdown paper or maintain a parallel Markdown version.**
 JSON inputs and review receipts are internal tooling, not replacement papers.
 
-Use [the enriched template and component catalog](assets/paper.html),
-the optional [Product story layout](assets/product-story.html), or one
-of the seven standalone starters in `templates/`. Both layouts share the same
-reading shell and tested runtime. Read
+Select a layout for the reader's job independently of the paper type and
+palette. All six share the reading shell and runtime:
+
+| `--template` | Reader's job |
+|---|---|
+| [`enriched`](assets/paper.html) (default) | Read a general-purpose paper; browse the optional author component catalog. |
+| [`product-story`](assets/product-story.html) | Understand a product concept, responsibilities and experience. |
+| [`editorial-journal`](assets/editorial-journal.html) | Follow an argument through a serif cover and narrative aside. |
+| [`evidence-atlas`](assets/evidence-atlas.html) | Inspect indexed, comparable exhibits and their limits. |
+| [`decision-brief`](assets/decision-brief.html) | Assess options and consequences in a compact choice hierarchy. |
+| [`field-notes`](assets/field-notes.html) | Follow a procedure or boundary through numbered steps and annotations. |
+
+[Open the bundled offline Paper chooser](assets/layout-comparison.html)
+to pick a paper type by its reader outcome, compare all six layouts on the same
+synthetic case, and apply one theme to every preview. Open the HTML directly
+from the installed skill directory; no server or publication is required.
+The chooser shows a command for a new draft without changing existing papers
+or defaults. The seven standalone starters in `templates/` use `enriched`;
+every layout supports all seven semantic types. Read
 [the authoring contract](references/authoring.md) before copying components.
 Keep the templates' structure and reader behavior instead of inventing an
 unrelated shell.
@@ -70,6 +85,7 @@ The bundled helper needs Python 3.9+ standard library only:
 python "<skill-base>\scripts\paper.py" init "<authorized-path>\paper.html" --type product-vision --title "Actual title" --palette forest
 python "<skill-base>\scripts\paper.py" init "<authorized-path>\paper.html" --type delivery-roadmap --content "<authorized-path>\fields.json"
 python "<skill-base>\scripts\paper.py" init "<authorized-path>\paper.html" --type product-vision --template product-story --palette azure
+python "<skill-base>\scripts\paper.py" init "<authorized-path>\brief.html" --type strategy-and-investment --template decision-brief
 ```
 
 Use the platform's actual Python executable and host-provided skill base.
@@ -77,10 +93,16 @@ Creation is an unapproved draft; existing files require explicit `--overwrite`.
 When revising, preserve the selected paper rather than initializing over it.
 No tool setup, package installation, server or publication is a side effect.
 
+- Use a human-readable title for the heading, browser tab and title metadata.
+  Supply it via `--title` or the author slots. The filename is only a path:
+  preserve both the chosen title and file when revising unless asked to
+  change them. A new draft without a title uses its paper type as the fallback.
 - Use **at most five main `#paper > section` groups and five h2 headings**.
   Put actual semantic coverage under h3/h4. Each group has a useful overview.
-- Every paper has actual definitions in **`#terminology`**, including meaningful
-  distinctions and limits. Definitions do not prove stakeholder agreement.
+- Every paper defines actual terms in a native **`#terminology`** table with
+  **Term** and **Definition** column headers and one term row header per entry.
+  Keep meaningful distinctions, limits and existing anchors. Definitions do
+  not prove stakeholder agreement.
 - Use visible native h3/h4 subsections, stable source-level IDs and `#` links.
   Remove collapsibles, persona/theme dropdowns, depth/reset controls and footers.
   Retain light/dark, print/PDF, progress, back-to-top and mobile Contents.

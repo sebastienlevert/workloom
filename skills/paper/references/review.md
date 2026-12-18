@@ -7,11 +7,15 @@ Substantive problems are corrected or explicitly held before delivery.
 ## What is checked
 
 The helper checks the HTML-only five-group ceiling, required semantic coverage,
-actual terminology, native heading IDs, absence of reader dropdowns/collapsibles/
+agreement between the visible paper title, HTML tab title and title metadata,
+the native Term/Definition table in `#terminology`, native heading IDs, absence of reader dropdowns/collapsibles/
 footers, core narrative budget, unresolved drafting
 slots, author-library removal, duplicate IDs, fragment links, HTTPS-only source
 links, SVG-only visuals and offline resources. It accepts merged coverage marked
-on real content. Recommended coverage is advisory.
+on real content. Close each terminology table element explicitly and keep
+actual terms and definitions visible. A list or indented terminology section in an existing paper
+must be converted explicitly; review does not modify the paper. Recommended
+coverage is advisory.
 
 The author then answers four shared questions: claim/source traceability,
 reasoning/alternatives, scope/commitments and reader depth/terminology. Each type

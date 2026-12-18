@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { chromium } from 'playwright';
 import { pathToFileURL } from 'node:url';
-import { base, fixture } from './helpers/paper-fixture.mjs';
+import { base, families, fixture, layouts } from './helpers/paper-fixture.mjs';
 
-test('both layouts and twelve themes keep wide left alignment, both appearances, mobile fit and print', {
+test('six layouts and all themes keep the reading frame, both appearances, mobile fit and print', {
   skip: !process.env.PAPER_BROWSER, timeout: 180_000,
 }, async (t) => {
   const palettes = JSON.parse(readFileSync(join(base, 'references', 'theme-presets.json'), 'utf8')).presets;
@@ -22,9 +22,10 @@ test('both layouts and twelve themes keep wide left alignment, both appearances,
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
   await page.route(/^https?:/, (route) => { requests.push(route.request().url()); return route.abort(); });
-  for (const template of ['enriched', 'product-story']) {
+  for (const template of layouts) {
     const treatments = new Set();
-    for (const { id: palette } of palettes) {
+    const selected = families.includes(template) ? palettes.filter(({ id }) => ['azure', 'forest', 'graphite'].includes(id)) : palettes;
+    for (const { id: palette } of selected) {
       const value = fixture(t, 'product-vision', { palette, template });
       await page.goto(pathToFileURL(value.paper).href);
       assert.equal(await page.locator('#paper-palette,#paper-reader-persona,details,footer').count(), 0);
@@ -35,14 +36,18 @@ test('both layouts and twelve themes keep wide left alignment, both appearances,
           const geometry = await page.evaluate(() => {
             const box = (selector) => document.querySelector(selector).getBoundingClientRect();
             const heading = document.querySelector('#paper-section-2 h3');
+            const terms = document.querySelector('#terminology > table');
             return {
               viewport: innerWidth, overflow: document.documentElement.scrollWidth,
               brand: box('.brand').x, nav: box('.sidebar').x,
               readingWidth: box('#paper').width,
+              documentWidth: box('.document-layout').width, topbarWidth: box('.topbar-inner').width,
+              railWidth: box('.sidebar').width, gap: box('#paper').x - box('.sidebar').right,
               title: heading.getBoundingClientRect().x,
               prose: heading.nextElementSibling.getBoundingClientRect().x,
               headerDisplay: getComputedStyle(document.querySelector('.paper-head')).display,
               fontSize: parseFloat(getComputedStyle(document.body).fontSize),
+              terminologyFits: terms.getBoundingClientRect().right <= innerWidth && terms.scrollWidth <= terms.clientWidth,
               treatment: JSON.stringify({
                 body: getComputedStyle(document.body).fontFamily,
                 leading: getComputedStyle(document.body).lineHeight,
@@ -54,8 +59,17 @@ test('both layouts and twelve themes keep wide left alignment, both appearances,
           });
           const label = `${template}/${palette}/${appearance}/${width}`;
           assert(geometry.overflow <= width, `${label}: overflow ${JSON.stringify(geometry)}`);
+          assert(geometry.terminologyFits, `${label}: terminology table fits the reading column`);
           assert(Math.abs(geometry.title - geometry.prose) < 1, `${label}: subsection offset ${JSON.stringify(geometry)}`);
           if (width > 900) assert(Math.abs(geometry.brand - geometry.nav) < 1, `${label}: header/nav offset`);
+          if (width > 900) {
+            assert.equal(geometry.railWidth, 210, `${label}: rail width`);
+            assert.equal(geometry.gap, 36, `${label}: rail gap`);
+          }
+          if (width === 1722) {
+            assert.equal(geometry.documentWidth, 1560, `${label}: document container`);
+            assert.equal(geometry.topbarWidth, 1560, `${label}: header container`);
+          }
           if (width >= 1440) {
             assert.equal(geometry.readingWidth, 1040, `${label}: reading frame`);
             treatments.add(geometry.treatment);
@@ -83,7 +97,7 @@ test('both layouts and twelve themes keep wide left alignment, both appearances,
       await page.emulateMedia({ media: 'screen' });
       assert.deepEqual(await page.evaluate(() => window.__paperErrors), []);
     }
-    assert.equal(treatments.size, 12, `${template}: retain twelve distinct typography/spacing treatments`);
+    assert.equal(treatments.size, selected.length, `${template}: retain distinct palette typography/spacing treatments`);
   }
   assert.deepEqual(errors, []);
   assert.deepEqual(requests, []);

@@ -18,8 +18,27 @@ NON_PROSE = {"script", "style", "pre", "code"}
 BLOCKED = {"base", "embed", "foreignobject", "iframe", "img", "image", "link", "meta", "object", "script", "style", "form"}
 CSS_ATTRIBUTES = {"style", "fill", "stroke", "filter", "mask", "clip-path", "marker-start", "marker-mid", "marker-end", "cursor", "color-profile"}
 PLACEHOLDER = re.compile(r"\{\{[A-Z][A-Z_0-9]*\}\}|\[Author:[^\]]*\]")
-PALETTES = ("azure", "forest", "plum", "ember", "slate", "rose", "ocean", "indigo", "olive", "terracotta", "graphite", "sand")
-LAYOUTS = {"enriched": "paper.html", "product-story": "product-story.html"}
+TERM_TABLE_HEADER = '<thead><tr><th scope="col">Term</th><th scope="col">Definition</th></tr></thead>'
+TERM_TABLE_DRAFT = ('<table>' + TERM_TABLE_HEADER + '<tbody><tr><th scope="row">[Author: Actual term]</th>'
+                    '<td>[Author: Definition, distinction and material limit]</td></tr></tbody></table>')
+LEGACY_PALETTES = ("azure", "forest", "plum", "ember", "slate", "rose", "ocean", "indigo", "olive", "terracotta", "graphite", "sand")
+FAMILY_NAMES = {
+    "editorial-journal": "Editorial journal",
+    "evidence-atlas": "Evidence atlas",
+    "decision-brief": "Decision brief",
+    "field-notes": "Field notes",
+}
+LAYOUTS = {"enriched": "paper.html", "product-story": "product-story.html",
+           **{layout: f"{layout}.html" for layout in FAMILY_NAMES}}
+FAMILY_EXAMPLE_TYPE = "research-and-investigation"
+LAYOUT_EXAMPLES = {
+    "enriched": ("Enriched", "enriched-example.html", "A flexible reading shell for general-purpose papers. Use optional components only when they help.", "sources", "Inspect the sources"),
+    "product-story": ("Product story", "product-story-example.html", "Lead with a product concept and the experience it changes. Use this when the concept matters more than a formal decision.", "summary", "Read the overview"),
+    "editorial-journal": (FAMILY_NAMES["editorial-journal"], "editorial-journal.html", "Lead with the argument. Give up some density for a longer narrative rhythm and a margin aside.", "scope", "Read the aside"),
+    "evidence-atlas": (FAMILY_NAMES["evidence-atlas"], "evidence-atlas.html", "Make comparison easy to inspect. Use a compact opening and allow room for exhibits and their limits.", "exhibit-pair", "Inspect the exhibits"),
+    "decision-brief": (FAMILY_NAMES["decision-brief"], "decision-brief.html", "Frame a choice and its implications clearly. Avoid squeezing a long argument into bands.", "route-options", "Compare the options"),
+    "field-notes": (FAMILY_NAMES["field-notes"], "field-notes.html", "Trace a sequence or boundary. Use the extra labels only when a reader needs the steps.", "route-trace", "Follow the trace"),
+}
 
 
 @dataclass
@@ -29,6 +48,7 @@ class Node:
     start: int
     parent: object = None
     end: int = 0
+    open_end: int = 0
     text: list = field(default_factory=list)
 
     def ancestors(self):
@@ -59,10 +79,12 @@ class Document(HTMLParser):
     def handle_starttag(self, tag, attrs):
         start = self.position()
         node = Node(tag, dict(attrs), start, self.stack[-1] if self.stack else None)
-        node.end = start + len(self.get_starttag_text())
+        node.end = node.open_end = start + len(self.get_starttag_text())
         self.nodes.append(node)
         if tag not in VOID:
             self.stack.append(node)
+        elif tag == "br":
+            self.handle_data(" ")
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
@@ -84,9 +106,9 @@ class Document(HTMLParser):
     def by_id(self, identifier):
         return next((node for node in self.nodes if node.attrs.get("id") == identifier), None)
 
-    def metadata(self, name):
+    def metadata(self, name, attribute="name"):
         return next((node.attrs.get("content", "") for node in self.nodes
-                     if node.tag == "meta" and node.attrs.get("name") == name), "")
+                     if node.tag == "meta" and node.attrs.get(attribute) == name), "")
 
     def prose(self, node, overview=False):
         return " ".join(text for text, stack in self.data if node in stack and not any(
@@ -96,6 +118,149 @@ class Document(HTMLParser):
 
 def catalog():
     return json.loads((BASE / "references" / "paper-types.json").read_bytes().decode("utf-8"))
+
+
+def theme_catalog():
+    return json.loads((BASE / "references" / "theme-presets.json").read_text(encoding="utf-8"))
+
+
+def theme_name(preset):
+    return preset.get("name", preset["id"].title())
+
+
+def option(value, label, **data):
+    attrs = "".join(f' data-{key}="{html.escape(text, quote=True)}"' for key, text in data.items())
+    return f'<option value="{html.escape(value, quote=True)}"{attrs}>{html.escape(label)}</option>'
+
+
+def children(document, parent):
+    return [node for node in document.nodes if node.parent is parent]
+
+
+def direct_text(document, parent):
+    return any(text.strip() for text, stack in document.data if (stack[-1] if stack else None) is parent)
+
+
+def plain_label(text):
+    return " ".join((text or "").split())
+
+
+def hidden_node(node):
+    attrs = node.attrs
+    return (node.tag in {"script", "style", "template", "noscript"} or "hidden" in attrs or "inert" in attrs
+            or (attrs.get("aria-hidden") or "").lower() == "true"
+            or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|"
+                         r"content-visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?)\s*(?:!important\s*)?(?:;|$)",
+                         attrs.get("style") or "", re.I))
+
+
+def visible_label(document, node=None):
+    return plain_label("".join(
+        text for text, stack in document.data
+        if (node is None or any(item is node for item in stack)) and not any(map(hidden_node, stack))))
+
+
+def term_table_issue(document, table):
+    table_nodes = {"table", "caption", "thead", "tbody", "tr", "th", "td"}
+    if any(node.tag in table_nodes and node.end == node.open_end and node.inside(table) for node in document.nodes):
+        return "Close the terminology table and each table element explicitly."
+    groups = children(document, table)
+    if groups and groups[0].tag == "caption":
+        groups = groups[1:]
+    if [node.tag for node in groups] != ["thead", "tbody"] or direct_text(document, table):
+        return "Use a terminology table with a header and a body."
+    head, body = groups
+    header_rows, rows = children(document, head), children(document, body)
+    if len(header_rows) != 1 or header_rows[0].tag != "tr" or direct_text(document, head):
+        return "Use one terminology header row with Term and Definition columns."
+    heading = header_rows[0]
+    headers = children(document, heading)
+    if ([(cell.tag, cell.attrs.get("scope"), visible_label(document, cell).casefold()) for cell in headers]
+            != [("th", "col", "term"), ("th", "col", "definition")] or direct_text(document, heading)):
+        return "Use Term and Definition column headers with scope=\"col\"."
+    if not rows or direct_text(document, body):
+        return "Add at least one terminology row with a nonempty term and definition."
+    structure = [table, head, body, heading, *headers]
+    for row in rows:
+        cells = children(document, row)
+        if (row.tag != "tr" or direct_text(document, row) or [cell.tag for cell in cells] != ["th", "td"]
+                or cells[0].attrs.get("scope") != "row" or any(not visible_label(document, cell) for cell in cells)):
+            return "Each terminology row needs one nonempty term (scope=\"row\") and one nonempty definition, both visible."
+        structure.extend([row, *cells])
+    if (any("hidden" in node.attrs or node.attrs.get("aria-hidden") == "true" or "role" in node.attrs
+            or any(node.attrs.get(key, "1") != "1" for key in ("colspan", "rowspan")) for node in structure)
+            or any(node.tag == "table" and node is not table and node.inside(table) for node in document.nodes)):
+        return "Keep terminology cells visible, unmerged and in a single semantic table."
+    return None
+
+
+def normalize_terminology(source):
+    document = Document(source)
+    roots = children(document, None)
+    if len(roots) == 1 and roots[0].tag == "table" and not direct_text(document, None):
+        issue = term_table_issue(document, roots[0])
+        if issue:
+            raise ValueError(issue)
+        return source
+
+    def attrs(node, exclude=()):
+        return "".join(f' {key}="{html.escape(value or "", quote=True)}"'
+                       for key, value in node.attrs.items() if key not in exclude)
+
+    def content(node):
+        end = source.rfind("</", node.open_end, node.end)
+        if end < 0:
+            raise ValueError("Close each term and definition before the next entry.")
+        return source[node.open_end:end]
+
+    def row(term, definition, row_attrs="", term_attrs="", definition_attrs=""):
+        return f'<tr{row_attrs}><th scope="row"{term_attrs}>{term}</th><td{definition_attrs}>{definition}</td></tr>'
+
+    rows = []
+    table_attrs = ""
+    if len(roots) == 1 and roots[0].tag == "dl" and not direct_text(document, None):
+        legacy = roots[0]
+        entries = children(document, legacy)
+        groups = entries if entries and all(node.tag == "div" for node in entries) else [legacy]
+        if direct_text(document, legacy):
+            raise ValueError("Put each legacy term and its definition in a dt/dd pair.")
+        table_attrs = attrs(legacy, {"role"})
+        for group in groups:
+            pairs = children(document, group)
+            if direct_text(document, group) or not pairs or len(pairs) % 2 or (group is not legacy and len(pairs) != 2):
+                raise ValueError("Legacy terminology requires one dt and one dd per term.")
+            for term, definition in zip(pairs[::2], pairs[1::2]):
+                if (term.tag, definition.tag) != ("dt", "dd"):
+                    raise ValueError("Legacy terminology requires one dt and one dd per term.")
+                rows.append(row(content(term), content(definition), attrs(group, {"role"}) if group is not legacy else "",
+                                attrs(term, {"scope", "role"}), attrs(definition, {"role"})))
+    elif roots and not direct_text(document, None) and len(roots) % 2 == 0:
+        for term, definition in zip(roots[::2], roots[1::2]):
+            if (term.tag, definition.tag) != ("p", "blockquote"):
+                raise ValueError("Use a terminology table, dt/dd pairs, or paragraph/blockquote pairs.")
+            rows.append(row(content(term), source[definition.start:definition.end], term_attrs=attrs(term, {"scope", "role"})))
+    elif not roots:
+        entries = []
+        for line in source.splitlines():
+            if not line.strip():
+                continue
+            if line[0].isspace() and entries:
+                entries[-1][1].append(line.strip())
+            elif not line[0].isspace():
+                entries.append((line.strip(), []))
+            else:
+                raise ValueError("An indented definition must follow a term.")
+        if not entries or any(not definition for _, definition in entries):
+            raise ValueError("Use a terminology table or follow each plain-text term with an indented definition.")
+        rows = [row(html.escape(term), html.escape(" ".join(definition))) for term, definition in entries]
+    else:
+        raise ValueError("Use a terminology table, dt/dd pairs, or unambiguous indented definitions.")
+    result = f"<table{table_attrs}>" + TERM_TABLE_HEADER + "<tbody>" + "".join(rows) + "</tbody></table>"
+    normalized = Document(result)
+    issue = term_table_issue(normalized, normalized.nodes[0])
+    if issue:
+        raise ValueError(issue)
+    return result
 
 
 def paper_type(identifier):
@@ -218,11 +383,101 @@ def sync_product_story(check=False):
         write_new(file, source, overwrite=True)
 
 
+def family_shell(source, layout, contract):
+    document = Document(source)
+    title = document.by_id("paper-title")
+    header = title.parent
+    title, dek, metadata = (source[node.start:node.end] for node in document.nodes if node.parent is header)
+    if layout == "editorial-journal":
+        opening = f'<div class="journal-lead">{title}{dek}</div>{metadata}'
+    elif layout == "evidence-atlas":
+        opening = f'{title}<div class="atlas-context">{dek}{metadata}</div>'
+    elif layout == "decision-brief":
+        opening = f'<div class="brief-question">{title}{dek}</div><div class="brief-record">{metadata}</div>'
+    else:
+        opening = f'<div class="field-label">{title}</div><div class="field-context">{dek}{metadata}</div>'
+    source = source[:header.start] + f'<header class="paper-head paper-family-head">{opening}</header>' + source[header.end:]
+    source = source.replace('<html lang="en"', f'<html lang="en" data-template-variant="{layout}"', 1)
+    name = FAMILY_NAMES[layout] + " paper"
+    source = source.replace('name="paper-template-name" content="Enriched left-nav paper"',
+                            f'name="paper-template-name" content="{name}"', 1)
+    contract.update({"name": name, "variant": layout})
+    node = Document(source).by_id("paper-template-contract")
+    opening = source.find(">", node.start) + 1
+    closing = source.rfind("</script", opening, node.end)
+    source = source[:opening] + json.dumps(contract, ensure_ascii=False).replace("<", r"\u003c") + source[closing:]
+    css = (BASE / "assets" / f"{layout}.css").read_text(encoding="utf-8")
+    return source.replace("</head>", f'<style id="paper-family-style">\n{css}</style></head>', 1)
+
+
+def sync_layout_examples(check=False):
+    fields = json.loads((BASE / "assets" / "layout-example.json").read_text(encoding="utf-8"))
+    bridge = """<script id="paper-chooser-preview">
+// Sandboxed local-file previews have opaque origins. Accept only the parent
+// window, and only palette IDs shipped with this sample.
+if (parent !== window) {
+ const allowed = new Set(JSON.parse(document.getElementById('paper-template-contract').textContent).themes.map(theme => theme.id));
+ addEventListener('message', ({source, data}) => {
+  if (source === parent && data?.type === 'workloom-paper-preview-theme' && allowed.has(data.palette)) {
+   document.documentElement.dataset.palette = data.palette;
+  }
+ });
+}
+</script>"""
+    for layout, (_, filename, _, _, _) in LAYOUT_EXAMPLES.items():
+        file = BASE / "assets" / filename
+        expected = scaffold(FAMILY_EXAMPLE_TYPE, fields, layout=layout)
+        expected = expected.replace("</body>", bridge + "</body>", 1)
+        sync_template(file, expected, check, "layout example")
+
+
+def sync_template(file, expected, check, kind="template"):
+    if check:
+        if not file.exists() or file.read_text(encoding="utf-8") != expected:
+            raise ValueError(f"Stale {kind}: {file.name}; run templates.")
+    else:
+        write_new(file, expected, overwrite=True)
+
+
+def sync_chooser(check=False):
+    types = catalog()["types"]
+    themes = theme_catalog()["presets"]
+    file = BASE / "assets" / "layout-comparison.html"
+    source = file.read_text(encoding="utf-8")
+    expected = source
+
+    def select(identifier, choices):
+        nonlocal expected
+        node = Document(expected).by_id(identifier)
+        end = expected.index(">", node.start) + 1
+        expected = replace_node(expected, identifier, expected[node.start:end] + "\n" +
+                                "\n".join(f"          {choice}" for choice in choices) + "\n        </select>")
+
+    select("chooser-type", (option(item["id"], item["name"], outcome=item["outcome"]) for item in types))
+    select("chooser-layout", (option(key, value[0]) for key, value in LAYOUT_EXAMPLES.items()))
+    select("chooser-theme", (option(item["id"], theme_name(item), character=item["character"]) for item in themes))
+    cards = []
+    for layout, (name, filename, description, fragment, link) in LAYOUT_EXAMPLES.items():
+        cards.append(f'''    <article class="sample" id="layout-{layout}" aria-labelledby="name-{layout}">
+      <header class="sample-heading">
+        <h3 id="name-{layout}"><a href="{filename}">{name}</a></h3>
+        <code>{layout}</code>
+        <p>{description} <a href="{filename}#{fragment}">{link}</a>.</p>
+      </header>
+      <iframe src="{filename}" title="{name} paper preview" sandbox="allow-scripts" loading="lazy"></iframe>
+    </article>''')
+    expected = replace_node(expected, "chooser-samples", '<div class="samples" id="chooser-samples">\n' +
+                            "\n".join(cards) + "\n  </div>")
+    sync_template(file, expected, check)
+
+
 def sync_themes(check=False):
-    definitions = json.loads((BASE / "references" / "theme-presets.json").read_bytes().decode("utf-8"))
+    definitions = theme_catalog()
     presets, defaults = definitions["presets"], definitions["defaults"]
-    if tuple(item["id"] for item in presets) != PALETTES:
-        raise ValueError("Theme presets must cover the twelve supported author choices in order.")
+    identifiers = tuple(item["id"] for item in presets)
+    if (identifiers[:len(LEGACY_PALETTES)] != LEGACY_PALETTES or len(set(identifiers)) != len(identifiers)
+            or any(not re.fullmatch(r"[a-z][a-z0-9-]*", value) for value in identifiers)):
+        raise ValueError("Theme IDs must be unique and retain the original author choices in order.")
     properties = {
         "bodyFont": "body-font", "headingFont": "heading-font", "lineHeight": "leading",
         "copyWidth": "copy-width", "layoutWidth": "layout-width", "navWidth": "nav-width",
@@ -281,9 +536,13 @@ h1,h2,h3,h4{font-family:var(--paper-heading-font)}
     file = BASE / "assets" / "paper.html"
     source = file.read_text(encoding="utf-8")
     original = source
-    source = source.replace(
-        "Twelve palettes, each with light/dark appearance. Only paint tokens change; document order, geometry and controls remain the same.",
-        "Twelve visual themes, each with light/dark appearance. Colors, system fonts, spacing and CSS placement vary; HTML structure, content order and controls stay the same.")
+    source = source.replace("Twelve visual themes, each with light/dark appearance.",
+                            "Author-selected visual themes, each with light/dark appearance.")
+    source = source.replace("{{TERMINOLOGY_HTML}}", TERM_TABLE_DRAFT)
+    if '<meta name="paper-title"' not in source:
+        source = source.replace("<title>{{TITLE}}</title>", '<title>{{TITLE}}</title>'
+                                '<meta name="paper-title" content="{{TITLE}}">'
+                                '<meta property="og:title" content="{{TITLE}}">', 1)
     style = f'<style id="paper-theme-presentation">\n{css}\n</style>'
     node = Document(source).by_id("paper-theme-presentation")
     source = source[:node.start] + style + source[node.end:] if node else source.replace("</head>", style + "</head>", 1)
@@ -293,14 +552,48 @@ h1,h2,h3,h4{font-family:var(--paper-heading-font)}
     story = '<style id="paper-product-story-style">\n' + (BASE / "assets" / "product-story.css").read_text(encoding="utf-8") + "\n</style>"
     node = Document(source).by_id("paper-product-story-style")
     source = source[:node.start] + story + source[node.end:] if node else source.replace("</head>", story + "</head>", 1)
+    paint = []
+    color_keys = {"bg", "surface", "surface-soft", "border", "text", "text-muted", "text-soft", "link"}
+    for preset in presets[len(LEGACY_PALETTES):]:
+        selector = f'html[data-palette="{preset["id"]}"]'
+        accent = preset["accent"]
+        for appearance in ("light", "dark"):
+            colors = preset[appearance]
+            if colors.keys() != color_keys or any(not re.fullmatch(r"#[0-9a-fA-F]{6}", color)
+                                                  for color in [*colors.values(), accent]):
+                raise ValueError(f"Invalid palette colors: {preset['id']}/{appearance}")
+            target = selector + ('[data-theme="dark"]' if appearance == "dark" else "")
+            paint.append(target + "{" + ";".join(f"--cp-{key}:{value}" for key, value in colors.items()) + "}")
+        paint.append(f"{selector} .topbar{{box-shadow:inset 0 3px {accent}}}")
+    new_paint = '<style id="paper-theme-paint">\n@media screen {\n' + "\n".join(paint) + "\n}\n</style>"
+    node = Document(source).by_id("paper-theme-paint")
+    source = source[:node.start] + new_paint + source[node.end:] if node else source.replace("</head>", new_paint + "</head>", 1)
     contract = json_script(source, "paper-template-contract")
     contract["themeRule"] = definitions["rule"]
-    contract["criticalRules"].update({"readerPersona": False, "nativeSubsections": True, "footer": False})
-    for theme in contract["themes"]:
-        preset = next(item for item in presets if item["id"] == theme["id"])
+    contract["criticalRules"].update({"readerPersona": False, "nativeSubsections": True, "footer": False,
+                                      "terminologyTableRequired": True})
+    contract["themes"] = []
+    for preset in presets:
         values = {**defaults, **preset}
-        theme["presentation"] = {"character": preset["character"], "bodyFont": values["bodyFont"],
-                                 "headingFont": values["headingFont"], "header": values["header"]}
+        contract["themes"].append({
+            "id": preset["id"], "name": theme_name(preset), "appearances": ["light", "dark"],
+            "presentation": {"character": preset["character"], "bodyFont": values["bodyFont"],
+                             "headingFont": values["headingFont"], "header": values["header"]},
+        })
+    options = "".join(option(preset["id"], theme_name(preset)) for preset in presets)
+    for identifier in ("paper-palette", "paper-default-palette"):
+        select = Document(source).by_id(identifier)
+        opening = source.index(">", select.start) + 1
+        source = source[:opening] + options + source[source.rfind("</select", opening, select.end):]
+    grid = next(node for node in Document(source).nodes if node.attrs.get("class") == "palette-preview-grid")
+    opening = source.index(">", grid.start) + 1
+    legacy_buttons = re.findall(r'<button\b[^>]*>.*?</button>', source[opening:grid.end], re.S)[:len(LEGACY_PALETTES)]
+    new_buttons = [f'<button type="button" data-palette-set="{preset["id"]}" aria-pressed="false">'
+                   f'<span style="background:{preset["light"]["link"]}"></span>{html.escape(theme_name(preset))}</button>'
+                   for preset in presets[len(LEGACY_PALETTES):]]
+    source = source[:opening] + "".join(legacy_buttons + new_buttons) + source[source.rfind("</div", opening, grid.end):]
+    source = re.sub(r"const allowed=\[[^\n]*?\];", "const allowed=" + json.dumps(identifiers, separators=(",", ":")) + ";",
+                    source, count=1)
     node = Document(source).by_id("paper-template-contract")
     opening_end = source.find(">", node.start) + 1
     closing_start = source.rfind("</script", opening_end, node.end)
@@ -344,19 +637,21 @@ def remote_css(value):
         for match in re.finditer(r"url\(([^)]*)\)", value, re.I))
 
 
-def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
+def scaffold(identifier, overrides=None, palette="azure", layout="enriched", title_override=None):
     selected = paper_type(identifier)
     if not selected:
         raise ValueError(f"Unknown paper type: {identifier}")
-    if palette not in PALETTES:
+    if palette not in {preset["id"] for preset in theme_catalog()["presets"]}:
         raise ValueError(f"Unknown palette: {palette}")
     if layout not in LAYOUTS:
         raise ValueError(f"Unknown paper layout: {layout}")
-    source = (BASE / "assets" / LAYOUTS[layout]).read_text(encoding="utf-8")
+    # New family assets are finished examples, not input to an author's draft.
+    family = layout in FAMILY_NAMES
+    source = (BASE / "assets" / LAYOUTS["enriched" if family else layout]).read_text(encoding="utf-8")
     contract = json_script(source, "paper-template-contract")
     kinds = {slot["key"]: slot["kind"] for slot in contract["slots"]}
     fields = {
-        "TITLE": f"[Author: {selected['name']} title]",
+        "TITLE": "",
         "DESCRIPTION": selected["outcome"],
         "BRAND": "Paper",
         "DEK": f"[Author: State the reader outcome. {selected['goal']}]",
@@ -366,7 +661,7 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
         "SIDEBAR_NOTE": selected["goal"],
         "FOOTER_HTML": "",
         "HERO_TITLE_HTML": "",
-        "TERMINOLOGY_HTML": "<dl><dt>[Author: Actual term]</dt><dd>[Author: Definition, distinction and material limit]</dd></dl>",
+        "TERMINOLOGY_HTML": TERM_TABLE_DRAFT,
     }
     topics = {item["id"]: item for kind in ("required", "recommended", "conditional") for item in selected[kind]}
     for index, group in enumerate(selected["mainSections"], 1):
@@ -386,26 +681,42 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
     fields.update(overrides)
     if any(not isinstance(value, str) for value in fields.values()):
         raise ValueError("Template fields must be strings.")
-    if not fields["HERO_TITLE_HTML"]:
-        fields["HERO_TITLE_HTML"] = html.escape(fields["TITLE"], quote=True)
     for key, value in fields.items():
         if kinds[key] == "html":
             slot_guard(value)
+    fields["TERMINOLOGY_HTML"] = normalize_terminology(fields["TERMINOLOGY_HTML"])
+    hero = Document(fields["HERO_TITLE_HTML"])
     if any(node.tag not in {"span", "em", "strong", "code", "br", "small", "sup", "sub", "b", "i"}
-           for node in Document(fields["HERO_TITLE_HTML"]).nodes):
+           for node in hero.nodes):
         raise ValueError("HERO_TITLE_HTML accepts inline title formatting only.")
+    rendered = visible_label(hero)
+    cli_title = plain_label(title_override)
+    authored_title = plain_label(fields["TITLE"])
+    if fields["HERO_TITLE_HTML"].strip() and not rendered:
+        raise ValueError("HERO_TITLE_HTML must contain a visible title.")
+    if not cli_title and authored_title and rendered and authored_title != rendered:
+        raise ValueError("TITLE and HERO_TITLE_HTML must express the same title.")
+    title = cli_title or authored_title or rendered or f"{selected['name']} draft"
+    fields["TITLE"] = title
+    if rendered != title:
+        fields["HERO_TITLE_HTML"] = html.escape(title, quote=True)
     # Keep legacy footer facts/links, but make them ordinary context in group five.
     if fields["FOOTER_HTML"]:
         fields["SECTION_5_HTML"] += "<footer>" + fields["FOOTER_HTML"] + "</footer>"
+    if family:
+        source = family_shell(source, layout, contract)
     document = Document(source)
     main = document.by_id("paper")
     if not main or main.tag != "main":
         raise ValueError("The source template must declare main#paper.")
     groups = []
     for index in range(1, 6):
-        terms = '<div class="paper-terminology" id="terminology"><h3>Terminology</h3>{{TERMINOLOGY_HTML}}</div>' if index == 1 else ""
-        groups.append(f'<section id="paper-section-{index}"><h2>{{{{SECTION_{index}_HEADING}}}}</h2>'
-                      f'{{{{SECTION_{index}_HTML}}}}{terms}</section>')
+        terms = ('<div class="paper-terminology" id="terminology"><h3 id="terminology-heading">'
+                 'Terminology</h3>{{TERMINOLOGY_HTML}}</div>') if index == 1 else ""
+        content = f'{{{{SECTION_{index}_HTML}}}}{terms}'
+        if family:
+            content = f'<div class="paper-family-copy">{content}</div>'
+        groups.append(f'<section id="paper-section-{index}"><h2>{{{{SECTION_{index}_HEADING}}}}</h2>{content}</section>')
     sections = [node for node in document.nodes if node.tag == "section" and node.parent is main]
     if len(sections) != len(groups):
         raise ValueError("The source atlas must provide five section slots.")
@@ -459,6 +770,12 @@ def review(source, suffix=".html", receipt=None):
     if not main or main.tag != "main":
         issues.append("Declare main#paper.")
         return result
+    heading = document.by_id("paper-title")
+    title = next((node for node in document.nodes if node.tag == "title" and node.parent and node.parent.tag == "head"), None)
+    name = visible_label(document, heading) if heading and heading.tag == "h1" and heading.inside(main) else ""
+    if not name or not title or any(name != plain_label(value) for value in (
+            "".join(title.text), document.metadata("paper-title"), document.metadata("og:title", "property"))):
+        issues.append("Use the same visible paper heading, HTML title and title metadata, independent of the filename.")
     body = [node for node in document.nodes if node.inside(main)]
     groups = [node for node in body if node.tag == "section" and node.parent is main]
     headings = [node for node in body if node.tag == "h2"]
@@ -469,12 +786,14 @@ def review(source, suffix=".html", receipt=None):
     if document.by_id("component-library") or any("data-template-library" in node.attrs for node in body):
         issues.append("Remove the optional authoring component library from the finished paper.")
     terms = document.by_id("terminology")
-    definitions = [node for node in body if terms and node.inside(terms) and node.tag in {"dt", "dd"}]
-    if not terms or not terms.inside(main) or not any(node.tag == "dt" for node in definitions) or not any(node.tag == "dd" for node in definitions):
-        issues.append("Define actual terms in #terminology using dt/dd pairs.")
-    elif (sum(node.tag == "dt" for node in definitions) != sum(node.tag == "dd" for node in definitions)
-          or any(not "".join(node.text).strip() for node in definitions)):
-        issues.append("Each terminology entry needs a nonempty term and definition.")
+    term_children = children(document, terms) if terms else []
+    if (not terms or not terms.inside(main) or len(term_children) != 2 or term_children[0].tag not in {"h3", "h4"}
+            or term_children[1].tag != "table" or direct_text(document, terms)):
+        issues.append("Use a native heading followed by a semantic Term/Definition table in #terminology.")
+    else:
+        issue = term_table_issue(document, term_children[1])
+        if issue:
+            issues.append(issue)
     if document.by_id("paper-reader-persona") or document.by_id("paper-palette") or document.by_id("paper-use-default"):
         issues.append("Remove reader persona/theme selectors and their reset controls; theme choice belongs to the author.")
     if any(node.tag in {"details", "summary"} or "data-reader-depth" in node.attrs for node in body):
@@ -608,8 +927,9 @@ def main():
     init.add_argument("--type", required=True, choices=[item["id"] for item in catalog()["types"]])
     init.add_argument("--content", help="Optional JSON mapping of the template's text/HTML slots.")
     init.add_argument("--title")
-    init.add_argument("--palette", choices=PALETTES, default="azure")
-    init.add_argument("--template", choices=LAYOUTS, default="enriched", help="Choose the enriched or product-story layout.")
+    init.add_argument("--palette", choices=[preset["id"] for preset in theme_catalog()["presets"]], default="azure")
+    init.add_argument("--template", choices=LAYOUTS, default="enriched",
+                      help="Choose a layout independently of paper type and palette (default: enriched).")
     init.add_argument("--overwrite", action="store_true")
     check = sub.add_parser("review", help="Check structure and require a substantive, exact-file author review.")
     check.add_argument("paper")
@@ -617,9 +937,9 @@ def main():
     check.add_argument("--checklist", help="Write an unapproved review checklist for the actual file hash.")
     check.add_argument("--overwrite-checklist", action="store_true", help="Replace only the explicitly named review checklist.")
     check.add_argument("--structure-only", action="store_true", help="Do not treat successful structure checks as a ready paper.")
-    templates = sub.add_parser("templates", help="Regenerate the seven portable type starters.")
+    templates = sub.add_parser("templates", help="Regenerate type starters, layout examples and the offline chooser.")
     templates.add_argument("--check", action="store_true")
-    themes = sub.add_parser("themes", help="Build CSS-only typography and placement presets without changing document markup.")
+    themes = sub.add_parser("themes", help="Regenerate theme CSS, metadata and author palette choices.")
     themes.add_argument("--check", action="store_true")
     args = parser.parse_args()
     try:
@@ -629,23 +949,19 @@ def main():
             fields = json.loads(Path(args.content).read_text(encoding="utf-8")) if args.content else {}
             if not isinstance(fields, dict):
                 raise ValueError("Content must be a JSON object of template fields.")
-            if args.title:
-                fields["TITLE"] = args.title
-            write_new(args.output, scaffold(args.type, fields, args.palette, args.template), args.overwrite)
+            write_new(args.output, scaffold(args.type, fields, args.palette, args.template, args.title), args.overwrite)
             print(json.dumps({"status": "draft", "output": args.output, "type": args.type, "template": args.template}))
         elif args.command == "themes":
             sync_themes(args.check)
-            print(json.dumps({"status": "current", "themes": len(PALETTES)}))
+            print(json.dumps({"status": "current", "themes": len(theme_catalog()["presets"])}))
         elif args.command == "templates":
             sync_product_story(args.check)
+            sync_layout_examples(args.check)
+            sync_chooser(args.check)
             for selected in catalog()["types"]:
                 target = BASE / "templates" / f"{selected['id']}.html"
                 expected = scaffold(selected["id"])
-                if args.check:
-                    if not target.exists() or target.read_text(encoding="utf-8") != expected:
-                        raise ValueError(f"Stale type starter: {target.name}")
-                else:
-                    write_new(target, expected, overwrite=True)
+                sync_template(target, expected, args.check, "type starter")
             print(json.dumps({"status": "current", "types": len(catalog()["types"])}))
         else:
             file = Path(args.paper)

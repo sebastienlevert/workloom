@@ -424,9 +424,10 @@ unchanged.
 
 ## HTML papers
 
-`workloom:paper` bundles enriched and optional Product story layouts, seven
-outcome-driven starters and an author atlas with 85 component patterns.
-All twelve themes keep a wide, left-aligned reading frame, native linked
+`workloom:paper` bundles six layouts, seven outcome-driven starters and an
+author atlas with 85 component patterns. Open the [offline Paper chooser](skills/paper/assets/layout-comparison.html)
+from the installed skill directory to compare layouts and apply a theme to all
+previews at once. All seventeen themes keep a wide, left-aligned reading frame, native linked
 subsections and light/dark switching. Finished papers have no persona/theme
 dropdowns, collapsibles or footer. The shared runtime handles saved copies,
 embedded-preview anchors and responsive diagrams without external assets.
