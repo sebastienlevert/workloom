@@ -1052,6 +1052,10 @@
   "footer": false,
   "layouts": {
     "enriched": "assets/paper.html",
-    "product-story": "assets/product-story.html"
+    "product-story": "assets/product-story.html",
+    "editorial-journal": "assets/editorial-journal.html",
+    "evidence-atlas": "assets/evidence-atlas.html",
+    "decision-brief": "assets/decision-brief.html",
+    "field-notes": "assets/field-notes.html"
   }
 }

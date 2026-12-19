@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
-import { atlas, base, fixture } from './helpers/paper-fixture.mjs';
+import { atlas, base, example, families, fixture, layouts, root, runPaper } from './helpers/paper-fixture.mjs';
 
 const options = { skip: !process.env.PAPER_BROWSER, timeout: 120_000 };
-const layouts = ['enriched', 'product-story'];
 
 async function browserFor(t) {
   const channel = process.env.PAPER_BROWSER;
@@ -50,7 +49,7 @@ async function clean(result, frame = result.page) {
   assert.deepEqual(await frame.evaluate(() => window.__paperErrors), []);
 }
 
-test('both finished layouts keep visible anchors, exact code copy and author-selected palettes offline', options, async (t) => {
+test('all finished layouts keep visible anchors, exact code copy and author-selected palettes offline', options, async (t) => {
   const browser = await browserFor(t);
   for (const template of layouts) {
     const value = fixture(t, 'research-and-investigation', { palette: 'forest', template });
@@ -78,7 +77,7 @@ test('both finished layouts keep visible anchors, exact code copy and author-sel
 
 test('author-only previews export defaults and browser-saved copies reopen twice without duplicate controls', options, async (t) => {
   const browser = await browserFor(t);
-  for (const template of layouts) {
+  for (const template of ['enriched', 'product-story']) {
     const value = fixture(t, 'product-vision', { template });
     const context = await contextFor(browser, { acceptDownloads: true });
     const source = template === 'enriched' ? atlas : join(base, 'assets', 'product-story.html');
@@ -248,4 +247,208 @@ test('Product story examples use working keyboard tabs and stay labelled as synt
   assert(await result.page.locator('#story-panel-evidence').isVisible());
   assert.match(await result.page.locator('#story-panel-evidence').innerText(), /synthetic sample evidence/);
   await clean(result);
+});
+
+test('the offline author chooser opens the four matched finished examples', options, async (t) => {
+  const browser = await browserFor(t);
+  const result = await open(await contextFor(browser), join(base, 'assets', 'layout-comparison.html'));
+  assert.equal(await result.page.locator('iframe').count(), families.length);
+  for (const template of families) {
+    const selector = `iframe[src="${template}.html"]`;
+    await result.page.locator(selector).scrollIntoViewIfNeeded();
+    const frame = result.page.frameLocator(selector);
+    await frame.locator('#paper-title').waitFor();
+    assert.equal(await frame.locator('#paper-title').innerText(), example.TITLE);
+    assert.equal(await frame.locator('html').getAttribute('data-template-variant'), template);
+    assert.equal(await frame.locator('#component-library').count(), 0);
+    assert.deepEqual(await frame.locator('html').evaluate(() => window.__paperErrors), []);
+  }
+  await clean(result);
+});
+
+const signatures = {
+  'editorial-journal': { area: '#scope', pair: ['.journal-copy', '.journal-aside'], text: '.journal-aside p' },
+  'evidence-atlas': { area: '#summary', phoneArea: '#exhibit-pair', pair: ['#exhibit-before', '#exhibit-after'], text: '#exhibit-before figcaption' },
+  'decision-brief': { area: '#route-options', pair: ['#route-matrix', '.brief-bands'], text: '.brief-bands p' },
+  'field-notes': { area: '#route-trace', pair: ['.field-boundary', '.field-steps'], text: '.field-note' },
+};
+
+async function measure(page, signature) {
+  return page.evaluate(({ pair }) => {
+    const box = (selector) => {
+      const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+      return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
+    };
+    const heading = getComputedStyle(document.querySelector('h1'));
+    return {
+      headline: { family: heading.fontFamily, size: parseFloat(heading.fontSize), weight: heading.fontWeight },
+      title: box('h1'), lead: box('.dek'), metadata: box('.metadata'),
+      sectionHeading: box('#paper-section-1 > h2'), sectionCopy: box('#paper-section-1 .paper-family-copy'),
+      signature: pair.map(box), overflow: document.documentElement.scrollWidth,
+    };
+  }, signature);
+}
+
+async function signatureContrast(page, text) {
+  return page.locator(text).first().evaluate((node) => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    const rgb = (css) => {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = css;
+      ctx.fillRect(0, 0, 1, 1);
+      return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+    };
+    const foreground = rgb(getComputedStyle(node).color);
+    let background;
+    for (let ancestor = node; ancestor; ancestor = ancestor.parentElement) {
+      background = rgb(getComputedStyle(ancestor).backgroundColor);
+      if (background[3] === 255) break;
+    }
+    const luminance = (channels) => channels.slice(0, 3).map((channel) => {
+      const value = channel / 255;
+      return value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4;
+    }).reduce((sum, value, index) => sum + value * [.2126, .7152, .0722][index], 0);
+    const a = luminance(foreground), b = luminance(background);
+    return (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
+  });
+}
+
+test('matched finished papers have four distinct compositions, with visible static signatures', options, async (t) => {
+  const browser = await browserFor(t);
+  const viewport = { width: 1440, height: 900 }, phone = { width: 390, height: 844 };
+  const context = await contextFor(browser, { viewport, colorScheme: 'light', reducedMotion: 'reduce' });
+  const staticContext = await contextFor(browser, { viewport: phone, javaScriptEnabled: false });
+  const output = process.env.PAPER_SCREENSHOTS && resolve(root, process.env.PAPER_SCREENSHOTS);
+  if (output) {
+    const path = relative(root, output);
+    assert(path && path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path), 'Keep screenshots inside this checkout.');
+    mkdirSync(output, { recursive: true });
+  }
+  const comparisons = {}, screenshots = [];
+  let originalText, originalAnchors;
+  for (const template of families) {
+    const value = fixture(t, 'research-and-investigation', { template, fields: example, exactFields: true });
+    const signature = signatures[template];
+    const result = await open(context, value.paper), { page } = result;
+    const capture = async (label, size, area) => {
+      if (area) await page.locator(area).evaluate((node) => {
+        window.scrollTo({ top: window.scrollY + node.getBoundingClientRect().top - 130, behavior: 'instant' });
+      });
+      if (area) assert(await page.locator(area).evaluate((node) => {
+        const bounds = node.getBoundingClientRect();
+        return bounds.top >= 0 && bounds.top < innerHeight - 100;
+      }), `${template}: screenshot includes the visible signature`);
+      const filename = `${template}-${label}.png`;
+      const image = await page.screenshot({ animations: 'disabled', path: join(output || value.directory, filename) });
+      assert.equal(image.readUInt32BE(16), size.width);
+      assert.equal(image.readUInt32BE(20), size.height);
+      screenshots.push(filename);
+    };
+    const main = page.locator('#paper');
+    const text = (await main.textContent()).replace(/\s+/g, ' ').trim();
+    const anchors = await main.locator('[id]').evaluateAll((nodes) => nodes.map((node) => node.id));
+    if (originalText) {
+      assert.equal(text, originalText, `${template}: do not change authored text`);
+      assert.deepEqual(anchors, originalAnchors);
+    } else {
+      originalText = text;
+      originalAnchors = anchors;
+    }
+    assert.equal(await page.locator('html').getAttribute('data-palette'), 'azure');
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+    assert(await page.locator(signature.area).isVisible());
+    const desktop = await measure(page, signature);
+    const [first, second] = desktop.signature;
+    if (template === 'decision-brief') {
+      assert(first.x === second.x && second.y > first.y, 'matrix followed by action/risk bands');
+      assert(await page.locator('.brief-bands p').first().evaluate((node) => getComputedStyle(node).borderLeftWidth !== '0px'));
+    } else {
+      assert(second.x > first.x && Math.abs(first.y - second.y) < 40, `${template}: visible parallel signature regions`);
+    }
+    if (template === 'evidence-atlas') {
+      assert(desktop.lead.x > desktop.title.x && desktop.sectionCopy.x > desktop.sectionHeading.x);
+      assert.match(await page.locator('#paper-section-2 > h2').evaluate((node) =>
+        getComputedStyle(node, '::before').content), /counter\(atlas-section, decimal-leading-zero\)/);
+      await page.locator('.atlas-index a').last().click();
+      assert.equal(new URL(page.url()).hash, '#exhibit-after');
+      await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+    }
+    const contrast = { light: await signatureContrast(page, signature.text) };
+    await capture('desktop', viewport);
+    await capture('signature', viewport, signature.area);
+    await page.locator('#theme-button').click();
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+    contrast.dark = await signatureContrast(page, signature.text);
+    assert(contrast.light >= 4.5 && contrast.dark >= 4.5, `${template}: signature contrast ${JSON.stringify(contrast)}`);
+    await page.locator('#theme-button').click();
+    await page.setViewportSize(phone);
+    await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+    const mobile = await measure(page, signature);
+    assert.equal(mobile.overflow, phone.width);
+    assert(mobile.signature[1].y >= mobile.signature[0].y + mobile.signature[0].height - 1, `${template}: signature stacks in reading order`);
+    await capture('phone', phone);
+    await capture('phone-signature', phone, signature.phoneArea || signature.area);
+    await page.locator('#contents-button').click();
+    const contents = page.locator('#contents-dialog');
+    assert(await contents.isVisible());
+    await contents.locator('a[href="#paper-section-5"]').click();
+    assert(!await contents.isVisible());
+    assert.equal(new URL(page.url()).hash, '#paper-section-5');
+    await page.locator('#back-top').waitFor();
+    await page.waitForFunction(() => parseFloat(document.querySelector('.progress-fill').style.transform.slice(7)) > .2);
+    await page.locator('#back-top').click();
+    assert.equal(await page.evaluate(() => scrollY), 0, 'reduced-motion back-to-top jumps immediately');
+    const saved = join(value.directory, 'browser-saved.html');
+    writeFileSync(saved, await page.content());
+    const reopened = await open(context, saved);
+    assert.equal(await reopened.page.locator('.heading-anchor').count(), await page.locator('.heading-anchor').count());
+    assert.equal(await reopened.page.locator('#contents-button').count(), 1);
+    await reopened.page.locator('#sources a[href="#route-matrix"]').click();
+    assert.equal(new URL(reopened.page.url()).hash, '#route-matrix');
+    await clean(reopened);
+    await reopened.page.close();
+    if (template === 'editorial-journal') {
+      const restyled = join(value.directory, 'browser-restyled.html');
+      const copy = runPaper('restyle', saved, restyled, '--template', 'decision-brief');
+      assert.equal(copy.status, 0, copy.stdout);
+      const finished = await open(context, restyled);
+      assert.equal(await finished.page.locator('html').getAttribute('data-template-variant'), 'decision-brief');
+      assert(await finished.page.locator('.brief-question h1').isVisible());
+      await finished.page.locator('#sources a[href="#route-matrix"]').click();
+      assert.equal(new URL(finished.page.url()).hash, '#route-matrix');
+      await clean(finished);
+      await finished.page.close();
+    }
+    await page.emulateMedia({ media: 'print' });
+    assert(!await page.locator('.topbar').isVisible());
+    assert(await page.locator('#source-register').isVisible());
+    assert(await page.locator(signature.area).isVisible());
+    const pdf = await page.pdf({ format: 'A4' });
+    assert.equal(pdf.subarray(0, 5).toString(), '%PDF-');
+    await clean(result);
+    await page.close();
+    const staticPaper = await open(staticContext, value.paper);
+    assert(await staticPaper.page.locator(signature.area).isVisible());
+    assert(await staticPaper.page.locator('#route-trace ol').isVisible(), 'ordered text remains available without script');
+    await staticPaper.page.locator('#sources a[href="#route-matrix"]').click();
+    assert.equal(new URL(staticPaper.page.url()).hash, '#route-matrix');
+    assert.deepEqual(staticPaper.errors, []);
+    assert.deepEqual(staticPaper.requests, []);
+    await staticPaper.page.close();
+    comparisons[template] = { desktop, mobile, contrast };
+  }
+  const pairs = [];
+  for (const [index, left] of families.entries()) {
+    for (const right of families.slice(index + 1)) {
+      const a = comparisons[left].desktop, b = comparisons[right].desktop;
+      const field = (m) => [m.lead.x - m.title.x, m.lead.y - m.title.y, m.metadata.y - m.title.y,
+        m.sectionCopy.x - m.sectionHeading.x, m.sectionHeading.y, m.signature[1].x - m.signature[0].x];
+      assert.notEqual(a.headline.family, b.headline.family, `${left} vs ${right}: typography`);
+      assert(field(a).some((value, i) => Math.abs(value - field(b)[i]) >= 24), `${left} vs ${right}: measured composition`);
+      pairs.push([left, right]);
+    }
+  }
+  if (output) writeFileSync(join(output, 'comparison.json'), JSON.stringify({
+    browser: browser.version(), viewport, phone, palette: 'azure', appearance: 'light', screenshots, comparisons, pairs,
+  }, null, 2));
 });

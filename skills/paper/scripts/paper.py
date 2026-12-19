@@ -19,7 +19,18 @@ BLOCKED = {"base", "embed", "foreignobject", "iframe", "img", "image", "link", "
 CSS_ATTRIBUTES = {"style", "fill", "stroke", "filter", "mask", "clip-path", "marker-start", "marker-mid", "marker-end", "cursor", "color-profile"}
 PLACEHOLDER = re.compile(r"\{\{[A-Z][A-Z_0-9]*\}\}|\[Author:[^\]]*\]")
 PALETTES = ("azure", "forest", "plum", "ember", "slate", "rose", "ocean", "indigo", "olive", "terracotta", "graphite", "sand")
-LAYOUTS = {"enriched": "paper.html", "product-story": "product-story.html"}
+FAMILY_NAMES = {
+    "editorial-journal": "Editorial journal",
+    "evidence-atlas": "Evidence atlas",
+    "decision-brief": "Decision brief",
+    "field-notes": "Field notes",
+}
+LAYOUTS = {"enriched": "paper.html", "product-story": "product-story.html",
+           **{layout: f"{layout}.html" for layout in FAMILY_NAMES}}
+LAYOUT_NAMES = {"enriched": "Enriched left-nav paper", "product-story": "Product story paper",
+                **{layout: name + " paper" for layout, name in FAMILY_NAMES.items()}}
+FAMILY_EXAMPLE_TYPE = "research-and-investigation"
+FAMILY_COPY = '<div class="paper-family-copy">'
 
 
 @dataclass
@@ -116,10 +127,14 @@ def replace_node(source, identifier, content):
     return source[:node.start] + content + source[node.end:]
 
 
-def native_sections(source):
+def native_sections(source, preserve_tables=False):
     """Keep authored content/IDs while replacing legacy disclosure markup."""
+    def can_normalize(node):
+        return not preserve_tables or not any(parent.tag == "table" for parent in node.ancestors())
+
     document = Document(source)
-    for node in sorted((node for node in document.nodes if "heading-anchor" in (node.attrs.get("class") or "").split()),
+    for node in sorted((node for node in document.nodes
+                        if "heading-anchor" in (node.attrs.get("class") or "").split() and can_normalize(node)),
                        key=lambda node: node.start, reverse=True):
         source = source[:node.start] + source[node.end:]
     document = Document(source)
@@ -152,7 +167,8 @@ def native_sections(source):
                        for child in document.nodes if child.inside(node) and child.attrs.get("id") and child.attrs["id"] != identifier)
 
     removed_headings = set()
-    for node in [node for node in document.nodes if node.inside(main) and node.tag in {"details", "footer"}]:
+    for node in [node for node in document.nodes
+                 if node.inside(main) and node.tag in {"details", "footer"} and can_normalize(node)]:
         summary = next((child for child in document.nodes if child.parent is node and child.tag == "summary"), None)
         title = "".join(summary.text).strip() if summary else "Additional context"
         title = title or "[Author: Subsection heading]"
@@ -175,7 +191,8 @@ def native_sections(source):
             removed_headings.add(repeated.start)
             patches.append((repeated.start, repeated.end, aliases(repeated, identifier)))
     for node in document.nodes:
-        if not node.inside(main) or node.tag not in {"h2", "h3", "h4"} or node.start in removed_headings:
+        if (not node.inside(main) or node.tag not in {"h2", "h3", "h4"}
+                or node.start in removed_headings or not can_normalize(node)):
             continue
         if node.attrs.get("id") == "fv-inspector-title" or "data-hr-title" in node.attrs:
             continue
@@ -216,6 +233,169 @@ def sync_product_story(check=False):
             raise ValueError("Product-story atlas is stale; run templates.")
     else:
         write_new(file, source, overwrite=True)
+
+
+def layout_header(layout, title, dek, metadata):
+    if layout == "editorial-journal":
+        opening = f'<div class="journal-lead">{title}{dek}</div>{metadata}'
+    elif layout == "evidence-atlas":
+        opening = f'{title}<div class="atlas-context">{dek}{metadata}</div>'
+    elif layout == "decision-brief":
+        opening = f'<div class="brief-question">{title}{dek}</div><div class="brief-record">{metadata}</div>'
+    elif layout == "field-notes":
+        opening = f'<div class="field-label">{title}</div><div class="field-context">{dek}{metadata}</div>'
+    else:
+        return f'<header class="paper-head">{title}{dek}{metadata}</header>'
+    return f'<header class="paper-head paper-family-head">{opening}</header>'
+
+
+def family_style(layout):
+    if layout not in FAMILY_NAMES:
+        return ""
+    css = (BASE / "assets" / f"{layout}.css").read_text(encoding="utf-8")
+    return f'<style id="paper-family-style">\n{css}</style>'
+
+
+def layout_contract(contract, layout):
+    contract = {**contract, "name": LAYOUT_NAMES[layout]}
+    if layout == "enriched":
+        contract.pop("variant", None)
+    else:
+        contract["variant"] = layout
+    return json.dumps(contract, ensure_ascii=False).replace("<", r"\u003c")
+
+
+def family_shell(source, layout, contract):
+    document = Document(source)
+    header = document.by_id("paper-title").parent
+    fragments = (source[node.start:node.end] for node in document.nodes if node.parent is header)
+    source = source[:header.start] + layout_header(layout, *fragments) + source[header.end:]
+    source = source.replace('<html lang="en"', f'<html lang="en" data-template-variant="{layout}"', 1)
+    source = source.replace(f'name="paper-template-name" content="{LAYOUT_NAMES["enriched"]}"',
+                            f'name="paper-template-name" content="{LAYOUT_NAMES[layout]}"', 1)
+    node = Document(source).by_id("paper-template-contract")
+    opening = source.find(">", node.start) + 1
+    closing = source.rfind("</script", opening, node.end)
+    source = source[:opening] + layout_contract(contract, layout) + source[closing:]
+    return source.replace("</head>", family_style(layout) + "</head>", 1)
+
+
+def restyle(source, layout):
+    """Patch known presentation boundaries without reserializing a saved paper."""
+    document = Document(source)
+    problem = "Unrecognized paper layout markup; leave the original unchanged and restyle manually."
+
+    def one(nodes):
+        found = list(nodes)
+        if len(found) != 1:
+            raise ValueError(problem)
+        return found[0]
+
+    def part(node):
+        return source[node.start:node.end]
+
+    def closing(node):
+        start = source.rfind(f"</{node.tag}", node.start, node.end)
+        if start < node.start:
+            raise ValueError(problem)
+        return start
+
+    def has_class(node, name):
+        return name in (node.attrs.get("class") or "").split()
+
+    root = one(node for node in document.nodes if node.tag == "html")
+    head = one(node for node in document.nodes if node.tag == "head" and node.parent is root)
+    current = root.attrs.get("data-template-variant", "enriched")
+    main = one(node for node in document.nodes if node.attrs.get("id") == "paper")
+    if (layout not in LAYOUTS or current not in LAYOUTS or main.tag != "main"
+            or not paper_type(document.metadata("paper-type"))
+            or document.by_id("template-palette-script")):
+        raise ValueError(problem)
+    title = one(node for node in document.nodes if node.attrs.get("id") == "paper-title" and node.tag == "h1")
+    header = one(node for node in title.ancestors() if node.tag == "header" and node.parent is main)
+    dek = one(node for node in document.nodes if node.inside(header) and node.tag == "p" and has_class(node, "dek"))
+    metadata = one(node for node in document.nodes if node.inside(header) and node.tag == "div" and has_class(node, "metadata"))
+    fragments = (part(title), part(dek), part(metadata))
+    if part(header) != layout_header(current, *fragments):
+        raise ValueError(problem)
+
+    name = one(node for node in document.nodes if node.parent is head and node.tag == "meta"
+               and node.attrs.get("name") == "paper-template-name")
+    contract = one(node for node in document.nodes if node.attrs.get("id") == "paper-template-contract"
+                   and node.tag == "script" and node.attrs.get("type") == "application/json" and not node.inside(main))
+    data = json.loads("".join(contract.text))
+    if (not isinstance(data, dict) or data.get("name") != LAYOUT_NAMES[current]
+            or data.get("variant", "enriched") != current or name.attrs.get("content") != LAYOUT_NAMES[current]):
+        raise ValueError(problem)
+
+    root_open = re.match(r'''<html\b(?:[^>"']|"[^"]*"|'[^']*')*>''', source[root.start:], re.I)
+    if not root_open:
+        raise ValueError(problem)
+    root_tag = root_open[0]
+    attrs = [match for match in re.finditer(r'''[\w:-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)''', root_tag)
+             if match[0] == f'data-template-variant="{current}"']
+    if len(attrs) != int("data-template-variant" in root.attrs):
+        raise ValueError(problem)
+    variant = "" if layout == "enriched" else f' data-template-variant="{layout}"'
+    start, end = (attrs[0].start() - 1, attrs[0].end()) if attrs else (len(root_tag) - 1, len(root_tag) - 1)
+    if part(name) != f'<meta name="paper-template-name" content="{LAYOUT_NAMES[current]}">':
+        raise ValueError(problem)
+    name_tag = f'<meta name="paper-template-name" content="{LAYOUT_NAMES[layout]}">'
+    patches = [
+        (header.start, header.end, layout_header(layout, *fragments)),
+        (name.start, name.end, name_tag),
+        (root.start + start, root.start + end, variant),
+        (source.find(">", contract.start) + 1, closing(contract), layout_contract(data, layout)),
+    ]
+    styles = [node for node in document.nodes if node.attrs.get("id") == "paper-family-style"]
+    if current in FAMILY_NAMES:
+        style = one(styles)
+        if style.parent is not head or part(style).replace("\r\n", "\n") != family_style(current):
+            raise ValueError(problem)
+        patches.append((style.start, style.end, family_style(layout)))
+    elif styles:
+        raise ValueError(problem)
+    elif layout in FAMILY_NAMES:
+        offset = closing(head)
+        patches.append((offset, offset, family_style(layout)))
+
+    sections = [node for node in document.nodes if node.parent is main and node.tag == "section"]
+    if [node.attrs.get("id") for node in sections] != [f"paper-section-{index}" for index in range(1, 6)]:
+        raise ValueError(problem)
+    for section in sections:
+        heading = one(node for node in document.nodes if node.parent is section and node.tag == "h2")
+        closing(heading)
+        if current in FAMILY_NAMES:
+            body = one(node for node in document.nodes if node.parent is section and has_class(node, "paper-family-copy"))
+            end = closing(body)
+            if (body.tag != "div" or source[heading.end:body.start + len(FAMILY_COPY)] != FAMILY_COPY
+                    or body.end != closing(section)):
+                raise ValueError(problem)
+            if layout not in FAMILY_NAMES:
+                patches.extend(((body.start, body.start + len(FAMILY_COPY), ""), (end, body.end, "")))
+        elif layout in FAMILY_NAMES:
+            end = closing(section)
+            if heading.end == end:
+                patches.append((end, end, FAMILY_COPY + "</div>"))
+            else:
+                patches.extend(((heading.end, heading.end, FAMILY_COPY), (end, end, "</div>")))
+    if layout == current:
+        return source
+    for start, end, value in sorted(patches, reverse=True):
+        source = source[:start] + value + source[end:]
+    return source
+
+
+def sync_family_examples(check=False):
+    fields = json.loads((BASE / "assets" / "layout-example.json").read_text(encoding="utf-8"))
+    for layout in FAMILY_NAMES:
+        file = BASE / "assets" / LAYOUTS[layout]
+        expected = scaffold(FAMILY_EXAMPLE_TYPE, fields, layout=layout)
+        if check:
+            if not file.exists() or file.read_text(encoding="utf-8") != expected:
+                raise ValueError(f"Stale layout example: {file.name}; run templates.")
+        else:
+            write_new(file, expected, overwrite=True)
 
 
 def sync_themes(check=False):
@@ -352,7 +532,9 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
         raise ValueError(f"Unknown palette: {palette}")
     if layout not in LAYOUTS:
         raise ValueError(f"Unknown paper layout: {layout}")
-    source = (BASE / "assets" / LAYOUTS[layout]).read_text(encoding="utf-8")
+    # New family assets are finished examples, not input to an author's draft.
+    family = layout in FAMILY_NAMES
+    source = (BASE / "assets" / LAYOUTS["enriched" if family else layout]).read_text(encoding="utf-8")
     contract = json_script(source, "paper-template-contract")
     kinds = {slot["key"]: slot["kind"] for slot in contract["slots"]}
     fields = {
@@ -397,6 +579,8 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
     # Keep legacy footer facts/links, but make them ordinary context in group five.
     if fields["FOOTER_HTML"]:
         fields["SECTION_5_HTML"] += "<footer>" + fields["FOOTER_HTML"] + "</footer>"
+    if family:
+        source = family_shell(source, layout, contract)
     document = Document(source)
     main = document.by_id("paper")
     if not main or main.tag != "main":
@@ -404,8 +588,10 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
     groups = []
     for index in range(1, 6):
         terms = '<div class="paper-terminology" id="terminology"><h3>Terminology</h3>{{TERMINOLOGY_HTML}}</div>' if index == 1 else ""
-        groups.append(f'<section id="paper-section-{index}"><h2>{{{{SECTION_{index}_HEADING}}}}</h2>'
-                      f'{{{{SECTION_{index}_HTML}}}}{terms}</section>')
+        content = f'{{{{SECTION_{index}_HTML}}}}{terms}'
+        if family:
+            content = f"{FAMILY_COPY}{content}</div>"
+        groups.append(f'<section id="paper-section-{index}"><h2>{{{{SECTION_{index}_HEADING}}}}</h2>{content}</section>')
     sections = [node for node in document.nodes if node.tag == "section" and node.parent is main]
     if len(sections) != len(groups):
         raise ValueError("The source atlas must provide five section slots.")
@@ -422,7 +608,7 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
     source = re.sub(r'(<html\b[^>]*>)', lambda match: re.sub(
         r'(data-(?:default-)?palette=")[^"]*', lambda attr: attr[1] + palette, match[1]), source, count=1)
     source = source.replace("</head>", f'<meta name="paper-type" content="{identifier}"></head>', 1)
-    return native_sections(source)
+    return native_sections(source, preserve_tables=family)
 
 
 def rubric(selected):
@@ -596,8 +782,11 @@ def write_new(path, content, overwrite=False):
     if path.exists() and not overwrite:
         raise ValueError(f"Refusing to overwrite {path}; use --overwrite for this exact file.")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="\n") as output:
-        output.write(content)
+    try:
+        with path.open("w" if overwrite else "x", encoding="utf-8", newline="\n") as output:
+            output.write(content)
+    except FileExistsError:
+        raise ValueError(f"Refusing to overwrite {path}; use a new output path.") from None
 
 
 def main():
@@ -609,15 +798,20 @@ def main():
     init.add_argument("--content", help="Optional JSON mapping of the template's text/HTML slots.")
     init.add_argument("--title")
     init.add_argument("--palette", choices=PALETTES, default="azure")
-    init.add_argument("--template", choices=LAYOUTS, default="enriched", help="Choose the enriched or product-story layout.")
+    init.add_argument("--template", choices=LAYOUTS, default="enriched",
+                      help="Choose a layout independently of paper type and palette (default: enriched).")
     init.add_argument("--overwrite", action="store_true")
+    copy = sub.add_parser("restyle", help="Apply a layout to a new copy of a generated paper.")
+    copy.add_argument("paper")
+    copy.add_argument("output")
+    copy.add_argument("--template", choices=LAYOUTS, required=True)
     check = sub.add_parser("review", help="Check structure and require a substantive, exact-file author review.")
     check.add_argument("paper")
     check.add_argument("--author-review")
     check.add_argument("--checklist", help="Write an unapproved review checklist for the actual file hash.")
     check.add_argument("--overwrite-checklist", action="store_true", help="Replace only the explicitly named review checklist.")
     check.add_argument("--structure-only", action="store_true", help="Do not treat successful structure checks as a ready paper.")
-    templates = sub.add_parser("templates", help="Regenerate the seven portable type starters.")
+    templates = sub.add_parser("templates", help="Regenerate type starters and layout examples.")
     templates.add_argument("--check", action="store_true")
     themes = sub.add_parser("themes", help="Build CSS-only typography and placement presets without changing document markup.")
     themes.add_argument("--check", action="store_true")
@@ -633,11 +827,18 @@ def main():
                 fields["TITLE"] = args.title
             write_new(args.output, scaffold(args.type, fields, args.palette, args.template), args.overwrite)
             print(json.dumps({"status": "draft", "output": args.output, "type": args.type, "template": args.template}))
+        elif args.command == "restyle":
+            file = Path(args.paper)
+            if any(path.suffix.lower() != ".html" for path in (file, Path(args.output))):
+                raise ValueError("Restyle requires .html input and output.")
+            write_new(args.output, restyle(file.read_bytes().decode("utf-8"), args.template))
+            print(json.dumps({"status": "needs-author-review", "output": args.output, "template": args.template}))
         elif args.command == "themes":
             sync_themes(args.check)
             print(json.dumps({"status": "current", "themes": len(PALETTES)}))
         elif args.command == "templates":
             sync_product_story(args.check)
+            sync_family_examples(args.check)
             for selected in catalog()["types"]:
                 target = BASE / "templates" / f"{selected['id']}.html"
                 expected = scaffold(selected["id"])
