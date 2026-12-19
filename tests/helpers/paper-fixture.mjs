@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,9 @@ export const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const base = join(root, 'skills', 'paper');
 export const atlas = join(base, 'assets', 'paper.html');
 export const types = JSON.parse(readFileSync(join(base, 'references', 'paper-types.json'), 'utf8')).types;
+export const families = ['editorial-journal', 'evidence-atlas', 'decision-brief', 'field-notes'];
+export const layouts = ['enriched', 'product-story', ...families];
+export const example = JSON.parse(readFileSync(join(base, 'assets', 'layout-example.json'), 'utf8'));
 
 export function runPaper(...args) {
   const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3',
@@ -18,14 +21,15 @@ export function runPaper(...args) {
     });
   assert(!result.error, result.error?.message);
   assert.equal(result.signal, null, result.stderr);
-  return { ...result, data: JSON.parse(result.stdout) };
+  return { ...result, data: result.stdout ? JSON.parse(result.stdout) : null };
 }
 
 export function fixture(t, identifier = 'research-and-investigation', options = {}) {
-  const directory = mkdtempSync(join(tmpdir(), 'paper-skill-'));
+  const directory = join(root, `.paper-fixture-${randomUUID()}`);
+  mkdirSync(directory);
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const selected = types.find((type) => type.id === identifier);
-  const fields = {
+  const fields = options.exactFields ? { ...options.fields } : {
     TITLE: 'Synthetic paper fixture',
     DESCRIPTION: 'A labelled fixture for paper behavior, not product evidence.',
     BRAND: 'Paper',
@@ -37,7 +41,7 @@ export function fixture(t, identifier = 'research-and-investigation', options = 
     FOOTER_HTML: '<p>This is a synthetic verification fixture.</p>',
     TERMINOLOGY_HTML: '<dl><dt>Fixture</dt><dd>A synthetic test input, not independent evidence or approval.</dd></dl>',
   };
-  selected.mainSections.forEach((group, index) => {
+  if (!options.exactFields) selected.mainSections.forEach((group, index) => {
     fields[`SECTION_${index + 1}_HEADING`] = group.title;
     fields[`SECTION_${index + 1}_HTML`] = '<p>This is a synthetic fixture. Scope and uncertainty remain visible.</p>' +
       group.required.filter((id) => id !== 'terminology').map((id) => {
@@ -45,7 +49,7 @@ export function fixture(t, identifier = 'research-and-investigation', options = 
         return `<div id="${id}"><h3>${topic.title}</h3><p>This synthetic content tests ${id} coverage, not a real capability.</p></div>`;
       }).join('');
   });
-  fields.SECTION_3_HTML += '<details data-reader-depth="1" id="depth-one"><summary>Supporting detail</summary>' +
+  if (!options.exactFields) fields.SECTION_3_HTML += '<details data-reader-depth="1" id="depth-one"><summary>Supporting detail</summary>' +
     '<p>Optional synthetic supporting detail.</p><details data-reader-depth="2" data-paper-reference="true" id="depth-two">' +
     '<summary>Technical reference</summary><p id="deep-target">Synthetic reference only.</p></details></details>' +
     '<p><a href="#deep-target">Read the technical reference</a></p>' +
@@ -55,15 +59,15 @@ export function fixture(t, identifier = 'research-and-investigation', options = 
     '<text x="35" y="85" fill="var(--cp-text)">Local definition</text><path d="M282 77h64" stroke="var(--cp-link)"></path>' +
     '<rect x="346" y="12" width="280" height="130" rx="8" fill="var(--cp-surface-soft)" stroke="var(--cp-border)"></rect>' +
     '<text x="365" y="85" fill="var(--cp-text)">Synthetic processing</text></svg></div><figcaption>Illustration only; nothing is transmitted.</figcaption></figure>';
-  Object.assign(fields, options.fields);
+  if (!options.exactFields) Object.assign(fields, options.fields);
   const input = join(directory, 'fields.json');
   const paper = join(directory, 'paper.html');
   writeFileSync(input, JSON.stringify(fields));
   const generated = runPaper('init', paper, '--type', identifier, '--content', input, '--palette', options.palette || 'azure',
-    '--template', options.template || 'enriched');
+    ...(options.template ? ['--template', options.template] : []));
   assert.equal(generated.status, 0, generated.stdout + generated.stderr);
   const receipt = join(directory, 'review.json');
-  return { directory, paper, receipt, selected, fields };
+  return { directory, input, paper, receipt, selected, fields };
 }
 
 export function receiptFor(paper, selected) {
