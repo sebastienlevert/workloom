@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paper layout comparison</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  body { margin: 0; padding: 28px clamp(16px, 4vw, 64px); }
+  main { max-width: 1780px; margin: auto; }
+  h1, h2, p { margin: 0 0 12px; }
+  .samples { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 560px), 1fr)); gap: 24px; }
+  section { min-width: 0; border-top: 3px double; padding-top: 12px; }
+  iframe { display: block; width: 100%; height: 560px; border: 0; }
+  a:focus-visible { outline: 3px solid currentColor; outline-offset: 3px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>One paper, four ways to read it</h1>
+  <p>Identical synthetic facts, text, source table, and Azure palette. This author-only comparison runs from disk; open any full example for its reader controls and all five sections.</p>
+  <div class="samples">
+    <section>
+      <h2><a href="editorial-journal.html">Editorial journal</a></h2>
+      <p>Lead with the argument. Give up some density for a longer narrative rhythm and a margin aside. <a href="editorial-journal.html#scope">Read the aside</a>.</p>
+      <iframe src="editorial-journal.html" title="Editorial journal opening" sandbox="allow-scripts" loading="lazy"></iframe>
+    </section>
+    <section>
+      <h2><a href="evidence-atlas.html">Evidence atlas</a></h2>
+      <p>Make comparison easy to inspect. Use a compact opening and allow room for exhibits and their limits. <a href="evidence-atlas.html#exhibit-pair">Inspect the exhibits</a>.</p>
+      <iframe src="evidence-atlas.html" title="Evidence atlas opening" sandbox="allow-scripts" loading="lazy"></iframe>
+    </section>
+    <section>
+      <h2><a href="decision-brief.html">Decision brief</a></h2>
+      <p>Frame a choice and its implications clearly. Avoid squeezing a long argument into bands. <a href="decision-brief.html#route-options">Compare the options</a>.</p>
+      <iframe src="decision-brief.html" title="Decision brief opening" sandbox="allow-scripts" loading="lazy"></iframe>
+    </section>
+    <section>
+      <h2><a href="field-notes.html">Field notes</a></h2>
+      <p>Trace a sequence or boundary. Use the extra labels only when a reader needs the steps. <a href="field-notes.html#route-trace">Follow the trace</a>.</p>
+      <iframe src="field-notes.html" title="Field notes opening" sandbox="allow-scripts" loading="lazy"></iframe>
+    </section>
+  </div>
+</main>
+</body>
+</html>

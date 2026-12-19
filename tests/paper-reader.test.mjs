@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { cpSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Script } from 'node:vm';
-import { atlas, base, fixture, receiptFor, runPaper, types } from './helpers/paper-fixture.mjs';
+import { atlas, base, example, families, fixture, layouts, receiptFor, runPaper, types } from './helpers/paper-fixture.mjs';
 import { validateMarketplace } from '../scripts/validate-marketplace.mjs';
 
 test('one discoverable paper skill replaces the legacy invocation and has linked local contracts', () => {
@@ -32,6 +32,9 @@ test('type starters regenerate from one atlas and preserve each outcome without 
   }
   const rules = JSON.parse(readFileSync(join(base, 'references', 'critical-content-rules.json'), 'utf8'));
   assert(!rules.evaluationServiceTopic);
+  const catalog = JSON.parse(readFileSync(join(base, 'references', 'paper-types.json'), 'utf8'));
+  assert.deepEqual(Object.keys(catalog.layouts), layouts);
+  for (const file of Object.values(catalog.layouts)) assert(existsSync(join(base, file)), file);
 });
 
 test('template regeneration remains portable when Git checks out CRLF without attributes', (t) => {
@@ -43,6 +46,7 @@ test('template regeneration remains portable when Git checks out CRLF without at
     join(portable, 'assets', 'product-story.html'),
     join(portable, 'assets', 'reading.css'),
     join(portable, 'assets', 'product-story.css'),
+    ...families.flatMap((layout) => ['css', 'html'].map((suffix) => join(portable, 'assets', `${layout}.${suffix}`))),
     ...types.map((selected) => join(portable, 'templates', `${selected.id}.html`)),
   ]) {
     writeFileSync(path, readFileSync(path, 'utf8').replace(/\r?\n/g, '\r\n'));
@@ -53,6 +57,12 @@ test('template regeneration remains portable when Git checks out CRLF without at
       { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
     assert.equal(result.status, 0, `${command}: ${result.stdout}${result.stderr}`);
   }
+  const drift = join(portable, 'assets', 'field-notes.css');
+  writeFileSync(drift, readFileSync(drift, 'utf8') + '\n/* deliberate drift */\n');
+  const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3',
+    [join(portable, 'scripts', 'paper.py'), 'templates', '--check'], { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /Stale layout example: field-notes\.html/);
 });
 
 test('both atlases retain valid executable scripts, generic SVG examples and the complete component catalog', () => {
@@ -167,31 +177,133 @@ test('core budget includes the argument while leaving genuine visible technical 
   assert(runPaper('review', value.paper).data.issues.some((issue) => issue.includes('Core narrative')));
 });
 
-test('both layouts support every outcome and preserve legacy titles, deep IDs, tables and footer context', (t) => {
+test('all six layouts preserve each outcome, IDs, fragments and definitions across 42 combinations', (t) => {
   for (const selected of types) {
-    const value = fixture(t, selected.id, { template: 'product-story' });
-    const checked = runPaper('review', value.paper, '--structure-only');
-    assert.equal(checked.status, 0, JSON.stringify(checked.data));
-    assert.match(readFileSync(value.paper, 'utf8'), /data-template-variant="product-story"/);
+    let originalIds, originalMain;
+    for (const template of layouts) {
+      const value = fixture(t, selected.id, { template });
+      const source = readFileSync(value.paper, 'utf8');
+      const label = `${template}/${selected.id}`;
+      const checked = runPaper('review', value.paper, '--structure-only');
+      assert.equal(checked.status, 0, `${label}: ${JSON.stringify(checked.data)}`);
+      assert.equal(checked.data.status, 'needs-author-review');
+      assert.equal(source.match(/<section id="paper-section-/g).length, 5);
+      assert.match(source, /<dt>Fixture<\/dt><dd>A synthetic test input/);
+      assert.match(source, /href="#deep-target"/);
+      assert.doesNotMatch(source, /id="(?:component-library|paper-reader-persona|paper-palette|paper-use-default)"|Where the hold happens|<footer\b|<details\b/);
+      if (template !== 'enriched') assert(source.includes(`data-template-variant="${template}"`));
+      const main = source.match(/<main\b[\s\S]*?<\/main>/)[0];
+      const ids = [...main.matchAll(/<[^<>]+ id="([^"]+)"/g)].map((match) => match[1]);
+      if (originalIds) {
+        assert.deepEqual(ids, originalIds, label);
+        assert.equal(main, originalMain, `${label}: keep one canonical paper DOM across layouts`);
+      } else {
+        originalIds = ids;
+        originalMain = main;
+      }
+    }
   }
+});
+
+test('switching a copied paper from its original slots preserves authored bytes and rejects stale review', (t) => {
   const value = fixture(t, 'product-vision', { fields: {
     HERO_TITLE_HTML: 'A <span class="gradient-text">bounded direction</span>',
-    SECTION_3_HTML: '<p>Scope remains visible.</p><details id="legacy-detail"><summary id="old-summary">Proof <span id="summary-fragment">&amp; limits</span></summary>' +
-      '<h3 id="old-heading"><span id="heading-fragment">Proof &amp; limits</span></h3><table id="exact-table"><tbody><tr><td>12 &amp; 14</td></tr></tbody></table>' +
-      '<p><a href="#old-heading">Historical deep link</a></p></details>',
+    DATE: '2025-03-17', AUDIENCE: 'Readers & reviewers', STATUS: 'Research by A. Example',
+    SECTION_3_HTML: '<p>Scope remains visible.</p><div id="personas"><h3>Intended readers</h3><p>Synthetic readers use the fixture to verify linked evidence.</p></div>' +
+      '<details id="legacy-detail"><summary id="old-summary">Proof <span id="summary-fragment">&amp; limits</span></summary>' +
+      '<h3 id="old-heading"><span id="heading-fragment">Proof &amp; limits</span></h3><table id="exact-table">\r\n\t<tbody><tr><td><h4 id="table-note">Table note</h4>12 &amp; 14 — résumé</td></tr></tbody>\r\n</table>' +
+      '<p><a href="#old-heading">Historical deep link</a> and <a href="https://example.com/source?x=1&amp;y=2">source citation</a>.</p></details>',
   } });
-  const source = readFileSync(value.paper, 'utf8');
-  assert.match(source, /<h1[^>]*>A <span class="gradient-text">bounded direction<\/span><\/h1>/);
-  assert.match(source, /<section[^>]*id="legacy-detail"/);
-  assert.match(source, /<h3 id="old-summary">Proof &amp; limits<a/);
-  assert.match(source, /<span id="old-heading" class="paper-legacy-anchor"/);
-  assert.match(source, /<span id="summary-fragment" class="paper-legacy-anchor"/);
-  assert.match(source, /<span id="heading-fragment" class="paper-legacy-anchor"/);
-  assert(source.includes(value.fields.SECTION_3_HTML.match(/<table[\s\S]*?<\/table>/)[0]));
-  assert.doesNotMatch(source, /<details\b|<summary\b|<footer\b/);
+  const original = readFileSync(value.paper);
+  const authoredSlots = readFileSync(value.input);
+  const originalReceipt = receiptFor(value.paper, value.selected);
+  writeFileSync(value.receipt, JSON.stringify(originalReceipt));
+  const legacyTable = Buffer.from(original.toString('utf8').match(/<table id="exact-table">[\s\S]*?<\/table>/)[0]);
+  for (const template of layouts) {
+    const copy = join(value.directory, `${template}.html`);
+    const made = runPaper('init', copy, '--type', value.selected.id, '--content', value.input, '--template', template);
+    assert.equal(made.status, 0, made.stdout);
+    const bytes = readFileSync(copy), source = bytes.toString('utf8');
+    assert(bytes.includes(legacyTable), template);
+    assert.match(source, /<h1[^>]*>A <span class="gradient-text">bounded direction<\/span><\/h1>/);
+    assert.match(source, /<section[^>]*id="legacy-detail"/);
+    assert.match(source, /<h3 id="old-summary">Proof &amp; limits<a/);
+    for (const alias of ['old-heading', 'summary-fragment', 'heading-fragment']) {
+      assert(source.includes(`<span id="${alias}" class="paper-legacy-anchor"`));
+    }
+    for (const text of ['Scope remains visible.', '2025-03-17', 'Readers &amp; reviewers', 'Research by A. Example',
+      'href="#old-heading">Historical deep link', 'href="https://example.com/source?x=1&amp;y=2">source citation',
+      'This is a synthetic verification fixture.']) {
+      assert(source.includes(text), text);
+    }
+    if (template === 'enriched') assert.deepEqual(bytes, original, 'explicit enriched matches the unchanged default');
+    else assert(runPaper('review', copy, '--author-review', value.receipt).data.issues.some((issue) => issue.includes('stale')));
+  }
+  const invalid = join(value.directory, 'invalid.html');
+  const rejected = runPaper('init', invalid, '--type', value.selected.id, '--template', 'made-up');
+  assert.equal(rejected.status, 2);
+  assert.match(rejected.stderr, /invalid choice.*made-up/);
+  assert.equal(existsSync(invalid), false);
+  assert.equal(runPaper('init', value.paper, '--type', value.selected.id, '--template', 'field-notes').status, 1);
+  assert.deepEqual(readFileSync(value.paper), original);
+  assert.deepEqual(readFileSync(value.input), authoredSlots);
+  assert.doesNotMatch(original.toString('utf8'), /<details\b|<summary\b|<footer\b/);
   const inline = join(value.directory, 'inline.json');
   writeFileSync(inline, JSON.stringify({ HERO_TITLE_HTML: '<section>Invalid title structure</section>' }));
   assert.equal(runPaper('init', join(value.directory, 'invalid.html'), '--type', 'product-vision', '--content', inline).status, 1);
+});
+
+test('restyling saved HTML changes only known presentation and leaves the source untouched', (t) => {
+  const value = fixture(t, 'research-and-investigation', { palette: 'plum', fields: example, exactFields: true });
+  const saved = readFileSync(value.paper, 'utf8').replace('Undated', '2026-01-02')
+    .replace('Paper authors', 'Maintainers · authored by A. Example')
+    .replace('It contains no observations', '<a href="https://example.com/a?x=1&amp;y=2">Evidence limit</a>: it contains no observations')
+    .replace(/<table id="route-matrix">[\s\S]*?<\/table>/, (table) => table.replace(/\n/g, '\r\n')
+      .replace('Sorting waits for correction.', '<h4 id="table-note">Correction</h4>Sorting waits for correction.'));
+  writeFileSync(value.paper, saved);
+  writeFileSync(value.receipt, JSON.stringify(receiptFor(value.paper, value.selected)));
+  const original = readFileSync(value.paper);
+  const table = Buffer.from(saved.match(/<table id="route-matrix">[\s\S]*?<\/table>/)[0]);
+  let input = value.paper;
+  for (const template of [...families, 'product-story', 'enriched']) {
+    const output = join(value.directory, `copy-${template}.html`);
+    const result = runPaper('restyle', input, output, '--template', template);
+    assert.equal(result.status, 0, result.stdout);
+    const bytes = readFileSync(output), html = bytes.toString('utf8');
+    assert(bytes.includes(table), template);
+    assert.match(html, /data-default-palette="plum" data-palette="plum"/);
+    assert.match(html, /<span>2026-01-02<\/span><span>Maintainers · authored by A\. Example<\/span>/);
+    assert.match(html, /href="https:\/\/example\.com\/a\?x=1&amp;y=2"/);
+    assert.match(html, /href="#route-matrix"/);
+    assert.equal(runPaper('review', output, '--structure-only').status, 0);
+    if (template !== 'enriched') {
+      assert.match(html, new RegExp(`data-template-variant="${template}"`));
+      assert(runPaper('review', output, '--author-review', value.receipt).data.issues.some((issue) => issue.includes('stale')));
+    }
+    input = output;
+  }
+  assert.deepEqual(readFileSync(input), original, 'round-trip preserves every non-presentation byte');
+  assert.deepEqual(readFileSync(value.paper), original);
+  assert.equal(runPaper('restyle', value.paper, value.paper, '--template', 'decision-brief').status, 1);
+  assert.deepEqual(readFileSync(value.paper), original);
+  const custom = join(value.directory, 'custom.html');
+  const rejected = join(value.directory, 'rejected.html');
+  writeFileSync(custom, saved.replace('<header class="paper-head">', '<header class="paper-head" id="authored-anchor">'));
+  const result = runPaper('restyle', custom, rejected, '--template', 'decision-brief');
+  assert.equal(result.status, 1);
+  assert.match(result.data.error, /Unrecognized paper layout markup/);
+  assert.equal(existsSync(rejected), false);
+});
+
+test('bundled comparisons come from the same labelled authored slots and are not author-approved', (t) => {
+  for (const template of families) {
+    const value = fixture(t, 'research-and-investigation', { template, fields: example, exactFields: true });
+    const file = join(base, 'assets', `${template}.html`);
+    const source = readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+    assert.equal(source, readFileSync(value.paper, 'utf8'));
+    assert.match(source, /Synthetic example/);
+    assert.equal(runPaper('review', file, '--structure-only').data.status, 'needs-author-review');
+  }
 });
 
 test('normalizing legacy IDs cannot turn escaped attribute data into executable markup', (t) => {
