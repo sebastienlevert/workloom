@@ -59,6 +59,10 @@ All six `--template` choices support each of the seven paper types. Optional
 `HERO_TITLE_HTML` accepts safe inline formatting,
 for example `A <span class="gradient-text">bounded direction</span>`; `TITLE`
 remains plain escaped metadata. No layout changes semantic coverage.
+The generated `main#paper` subtree is identical across layout treatments:
+only the variant metadata and presentation CSS change. This makes the same
+paper visibly executive, editorial, evidence-led or technical without changing
+its authored hierarchy, source anchors or reading order.
 
 ## Choose a layout
 
@@ -104,7 +108,9 @@ comparison's sample text or controls. Copy only useful markup from the
 
 Mobile and print keep the source reading order. These patterns are optional
 and understandable without scripts; a paper does not need any of them to use a
-new layout. Keep the author-only visual chooser out of the finished paper.
+new layout. The treatment itself styles the shared header, sections, buttons,
+tables and optional patterns without adding or removing structural wrappers.
+Keep the author-only visual chooser out of the finished paper.
 
 ### Explicitly restyle a copy
 

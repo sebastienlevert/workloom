@@ -283,7 +283,7 @@ async function measure(page, signature) {
     return {
       headline: { family: heading.fontFamily, size: parseFloat(heading.fontSize), weight: heading.fontWeight },
       title: box('h1'), lead: box('.dek'), metadata: box('.metadata'),
-      sectionHeading: box('#paper-section-1 > h2'), sectionCopy: box('#paper-section-1 .paper-family-copy'),
+      sectionHeading: box('#paper-section-1 > h2'), sectionCopy: box('#paper-section-1 .journal-spread'),
       signature: pair.map(box), overflow: document.documentElement.scrollWidth,
     };
   }, signature);
@@ -413,7 +413,7 @@ test('matched finished papers have four distinct compositions, with visible stat
       assert.equal(copy.status, 0, copy.stdout);
       const finished = await open(context, restyled);
       assert.equal(await finished.page.locator('html').getAttribute('data-template-variant'), 'decision-brief');
-      assert(await finished.page.locator('.brief-question h1').isVisible());
+      assert(await finished.page.locator('.paper-head h1').isVisible());
       await finished.page.locator('#sources a[href="#route-matrix"]').click();
       assert.equal(new URL(finished.page.url()).hash, '#route-matrix');
       await clean(finished);

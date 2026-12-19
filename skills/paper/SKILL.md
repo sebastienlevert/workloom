@@ -59,6 +59,11 @@ JSON inputs and review receipts are internal tooling, not replacement papers.
 Select a layout for the reader's job independently of the paper type and
 palette. All six share the reading shell and runtime:
 
+The new layout treatments preserve one canonical `main#paper` subtree:
+switching among them changes presentation metadata and CSS only, not authored
+content, wrapper hierarchy, IDs or reading order. Use the same paper source to
+compare an executive, editorial, evidence-led or technical rendering.
+
 | `--template` | Reader's job |
 |---|---|
 | [`enriched`](assets/paper.html) (default) | Read a general-purpose paper; browse the optional author component catalog. |

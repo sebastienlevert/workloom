@@ -30,7 +30,6 @@ LAYOUTS = {"enriched": "paper.html", "product-story": "product-story.html",
 LAYOUT_NAMES = {"enriched": "Enriched left-nav paper", "product-story": "Product story paper",
                 **{layout: name + " paper" for layout, name in FAMILY_NAMES.items()}}
 FAMILY_EXAMPLE_TYPE = "research-and-investigation"
-FAMILY_COPY = '<div class="paper-family-copy">'
 
 
 @dataclass
@@ -235,25 +234,15 @@ def sync_product_story(check=False):
         write_new(file, source, overwrite=True)
 
 
-def layout_header(layout, title, dek, metadata):
-    if layout == "editorial-journal":
-        opening = f'<div class="journal-lead">{title}{dek}</div>{metadata}'
-    elif layout == "evidence-atlas":
-        opening = f'{title}<div class="atlas-context">{dek}{metadata}</div>'
-    elif layout == "decision-brief":
-        opening = f'<div class="brief-question">{title}{dek}</div><div class="brief-record">{metadata}</div>'
-    elif layout == "field-notes":
-        opening = f'<div class="field-label">{title}</div><div class="field-context">{dek}{metadata}</div>'
-    else:
-        return f'<header class="paper-head">{title}{dek}{metadata}</header>'
-    return f'<header class="paper-head paper-family-head">{opening}</header>'
+def layout_header(title, dek, metadata):
+    return f'<header class="paper-head">{title}{dek}{metadata}</header>'
 
 
-def family_style(layout):
+def layout_style(layout):
     if layout not in FAMILY_NAMES:
         return ""
     css = (BASE / "assets" / f"{layout}.css").read_text(encoding="utf-8")
-    return f'<style id="paper-family-style">\n{css}</style>'
+    return f'<style id="paper-family-style">\n{css}\n</style>'
 
 
 def layout_contract(contract, layout):
@@ -267,9 +256,6 @@ def layout_contract(contract, layout):
 
 def family_shell(source, layout, contract):
     document = Document(source)
-    header = document.by_id("paper-title").parent
-    fragments = (source[node.start:node.end] for node in document.nodes if node.parent is header)
-    source = source[:header.start] + layout_header(layout, *fragments) + source[header.end:]
     source = source.replace('<html lang="en"', f'<html lang="en" data-template-variant="{layout}"', 1)
     source = source.replace(f'name="paper-template-name" content="{LAYOUT_NAMES["enriched"]}"',
                             f'name="paper-template-name" content="{LAYOUT_NAMES[layout]}"', 1)
@@ -277,7 +263,7 @@ def family_shell(source, layout, contract):
     opening = source.find(">", node.start) + 1
     closing = source.rfind("</script", opening, node.end)
     source = source[:opening] + layout_contract(contract, layout) + source[closing:]
-    return source.replace("</head>", family_style(layout) + "</head>", 1)
+    return source.replace("</head>", layout_style(layout) + "</head>", 1)
 
 
 def restyle(source, layout):
@@ -316,7 +302,7 @@ def restyle(source, layout):
     dek = one(node for node in document.nodes if node.inside(header) and node.tag == "p" and has_class(node, "dek"))
     metadata = one(node for node in document.nodes if node.inside(header) and node.tag == "div" and has_class(node, "metadata"))
     fragments = (part(title), part(dek), part(metadata))
-    if part(header) != layout_header(current, *fragments):
+    if part(header) != layout_header(*fragments):
         raise ValueError(problem)
 
     name = one(node for node in document.nodes if node.parent is head and node.tag == "meta"
@@ -342,22 +328,23 @@ def restyle(source, layout):
         raise ValueError(problem)
     name_tag = f'<meta name="paper-template-name" content="{LAYOUT_NAMES[layout]}">'
     patches = [
-        (header.start, header.end, layout_header(layout, *fragments)),
         (name.start, name.end, name_tag),
         (root.start + start, root.start + end, variant),
         (source.find(">", contract.start) + 1, closing(contract), layout_contract(data, layout)),
     ]
     styles = [node for node in document.nodes if node.attrs.get("id") == "paper-family-style"]
-    if current in FAMILY_NAMES:
-        style = one(styles)
-        if style.parent is not head or part(style).replace("\r\n", "\n") != family_style(current):
-            raise ValueError(problem)
-        patches.append((style.start, style.end, family_style(layout)))
-    elif styles:
+    if len(styles) > 1:
         raise ValueError(problem)
-    elif layout in FAMILY_NAMES:
+    if styles:
+        style = styles[0]
+        if style.parent is not head or part(style).replace("\r\n", "\n") != layout_style(current):
+            raise ValueError(problem)
+        patches.append((style.start, style.end, layout_style(layout)))
+    elif layout_style(current):
+        raise ValueError(problem)
+    elif layout_style(layout):
         offset = closing(head)
-        patches.append((offset, offset, family_style(layout)))
+        patches.append((offset, offset, layout_style(layout)))
 
     sections = [node for node in document.nodes if node.parent is main and node.tag == "section"]
     if [node.attrs.get("id") for node in sections] != [f"paper-section-{index}" for index in range(1, 6)]:
@@ -365,20 +352,8 @@ def restyle(source, layout):
     for section in sections:
         heading = one(node for node in document.nodes if node.parent is section and node.tag == "h2")
         closing(heading)
-        if current in FAMILY_NAMES:
-            body = one(node for node in document.nodes if node.parent is section and has_class(node, "paper-family-copy"))
-            end = closing(body)
-            if (body.tag != "div" or source[heading.end:body.start + len(FAMILY_COPY)] != FAMILY_COPY
-                    or body.end != closing(section)):
-                raise ValueError(problem)
-            if layout not in FAMILY_NAMES:
-                patches.extend(((body.start, body.start + len(FAMILY_COPY), ""), (end, body.end, "")))
-        elif layout in FAMILY_NAMES:
-            end = closing(section)
-            if heading.end == end:
-                patches.append((end, end, FAMILY_COPY + "</div>"))
-            else:
-                patches.extend(((heading.end, heading.end, FAMILY_COPY), (end, end, "</div>")))
+        if any(node.attrs.get("class") == "paper-family-copy" for node in document.nodes if node.parent is section):
+            raise ValueError(problem)
     if layout == current:
         return source
     for start, end, value in sorted(patches, reverse=True):
@@ -589,8 +564,6 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
     for index in range(1, 6):
         terms = '<div class="paper-terminology" id="terminology"><h3>Terminology</h3>{{TERMINOLOGY_HTML}}</div>' if index == 1 else ""
         content = f'{{{{SECTION_{index}_HTML}}}}{terms}'
-        if family:
-            content = f"{FAMILY_COPY}{content}</div>"
         groups.append(f'<section id="paper-section-{index}"><h2>{{{{SECTION_{index}_HEADING}}}}</h2>{content}</section>')
     sections = [node for node in document.nodes if node.tag == "section" and node.parent is main]
     if len(sections) != len(groups):
@@ -608,7 +581,7 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
     source = re.sub(r'(<html\b[^>]*>)', lambda match: re.sub(
         r'(data-(?:default-)?palette=")[^"]*', lambda attr: attr[1] + palette, match[1]), source, count=1)
     source = source.replace("</head>", f'<meta name="paper-type" content="{identifier}"></head>', 1)
-    return native_sections(source, preserve_tables=family)
+    return native_sections(source)
 
 
 def rubric(selected):

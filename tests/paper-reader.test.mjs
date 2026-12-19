@@ -179,7 +179,7 @@ test('core budget includes the argument while leaving genuine visible technical 
 
 test('all six layouts preserve each outcome, IDs, fragments and definitions across 42 combinations', (t) => {
   for (const selected of types) {
-    let originalIds;
+    let originalIds, originalMain;
     for (const template of layouts) {
       const value = fixture(t, selected.id, { template });
       const source = readFileSync(value.paper, 'utf8');
@@ -194,8 +194,13 @@ test('all six layouts preserve each outcome, IDs, fragments and definitions acro
       if (template !== 'enriched') assert(source.includes(`data-template-variant="${template}"`));
       const main = source.match(/<main\b[\s\S]*?<\/main>/)[0];
       const ids = [...main.matchAll(/<[^<>]+ id="([^"]+)"/g)].map((match) => match[1]);
-      if (originalIds) assert.deepEqual(ids, originalIds, label);
-      else originalIds = ids;
+      if (originalIds) {
+        assert.deepEqual(ids, originalIds, label);
+        assert.equal(main, originalMain, `${label}: keep one canonical paper DOM across layouts`);
+      } else {
+        originalIds = ids;
+        originalMain = main;
+      }
     }
   }
 });
@@ -213,14 +218,13 @@ test('switching a copied paper from its original slots preserves authored bytes 
   const authoredSlots = readFileSync(value.input);
   const originalReceipt = receiptFor(value.paper, value.selected);
   writeFileSync(value.receipt, JSON.stringify(originalReceipt));
-  const table = Buffer.from(value.fields.SECTION_3_HTML.match(/<table[\s\S]*?<\/table>/)[0]);
   const legacyTable = Buffer.from(original.toString('utf8').match(/<table id="exact-table">[\s\S]*?<\/table>/)[0]);
   for (const template of layouts) {
     const copy = join(value.directory, `${template}.html`);
     const made = runPaper('init', copy, '--type', value.selected.id, '--content', value.input, '--template', template);
     assert.equal(made.status, 0, made.stdout);
     const bytes = readFileSync(copy), source = bytes.toString('utf8');
-    assert(bytes.includes(families.includes(template) ? table : legacyTable), template);
+    assert(bytes.includes(legacyTable), template);
     assert.match(source, /<h1[^>]*>A <span class="gradient-text">bounded direction<\/span><\/h1>/);
     assert.match(source, /<section[^>]*id="legacy-detail"/);
     assert.match(source, /<h3 id="old-summary">Proof &amp; limits<a/);
