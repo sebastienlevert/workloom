@@ -16,6 +16,7 @@ behavior and verification.
 | [0004 — Maintainer-gated delivery](0004-maintainer-gated-delivery.md) | Trusted base contains explicit adopted policy text; no separate architectural vote recovered. |
 | [0005 — Local second-brain capability](0005-local-second-brain.md) | Uses one opt-in local storage contract; hosted design and independent architecture approval not established. |
 | [0006 — Original-source video editing](0006-original-source-video.md) | Original-only editing avoids generation loss; no approval inferred for unrelated platform or codec choices. |
+| [0007 — Portable Factory control plane](0007-portable-factory-control-plane.md) | Proposed one-core architecture shared by CLI, skills, workflows and native adapters; maintainer approval is pending. |
 
 Coverage focuses on durable cross-capability choices with source and history
 evidence. Host negotiation edge cases, lower-level file formats, renderer
