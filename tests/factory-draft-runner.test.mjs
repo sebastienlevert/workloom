@@ -2582,7 +2582,7 @@ test('checkpoint continuation pauses before dispatch and resumes on the original
   assert.equal((await origin.settle()).result.phase, 'proof');
   const checkpoint = await origin.invoke({ action: 'checkpoint', ...select });
   const local = { ...scope, authorityRef: 'checkpoint-consent', worktree: 'F:\\different\\checkout' };
-  const planning = { model: 'gpt-6.2-astra', reasoningEffort: 'xhigh' };
+  const planning = { model: 'gpt-6.2-astra', reasoningEffort: 'high' };
   let configuration = routingGit(local, JSON.stringify({ version: 1, phases: { planning } }));
   let recoveryCalls = 0;
   const other = await harness(t, {
@@ -4845,7 +4845,6 @@ test('the native runner pins the winning bytes and exact dispatch through reconc
   let current = initial;
   const profileReaders = {
     readGit: (args) => current.readGit(args),
-    homeDirectory: () => assert.fail('Repository profile must not probe personal config'),
   };
   const interrupted = await harness(t, { profileReaders, respond({ attempt, mode, result }) {
     if (attempt.phase === 'triage' && mode === 'execute') return undefined;
@@ -4859,24 +4858,28 @@ test('the native runner pins the winning bytes and exact dispatch through reconc
   assert(reads >= 4);
   assert.equal((await interrupted.settle()).status, 'paused');
   const original = interrupted.read(issueKey(scope));
-  assert.deepEqual(original.binding.profile.selections.planning, first);
+  assert.deepEqual(original.binding.profile.selections.planning, { ...first, escalationEffort: 'xhigh' });
   const source = original.binding.profile.profileSource;
-  assert.deepEqual(source, { version: 1, host: 'github.com', repository: scope.repository,
+  const { sources, fieldSources, ...identity } = source;
+  assert.deepEqual(identity, { version: 1, host: 'github.com', repository: scope.repository,
     baseSha: scope.baseSha, source: 'repository', sha256: hashBody(routing(first)) });
+  assert.equal(sources.planning, 'repository');
+  assert.equal(fieldSources.planning.model, 'repository');
+  assert.equal(fieldSources.planning.escalationEffort, 'global');
   current = later;
   interrupted.connect();
   assert.equal((await interrupted.invoke({ action: 'status', ...select })).nativeStatus, 'paused');
   assert.equal((await interrupted.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
   const [before, after] = interrupted.calls.map(({ attempt }) => attempt);
   assert.equal(after.binding, before.binding);
-  assert.deepEqual(after.selection, { ...first, phase: 'planning', profileSource: source });
+  assert.deepEqual(after.selection, { ...first, escalationEffort: 'xhigh', phase: 'planning', profileSource: source });
   assert.equal(later.calls.length, 0);
   assert.equal(initial.calls.length, reads);
   assert.equal(interrupted.read(issueKey(scope)).fingerprint, original.fingerprint);
   const fresh = await harness(t, { profileReaders });
   await fresh.invoke(start);
   assert.equal((await fresh.settle()).result.status, 'verified-draft');
-  assert.deepEqual(fresh.read(issueKey(scope)).binding.profile.selections.planning, next);
+  assert.deepEqual(fresh.read(issueKey(scope)).binding.profile.selections.planning, { ...next, escalationEffort: 'xhigh' });
   assert.notEqual(fresh.read(issueKey(scope)).binding.profile.profileSource.sha256, source.sha256);
 });
 
@@ -5504,7 +5507,7 @@ test('the promotion action reserves one merge successor without replaying a sett
 
 test('promotion pauses before revalidation and resumes with the same pinned planning selection', async (t) => {
   for (const missing of ['model', 'effort']) await t.test(missing, async (t) => {
-    const pinned = { model: 'gpt-6.2-astra', reasoningEffort: 'xhigh' };
+    const pinned = { model: 'gpt-6.2-astra', reasoningEffort: 'high' };
     const routing = (planning) => routingGit(scope, JSON.stringify({ version: 1, phases: { planning } }));
     const initial = routing(pinned);
     const changed = routing({ model: 'gpt-6.2-sol', reasoningEffort: 'low' });

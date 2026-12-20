@@ -5,7 +5,7 @@
   "scripts": {
     "test": "node scripts/test.mjs",
     "test:ci": "node scripts/test.mjs --ci",
-    "test:full": "node --test",
+    "test:full": "node --test \"tests/*.test.mjs\"",
     "validate": "node scripts/validate-marketplace.mjs",
     "build:policy-runtime": "node scripts/build-policy-runtime.mjs",
     "pages:build": "node scripts/pages.mjs build",
