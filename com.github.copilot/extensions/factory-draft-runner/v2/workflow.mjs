@@ -118,6 +118,11 @@ function candidateFindings(raw, dimensions, { legacy = true } = {}) {
       else if (!validFindingLenses(item.lenses, dimensions)) unattributed.push(item.text);
       else findings.push({ text: item.text, lenses: item.lenses });
     }
+    if (!actual.length && raw?.verdict === 'changes_requested' && typeof raw.blockingFindings === 'string' &&
+        raw.blockingFindings.trim()) {
+      const text = sanitizeText(raw.blockingFindings);
+      unattributed.push(text.trim() && text.length <= 4_000 ? raw.blockingFindings : null);
+    }
     return { findings, malformed: unattributed.length > 0, unattributed };
   }
   const supplied = !actual.length && typeof raw?.blockingFindings === 'string' && raw.blockingFindings.trim() &&
