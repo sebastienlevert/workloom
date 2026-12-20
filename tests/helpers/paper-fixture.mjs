@@ -13,6 +13,8 @@ export const families = ['editorial-journal', 'evidence-atlas', 'decision-brief'
 export const layouts = ['enriched', 'product-story', ...families];
 export const example = JSON.parse(readFileSync(join(base, 'assets', 'layout-example.json'), 'utf8'));
 
+export const glossaryHeader = '<thead><tr><th scope="col">Term</th><th scope="col">Definition</th></tr></thead>';
+
 export function runPaper(...args) {
   const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3',
     [join(base, 'scripts', 'paper.py'), ...args], {
@@ -39,7 +41,7 @@ export function fixture(t, identifier = 'research-and-investigation', options = 
     AUDIENCE: 'Test readers',
     SIDEBAR_NOTE: selected.goal,
     FOOTER_HTML: '<p>This is a synthetic verification fixture.</p>',
-    TERMINOLOGY_HTML: '<dl><dt>Fixture</dt><dd>A synthetic test input, not independent evidence or approval.</dd></dl>',
+    TERMINOLOGY_HTML: `<table>${glossaryHeader}<tbody><tr><td>Fixture</td><td>A synthetic test input, not independent evidence or approval.</td></tr></tbody></table>`,
   };
   if (!options.exactFields) selected.mainSections.forEach((group, index) => {
     fields[`SECTION_${index + 1}_HEADING`] = group.title;

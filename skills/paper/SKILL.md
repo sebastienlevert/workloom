@@ -5,7 +5,7 @@ description: >
   product vision, strategy/investment, architecture/convergence,
   evidence/recommendation, delivery roadmaps, and adoption/operating models.
   Always use the bundled HTML templates, at most five major sections,
-  terminology and native linked depth. Includes six layouts, a full optional
+  Glossary and native linked depth. Includes six layouts, a full optional
   component library, twelve CSS themes, responsive SVG diagrams and a
   lightweight type-aware review before delivery. No Markdown paper
   replacement, automatic publication, implementation or review-agent cast.
@@ -93,14 +93,16 @@ python "<skill-base>\scripts\paper.py" restyle "<authorized-path>\saved.html" "<
 Use the platform's actual Python executable and host-provided skill base.
 Creation is an unapproved draft; existing files require explicit `--overwrite`.
 When revising, preserve the selected paper rather than initializing over it.
-For layout-only changes, `restyle` writes a separate copy and refuses to
-overwrite any file. Review the new artifact instead of reusing a stale receipt.
+`restyle` writes a separate copy, migrates recognized legacy Glossaries, and
+refuses to overwrite any file. Review any changed copy with a fresh receipt.
 No tool setup, package installation, server or publication is a side effect.
 
 - Use **at most five main `#paper > section` groups and five h2 headings**.
   Put actual semantic coverage under h3/h4. Each group has a useful overview.
-- Every paper has actual definitions in **`#terminology`**, including meaningful
-  distinctions and limits. Definitions do not prove stakeholder agreement.
+- Every paper has a **Glossary** at `#terminology`: one native table with
+  **Term** and **Definition** column headers and one nonempty row per entry.
+  Include meaningful distinctions and limits. Definitions do not prove
+  stakeholder agreement.
 - Use visible native h3/h4 subsections, stable source-level IDs and `#` links.
   Remove collapsibles, persona/theme dropdowns, depth/reset controls and footers.
   Retain light/dark, print/PDF, progress, back-to-top and mobile Contents.
@@ -201,7 +203,7 @@ well-formed HTML file with a sound argument.
    checklist for the exact new hash. Reuse unchanged verification evidence only
    when still valid for the actual file and affected behaviors.
 
-The helper checks HTML structure, required coverage, real terminology,
+The helper checks HTML structure, required coverage, the Glossary table,
 placeholders, links/IDs, offline resources, reader controls and content budget.
 It verifies review completeness and binding, **not truth or human agreement**.
 `--structure-only` never means ready. See [review.md](references/review.md).

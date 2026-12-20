@@ -2595,7 +2595,7 @@ export function createController({ session, journal, workflow, workflowV2,
         authorityRef, endpoint, ...(endpoint === 'merge' && { mergeConsent: '--runner --merge' }) };
       const result = await handleV2Action({ session, journal, workflowV2, args: { action: 'start', scope, repoDir: prepared.repoDir },
         invocation, realityFactory: v2RealityFactory, boundedPlan: v2BoundedPlan, resolveProfile: v2ResolveProfile,
-        verifyActor: v2VerifyActor, foreignOwner: legacyOwner,
+        verifyActor: v2VerifyActor, expectedActor: prepared.actor, foreignOwner: legacyOwner,
         observeRequest: (input) => (v2RequestObserver ?? observeV2Request)({ ...input, expectedInvocation }),
       });
       return { ...preview, ...result, status: result.status ?? result.nativeStatus ?? 'unknown', phase: 'admission' };

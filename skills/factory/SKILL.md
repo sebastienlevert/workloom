@@ -132,10 +132,18 @@ native preview.
 
 - `ready` with `native-v2`: report target, selected work, endpoint and route
   reason. Call `dispatch` once with the original `request` and the returned
-  `intakeFingerprint`. The runner rechecks the request and obtains native
-  confirmation only where the host lacks exact original arguments. Do not
-  construct a scope, reroute to a different backend, or synthesize another slash
-  invocation. Report actual phase/run/PR and hold reason when known.
+  `intakeFingerprint`. For a single issue the current direct user invocation is
+  the authorization. An unrelated later user turn cannot start work from an
+  earlier command. A fresh full-argument invocation requires a recent host
+  timestamp on the skill event or an exact linked slash message. If the skill
+  event omits arguments, the runner must link the exact slash message to that
+  root event in the owning session; otherwise it holds without prompting.
+  Bare issues select draft. `--merge`, `--mode merge`,
+  or `--ship` without a non-merge override supplies conditional consent for
+  the same issue through Ship and guarded Merge; do not ask again. Draft and
+  ready never authorize merge. Batch and destructive retirement confirmations
+  keep their own rules. Do not construct a scope, reroute, or synthesize another
+  invocation. Report the actual phase, run, PR and hold reason when known.
 - `unsupported` with `skill-led`, `ready` with `skill-led`, or confirmed
   absence of the native tool before any admission: proceed below only if the
   skill-led path can honor the same request and the original authorization.

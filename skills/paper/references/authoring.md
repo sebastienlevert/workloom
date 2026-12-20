@@ -35,7 +35,7 @@ markup. Optional JSON input to `paper.py init --content` maps those exact keys:
   "SIDEBAR_NOTE": "Decide which proof to pursue.",
   "SECTION_1_HEADING": "Problem, scope and terminology",
   "SECTION_1_HTML": "<div id=\"problem\"><h3>Problem and scope</h3><p>Actual observed context and explicit non-goals.</p></div>",
-  "TERMINOLOGY_HTML": "<dl><dt>Proof</dt><dd>A bounded observation, not release approval.</dd></dl>"
+  "TERMINOLOGY_HTML": "<table><thead><tr><th scope=\"col\">Term</th><th scope=\"col\">Definition</th></tr></thead><tbody><tr><td>Proof</td><td>A bounded observation, not release approval.</td></tr></tbody></table>"
 }
 ```
 
@@ -47,8 +47,14 @@ anchors when editing. For merged coverage use, for example,
 add empty aliases to bypass required content.
 
 Keep at most five direct main sections/h2 headings, use h3/h4 for depth, and
-place `#terminology` inside the main paper. Definitions use meaningful dt/dd
-pairs, not titles or empty placeholders.
+keep the **Glossary** inside the main paper at `#terminology`, with its heading
+at `#terminology-heading`. Use one native table with explicit closing tags, a
+`thead` with **Term** and **Definition** column headers, and `tbody` rows with
+two visible, nonempty cells each. Do not merge cells or hide entries. The
+`TERMINOLOGY_HTML` slot and `terminology` coverage ID stay unchanged.
+`init` preserves conforming authored table HTML verbatim; it also converts
+legacy ordered `dt`/`dd` or `p`/`blockquote` pairs to rows, retaining IDs,
+links and nested markup. Finished papers must contain the table, not a list.
 Every h2/h3/h4 has a stable source-level ID and permalink, even without
 JavaScript. Legacy details/summary inputs become native sections; duplicate
 summary/heading titles collapse to one while preserving both anchor IDs.
@@ -125,10 +131,12 @@ python scripts/paper.py restyle saved.html restyled.html --template field-notes
 
 `restyle` preserves authored content, dates, attribution, historical IDs,
 citations, raw source-table bytes, the selected palette and the reader runtime.
+It migrates recognized legacy Glossaries to the table format even when the
+layout stays the same. A conforming same-layout copy is byte-identical.
 It refuses existing output paths and unrecognized presentation markup instead
 of guessing how to unwrap it. For a custom shell, make changes on a copy and
 compare those same details by hand; don't copy any specimen prose or replace
-the runtime. A different layout changes the file hash, so review the new
+the runtime. A different layout or Glossary migration changes the hash, so review the new
 artifact without treating layout selection as approval or publication.
 
 ## Copy components, not sample claims
