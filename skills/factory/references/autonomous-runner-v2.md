@@ -581,7 +581,12 @@ checkout and repository write preflights still apply where required.
   account for outstanding findings using only controller-issued IDs. A final
   verdict with invalid findings, coverage or dispositions gets one correction
   on the same evidence page if it fits. The correction cannot request more
-  evidence or drop supported findings. A further lookup or still-invalid
+  evidence or drop supported findings. In consolidated review, a nonempty
+  legacy `blockingFindings` concern without structured findings is correction
+  evidence, not an attributed finding. The correction must repeat the exact
+  trimmed concern with valid assigned lenses or verify the matching inherited
+  finding using inspected evidence. If it cannot, Review holds.
+  A further lookup or still-invalid
   verdict holds Review instead of redispatching indefinitely. Overlapping ranges
   only count as new evidence when they expose new bytes. Actual capacity
   paging and new review stages are not subject to this no-progress check.
