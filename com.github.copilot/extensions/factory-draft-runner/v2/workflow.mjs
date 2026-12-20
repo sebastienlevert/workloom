@@ -106,21 +106,19 @@ function boundCandidateResult(raw, classificationRequired) {
   };
 }
 
-function consolidatedFindings(raw, dimensions) {
-  if (raw?.__failed || !Array.isArray(raw?.findings)) return [];
-  return raw.findings.flatMap((item) => {
-    if (typeof item?.text !== 'string' || !validFindingLenses(item.lenses, dimensions)) return [];
-    const text = sanitizeText(item.text);
-    return text.trim() && text.length <= 4_000 ? [{ text: item.text, lenses: item.lenses }] : [];
-  });
-}
-
 function candidateFindings(raw, dimensions, { legacy = true } = {}) {
   const actual = raw?.findings === undefined ? [] : raw.findings;
-  if (!Array.isArray(actual)) return { findings: [], malformed: true };
+  if (!Array.isArray(actual)) return { findings: [], malformed: true, ...(dimensions && { unattributed: [null] }) };
   if (dimensions) {
-    const findings = consolidatedFindings(raw, dimensions);
-    return { findings, malformed: findings.length !== actual.length };
+    const findings = [];
+    const unattributed = [];
+    for (const item of actual) {
+      const text = sanitizeText(item?.text);
+      if (!text.trim() || text.length > 4_000) unattributed.push(null);
+      else if (!validFindingLenses(item.lenses, dimensions)) unattributed.push(item.text);
+      else findings.push({ text: item.text, lenses: item.lenses });
+    }
+    return { findings, malformed: unattributed.length > 0, unattributed };
   }
   const supplied = !actual.length && typeof raw?.blockingFindings === 'string' && raw.blockingFindings.trim() &&
     (raw.verdict === 'changes_requested' || legacy && ['blocked', 'conflict'].includes(raw.verdict))
