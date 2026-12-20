@@ -32,6 +32,8 @@ Use the same finding IDs across cycles. Example:
 
 ```text
 Reviewed: <repo>, PR <number>, head <sha>, base <sha>.
+Authored delta: <prior reviewed head and base, current head and base, changed
+surfaces and actual lens coverage; distinguish base integration>.
 Prior findings:
 - F1 - fixed: <current code/test evidence>.
 - F2 - partially fixed: <remaining trigger and impact>.
@@ -39,6 +41,13 @@ New findings:
 - F3 - P1 - <newly introduced defect and evidence>.
 Checks and recommendation: <current evidence, not a copied prior verdict>.
 ```
+
+For example, after a fix push, retain `F1` and report it fixed only after
+checking that timeouts now decrement the shared retry count. If the fix also
+changes a caller, name that new surface and inspect the caller’s error path;
+do not rerun unrelated lenses. If only the base moved, report the relevant
+integration check separately. If the prior comparison is unavailable, state
+which fresh scoped review was possible and what remains unknown.
 
 Skip duplicate publication for the same head/base and equivalent findings/check
 state. The same head can still need a check-status update or verification when

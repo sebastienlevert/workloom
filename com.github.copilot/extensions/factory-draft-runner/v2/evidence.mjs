@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { digest } from '../journal.mjs';
-import { candidateEvidenceVersion, readCandidateOutcome, readCandidatePanel } from './candidate-store.mjs';
+import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidateOutcome, readCandidatePanel } from './candidate-store.mjs';
 import { sanitizeText } from './sanitize.mjs';
 import { correctionClassification, evidenceIdentity } from '../../../../skills/factory/scripts/correction-admission.mjs';
 
@@ -479,6 +479,32 @@ export function reopenedInvariants(outstanding, verifiedReviews, candidate) {
 
 export function completeDiff(diff) {
   return reviewDiffProblem(diff) === null;
+}
+
+export function indexedCandidate(diff, fromSha, headSha) {
+  assert(diff.evidenceVersion === candidateEvidenceVersion && diff.fromSha === fromSha && diff.headSha === headSha,
+    'Candidate patch is not bound to the requested revisions and evidence format.');
+  const { bytes, hash, inventoryBytes, inventoryHash } = diff;
+  assert(Number.isSafeInteger(bytes) && bytes >= 0 && exactDigest(hash) &&
+    Number.isSafeInteger(inventoryBytes) && inventoryBytes >= 0 && exactDigest(inventoryHash),
+  'Candidate patch or inventory lacks complete byte measurements.');
+  const sections = diff.sections ?? (bytes ? sectionPatch(Buffer.from(diff.patch), hash, { legacy: false }) : []);
+  assert(bytes ? verifySections({ sections, bytes, hash }, { legacy: false })
+    : hash === byteHash(Buffer.alloc(0)), 'Candidate patch did not reconstruct exactly.');
+  return { sections, ...candidateIndex({ diff, sections }) };
+}
+
+export async function matchesReviewPatch(io, worktree, panel, signal) {
+  const measured = await io.readDiff({ worktree, baseSha: panel.fromSha, headSha: panel.headSha,
+    maxBytes: panel.mode === 'full' ? reviewLimits.fullInline : reviewLimits.deltaInline,
+    evidenceVersion: panel.evidenceVersion, signal });
+  if (!completeDiff(measured) || measured.fromSha !== panel.fromSha || measured.headSha !== panel.headSha ||
+      (measured.hash ?? byteHash(Buffer.from(measured.patch))) !== panel.patchHash) return false;
+  if (panel.evidenceVersion !== candidateEvidenceVersion) {
+    return measured.sections && digest(patchManifest(measured)) === digest(panel.manifest);
+  }
+  const { fields } = indexedCandidate(measured, panel.fromSha, panel.headSha);
+  return Object.entries(fields).every(([key, value]) => digest(value) === digest(panel[key]));
 }
 
 const broadContractPath = /(?:^|\/)(?:AGENTS\.md|APPROVALS\.(?:md|ya?ml)|CODEOWNERS|package(?:-lock)?\.json|[^/]+\.schema\.json|extension\.json)$|^\.github\/|^skills\/[^/]+\/(?:SKILL\.md$|references\/.*contract\.md$)/i;

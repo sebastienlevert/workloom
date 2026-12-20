@@ -36,6 +36,7 @@ the [executor contract](references/executor-contract.md), not another batch.
 /workloom:factory owner/repo --auto --limit 3
 /workloom:factory owner/repo#123 --dry-run
 /workloom:factory --status
+/workloom:factory --configure
 /workloom:factory --reset
 /workloom:factory --reset --dry-run
 /workloom:factory #227 --continue
@@ -59,6 +60,15 @@ Report incomplete or unavailable coverage as such; do not start, resume or
 watch work. Do not add an issue or batch ID. Targeted status forms are unchanged.
 For other requests, resolve the exact repository, ordered issue references,
 selected endpoint and explicit finite limits.
+
+`/workloom:factory --configure` is a standalone guided configuration request.
+It does not start Factory or call the native runner. Ask whether to edit global
+Workloom settings or the current repository, then use the shared
+[configuration helper](scripts/config-editor.mjs) and its schema. Inspect current
+and inherited values, preview the exact destination and changes, and save only
+after explicit confirmation. A canceled interview, status, or dry run never
+creates or changes configuration. Repository edits take effect only after
+they are committed to the trusted base; do not commit or push from configuration.
 
 For an exact `/workloom:factory --reset` or `--reset --dry-run`, use only the
 packaged runner, with `{ "action": "preflight", "request": "<original arguments>" }`.
@@ -122,10 +132,18 @@ native preview.
 
 - `ready` with `native-v2`: report target, selected work, endpoint and route
   reason. Call `dispatch` once with the original `request` and the returned
-  `intakeFingerprint`. The runner rechecks the request and obtains native
-  confirmation only where the host lacks exact original arguments. Do not
-  construct a scope, reroute to a different backend, or synthesize another slash
-  invocation. Report actual phase/run/PR and hold reason when known.
+  `intakeFingerprint`. For a single issue the current direct user invocation is
+  the authorization. An unrelated later user turn cannot start work from an
+  earlier command. A fresh full-argument invocation requires a recent host
+  timestamp on the skill event or an exact linked slash message. If the skill
+  event omits arguments, the runner must link the exact slash message to that
+  root event in the owning session; otherwise it holds without prompting.
+  Bare issues select draft. `--merge`, `--mode merge`,
+  or `--ship` without a non-merge override supplies conditional consent for
+  the same issue through Ship and guarded Merge; do not ask again. Draft and
+  ready never authorize merge. Batch and destructive retirement confirmations
+  keep their own rules. Do not construct a scope, reroute, or synthesize another
+  invocation. Report the actual phase, run, PR and hold reason when known.
 - `unsupported` with `skill-led`, `ready` with `skill-led`, or confirmed
   absence of the native tool before any admission: proceed below only if the
   skill-led path can honor the same request and the original authorization.
@@ -310,8 +328,11 @@ Before launching a new model-coordinated run, resolve the canonical target and
 trusted base commit. Run the [shared `phase-config.mjs` target resolver](references/phase-contract.md#one-editable-model-profile)
 with that host, repository, base SHA and the authorized host's advertised
 selectable model/effort catalog. It checks `.workloom/factory.json` at the exact
-base, then `~/.workloom/<host>/<owner>/<repo>/factory.json` only on verified
-absence, then the [bundled config](config.json). A read error or invalid winning
+base, then `~/.workloom/<host>/<owner>/<repo>/factory.json`,
+then `~/.workloom/factory.json`, then the [bundled config](config.json).
+The sources merge per field. Add `--initialize` to the resolver only for an
+actual new start; status, dry run and resume never seed global settings.
+A read error or invalid winning
 file is a hold, not permission to fall back. Resolve compatible batch scope
 once. The deterministic runner uses the same resolver before reservation.
 

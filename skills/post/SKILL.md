@@ -223,6 +223,18 @@ include needed edits in the task's existing plan/worktree/PR.
 <!-- workloom:github-target:v1 -->
 Use the [verified GitHub target](../setup-repo/references/github-target.md)
 for all review publication and readback, with explicit `gh api --hostname`.
+<!-- workloom:review-output:v1 -->
+
+## Preserve the completed review’s decision
+
+For section 4, keep the exact head/base and the reviewer’s evidence-based
+recommendation, actual scope, concrete lens coverage and material check limits
+in the summary, even with no inline comments. Explain why the review found no
+actionable defect, or why the evidence is insufficient. Do not imply that
+missing checks passed. Do not copy inline findings into the summary; identify
+the decision they support. For an authorized summary-only Factory review,
+publish its verified body unchanged. Do not add a review, change the event
+or invent evidence to complete the format.
 
 ## Shared communication
 

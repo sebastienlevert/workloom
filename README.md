@@ -46,7 +46,7 @@ for scoped context and deliberate handoffs through the configured
 | [investigate](skills/investigate/SKILL.md) | Trace a failure and establish its root cause. |
 | [test-plan](skills/test-plan/SKILL.md) | Plan focused, risk-based verification. |
 | [implement](skills/implement/SKILL.md) | Verify a full-plan comment on the work issue first, then deliver validated code and a draft PR. |
-| [prototype](skills/prototype/SKILL.md) | Test one product assumption with a clearly labeled interactive slice. |
+| [prototype](skills/prototype/SKILL.md) | Test one product assumption with a clearly labeled, app-faithful offline HTML prototype: static, click-through or fixture-backed. |
 | [factory](skills/factory/SKILL.md) | Coordinate sequential or explicitly capped parallel feature executors; use Flight Deck when selected/in use with one bounded parent checkpoint, regular subagents and native notifications otherwise. |
 | [pr](skills/pr/SKILL.md) | Assess readiness or publish with Conventional Commit subjects/titles and real closing issues. |
 | [review](skills/review/SKILL.md) | Review code, contracts, and follow-up fixes. |
@@ -288,8 +288,9 @@ was dispatched or the original outcome is uncertain.
 
 The bundled [Factory config](skills/factory/config.json) supplies phase routing,
 correction-budget and Flight Deck continuation defaults. Teams can override
-routing from the target's exact trusted base, and developers can configure a
-personal fallback for one repository. See the
+routing from the target's exact trusted base, and developers can configure
+global defaults or a personal fallback for one repository. Exact models and
+model families are supported. See the
 [configuration examples](docs/factory-guide.md#configure-phase-routing) and
 [phase contract](skills/factory/references/phase-contract.md). The shared
 resolver validates advertised model/effort pairs and pins the source and

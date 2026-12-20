@@ -242,6 +242,13 @@ function reviewScope(current, prior, open, handoffProtocol, forced) {
 }
 
 function lensResult(raw, lens, revision, review, open, contextHash, dimensions) {
+  const owned = new Set(open.filter((finding) => finding.lens === lens).map(({ id }) => id));
+  if (raw && !raw.__failed) raw = { ...raw,
+    findings: raw.findings === undefined && raw.verdict === 'clean' ? [] : raw.findings,
+    dispositions: raw.dispositions === undefined && !owned.size ? [] : raw.dispositions,
+    advisoryNotes: raw.advisoryNotes === undefined ? '' : raw.advisoryNotes,
+    broaderImpact: raw.broaderImpact === undefined ? '' : raw.broaderImpact,
+  };
   assert(raw?.revision === revision && bytes(raw) <= 24_000 && ['clean', 'changes_requested', 'conflict', 'blocked'].includes(raw.verdict) &&
     Array.isArray(raw.coverage) && Array.isArray(raw.findings) && Array.isArray(raw.dispositions) &&
     typeof raw.broaderImpact === 'string' && typeof raw.advisoryNotes === 'string', 'Missing, stale, or unbounded Plan lens response.');
@@ -272,7 +279,6 @@ function lensResult(raw, lens, revision, review, open, contextHash, dimensions) 
   const unique = [...mergeFindings(new Map(), findings).values()];
   const expected = unique.some(({ kind }) => kind === 'decision') ? 'conflict'
     : unique.some(({ kind }) => kind === 'external') ? 'blocked' : unique.length ? 'changes_requested' : 'clean';
-  const owned = new Set(open.filter((finding) => finding.lens === lens).map(({ id }) => id));
   const dispositions = [];
   const lensCoverage = dimensions && exactLensCoverage(raw.lensCoverage, dimensions) ? dimensions : null;
   const sectionsCovered = dimensions ? exactLensCoverage(raw.coverage, review.sections)
@@ -622,8 +628,9 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     }
     ctx.phase('Plan');
     reporter.logPhase('Plan', 'started', '', { ...planner.modelOpts, statusLabel: 'Consolidating final Plan', usage: 'pending', record: false });
+    const attempts = [];
     const result = await readAgent('Plan', 'v2:plan:consolidate', prompt, { schema: finalPlanSchema, ...planner.modelOpts },
-      { maxAttempts: 1, retryErrors: false }).catch((error) => {
+      { usageAttempts: attempts, maxAttempts: 1, retryErrors: false }).catch((error) => {
       if (planAbort(ctx, error)) throw error;
       return null;
     });
@@ -639,7 +646,9 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
     catch { stop('invalid', 'No usable final consolidated Plan was returned; do not start Build.'); }
     const record = { input: digest(inputs), plan };
     store('consolidation:result', { ...record, revision: digest(record) });
-    reporter.logPhase('Plan', 'observed', 'Final Plan consolidated without another independent review.', { statusLabel: 'Plan consolidated' });
+    reporter.logPhase('Plan', 'observed', 'Final Plan consolidated without another independent review.', {
+      ...planner.modelOpts, statusLabel: 'Plan consolidated', usage: 'complete', attempts,
+    });
     return compactReceipt(inputs, prior);
   }
 
@@ -670,15 +679,16 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
       const label = `v2:plan-review:r${round}:${lens}${stage === 'wide' ? ':wide' : ''}`;
       const phase = `Review (plan: ${reviewUnitLabel(lens)})`;
       const started = now();
-      let called = false;
+      const attempts = [];
       const send = (prompt, suffix, capacityError) => readAgent(phase, `${label}${suffix}`, prompt, opts, {
+        usageAttempts: attempts,
         beforeAttempt: () => {
           if (compact) chargeLaunch(dispatchHash, lens, `${label}${suffix}`);
-          called = true;
         }, capacityError, ...(compact && { retryErrors: false }),
       });
       const logResult = (status, detail, statusLabel) => reporter.logPhase(phase, status, `Round ${round}: ${detail}`, {
-        ...(called && { ...reviewer.modelOpts, usage: 'complete' }), elapsedMs: now() - started, statusLabel,
+        ...(attempts.length && { ...reviewer.modelOpts, usage: 'complete', attempts, subtotal: attempts.length > 1 }),
+        elapsedMs: now() - started, statusLabel,
       });
       const render = (context) => planReviewPrompt({ ...params, lens, context });
       const opts = { schema: contextProtocol ? planContextReviewerSchema(Boolean(dimensions))
@@ -1011,14 +1021,16 @@ export function createPlanReview({ ctx, scope, issue, acceptance, journal, key, 
           ...(recovery && round === consumed + 1 && { recovery: { next: stopped.next, responses: prior?.snapshot.responses } }),
         }));
         const started = now();
+        const attempts = [];
         const draft = await readAgent('Plan', `v2:plan:r${round}`, prompt, {
           schema: handoffProtocol ? boundedPlannerSchema : plannerSchema, ...planner.modelOpts,
-        }, compact ? { maxAttempts: 1, retryErrors: false } : undefined).catch((error) => {
+        }, { usageAttempts: attempts, ...(compact && { maxAttempts: 1, retryErrors: false }) }).catch((error) => {
           if (!compact || planAbort(ctx, error)) throw error;
           return null;
         });
-        reporter.logDiagnostic('Plan', !draft || draft.__failed ? 'No usable plan' : draft.blocked ? 'Planner reported a blocker' : 'Plan drafted', {
-          ...planner.modelOpts, usage: 'complete', elapsedMs: now() - started,
+        reporter.logPhase('Plan', !draft || draft.__failed || draft.blocked ? 'blocked' : 'drafted', '', {
+          ...planner.modelOpts, usage: 'complete', attempts, subtotal: attempts.length > 1, elapsedMs: now() - started,
+          statusLabel: !draft || draft.__failed ? 'No usable plan' : draft.blocked ? 'Planner reported a blocker' : 'Plan drafted',
         });
         if ((!draft || draft.__failed || draft.blocked) && handoffProtocol) {
           retry(round, !draft || draft.__failed ? 'Return a usable Plan draft.' :
