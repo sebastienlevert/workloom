@@ -1,0 +1,72 @@
+#paper .paper-head h1,
+#paper > section > h2 { font-family: var(--cp-mono); }
+#paper .field-boundary svg { display: block; width: 100%; height: auto; }
+
+@media screen {
+  #paper .paper-head {
+    display: block;
+    border-bottom: 1px dashed var(--cp-border-strong);
+    padding: 26px 0 18px;
+  }
+  #paper .field-label {
+    padding: 8px 0 8px 14px;
+    border-left: 6px solid var(--cp-border-strong);
+  }
+  #paper .paper-head h1 {
+    margin: 0;
+    font-size: clamp(30px, 4.7vw, 61px);
+    font-weight: 600;
+    line-height: 1.08;
+    letter-spacing: -.06em;
+  }
+  #paper .field-context .dek { margin: 10px 0; max-width: 54ch; }
+  #paper .field-context .metadata { display: flex; margin: 0; }
+  #paper { counter-reset: field-chapter; }
+  #paper > section {
+    position: relative;
+    padding-left: 18px;
+    border-left: 1px solid var(--cp-border-strong);
+    counter-increment: field-chapter;
+  }
+  #paper > section > h2 {
+    font-size: clamp(1.05rem, 2.1vw, 1.6rem);
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+  }
+  #paper > section > h2::before {
+    content: counter(field-chapter, decimal-leading-zero) " / " / "";
+    color: var(--cp-text-soft);
+    font-variant-numeric: tabular-nums;
+  }
+  #paper .field-boundary {
+    margin-inline: 0;
+    padding: 14px;
+    border: 1px dashed var(--cp-border-strong);
+    background: var(--cp-surface);
+  }
+  #paper .field-boundary figcaption { text-align: left; }
+  #paper .field-steps li { padding-bottom: 12px; }
+  #paper .field-steps li::marker { font: 700 1rem var(--cp-mono); }
+  #paper .field-steps p { margin: 0; }
+  #paper .field-steps .field-note {
+    padding-left: 10px;
+    border-left: 1px dashed var(--cp-border-strong);
+    color: var(--cp-text);
+    font-size: .96rem;
+  }
+}
+
+@media screen and (min-width: 901px) {
+  #paper > section { padding-left: 30px; }
+  #paper .field-procedure {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    align-items: start;
+    gap: 18px;
+  }
+  #paper .field-steps .field-step {
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 3fr);
+    gap: 10px;
+  }
+}

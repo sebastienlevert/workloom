@@ -1,0 +1,79 @@
+#paper .paper-head h1,
+#paper > section > h2 { font-family: Arial, Helvetica, sans-serif; }
+#paper .atlas-exhibits { font-variant-numeric: tabular-nums; }
+
+@media screen {
+  #paper .paper-head {
+    display: block;
+    padding-block: 20px;
+    border-block: 1px solid var(--cp-border-strong);
+  }
+  #paper .paper-head h1 {
+    grid-column: 1;
+    grid-row: 1 / span 2;
+    margin: 0;
+    font-size: clamp(30px, 3.2vw, 45px);
+    font-weight: 750;
+    line-height: 1.03;
+    letter-spacing: -.035em;
+  }
+  #paper .atlas-context .dek { margin: 0 0 10px; font-size: 1rem; }
+  #paper .paper-head .dek { grid-column: 2; margin: 0 0 10px; font-size: 1rem; }
+  #paper .paper-head .metadata { display: flex; grid-column: 2; margin-top: 0; }
+  #paper { counter-reset: atlas-section; }
+  #paper > section { counter-increment: atlas-section; }
+  #paper > section + section { border-top: 1px solid var(--cp-border); }
+  #paper > section > h2 { margin: 0 0 16px; font-size: 1.3rem; line-height: 1.17; }
+  #paper > section > h2::before {
+    content: counter(atlas-section, decimal-leading-zero) " / " / "";
+    color: var(--cp-text-soft);
+    font: 700 .82em/1 var(--cp-mono);
+  }
+  #paper > section > :not(h2) { min-width: 0; }
+  #paper > section > :not(h2):first-of-type { margin-top: 0; }
+  #paper .atlas-index {
+    padding: 10px 24px 10px 34px;
+    border-block: 1px solid var(--cp-border);
+  }
+  #paper .atlas-exhibits figure {
+    min-width: 0;
+    margin: 0 0 14px;
+    padding: 14px;
+    border: 1px solid var(--cp-border-strong);
+    background: var(--cp-surface);
+  }
+  #paper .atlas-exhibits figcaption {
+    padding: 0 0 9px;
+    border-bottom: 1px solid var(--cp-border);
+    color: var(--cp-text);
+    font: 700 .88rem/1.4 var(--cp-mono);
+    text-align: left;
+  }
+  #paper .atlas-exhibits .atlas-value {
+    display: block;
+    margin: 10px 0;
+    color: var(--cp-text);
+    font: 750 2rem/1 Arial, Helvetica, sans-serif;
+  }
+}
+
+@media screen and (min-width: 901px) {
+  #paper .paper-head {
+    display: grid;
+    grid-template-columns: minmax(0, 4fr) minmax(0, 3fr);
+    gap: 32px;
+    align-items: start;
+  }
+  #paper > section {
+    display: grid;
+    grid-template-columns: minmax(126px, 18%) minmax(0, 1fr);
+    gap: 22px;
+  }
+  #paper > section > h2 { grid-column: 1; }
+  #paper > section > :not(h2) { grid-column: 2; }
+  #paper .atlas-exhibits {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+}

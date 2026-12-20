@@ -31,6 +31,7 @@ import { defineAutonomousWorkflow as currentWorkflow, workflowV2Name } from '../
 import { createV2Reporter } from '../com.github.copilot/extensions/factory-draft-runner/v2/progress.mjs';
 import { PlanHold } from '../com.github.copilot/extensions/factory-draft-runner/v2/plan.mjs';
 import { clipTail, sanitizeText, sourceWorkerDiagnostic } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
+import { publicReviewPaths, publicReviewVersion } from '../com.github.copilot/extensions/factory-draft-runner/v2/review-publication.mjs';
 import manifest from '../com.github.copilot/extensions/factory-draft-runner/extension.json' with { type: 'json' };
 
 const BASE_SHA = '1111111111111111111111111111111111111111';
@@ -863,7 +864,9 @@ function makeFakeReality(overrides = {}) {
     },
     async readDiff(params) { return overrides.readDiff ? overrides.readDiff(state, params) : { truncated: false, ...state.diff }; },
     async readReviewInventory(params) {
-      return overrides.readReviewInventory ? overrides.readReviewInventory(state, params) : digest(params.files);
+      if (overrides.readReviewInventory) return overrides.readReviewInventory(state, params);
+      const hash = digest(params.files);
+      return params.publicSummary ? { hash, projection: publicReviewPaths(params.files, new Set(params.files)) } : hash;
     },
     async discoverPlanInputs(params) {
       state.discoveryCalls++;
@@ -2828,7 +2831,7 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
 });
 
   function beginRepairScenario({ maximum = 1, scope = makeScope({ issue: 164 }), fixtureJournal, workspace, modern = false,
-    boundedPlan = false, gitRuntime, ...realityOverrides } = {}) {
+    boundedPlan = false, gitRuntime, publicReviewSupport, ...realityOverrides } = {}) {
     const receipts = new Map();
     let journal = fixtureJournal ?? (workspace ? openJournal(workspace) : {
       read: (key) => receipts.get(key),
@@ -2869,6 +2872,7 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
       },
     };
     const action = (args, invocation = { sessionId: session.sessionId }) => handleV2Action({ session, journal, args, invocation, realityFactory, boundedPlan,
+      publicReviewSupport,
       verifyActor: async () => ({ login: 'alice', id: 17, writeAccess: true }),
       observeRequest: async ({ scope, action, original }) => original ?? ({ id: scope.authorityRef,
         sessionId: session.sessionId, invocation: 'synthetic exact selection', action }),
@@ -3684,6 +3688,7 @@ function dependencyBatchFixture(t, selection, options = {}) {
         return { state: 'answered', selection: options.declineRecovery && choices[0].id === 'confirm' ? 'hold' : choices[0].id };
       } });
     controller = createController({ journal, session, workflowV2: { name: workflowV2Name },
+      v2PublicReviewSupport: options.publicReviewSupport,
       ...(options.argumentless && { v2BatchObserver: authority.observeBatch, v2ConfirmBatch: authority.confirmBatch }),
       ...(options.recovery && { v2RecoverBatch: authority.recoverBatch }),
       v2BoundedPlan: !legacyPlanning,
@@ -4885,11 +4890,13 @@ test('#318 provider ready verifies and recovers exactly one already-launched bat
 });
 
 test('#320 provider recovery resumes a prepared or historical review intent without replaying an unknown write', async (t) => {
-  for (const scenario of ['unlaunched', 'posted', 'unknown', 'legacy advanced', 'legacy current', 'ambiguous', 'denied']) {
+  for (const scenario of ['unlaunched', 'unlaunched unpinned', 'posted', 'unknown', 'legacy advanced', 'legacy current', 'ambiguous', 'denied']) {
     await t.test(scenario, async (t) => {
       const interruption = new DOMException('Provider disconnected', 'AbortError');
       let disconnect = true, reviewers = 0, builds = 0, writes = 0;
+      const pinned = scenario !== 'unlaunched unpinned';
       const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true, disconnected: true,
+        publicReviewSupport: pinned ? publicReviewVersion : undefined,
         finalReview: { reply() { reviewers++; return {}; }, built() { builds++; } }, baseRefresh: { reject: () => false },
         reviewPublication: {
           beforeReview(stage) {
@@ -4905,6 +4912,8 @@ test('#320 provider recovery resumes a prepared or historical review intent with
       const intentKey = h.journal.keysWithPrefix(`${key}:review-intent:`).find((k) => !k.endsWith(':launched'));
       const { marker, bodyHash, prepared } = h.journal.read(intentKey);
       assert.ok(prepared);
+      assert.equal(native.args.publicReview, pinned ? publicReviewVersion : undefined);
+      assert.match(prepared.body, pinned ? /full authored comparison/ : /^## Factory v2 Independent Review \(head/);
       assert.equal(Boolean(h.journal.read(`${intentKey}:launched`)), ['posted', 'unknown'].includes(scenario));
       if (scenario.startsWith('legacy')) {
         rmSync(h.journal.pathFor(intentKey));
@@ -4917,7 +4926,7 @@ test('#320 provider recovery resumes a prepared or historical review intent with
       disconnect = false;
       h.reopen();
       const [recovered] = await h.recoverProvider();
-      if (!['unlaunched', 'posted', 'legacy advanced'].includes(scenario)) {
+      if (!['unlaunched', 'unlaunched unpinned', 'posted', 'legacy advanced'].includes(scenario)) {
         assert.equal(recovered.status, 'blocked', JSON.stringify(recovered));
         assert.deepEqual(h.resumes, []);
         assert.equal(writes, 0);
@@ -4933,6 +4942,7 @@ test('#320 provider recovery resumes a prepared or historical review intent with
       assert.equal(builds, 1);
       assert.equal(reviewers, scenario === 'legacy advanced' ? 2 : 1);
       assert.equal(writes, 1);
+      if (scenario !== 'legacy advanced') assert.equal(h.byIssue.get(227).state.reviews[0].body, prepared.body);
       assert.equal(result.repairs.consumed, 0);
       const advanced = await h.waitFor(async () => {
         const current = await h.invoke({ action: 'status', batchId: first.batchId });
@@ -9077,6 +9087,58 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
   const contextFollowup224 = [{ revision: 'head', path: 'src/empty.mjs' },
     { revision: 'head', path: 'src/source-0.mjs', start: 390, end: 600 }];
 
+  test('#364 fresh native review publishes evidence, not prose from the private-plan reviewer', async (t) => {
+    for (const mode of ['clean', 'actionable', 'missing public coverage']) await t.test(mode, async (t) => {
+      const files = ['src/timeout.mjs', 'src/<omitted>.mjs'];
+      const measured = measuredReality(() => files.map((name) => largeFile(name, 'actual change')).join(''), { files });
+      const fx = beginRepairScenario({ modern: true, fixtureJournal: localJournal(t).journal, publicReviewSupport: publicReviewVersion,
+        readDiff: (_state, params) => measured.readDiff(params),
+        ...(mode === 'missing public coverage' && { readReviewInventory: () => ({ hash: digest(files) }) }),
+      });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      const native = fx.runs.get(admission.runId);
+      const [plan, summary, finding, advisory] = ['PRIVATE_PLAN_364', 'PRIVATE_SUMMARY_364', 'PRIVATE_FINDING_364', 'PRIVATE_ADVISORY_364'];
+      let verdicts = 0;
+      const result = await fx.run(admission, (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state);
+        if (label.startsWith('v2:address:')) {
+          assert.ok(prompt.includes(finding));
+          return { ...doneWriting, done: false, blocked: true, reason: 'Intentionally stopped fixture Address' };
+        }
+        assert.match(label, /^v2:review:/);
+        assert.ok(prompt.includes(plan));
+        verdicts++;
+        return sectionClean({ contextPage: pageId(prompt), lensCoverage: native.args.reviewLenses, summary, advisoryNotes: advisory,
+          ...(mode === 'actionable' && { verdict: 'changes_requested',
+            findings: [{ lenses: ['engineering'], text: `P1: Timeout misses the declared fallback ${finding}.` }] }),
+        });
+      }, { planHandler: (_prompt, { label }) => label.startsWith('v2:plan:')
+        ? { plan: `## [scope] Scope\n${plan}: implement the original acceptance.`, blocked: false }
+        : { verdict: 'clean', lensCoverage: native.args.reviewLenses } });
+      assert.equal(native.args.publicReview, publicReviewVersion);
+      if (mode === 'missing public coverage') {
+        assert.equal(result.status, 'blocked');
+        assert.match(result.blocker, /GitHub inventory could not be verified/);
+        assert.equal(verdicts, 0);
+        assert.deepEqual(fx.state.reviews, []);
+        return;
+      }
+      assert.equal(verdicts, 1, result.blocker);
+      assert.equal(fx.state.reviews.length, 1, result.blocker);
+      const [published] = fx.state.reviews;
+      assert.doesNotMatch(published.body, /PRIVATE_|<omitted>/);
+      assert.match(published.body, /full authored comparison[\s\S]*`src\/timeout.mjs`[\s\S]*Paths omitted: 1[\s\S]*architecture, engineering, security/);
+      assert.match(published.body, /controller recorded passing Test results on this exact candidate/);
+      if (mode === 'clean') {
+        assert.equal(result.status, 'verified-draft', result.blocker);
+        assert.match(published.body, /No blocking P0\/P1 findings: the panel completed/);
+      } else {
+        assert.match(published.body, /Changes recommended[\s\S]*Blocking Findings[\s\S]*\[[a-f0-9]{16}\] \(engineering\)[\s\S]*remain in the private review/);
+        assert.doesNotMatch(published.body, /No blocking P0\/P1 findings/);
+      }
+    });
+  });
+
   test('#208 small on-demand handoff does not accept a verdict or lose complete candidate evidence', async (t) => {
     for (const mode of ['inline', 'sectioned', 'early verdict', 'inventory unavailable']) await t.test(mode, async (t) => {
       const path = 'unique-candidate-inventory-path.mjs';
@@ -9173,7 +9235,7 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
   });
 
   test('#208 GitHub inventory is host-qualified, exact and complete before evidence is supplied', async (t) => {
-    for (const mode of ['valid rename', 'missing page', 'moved head', 'different files', 'delta']) await t.test(mode, async () => {
+    for (const mode of ['valid rename', 'missing page', 'moved head', 'different files', 'delta', 'public delta']) await t.test(mode, async () => {
       let snapshots = 0;
       const reality = createReality({ host: 'github.com', repository: 'octo/demo', actor: 'alice',
         async exec(file, args) {
@@ -9183,7 +9245,7 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
             assert.ok(args.includes('--paginate') && !args.includes('--slurp'));
             assert.equal(args[args.indexOf('--jq') + 1], 'map({filename, status, previous_filename}) | @json');
             return { stdout: JSON.stringify(mode === 'missing page' ? [] :
-              [{ status: 'renamed', filename: 'new.mjs', previous_filename: 'old.mjs' }]) + '\n' };
+              [{ status: 'renamed', filename: 'new.mjs', previous_filename: mode === 'public delta' ? '<unsafe>.mjs' : 'old.mjs' }]) + '\n' };
           }
           snapshots++;
           return { stdout: JSON.stringify({ number: 101, state: 'open', changed_files: 1,
@@ -9191,9 +9253,15 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
             base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'octo/demo' } } }) };
         },
       });
+      const delta = ['delta', 'public delta'].includes(mode);
       const result = reality.readReviewInventory({ pr: 101, base: 'main', baseSha: BASE_SHA, headSha: HEAD_SHA_1,
-        mode: mode === 'delta' ? 'delta' : 'full', files: mode === 'different files' || mode === 'delta' ? ['other.mjs'] : ['old.mjs', 'new.mjs'] });
-      if (mode === 'valid rename' || mode === 'delta') assert.match(await result, /^[a-f0-9]{64}$/);
+        mode: delta ? 'delta' : 'full', publicSummary: mode === 'public delta',
+        files: mode === 'public delta' ? ['reverted.mjs', '<unsafe>.mjs', 'new.mjs'] : mode === 'different files' || delta ? ['other.mjs'] : ['old.mjs', 'new.mjs'] });
+      if (mode === 'public delta') {
+        const { hash, projection } = await result;
+        assert.match(hash, /^[a-f0-9]{64}$/);
+        assert.deepEqual(projection, { paths: ['new.mjs'], omitted: 2 });
+      } else if (mode === 'valid rename' || mode === 'delta') assert.match(await result, /^[a-f0-9]{64}$/);
       else await assert.rejects(result, /changed|Incomplete|differs/);
       assert.equal(snapshots, 2);
     });
@@ -12209,4 +12277,37 @@ test('#174 per-phase overrides, reusable plan review, live PR comments via Addre
   assert.match(out.report, /Handled null input safely\. Token: \[REDACTED/);
   assert.doesNotMatch(out.report, /ghp_123456/);
   assert.ok(out.report.includes(commitLink(PUBLIC_ROOT, HEAD_SHA_2)));
+});
+
+test('#357 native candidate review receives exact controller validation and exposes safe private-Plan blockers', async () => {
+  const scope = makeScope({ issue: 357 });
+  const { state, realityFactory } = makeFakeReality({ initial: {
+    issue: { number: 357, title: 'Review evidence', body: 'Validate the exact candidate.', state: 'open', url: `${PUBLIC_ROOT}/issues/357` },
+  } });
+  const privatePlan = 'Implement the candidate.\nPRIVATE_PLAN_SENTINEL';
+  const blocker = 'Exact-head validation results and packaged-install evidence were not supplied.';
+  const prompts = [];
+  const { ctx } = makeFakeContext({ scope, reviewLenses: ['architecture'] }, async (prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: privatePlan, blocked: false, reason: '' };
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean' };
+    if (label.startsWith('v2:build:')) return buildHead(state);
+    if (label.startsWith('v2:review:')) {
+      prompts.push(prompt);
+      return cleanReview({ verdict: 'blocked', summary: blocker, advisoryNotes: 'PRIVATE_PLAN_SENTINEL' });
+    }
+    throw new Error(`Unexpected phase: ${label}`);
+  });
+  const out = await defineAutonomousWorkflow({ realityFactory, sleep: async () => {} }).run(ctx);
+  assert.equal(out.status, 'blocked');
+  assert.match(out.blocker, /Exact-head validation results and packaged-install evidence were not supplied/);
+  assert.equal(out.pr, 101);
+  assert.ok(out.reviewUrl);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /Controller-owned validation evidence/);
+  assert.ok(prompts[0].includes(`head ${HEAD_SHA_1}, base ${BASE_SHA}`));
+  assert.match(prompts[0], /Passed commands: `git diff --check`, `npm test`/);
+  assert.match(prompts[0], /Exhaustive suite evidence: not supplied/);
+  assert.match(prompts[0], /Packaged-entry-point evidence: not supplied/);
+  assert.match(state.reviews[0].body, /Exact-head validation results and packaged-install evidence were not supplied/);
+  assert.doesNotMatch(state.reviews[0].body, /PRIVATE_PLAN_SENTINEL/);
 });

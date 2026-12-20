@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { isAbsolute, win32 } from 'node:path';
 import { evaluateFactoryProcess } from '../../../skills/factory/scripts/process-gates.mjs';
 import { githubRoot, isCanonicalGitHubRepository, storedGitHubHost } from '../../../skills/setup-repo/scripts/github-target.mjs';
-import { panelBodyLimit, reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
+import { panelBodyLimit, panelIntakeVersion, reviewPanelAttempts, verifyPanelPublication } from '../../../skills/factory/scripts/review-panel.mjs';
 import { digest } from './journal.mjs';
 import { coordinationSnapshot, coordinationStale, decisionBalance, decisionRecord, developerPending, isCoordinatorRejection,
   usesWorkflowCoordinator, verifyCoordinationPin } from './coordination.mjs';
@@ -726,28 +726,32 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     if (!feedback) {
       from = ordinal === 1 ? 'review' : 're-review';
       const priorFindings = usesWorkflowCoordinator(binding.coordination?.version) && ordinal > 1
-        ? [...outstanding].map(([id, finding]) => ({ id, ...finding })) : [];
+        ? [...outstanding.values()].map(({ id, finding }) => ({ id, ...finding })) : [];
       yield { ...pass(from, ordinal), ...(priorFindings.length && { priorFindings }) };
       if (binding.panelProtocol) yield pass(ordinal === 1 ? 'publish-review' : 'publish-re-review', ordinal);
       feedback = inputs[from].feedback;
       if (binding.coordination) {
-        const current = inputs[from].repairOptions ?? (feedback ? [feedback] : []);
-        const links = Object.entries(inputs[from].findingLinks ?? {});
-        const inherited = links.map(([next, prior]) => [next, groupOf(outstanding.get(prior))]);
+        const current = new Map((inputs[from].repairOptions ?? (feedback ? [feedback] : []))
+          .map((finding) => [repairIdentity(finding), finding]));
+        const links = new Map(Object.entries(inputs[from].findingLinks ?? {}));
+        const priorById = new Map([...outstanding.values()].map(({ id, finding }) => [id, finding]));
+        const inherited = [...links].map(([next, prior]) => [next, groupOf(priorById.get(prior))]);
         for (const [next, group] of inherited) {
           if (findingGroups.has(next) && findingGroups.get(next) !== group) return yield loopHold(from, unresolvedReviewFinding);
         }
         for (const [next, group] of inherited) findingGroups.set(next, group);
-        const linked = new Set(links.map(([, prior]) => prior));
+        const linked = new Set(links.values());
         // Retain old evidence, but only current independent findings can authorize a repair.
-        for (const [id, prior] of outstanding) {
-          if (!linked.has(id) && !current.some((item) => repairIdentity(item) === id) &&
-            !privateState.recordDisposition(id, prior, inputs[from], ordinal)) {
+        for (const [repair, { id, finding }] of outstanding) {
+          if (!linked.has(id) && !current.has(repair) && !current.has(id) &&
+            !privateState.recordDisposition(id, finding, inputs[from], ordinal)) {
             return yield loopHold(from, 'The preceding finding disposition could not be recorded.');
           }
         }
         outstanding.clear();
-        for (const item of current) outstanding.set(repairIdentity(item), item);
+        for (const [repair, finding] of current) outstanding.set(repair, {
+          id: binding.panelIntake === panelIntakeVersion ? links.get(repair) ?? repair : repair, finding,
+        });
       }
     }
     if (!feedback) {
@@ -757,7 +761,8 @@ function* feedbackSequence(binding, config, inputs, privateState) {
     }
     if (!feedback) break;
     if (binding.coordination && inputs[from].repairOptions?.length > 1) {
-      const options = [...outstanding].filter(([id, item]) => !findings.has(id) && groupGate(item).action === 'proceed');
+      const options = [...outstanding].map(([repair, { finding }]) => [repair, finding])
+        .filter(([id, item]) => !findings.has(id) && groupGate(item).action === 'proceed');
       if (consumed >= maximum || !options.length) {
         return yield loopHold(from, 'No current panel repair is eligible within the shared correction budget.');
       }

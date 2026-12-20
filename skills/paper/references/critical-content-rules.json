@@ -23,7 +23,7 @@
     "Choose one primary paper type by reader goal/outcome, then satisfy its required semantic coverage within at most five main groups.",
     "Informational research opens with questions/scope and findings, not an invented problem, investment ask or default recommendation.",
     "Decision-oriented papers explain the problem/context before the proposal and solution.",
-    "Every paper defines the actual terminology, distinctions and limits readers need. A definition is not evidence of agreement or implementation.",
+    "Every paper uses a visible Glossary table with Term and Definition columns for the distinctions and limits readers need. A definition is not evidence of agreement or implementation.",
     "Preserve exact authored facts, quotations, citations, IDs/deep anchors and prior versions during regrouping.",
     "Cite sources actually read; distinguish documented, reported, verified, inferred, proposed and unresolved statements.",
     "Never invent executed experiments, delivery, stakeholder agreement, owners, staffing, baselines, numeric targets or official event dates.",
