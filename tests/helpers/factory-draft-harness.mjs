@@ -231,11 +231,15 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
               enter(observation);
               lenses.push({ subject, prompt, label: opts.label, observation });
               const result = { version: 1, lens: subject.lens.id, binding: subject.binding, candidate: subject.candidate,
-                summary: 'The trace covered restart and state ownership.' };
+                summary: 'The trace covered restart and state ownership.',
+                ...(subject.intakeVersion === 3 && { verdict: 'clean', coverage: 'Traced restart through the retained owner.',
+                  assessment: 'Resume retained the original owner.', checks: 'Fixture observed restart; production behavior untested.' }) };
               try {
                 if (subject.priorFindings && subject.lens.id === 'architecture') result.dispositions = subject.priorFindings.map(({ id }) =>
                   ({ id, state: 'resolved', evidence: 'Verified on corrected fixture head.' }));
-                return lensResponse ? await lensResponse(subject, result, observation) : result;
+                const reply = lensResponse ? await lensResponse(subject, result, observation) : result;
+                return subject.intakeVersion === 3 && reply?.finding
+                  ? { ...reply, verdict: 'changes_requested', finding: { severity: 'P1', ...reply.finding } } : reply;
               } finally {
                 observation.status = 'completed';
                 observation.completedAt = observation.startedAt + 500;

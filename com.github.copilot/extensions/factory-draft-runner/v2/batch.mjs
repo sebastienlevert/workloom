@@ -3,7 +3,8 @@ import { digest, journalRecordFits } from '../journal.mjs';
 import { githubHost, githubRoot } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 import { issueSelector, normalizeFactoryStart } from '../../../../skills/factory/scripts/intake.mjs';
 import { checkoutFingerprint, ownsPr } from './decision.mjs';
-import { deliveryLedger, outstandingDelivery, readItemEvidence, retainedReviewChain, verifiedTestExecution } from './evidence.mjs';
+import { deliveryLedger, matchesReviewPatch, outstandingDelivery, readItemEvidence, retainedReviewChain,
+  verifiedTestExecution } from './evidence.mjs';
 import { RecoveryHold, resumeNativeAttempt, resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
 import { interruptedBuildKey, needsSourceRecovery, ownerSourceAdoptionKey, pendingTestExecution, sourceCheckpointKey,
   validOwnerSourceOutcome } from './source-recovery.mjs';
@@ -13,8 +14,8 @@ import { DependencyReadError, publicationReadExhausted } from './reality.mjs';
 import { finalCandidateVerdictHold } from './candidate-review.mjs';
 import { focusedControllerKey, focusedRepairHold, focusedRepairKey } from './corrections.mjs';
 import { correctionAdmission } from '../../../../skills/factory/scripts/correction-admission.mjs';
-import { correctedInspectionKey, inspectionBinding, inspectionHold, inspectionKey, inspectionSelection, repairableReviewSubset,
-  settledInspectionRecovery } from './correction-inspection.mjs';
+import { correctedInspectionKey, inspectionBinding, inspectionHold, inspectionKey, inspectionPages, inspectionProtocolKey,
+  inspectionSelection, repairableReviewSubset, retainedInspectionResponse, settledInspectionRecovery } from './correction-inspection.mjs';
 import { resetBatchFence, resetBatchRetired, resetRunRetired } from './reset-fence.mjs';
 
 export class BatchHold extends Error {}
@@ -22,7 +23,7 @@ const requireEvidence = (ok, reason) => { if (!ok) throw new BatchHold(reason); 
 const idPattern = /^[a-f0-9]{64}$/;
 const sha = /^[a-f0-9]{40}$/;
 export const settledRecoveryKind = (blocker) =>
-  blocker === finalCandidateVerdictHold ? 'review' : blocker === integrationRefreshHold ? 'base' :
+  blocker?.startsWith(finalCandidateVerdictHold) ? 'review' : blocker === integrationRefreshHold ? 'base' :
     blocker === focusedRepairHold ? 'focused-repair' :
     blocker === conflictObservationHold ? 'conflict' : inspectionHold.test(blocker ?? '') ? 'inspection' :
       blocker === `Could not verify authorized inputs before publication: ${publicationReadExhausted}` ||
@@ -615,12 +616,12 @@ export function createBatchController({ session, journal, realityFactory, prepar
       } else if (automaticKind === 'inspection') {
         const review = panel && evidence.candidateReviews.get(panel.sequence);
         const candidate = review?.round?.candidate;
-        const gate = review && correctionAdmission(review.outstanding, [], { candidate });
         const read = (key) => journal.read(`${item}:${key}`);
         const chain = panel && retainedReviewChain(panel, read, evidence.panels, evidence);
         const dispatches = result.correctionDispatches;
         const attempts = evidence.writes.filter(({ correction }) => correction).map(({ ordinal, correction }) =>
           ({ ...correction, status: evidence.outcomes.get(ordinal)?.status ?? 'unknown' }));
+        const gate = review && correctionAdmission(review.outstanding, attempts, { candidate });
         const mixed = result.repairs?.remaining > 0 &&
           ['source', 'receipt', 'external', 'verification', 'issue', 'reconciliation'].every((name) => dispatches?.[name] === 0) &&
           review?.round.lenses.every(({ verdict }) => !['conflict', 'blocked'].includes(verdict)) &&
@@ -633,9 +634,44 @@ export function createBatchController({ session, journal, realityFactory, prepar
         const key = ids && inspectionKey(candidate);
         const binding = ids && inspectionBinding(candidate, panel, review.publication, selection);
         const attempt = key && read(key);
-        const settledAttempt = attempt && !mixed && !selection.pageSize && !held?.inspectionFailure && result.repairs?.remaining > 0 &&
-          dispatches?.verification === 1 && ['source', 'receipt', 'external', 'issue', 'reconciliation'].every((name) => dispatches[name] === 0) &&
-          !read(`${key}:verified`) && !read(correctedInspectionKey(key)) && digest(attempt) === digest(binding);
+        const onlyInspection = (counts) =>
+          ['source', 'receipt', 'external', 'issue', 'reconciliation'].every((name) => counts?.[name] === 0);
+        const legacyIntent = attempt && !mixed && result.repairs?.remaining > 0 && onlyInspection(dispatches) &&
+          !read(inspectionProtocolKey(key)) && !read(`${key}:verified`) && !read(correctedInspectionKey(key)) &&
+          digest(attempt) === digest(binding);
+        const pages = legacyIntent ? inspectionPages(key, binding, ids, selection.pageSize) : [];
+        const failedPage = pages.findIndex((page) => !retainedInspectionResponse(read, page.key, page.binding, page.ids));
+        const coversLegacyAttempt = failedPage !== -1 && pages.every((page, index) =>
+          !read(`${page.key}:response`) && !read(`${page.key}:retry`) && !read(`${page.key}:retry:response`) &&
+          !read(`${page.key}:retry:verified`) && (index < failedPage ||
+            (index === failedPage ? digest(read(page.key) ?? null) === digest(page.binding) && !read(`${page.key}:verified`)
+              : !read(page.key) && !read(`${page.key}:verified`))));
+        const sameHold = (prior) => prior?.status === 'blocked' && prior.issue === result.issue && prior.endpoint === result.endpoint &&
+          ['pr', 'headSha', 'baseSha', 'reviewUrl', 'blocker'].every((field) => prior[field] === result[field]) &&
+          digest(prior.repairs ?? null) === digest(result.repairs ?? null) && onlyInspection(prior.correctionDispatches) &&
+          prior.heldCorrections?.disposition === 'inspect' &&
+          digest(prior.heldCorrections.findings ?? null) === digest(held?.findings ?? null);
+        const provesLegacyRejection = (prior) => {
+          const count = prior.correctionDispatches.verification;
+          const failure = prior.heldCorrections?.inspectionFailure;
+          if (!Number.isSafeInteger(count) || count <= 0 || count > failedPage + 1 ||
+              !failure || (failure.page ?? 1) !== failedPage + 1) return false;
+          return failure.reason === 'incomplete finding coverage' ||
+            (pages[failedPage].ids.includes(failure.id) && ['missing or duplicate finding ID',
+              'invalid pinned source anchor', 'source anchor did not match pinned Git evidence'].includes(failure.reason));
+        };
+        let legacyOrigin;
+        if (coversLegacyAttempt && dispatches.verification === 0 && held && !held.inspectionFailure) {
+          for (const predecessor of (record.attempts ?? []).slice(0, -1).reverse()) {
+            const previous = await readNative(active, predecessor);
+            if (!terminal(previous) || previous.result?.runId !== previous.runId || !sameHold(previous.result)) break;
+            if (previous.result.correctionDispatches.verification !== 0 || previous.result.heldCorrections.inspectionFailure) {
+              if (provesLegacyRejection(previous.result)) legacyOrigin = previous.runId;
+              break;
+            }
+          }
+        } else if (coversLegacyAttempt && provesLegacyRejection(result)) legacyOrigin = current.runId;
+        const settledAttempt = legacyOrigin || legacyIntent && !selection.pageSize && !held?.inspectionFailure && dispatches.verification === 1;
         if (mixed) claimKind = 'mixed-review-repair';
         else if (settledAttempt) claimKind = 'settled-inspection';
         else if (selection?.pageSize) claimKind = 'paged-inspection';
@@ -648,13 +684,23 @@ export function createBatchController({ session, journal, realityFactory, prepar
           ids && held?.disposition === 'inspect' && Array.isArray(held.findings) &&
           digest(gate.groups.flatMap(({ findings }) => findings.map(({ id }) => id))) === digest(held.findings.map(({ id }) => id)) &&
           result.blocker === `Correction inspect: ${ids.map((id) => `${id}: missing verified classification.`).join(' ')}` &&
-          (!attempt || settledAttempt) && !journal.read(automaticRecoveryKey(item, claimKind)),
+          (!key || !read(inspectionProtocolKey(key))) && (!attempt || settledAttempt) &&
+          !journal.read(automaticRecoveryKey(item, claimKind)),
         'The legacy inspection hold does not match a safely recoverable sealed published review.');
         const io = realityFactory({ ...batch, ...active.scope });
+        if (legacyOrigin) {
+          const local = await io.worktreeState({ ...active.scope, baseSha: candidate.baseSha, includeDirtyContent: true, signal });
+          requireEvidence(currentBase === candidate.baseSha && local.branch === active.scope.branch && local.headSha === candidate.headSha &&
+            !local.dirtyFiles.length && !local.conflictFiles.length && !local.mergeHead,
+          'The exact target or clean checkout changed before settled correction inspection recovery.');
+          requireEvidence(await matchesReviewPatch(io, active.scope.worktree, panel, signal),
+          'The exact patch changed before settled correction inspection recovery.');
+        }
         requireEvidence(await io.verifyPublication({ kind: 'review', number: result.pr, headSha: result.headSha,
           ref: review.publication, signal }), 'The original held review publication could not be verified.');
         witness = { panel: digest(panel), review: digest(review.publication), ...selection,
-          ...(settledAttempt && { inspection: digest(binding) }) };
+          ...(settledAttempt && { inspection: digest(binding) }),
+          ...(legacyOrigin && { coverage: { candidate, origin: legacyOrigin } }) };
       } else if (['publication-read', 'focused-repair'].includes(automaticKind)) {
         const io = realityFactory({ ...batch, ...active.scope });
         const local = await io.worktreeState({ ...active.scope, baseSha: result.baseSha, includeDirtyContent: true, signal });

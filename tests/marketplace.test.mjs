@@ -114,6 +114,55 @@ test('packaged Factory still advertises its main routing choices', () => {
   }
 });
 
+function prototypeContract() {
+  return readFileSync(join(root, 'skills', 'prototype', 'SKILL.md'), 'utf8').replace(/\s+/g, ' ');
+}
+
+test('prototype catalog advertises an app-faithful offline HTML experiment, including static views', () => {
+  const { description } = readSkillInventory(root).find(({ name }) => name === 'prototype');
+  const readme = readFileSync(join(root, 'README.md'), 'utf8');
+  const row = readme.split(/\r?\n/).find((line) => line.startsWith('| [prototype](')) ?? '';
+  for (const entry of [description, row]) {
+    assert.match(entry, /app-faithful.*offline HTML/);
+    assert.match(entry, /static.*click-through.*fixture-backed/);
+    assert.match(entry, /one product assumption/);
+  }
+});
+
+test('prototype resolves the issue and learns the target and its templates before building', () => {
+  const text = prototypeContract();
+  assert.match(text, /first resolve the canonical issue ID.*If the issue ID is unresolved, stop before authoring the repository artifact.*Before building, inspect the target application's structure.*`prototypes\/<issue-id>\/index\.html` as the primary entry point/);
+  assert.match(text, /inspect the target application's structure:.*pages or views.*platform shell.*components.*design tokens.*icons.*navigation.*content conventions.*framework conventions\. Trace representative flows and states/);
+  assert.match(text, /Use existing prototypes as examples\..*prototype template in project guidance and repository files.*If a template exists, use it as the starting point\. Do not assume a fixed template filename/);
+  assert.match(text, /When live access is both available and authorized, capture relevant native screens and compare the rendered prototype against them before claiming visual or UX parity\. Record the source and scope/);
+  assert.match(text, /If live capture is unavailable or not authorized, use accessible repository source and existing prototypes as fallback evidence\. Disclose that limitation and leave native parity unverified/);
+  assert.match(text, /Do not invent missing navigation, controls, states or hierarchy/);
+});
+
+test('prototype opens offline with shared local assets and optional review links', () => {
+  const text = prototypeContract();
+  assert.match(text, /`<issue-id>` set to the canonical issue ID.*self-contained HTML with CSS and JavaScript as needed\..*must work offline by opening `index\.html` directly/);
+  assert.match(text, /HTML-only does not mean one physical file\. Use repository-local CSS, JavaScript, icons and fixtures; reuse the shell, theme tokens, icons and components across related entry points/);
+  assert.match(text, /Do not require a build, CDN, external runtime or network service\. Do not add application dependencies, run the production framework or route the prototype through production entry points/);
+  assert.match(text, /observed shell and interaction model, whether web, Windows, CLI or another product surface/);
+  assert.match(text, /least fidelity that answers the question: a static representation.*a linear click-through or richer fixture-backed interactions/);
+  assert.match(text, /optionally use stable URL parameters to open relevant states, views, modals or themes without a server or external state/);
+});
+
+test('prototype verifies the relevant experience and keeps its labels and evidence bounded', () => {
+  const text = prototypeContract();
+  assert.match(text, /Test \*\*one named assumption\*\*.*Start only on explicit prototype\/mockup\/experiment intent/);
+  assert.match(text, /visible \*\*Prototype\*\* label throughout\. Label fixture data, simulated actions, missing functionality and out-of-scope behavior where they appear/);
+  assert.match(text, /do not call production APIs or create production side effects/);
+  assert.match(text, /Never present stubbed login, saving, payments, API responses or generated output as production behavior/);
+  assert.match(text, /interactive prototype, exercise the central flow, affected states and relevant keyboard interactions\. For a static prototype, verify the rendered target state instead of adding fake interactions/);
+  assert.match(text, /Check relevant light and dark themes and narrow layouts/);
+  assert.match(text, /Capture and inspect relevant screenshots of the current artifact\. Screenshots do not replace behavioral verification\. Reconcile any disagreement between source and screenshots; never present a stale capture as current evidence/);
+  assert.match(text, /Return \*\*supported\*\*, \*\*not supported\*\* or \*\*insufficient evidence\*\*/);
+  assert.match(text, /`purpose: "prototype"`.*Prototype evidence establishes neither production acceptance nor delivery readiness\..*never satisfy ship's delivery-proof gate/);
+  assert.match(text, /do not start it or ship\/merge\/deploy automatically/);
+});
+
 test('all native catalogs resolve the same toolkit and discover bundled skills', () => {
   const result = validateMarketplace(root);
   assert(result.skills.includes('init'));

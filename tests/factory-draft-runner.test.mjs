@@ -15,7 +15,7 @@ import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-r
 import { phaseStartFailure, phaseResultFailure, workerStartFailure } from '../com.github.copilot/extensions/factory-draft-runner/phase-start.mjs';
 import { scopeAtBase } from '../com.github.copilot/extensions/factory-draft-runner/private-base.mjs';
 import { describeProgress, formatOverview, localTimestamp } from '../com.github.copilot/extensions/factory-draft-runner/progress.mjs';
-import { issueKey, runFactory } from '../com.github.copilot/extensions/factory-draft-runner/runner.mjs';
+import { issueKey, repairIdentity, runFactory } from '../com.github.copilot/extensions/factory-draft-runner/runner.mjs';
 import { batchItemId, bindBatch } from '../com.github.copilot/extensions/factory-draft-runner/batch.mjs';
 import { readDeliveryPolicy } from '../skills/factory/scripts/delivery-policy.mjs';
 import { reviewPanelPolicy } from '../skills/factory/scripts/review-panel.mjs';
@@ -902,6 +902,7 @@ test('agentic runner requires explicit re-review disposition before proof', asyn
 });
 
 test('agentic runner keeps distinct co-grouped repairs and follows explicit open finding links', async (t) => {
+  let originalId;
   const h = await harness(t, { agentic: true, loop: true, panel: true, observePanelCapacity: true,
     decideAction: (snapshot) => ({ snapshot: snapshot.fingerprint, action: snapshot.actions[0].id,
       reason: 'Repair the first defect.', evidenceNeeded: 'Independent re-review.' }),
@@ -911,6 +912,7 @@ test('agentic runner keeps distinct co-grouped repairs and follows explicit open
         return { ...receipt, finding: subject.lens.id === 'architecture' ? panelFinding : second };
       if (subject.attempt.endsWith(':re-review-2') && subject.lens.id === 'engineering') {
         const prior = subject.priorFindings.find(({ correction }) => correction === second.correction);
+        originalId = prior.id;
         return { ...receipt, finding: { ...second, invariant: 'A refined name for the same second invariant', trigger: 'Updated trigger' },
           replacesFindingId: prior.id, dispositions: [{ id: prior.id, state: 'open', evidence: 'Still affects this candidate.' }] };
       }
@@ -925,7 +927,14 @@ test('agentic runner keeps distinct co-grouped repairs and follows explicit open
   const repairs = h.calls.filter(({ attempt }) => attempt.phase === 'correct');
   assert.deepEqual(repairs.map(({ attempt }) => attempt.inputs.correction.feedback.correction),
     [panelFinding.correction, 'Repair the second defect.']);
+  const replacement = repairIdentity(repairs[1].attempt.inputs.correction.feedback);
+  assert.notEqual(replacement, originalId);
+  const revised = h.calls.find(({ attempt }) => attempt.phase === 'publish-re-review' && attempt.attemptId.endsWith('-2'));
+  assert.equal(revised.attempt.inputs['re-review'].findingLinks[replacement], originalId);
   assert.equal(h.keys('native-run:finding-disposition:2:').length, 1);
+  const corrected = h.calls.find(({ attempt }) => attempt.phase === 'publish-re-review' && attempt.attemptId.endsWith('-3'));
+  assert.match(corrected.attempt.inputs['re-review'].panel.body, new RegExp(`${originalId.slice(0, 12)} resolved`));
+  assert.deepEqual(h.keys('native-run:finding-disposition:3:'), [`native-run:finding-disposition:3:${originalId}`]);
 });
 
 test('agentic runner preserves correction groups when reviewers reuse a prior cause label', async (t) => {
@@ -1170,7 +1179,9 @@ test('agentic runner selectively recovers one settled review lens and preserves 
       observeLens: scenario === 'native-unavailable' ? undefined : async (_session, { subject, observed }) => ({
         ...observed, complete: scenario !== 'unknown', readOnly: true, identity: 'c'.repeat(64),
         ...(scenario === 'recover' ? { reply: { version: 1, binding: subject.binding, candidate: subject.candidate,
-          lens: subject.lens.id, summary: 'Recovered exact native review.' } } : { unusable: true }),
+          lens: subject.lens.id, summary: 'Recovered exact native review.', verdict: 'clean',
+          coverage: 'Traced the recovered ownership evidence.', assessment: 'The native worker held the read-only scope.',
+          checks: 'Recovery fixture verified ownership.' } } : { unusable: true }),
         ...(scenario === 'substantive-hold' ? { reply: { status: 'blocked' } } : {}),
       }),
       decideAction(snapshot) {
