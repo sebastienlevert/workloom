@@ -32,7 +32,7 @@ import { correctedInspectionKey, inspectClassifications, inspectionBinding, insp
 import { verifiedTestExecution } from './evidence.mjs';
 import { historicalReview, preparedReview, publicReviewVersion, renderPublicReview, reviewIntentKey, reviewIntentPrefix as candidateReviewIntentPrefix,
   reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
-import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
+import { candidateEvidenceVersion, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
 import { createReality, PlanDiscoveryError } from './reality.mjs';
 import { sanitizeText, sourceWorkerDiagnostic } from './sanitize.mjs';
 import { safeReviewDetail, validationForReview } from './review-evidence.mjs';
@@ -78,19 +78,6 @@ function reviewHold(panel, bytes, limit, missing) {
     ? `limit: ${limit}. Split the change or arrange a complete independent review within the evidence limits, then retry.`
     : `required: ${limit}.`;
   return new CandidateHold(`Complete ${panel.mode} patch review held (from ${panel.fromSha}, head ${panel.headSha}, base ${panel.baseSha}; ${bytes} measured patch bytes): missing ${missing}; ${bound}`);
-}
-
-function indexedCandidate(diff, fromSha, headSha) {
-  assert(diff.evidenceVersion === candidateEvidenceVersion && diff.fromSha === fromSha && diff.headSha === headSha,
-    'Candidate patch is not bound to the requested revisions and evidence format.');
-  const { bytes, hash, inventoryBytes, inventoryHash } = diff;
-  assert(Number.isSafeInteger(bytes) && bytes >= 0 && exactDigest(hash) &&
-    Number.isSafeInteger(inventoryBytes) && inventoryBytes >= 0 && exactDigest(inventoryHash),
-  'Candidate patch or inventory lacks complete byte measurements.');
-  const sections = diff.sections ?? (bytes ? sectionPatch(Buffer.from(diff.patch), hash, { legacy: false }) : []);
-  assert(bytes ? verifySections({ sections, bytes, hash }, { legacy: false })
-    : hash === byteHash(Buffer.alloc(0)), 'Candidate patch did not reconstruct exactly.');
-  return { sections, ...candidateIndex({ diff, sections }) };
 }
 
 function boundCandidateResult(raw, classificationRequired) {
