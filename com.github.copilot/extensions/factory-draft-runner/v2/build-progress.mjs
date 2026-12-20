@@ -79,7 +79,7 @@ function progressStatus(sample, last) {
 }
 
 // This observer belongs to the live dispatch, not to a durable write claim or a status/resume call.
-export function observeBuildProgress({ ctx, label, startedAt, now, resetFenced, report,
+export function observeBuildProgress({ ctx, label, startedAt, now, resetFenced, report, observeUsage,
   timers = { set: setTimeout, clear: clearTimeout } }) {
   const { session, runId, signal } = ctx;
   let timer, stopped = false;
@@ -148,6 +148,7 @@ export function observeBuildProgress({ ctx, label, startedAt, now, resetFenced, 
       const detail = await readDetail();
       if (!ownsDispatch()) return;
       const active = currentWorker(detail);
+      if (active) observeUsage?.(detail);
       if (!ownsDispatch() || now() < start + intervalMs) return;
       let sample;
       if (active) {
@@ -156,6 +157,7 @@ export function observeBuildProgress({ ctx, label, startedAt, now, resetFenced, 
         const confirmed = await readDetail();
         if (!ownsDispatch()) return;
         if (!currentWorker(confirmed)) sample = undefined;
+        else observeUsage?.(confirmed);
       }
       const clock = now();
       const interval = Math.floor((clock - start) / intervalMs);

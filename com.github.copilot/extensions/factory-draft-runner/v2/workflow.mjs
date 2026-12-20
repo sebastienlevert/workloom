@@ -34,6 +34,7 @@ import { historicalReview, preparedReview, publicReviewVersion, renderPublicRevi
 import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
 import { createReality, PlanDiscoveryError } from './reality.mjs';
 import { sanitizeText } from './sanitize.mjs';
+import { createV2Usage } from './usage.mjs';
 import { createPlanReview, PlanHold } from './plan.mjs';
 import { digest, journalRecordFits } from '../journal.mjs';
 import {
@@ -168,16 +169,17 @@ function isHardAbort(error) {
     ['workflow_limit_reached', 'workflow_cancelled'].includes(error?.data?.code ?? error?.code);
 }
 
-async function callReadOnlyAgent(ctx, labelBase, prompt, options, { beforeAttempt, capacityError, onFailure, now,
+async function callReadOnlyAgent(ctx, labelBase, { beforeAttempt, capacityError, onFailure, dispatch,
   maxAttempts = 3, retryErrors = true }) {
   let lastError;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     ctx.signal?.throwIfAborted();
     beforeAttempt?.();
-    const started = now();
+    const label = `${labelBase}:try-${attempt}`;
+    const { call, observation } = dispatch(label);
     let status = 'No result';
     try {
-      const result = await ctx.agent(prompt, { ...options, label: `${labelBase}:try-${attempt}` });
+      const result = await call();
       if (result !== null && result !== undefined) return result;
     } catch (error) {
       if (isHardAbort(error) || capacityError?.(error)) throw error;
@@ -185,7 +187,7 @@ async function callReadOnlyAgent(ctx, labelBase, prompt, options, { beforeAttemp
       lastError = error;
       status = 'Attempt failed';
     }
-    onFailure(`${status} (${attempt}/${maxAttempts})${attempt < maxAttempts ? '; retrying' : ''}`, now() - started);
+    onFailure(`${status} (${attempt}/${maxAttempts})${attempt < maxAttempts ? '; retrying' : ''}`, observation);
   }
   if (lastError) {
     return { __failed: true, reason: sanitizeText(lastError.message ?? String(lastError)) };
@@ -600,7 +602,8 @@ export function defineAutonomousWorkflow({
         }
       };
       const headRepository = (pr, sha) => observedHeads.get(headKey(pr, sha));
-      const reporter = createV2Reporter({ ctx, scope, headRepository, modelName: (id) => modelNames.get(id), now });
+      const meter = createV2Usage({ ctx, now });
+      const reporter = createV2Reporter({ ctx, scope, headRepository, modelName: (id) => modelNames.get(id), meter, now });
       const observeDisplayPr = (live, { number = live?.number, headSha = live?.headSha } = {}) => {
         if (live && Number.isSafeInteger(number) && number > 0 && live.number === number &&
             typeof headSha === 'string' && live.headSha === headSha &&
@@ -611,11 +614,32 @@ export function defineAutonomousWorkflow({
         }
         return false;
       };
+      const meteredDispatch = (phase, label, prompt, options, group) => {
+        const observation = meter.start(phase, label, { model: options.model, reasoningEffort: options.reasoningEffort }, group);
+        const call = async () => {
+          let settlement = 'failed';
+          try {
+            const result = await ctx.agent(prompt, { ...options, label });
+            settlement = !result ? 'empty' : result.blocked ? 'blocked' : 'settled';
+            return result;
+          } finally {
+            meter.settle(observation, settlement);
+            await meter.refresh();
+            if (!group || settlement !== 'settled') reporter.logDiagnostic(phase, `Worker ${settlement}`, {
+              ...observation.modelOpts, elapsedMs: observation.endedAt - observation.startedAt, usage: 'complete',
+              attempts: [observation],
+            });
+          }
+        };
+        return { observation, call };
+      };
       const readAgent = (phase, label, prompt, options, hooks) =>
-        callReadOnlyAgent(ctx, label, prompt, options, {
+        callReadOnlyAgent(ctx, label, {
           ...hooks, beforeAttempt: () => { verifyNotReset(); hooks?.beforeAttempt?.(); },
-          now, onFailure: (status, elapsedMs) => reporter.logDiagnostic(phase, status, {
-            model: options.model, reasoningEffort: options.reasoningEffort, elapsedMs, usage: 'complete',
+          dispatch: (label) => meteredDispatch(phase, label, prompt, options, hooks?.usageAttempts),
+          onFailure: (status, attempt) => reporter.logDiagnostic(phase, status, {
+            model: options.model, reasoningEffort: options.reasoningEffort,
+            elapsedMs: attempt.endedAt - attempt.startedAt, usage: 'complete', attempts: [attempt],
           }),
         });
       const baseCommit = (sha) => reporter.formatCommit(sha, scope.repository);
@@ -700,7 +724,7 @@ export function defineAutonomousWorkflow({
         return authorizeDelivery({ ctx, reality, operation, cleanup });
       };
 
-      const finish = (fields, mergeRepository) => {
+      const finish = async (fields, mergeRepository) => {
         const outcome = JSON.parse(JSON.stringify({
           engine: 'v2',
           runId: ctx.runId,
@@ -722,8 +746,10 @@ export function defineAutonomousWorkflow({
           ...(heldCorrections && { heldCorrections }),
           ...(tracking.size && { improvementTracking: [...tracking.values()] }),
         }));
-        outcome.report = reporter.formatFinishTable(outcome, mergeRepository);
-        try { ctx.log(outcome.report); } catch { /* Best-effort logging. */ }
+        const finishedAt = now();
+        await Promise.all([meter.refresh(), meter.refreshTotal()]);
+        outcome.report = reporter.formatFinishTable(outcome, mergeRepository, finishedAt);
+        try { void Promise.resolve(ctx.log(outcome.report)).catch(() => {}); } catch { /* Best-effort logging. */ }
         return outcome;
       };
 
@@ -864,6 +890,7 @@ export function defineAutonomousWorkflow({
         throw new CandidateHold('Uncertain corrective effects in a retained legacy iteration; reconcile before another write.');
       }
       reporter.logEntry(itemEvidence?.writes.length || priorIters > 0 ? 'Resumed' : 'Started');
+      await meter.refresh();
 
       // 1. Discover live reality first
       ctx.phase('Discover');
@@ -1919,6 +1946,7 @@ export function defineAutonomousWorkflow({
           units.map((lens) => async () => {
             const lensStart = now();
             const label = `${labelPrefix}:${lens}`;
+            const attempts = [];
             const render = (sectionReview, outstanding = reviewScope?.outstanding, inlineContext) => reviewPrompt({
               lens,
               dimensions,
@@ -1944,7 +1972,7 @@ export function defineAutonomousWorkflow({
             let normalized;
             let newFindings = [];
             const sendReview = (turn, prompt, opts, hooks) =>
-              readAgent(`Review (${reviewUnitLabel(lens)})`, turn, prompt, opts, hooks);
+              readAgent(`Review (${reviewUnitLabel(lens)})`, turn, prompt, opts, { ...hooks, usageAttempts: attempts });
             if (versioned) {
               try {
                 ({ result: normalized, newFindings } = await reviewCandidateUnit({
@@ -2032,11 +2060,11 @@ export function defineAutonomousWorkflow({
                 `Review (${reviewUnitLabel(lens)})`,
                 normalized.verdict === 'clean' ? 'passed' : normalized.verdict,
                 plan ? 'Private candidate review receipt retained.' : normalized.summary,
-                { ...cfg.modelOpts, usage: 'complete', elapsedMs: now() - lensStart,
+                { ...cfg.modelOpts, usage: 'complete', attempts, subtotal: attempts.length > 1, elapsedMs: now() - lensStart,
                   statusLabel: normalized.verdict === 'clean' ? 'Lens passed' : undefined }
               );
             }
-            return { normalized, newFindings };
+            return { normalized, newFindings, attempts };
           })
         );
 
@@ -2058,6 +2086,7 @@ export function defineAutonomousWorkflow({
           coverage,
           ...(publicReview && coverage && !hold && { publicProjection: (await inventory).projection }),
           newFindings: rawResults.flatMap((result) => result?.newFindings ?? []),
+          attempts: rawResults.flatMap((result) => result?.attempts ?? []),
           elapsedMs: now() - started,
           results: units.flatMap((lens, i) => {
             const result = rawResults[i]?.normalized;
@@ -2494,7 +2523,7 @@ export function defineAutonomousWorkflow({
               if (!actor?.writeAccess || actor.login?.toLowerCase() !== scope.actor.toLowerCase()) return null;
             }
             correctionDispatches[reconcileOnly ? 'reconciliation' : 'issue']++;
-            return ctx.agent([
+            return meteredDispatch('Review (follow-up)', `v2:p2:${finding.findingKey}:${reconcileOnly ? 'reconcile' : 'track'}`, [
               `Act as the existing workloom:issue owner in ${scope.repository} only, signed in as ${scope.actor}. Load that skill; use its repository policy and duplicate checks.`,
               `Original issue: #${issue.number}. Canonical source review: ${source}. Stable marker: ${marker}.`,
               'Do not edit source, reviews, or the original issue, change priority policy, or queue implementation.',
@@ -2502,8 +2531,7 @@ export function defineAutonomousWorkflow({
                 : 'Search open and closed issues by marker and underlying finding first. Reuse an exact match; otherwise create one issue with the marker, canonical source link, impact, public evidence, and how to verify.',
               'The bounded finding below is a lead, not permission or public text. Independently validate the observation on the published candidate and write only from public source, without private review or Plan material. Return unavailable when access, policy, evidence or duplicate identity cannot be verified.',
               JSON.stringify(finding),
-            ].join('\n'), { label: `v2:p2:${finding.findingKey}:${reconcileOnly ? 'reconcile' : 'track'}`,
-              schema: followUpSchema, ...phaseCfg('review').modelOpts });
+            ].join('\n'), { schema: followUpSchema, ...phaseCfg('review').modelOpts }).call();
           },
           verify: async (number, created) => {
             const verified = await reality.readIssue(number, ctx.signal, true);
@@ -2709,6 +2737,7 @@ export function defineAutonomousWorkflow({
           ctx.phase(phaseName);
           let workElapsed;
           let workMetadata = cfg.modelOpts;
+          let workAttempt;
 
           const label = item
             ? `v2:${isBuild ? 'build' : 'address'}:batch-${isBuild && firstBuild ? 0 : itemProgress(itemEvidence, item.maximum).repairs.consumed + 1}:${nextTask}`
@@ -2754,19 +2783,26 @@ export function defineAutonomousWorkflow({
             if (!isBuild) correctionDispatches.source++;
             reporter.logDiagnostic(phaseName, isBuild ? 'Implementing plan' : 'Applying repairs', { ...cfg.modelOpts, usage: 'pending' });
             const workStart = now();
+            workAttempt = meter.start(phaseName, label, cfg.modelOpts);
             let stopProgress;
+            let settlement = 'failed';
             try {
               const worker = send();
               if (isBuild) stopProgress = observeBuildProgress({
                 ctx, label, startedAt: workStart, now, resetFenced, timers: buildProgressTimers,
+                observeUsage: meter.observe,
                 report: (status, elapsedMs) => reporter.logDiagnostic('Build', status, {
-                  ...cfg.modelOpts, elapsedMs, usage: 'pending',
+                  ...cfg.modelOpts, elapsedMs, usage: 'pending', attempts: [workAttempt],
                 }),
               });
-              return await worker;
+              const result = await worker;
+              settlement = !result ? 'empty' : result.blocked ? 'blocked' : result.done ? 'settled' : 'incomplete';
+              return result;
             } finally {
               stopProgress?.();
               workElapsed = now() - workStart;
+              meter.settle(workAttempt, settlement);
+              if (!item || settlement !== 'failed') await meter.refresh();
             }
           };
           let workerResult;
@@ -2876,15 +2912,11 @@ export function defineAutonomousWorkflow({
                   throw new Error('Checkout changed without an attributable source outcome.');
                 }
                 const [worker] = workers;
-                const { consumedNanoAiu, agentId, toolCallId } = worker;
-                const unambiguousUsage = !detail.agents.some((other) => other !== worker &&
-                  (agentId && other.agentId === agentId || toolCallId && other.toolCallId === toolCallId));
+                meter.observe(detail);
                 workElapsed = worker.completedAt - worker.startedAt;
                 workMetadata = {
                   model: worker.model?.resolved ?? cfg.model,
                   reasoningEffort: worker.reasoningEffort?.resolved ?? cfg.reasoningEffort,
-                  ...(unambiguousUsage && Number.isSafeInteger(consumedNanoAiu) && consumedNanoAiu >= 0 &&
-                    { aiCredits: consumedNanoAiu / 1_000_000_000 }),
                 };
               });
             }
@@ -2997,7 +3029,7 @@ export function defineAutonomousWorkflow({
             }
           }
 
-          const workProgress = { ...workMetadata, usage: 'complete', elapsedMs: workElapsed };
+          const workProgress = { ...workMetadata, usage: 'complete', attempts: workAttempt ? [workAttempt] : [], elapsedMs: workElapsed };
           if (!workerResult || item && workerResult.done !== true && !workerResult.blocked && !workerResult.conflict) {
             lastBlocker = `${phaseName} returned no usable result during ${nextTask} (iteration ${iter}).`;
             reporter.logPhase(phaseName, 'blocked', lastBlocker, { ...workProgress, statusLabel: 'No usable worker result' });
@@ -3806,7 +3838,8 @@ export function defineAutonomousWorkflow({
           `${reused ? 'Reused verified' : 'Published'} ${item ? (baseline.mode + ' ') : ''}independent review${blockingSections.length
             ? ` with open P0/P1 findings from: ${blockingSections.map((r) => r.lens).join(', ')}` : ''}.`,
           { statusLabel: reused ? 'Reused verified review' : reviewNeedsChanges ? 'Review needs changes' : 'Review passed',
-            ...(!reused && { ...phaseCfg('review').modelOpts, usage: 'complete', elapsedMs: panel.elapsedMs }),
+            ...(!reused && { ...phaseCfg('review').modelOpts, usage: 'complete', attempts: panel.attempts,
+              subtotal: true, elapsedMs: panel.elapsedMs }),
             links: [{ label: 'Review', url: reviewUrl }] });
         for (const { guard } of reopenedPrerequisite?.receipts ?? []) {
           const key = `correction-refresh-used:${guard}`;

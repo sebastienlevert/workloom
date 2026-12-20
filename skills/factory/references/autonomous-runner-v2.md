@@ -641,12 +641,21 @@ checkout and repository write preflights still apply where required.
   level is not known; `—` means no model metadata applies or no elapsed time was
   measured for the event. Elapsed time uses `m:ss` or `h:mm:ss`. Credits are
   measured, not estimated: `Pending AIC`, `Unavailable AIC`, and `No model call`
-  are distinct from measured `0 AIC`.
+  are distinct from measured `0 AIC`. Usage comes from the exact native run
+  and agent calls, including retries, failed attempts, and retained same-run
+  attempts on resume. Reusing an existing receipt does not charge it again.
+  Active measurements are labeled `so far` until the native call settles.
   While Build is active, the host session also gets a live-only update every
   five minutes of Builder time. Updates distinguish verified tool completions
   from current activity; a finished command does not mean tests passed. If no
   new work can be verified, the update says so. Updates stop when the attempt
   leaves Build; resume does not replay missed intervals. Address is unchanged.
+  The final phase summary shows per-attempt usage and labels partial or grouped
+  subtotals. Review panel subtotals overlap their lenses, so the total never
+  adds both. The inclusive native run total takes precedence; when unavailable,
+  the total is a partial sum of disjoint measured attempts, or `Unavailable` if
+  none were measured. Breakdown coverage is reported separately as of the
+  observation. Missing or delayed usage does not change delivery.
   Details and verified GitHub links remain in the final phase summary and the
   existing status surfaces. The summary links verified commits to exact
   revisions, using the fork repository for a verified fork head. Local or

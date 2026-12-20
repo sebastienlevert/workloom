@@ -29,6 +29,7 @@ import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageW
   from '../com.github.copilot/extensions/factory-draft-runner/v2/candidate-store.mjs';
 import { defineAutonomousWorkflow as currentWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
 import { createV2Reporter } from '../com.github.copilot/extensions/factory-draft-runner/v2/progress.mjs';
+import { createV2Usage } from '../com.github.copilot/extensions/factory-draft-runner/v2/usage.mjs';
 import { PlanHold } from '../com.github.copilot/extensions/factory-draft-runner/v2/plan.mjs';
 import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
 import { publicReviewPaths, publicReviewVersion } from '../com.github.copilot/extensions/factory-draft-runner/v2/review-publication.mjs';
@@ -1085,7 +1086,7 @@ function liveEvents(logs, report, issue = 42) {
     assert.ok(fields.slice(2, 6).every(Boolean));
     assert.ok([...fields[3]].length <= 48, line);
     assert.match(fields[6], /^(—|(?:\d+:)?\d+:\d\d)$/);
-    assert.match(fields[7], /^(Pending AIC|Unavailable AIC|No model call|\d+(?:\.\d+)?(?:e[+-]\d+)? AIC) \|$/);
+    assert.match(fields[7], /^(Pending AIC|Unavailable AIC|No model call|\d+(?:\.\d+)?(?:e[+-]\d+)? AIC(?: \((?:partial|so far|subtotal)(?:, (?:so far|subtotal))*\))?) \|$/);
     assert.doesNotMatch(line, /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
     return fields.slice(1);
   });
@@ -1239,6 +1240,116 @@ test('v2 happy path: private Plan, compact logs through a retry, and verified dr
   assert.ok(mismatchEvents.every(([pr]) => pr !== 'PR #999'));
 });
 
+test('#190 reconciles v2 progress and totals with the exact native attempts', async () => {
+  async function run(mode) {
+    let clock = progressTime;
+    const calls = [], agents = [];
+    const { state, realityFactory } = makeFakeReality({
+      runValidation: ({ headSha }) => headSha === HEAD_SHA_1
+        ? { ok: false, failedCommand: 'npm test', outputTail: 'Regression', passed: ['git diff --check'] }
+        : { ok: true, passed: ['git diff --check', 'npm test'] },
+    });
+    const wf = defineAutonomousWorkflow({ now: () => clock, realityFactory, sleep: async () => {} });
+    const { ctx, logs } = makeFakeContext({
+      scope: makeScope({ endpoint: 'draft', baseSha: INPUT_SHA }), reviewLenses: ['architecture', 'security'],
+    }, async (_prompt, { label }) => {
+      calls.push(label);
+      const failed = label === 'v2:plan:r1:try-1';
+      const architecture = label.includes(':architecture:');
+      const credits = label.startsWith('v2:plan:') ? failed ? 1.25 : 2.5
+        : label.startsWith('v2:plan-review:') ? architecture ? 0 : undefined
+        : label.startsWith('v2:build:') ? 4 : label.startsWith('v2:address:') ? 5 : architecture ? 6 : 7;
+      const agent = {
+        runId: ctx.runId, attempt: 1, label, agentId: `a${calls.length}`, toolCallId: `t${calls.length}`,
+        startedAt: clock++, completedAt: clock, status: failed ? 'failed' : 'completed',
+        ...(credits !== undefined && { consumedNanoAiu: credits * 1_000_000_000 }),
+      };
+      agents.push(agent, { ...agent }, { ...agent, runId: 'unrelated', consumedNanoAiu: 500_000_000_000 });
+      if (failed) throw new Error('Failed but metered planner attempt');
+      if (label.startsWith('v2:plan:')) return { plan: '## Plan\nEdit `src/index.mjs`.', blocked: false, reason: '' };
+      if (/^v2:(?:build|address):/.test(label)) {
+        state.headSha = label.startsWith('v2:build:') ? HEAD_SHA_1 : HEAD_SHA_2;
+        state.commitsAhead++;
+        return { done: true, summary: 'Updated and committed.', blocked: false };
+      }
+      return cleanReview();
+    });
+    ctx.session = { workflow: {
+      async getRunDetail() {
+        if (mode === 'rejected') throw new Error('Native metering unavailable');
+        if (mode === 'hung') return new Promise(() => {});
+        return { runId: ctx.runId, attempt: 1, agents: [...agents] };
+      },
+      async getRun() {
+        if (mode === 'inclusive') return { runId: ctx.runId, attempt: 1, consumed: { nanoAiu: 30_125_000_000 } };
+        return { runId: 'unrelated', attempt: 1, consumed: { nanoAiu: 500_000_000_000 } };
+      },
+    } };
+    const out = await wf.run(ctx);
+    assert.equal(out.status, 'verified-draft', out.blocker);
+    assert.equal(out.headSha, HEAD_SHA_2);
+    return { calls, out, events: liveEvents(logs, out.report) };
+  }
+
+  const { calls, out, events } = await run('inclusive');
+  for (const [phase, status, usage] of [
+    ['Plan', 'Attempt failed (1/3); retrying', '1.25 AIC'],
+    ['Plan', 'Plan drafted', '3.75 AIC (subtotal)'],
+    ['Review (plan: architecture)', 'Plan lens passed', '0 AIC'],
+    ['Build', 'Build completed', '4 AIC'],
+    ['Address (fix-tests)', 'Repairs completed', '5 AIC'],
+    ['Review (architecture)', 'Lens passed', '6 AIC'],
+    ['Review (security)', 'Lens passed', '7 AIC'],
+    ['Review', 'Review passed', '13 AIC (subtotal)'],
+  ]) {
+    assert.ok(events.some(([, p, s, , , , aic]) => p === phase && s === status && aic === `${usage} |`),
+      `${phase} ${status} should report ${usage}; got ${events.filter(([, p]) => p === phase).map((row) => row.join(' | '))}`);
+  }
+  assert.match(out.report, /\| Plan \| Failed \|[^|]*\|[^|]*\| 1\.25 \|/);
+  assert.match(out.report, /\| Plan \| Settled \|[^|]*\|[^|]*\| 2\.5 \|/);
+  assert.match(out.report, /\| Review \(plan: architecture\) \| Clean \|[^|]*\|[^|]*\| 0 \|/);
+  assert.match(out.report, /\| Review \(plan: security\) \| Clean \|[^|]*\|[^|]*\| Unavailable \|/);
+  assert.match(out.report, /\| Test \| Passed \|[^|]*\|[^|]*\| No model call \|/);
+  assert.match(out.report, /\| Address \(fix-tests\) \| Passed \|[^|]*\|[^|]*\| 5 \|/);
+  assert.match(out.report, /\| Review \(architecture\) \| Passed \|[^|]*\|[^|]*\| 6 \|/);
+  assert.match(out.report, /\| Review \(security\) \| Passed \|[^|]*\|[^|]*\| 7 \|/);
+  assert.match(out.report, /Breakdown: 7\/8 .* \| 30\.125 \(native total\) \|/);
+  const fallback = await run('partial');
+  assert.match(fallback.out.report, /Breakdown: 7\/8 .* \| 25\.75 \(partial\) \|/);
+  for (const mode of ['rejected', 'hung']) {
+    const unavailable = await run(mode);
+    assert.deepEqual(unavailable.calls, calls);
+    assert.match(unavailable.out.report, /Breakdown: 0\/8 .* \| Unavailable \|/);
+  }
+});
+
+test('#190 resumed observations keep same-label attempts disjoint and never assign ambiguous usage', () => {
+  let now = progressTime;
+  const ctx = { runId: 'resumed', log() {} };
+  const meter = createV2Usage({ ctx, now: () => now });
+  const label = 'v2:plan:r1:try-1';
+  const old = { runId: ctx.runId, attempt: 1, label, agentId: 'first', toolCallId: 'call-1', status: 'failed',
+    startedAt: now - 20, completedAt: now - 10, consumedNanoAiu: 1_000_000_000 };
+  const observe = (...agents) => meter.observe({ runId: ctx.runId, attempt: 2, agents: [old, { ...old }, ...agents] });
+  observe();
+  const retry = meter.start('Plan', label, {});
+  const current = { runId: ctx.runId, attempt: 2, label, agentId: 'second', toolCallId: 'call-2',
+    startedAt: now++, status: 'running', consumedNanoAiu: 2_000_000_000 };
+  observe(current);
+  const reporter = createV2Reporter({ ctx, scope: makeScope(), meter, now: () => now });
+  reporter.logPhase('Plan', 'started', '', { usage: 'pending', attempts: [retry] });
+  assert.match(reporter.formatFinishTable({ status: 'paused' }), /\| 2 \(so far\) \|/);
+  meter.settle(retry, 'settled');
+  const complete = { ...current, status: 'completed', completedAt: now, consumedNanoAiu: 3_000_000_001 };
+  observe(complete, { ...complete });
+  observe(current);
+  const result = () => reporter.formatFinishTable({ status: 'verified-draft' });
+  assert.match(result(), /Retained native attempt from this run\.[^|\n]*\|[^|]*\| 1 \|/);
+  assert.match(result(), /Breakdown: 2\/2 .* \| 4\.000000001 \(partial\) \|/);
+  observe({ ...complete, toolCallId: 'different-call' });
+  assert.match(result(), /Breakdown: 1\/2 .* \| 1 \(partial\) \|/);
+});
+
 const buildMinute = 60_000;
 const timedBuild = (line) => /\| Build \| [^|]+ \| [^|]+ \| [^|]+ \| [\d:]+ \| Pending AIC \|$/.test(line);
 
@@ -1333,6 +1444,20 @@ async function deferredBuild({ disabled = false, startedDelay = 0, sinkError = f
     },
   };
 }
+
+test('#190 the existing Build heartbeat reports native credits so far', async () => {
+  const build = await deferredBuild();
+  await build.advance(5 * buildMinute);
+  assert.ok(build.logs.some(timedBuild));
+  const [worker] = build.native.agents;
+  worker.consumedNanoAiu = 1_500_000_000;
+  await build.advance(10 * buildMinute);
+  assert.ok(build.logs.some((line) => /\| Build \| .* \| 10:00 \| 1\.5 AIC \(so far\) \|$/.test(line)));
+  Object.assign(worker, { status: 'completed', completedAt: progressTime + 10 * buildMinute, consumedNanoAiu: 2_500_000_000 });
+  const out = await build.finish();
+  assert.match(out.report, /\| Build \| Passed \|[^|]*\|[^|]*\| 2\.5 \|/);
+  assert.match(out.report, /\| \*\*Total\*\* \|[^|\n]*\|[^|\n]*\|[^|\n]*\| 2\.5 \(partial\) \|/);
+});
 
 test('#280 reports exact-attempt Build progress at five-minute boundaries without backfilling', async () => {
   const build = await deferredBuild({ terminalCursor: false });
@@ -9803,7 +9928,13 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
     for (const available of [true, false]) await t.test(available ? 'registered role' : 'missing role', async () => {
       const fx = beginRepairScenario();
       const admission = await fx.start({ reviewTopology: undefined });
-      const lenses = fx.runs.get(admission.runId).args.reviewLenses;
+      const native = fx.runs.get(admission.runId);
+      const lenses = native.args.reviewLenses;
+      const recordUsage = (label, credits) => {
+        const timestamp = Date.now();
+        native.agents.push({ runId: native.runId, label, status: 'completed', startedAt: timestamp, completedAt: timestamp,
+          agentId: `agent-${label}`, toolCallId: `call-${label}`, consumedNanoAiu: credits * 1_000_000_000 });
+      };
       const role = Object.freeze({});
       const registered = Object.fromEntries(Object.keys(fx.workflow.agents ?? {}).map((name) => [name, role]));
       const calls = { plan: 0, review: 0, build: 0 };
@@ -9814,6 +9945,7 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
           return buildHead(fx.state);
         }
         calls.review++;
+        recordUsage(label, 9.5);
         assert.equal(agent, role);
         assert.ok(prompt.includes(`Required lens coverage (return these names in lensCoverage): ${JSON.stringify(lenses)}`));
         return cleanReview({ lensCoverage: lenses, contextRanges: [] });
@@ -9826,12 +9958,17 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
             return planDraft();
           }
           assert.equal(agent, role);
+          recordUsage(label, 3.25);
           return { verdict: 'clean', lensCoverage: lenses };
         },
       });
       if (available) {
         assert.equal(result.status, 'verified-draft', result.blocker);
         assert.deepEqual(calls, { plan: 2, review: 1, build: 1 });
+        const events = liveEvents(native.logs, result.report, result.issue);
+        assert.ok(events.some(([, phase, , , , , aic]) => phase === 'Review (plan: Consolidated)' && aic === '3.25 AIC |'));
+        assert.ok(events.some(([, phase, , , , , aic]) => phase === 'Review (Consolidated)' && aic === '9.5 AIC |'));
+        assert.match(result.report, /Breakdown: 2\/4 .* \| 12\.75 \(partial\) \|/);
       } else {
         assert.equal(result.status, 'blocked');
         assert.match(result.blocker, /configured independent reviewer role is unavailable/);

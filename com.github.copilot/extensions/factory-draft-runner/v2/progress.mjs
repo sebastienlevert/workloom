@@ -3,6 +3,7 @@ import { githubRoot, isCanonicalGitHubRepository } from '../../../../skills/setu
 import { localTimestamp } from '../progress.mjs';
 import { sanitizeText } from './sanitize.mjs';
 import { decisionInvocation, describeDecision } from './decision.mjs';
+import { formatUsageCredits, summarizeUsage } from './usage.mjs';
 
 export function formatDecisionStatus(decision) {
   const states = {
@@ -94,17 +95,23 @@ function liveDuration(ms) {
   return `${hours ? `${hours}:${pad(minutes)}` : minutes}:${pad(seconds % 60)}`;
 }
 
-function liveCredits(credits, usage) {
-  if (Number.isFinite(credits) && credits >= 0) return `${credits} AIC`;
-  if (usage === 'pending') return 'Pending AIC';
-  return usage === 'none' ? 'No model call' : 'Unavailable AIC';
+function formatCredits({ aiCredits, usage, attempts, subtotal }, live) {
+  const measured = attempts?.length ? summarizeUsage(attempts) : undefined;
+  const numeric = measured?.nanoAiu !== undefined ? formatUsageCredits(measured.nanoAiu)
+    : Number.isFinite(aiCredits) && aiCredits >= 0 ? aiCredits : undefined;
+  if (numeric !== undefined) {
+    const coverage = [measured?.partial && 'partial', measured?.soFar && 'so far', subtotal && 'subtotal'].filter(Boolean);
+    return `${numeric}${live ? ' AIC' : ''}${coverage.length ? ` (${coverage.join(', ')})` : ''}`;
+  }
+  if (usage === 'none' || attempts?.length === 0 && usage !== 'pending') return 'No model call';
+  return `${usage === 'pending' ? 'Pending' : 'Unavailable'}${live ? ' AIC' : ''}`;
 }
 
 /**
  * Best-effort, secret-redacted host-session progress reporter for Factory v2.
  * Never throws or alters control flow when logging is unavailable.
  */
-export function createV2Reporter({ ctx, scope, headRepository, modelName, now = Date.now }) {
+export function createV2Reporter({ ctx, scope, headRepository, modelName, meter, now = Date.now }) {
   const startedAt = now();
   const root = githubRoot(scope);
   const issueUrl = `${root}/issues/${scope.issue}`;
@@ -132,10 +139,11 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
     return `${mdLink(`PR #${prNum}`, prUrl)}${shaPart}`;
   }
 
-  function emit(phase, status, { model, reasoningEffort, elapsedMs, aiCredits, usage }) {
+  function emit(phase, status, { model, reasoningEffort, elapsedMs, aiCredits, usage, attempts, subtotal }) {
     try {
       const stamp = new Date(now()).toISOString().replace(/\.\d{3}Z$/, 'Z');
-      const modelCall = usage !== 'none' || Number.isFinite(aiCredits) && aiCredits >= 0;
+      const modelCall = usage !== 'none' && (usage === 'pending' || attempts?.length !== 0) ||
+        Number.isFinite(aiCredits) && aiCredits >= 0;
       const effort = typeof reasoningEffort === 'string' && Object.hasOwn(thinkingLabels, reasoningEffort)
         ? thinkingLabels[reasoningEffort] : 'Unknown';
       void Promise.resolve(ctx.log([
@@ -146,7 +154,7 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
         modelCall ? liveCell(modelName?.(model) ?? modelLabel(model), 'Unknown') : '—',
         modelCall ? effort : '—',
         liveDuration(elapsedMs),
-        liveCredits(aiCredits, usage),
+        formatCredits({ aiCredits, usage, attempts, subtotal }, true),
         '',
       ].join(' | ').trimEnd())).catch(() => {});
     } catch {
@@ -168,6 +176,8 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
       record = true,
       statusLabel = capitalize(status).replaceAll('_', ' '),
       usage = 'none',
+      attempts,
+      subtotal = false,
     } = opts;
     if (record) {
       records.push({
@@ -176,22 +186,39 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
         summary: sanitizeText(detail).trim(),
         elapsedMs: Number.isFinite(elapsedMs) ? elapsedMs : null,
         aiCredits: Number.isFinite(aiCredits) && aiCredits >= 0 ? aiCredits : null,
+        usage,
+        attempts: attempts?.slice(),
+        subtotal,
         model: model ?? null,
         reasoningEffort: reasoningEffort ?? null,
         links,
       });
     }
-    emit(phase, statusLabel, { model, reasoningEffort, elapsedMs, aiCredits, usage });
+    emit(phase, statusLabel, { model, reasoningEffort, elapsedMs, aiCredits, usage, attempts, subtotal });
   }
 
   function logDiagnostic(phase, status, opts = {}) {
     emit(phase, status, { usage: 'none', ...opts });
   }
 
-  function formatFinishTable(outcome, mergeRepository) {
-    const totalMs = Math.max(0, now() - startedAt);
-    const measuredCredits = records.filter((r) => r.aiCredits !== null).reduce((sum, r) => sum + r.aiCredits, 0);
-    const hasCredits = records.some((r) => r.aiCredits !== null);
+  function formatFinishTable(outcome, mergeRepository, finishedAt = now()) {
+    const totalMs = Math.max(0, finishedAt - startedAt);
+    const usage = summarizeUsage(meter?.attempts ?? []);
+    const covered = new Set(records.filter((row) => !row.subtotal).flatMap((row) => row.attempts ?? []));
+    const attemptRows = (meter?.attempts ?? []).filter((attempt) => !covered.has(attempt)).map((attempt) => ({
+      phase: attempt.phase,
+      summary: attempt.retained ? 'Retained native attempt from this run.' : 'Native worker attempt.',
+      status: capitalize(attempt.result ?? 'pending'),
+      elapsedMs: attempt.endedAt === undefined ? null : attempt.endedAt - attempt.startedAt,
+      ...attempt.modelOpts,
+      usage: attempt.endedAt === undefined ? 'pending' : 'complete',
+      attempts: [attempt],
+    }));
+    const total = meter?.total === undefined
+      ? usage.nanoAiu === undefined ? 'Unavailable' : `${formatUsageCredits(usage.nanoAiu)} (partial${usage.soFar ? ', so far' : ''})`
+      : `${formatUsageCredits(meter.total)} (native total)`;
+    const breakdown = `${usage.measured}/${usage.count} observed model attempts measured${usage.soFar ? ', some so far' : ''}`;
+    const asOf = meter?.totalAt === undefined ? 'this report' : logStamp(meter.totalAt);
     const header = [
       `${logStamp(now())} Factory v2 summary: ${outcome.status}`,
       '',
@@ -221,15 +248,15 @@ export function createV2Reporter({ ctx, scope, headRepository, modelName, now = 
       '',
       '| Phase | Status | Summary | Elapsed | AIC | Model | Thinking |',
       '| --- | --- | --- | ---: | ---: | --- | --- |',
-      ...records.map((r) => {
+      ...[...records, ...attemptRows].map((r) => {
         const linkSuffix = r.links?.length ? ` ${r.links.map(({ label, url }) => mdLink(label, url)).join(' ')}` : '';
         const summary = clipSummary(`${r.summary}${linkSuffix}`);
         return `| ${escapeCell(r.phase)} | ${escapeCell(r.status)} | ${summary || '—'} | ` +
           `${r.elapsedMs !== null ? formatDuration(r.elapsedMs) : '—'} | ` +
-          `${r.aiCredits !== null ? Number(r.aiCredits.toFixed(4)) : '—'} | ` +
+          `${formatCredits(r, false)} | ` +
           `${escapeCell(r.model ?? '—')} | ${escapeCell(thinkingLabels[r.reasoningEffort] ?? r.reasoningEffort ?? '—')} |`;
       }),
-      `| **Total** | — | Run wall-clock time; measured step AIC. | ${formatDuration(totalMs)} | ${hasCredits ? Number(measuredCredits.toFixed(4)) : 'Unavailable'} | — | — |`,
+      `| **Total** | — | Run wall-clock time; usage as of ${asOf}. Breakdown: ${breakdown}. | ${formatDuration(totalMs)} | ${total} | — | — |`,
     ];
 
     if (outcome.blocker) {
