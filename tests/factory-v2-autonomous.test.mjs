@@ -12216,3 +12216,36 @@ test('#174 per-phase overrides, reusable plan review, live PR comments via Addre
   assert.doesNotMatch(out.report, /ghp_123456/);
   assert.ok(out.report.includes(commitLink(PUBLIC_ROOT, HEAD_SHA_2)));
 });
+
+test('#357 native candidate review receives exact controller validation and exposes safe private-Plan blockers', async () => {
+  const scope = makeScope({ issue: 357 });
+  const { state, realityFactory } = makeFakeReality({ initial: {
+    issue: { number: 357, title: 'Review evidence', body: 'Validate the exact candidate.', state: 'open', url: `${PUBLIC_ROOT}/issues/357` },
+  } });
+  const privatePlan = 'Implement the candidate.\nPRIVATE_PLAN_SENTINEL';
+  const blocker = 'Exact-head validation results and packaged-install evidence were not supplied.';
+  const prompts = [];
+  const { ctx } = makeFakeContext({ scope, reviewLenses: ['architecture'] }, async (prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: privatePlan, blocked: false, reason: '' };
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean' };
+    if (label.startsWith('v2:build:')) return buildHead(state);
+    if (label.startsWith('v2:review:')) {
+      prompts.push(prompt);
+      return cleanReview({ verdict: 'blocked', summary: blocker, advisoryNotes: 'PRIVATE_PLAN_SENTINEL' });
+    }
+    throw new Error(`Unexpected phase: ${label}`);
+  });
+  const out = await defineAutonomousWorkflow({ realityFactory, sleep: async () => {} }).run(ctx);
+  assert.equal(out.status, 'blocked');
+  assert.match(out.blocker, /Exact-head validation results and packaged-install evidence were not supplied/);
+  assert.equal(out.pr, 101);
+  assert.ok(out.reviewUrl);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /Controller-owned validation evidence/);
+  assert.ok(prompts[0].includes(`head ${HEAD_SHA_1}, base ${BASE_SHA}`));
+  assert.match(prompts[0], /Passed commands: `git diff --check`, `npm test`/);
+  assert.match(prompts[0], /Exhaustive suite evidence: not supplied/);
+  assert.match(prompts[0], /Packaged-entry-point evidence: not supplied/);
+  assert.match(state.reviews[0].body, /Exact-head validation results and packaged-install evidence were not supplied/);
+  assert.doesNotMatch(state.reviews[0].body, /PRIVATE_PLAN_SENTINEL/);
+});
