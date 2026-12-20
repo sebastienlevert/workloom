@@ -242,6 +242,13 @@ function reviewScope(current, prior, open, handoffProtocol, forced) {
 }
 
 function lensResult(raw, lens, revision, review, open, contextHash, dimensions) {
+  const owned = new Set(open.filter((finding) => finding.lens === lens).map(({ id }) => id));
+  if (raw && !raw.__failed) raw = { ...raw,
+    findings: raw.findings === undefined && raw.verdict === 'clean' ? [] : raw.findings,
+    dispositions: raw.dispositions === undefined && !owned.size ? [] : raw.dispositions,
+    advisoryNotes: raw.advisoryNotes === undefined ? '' : raw.advisoryNotes,
+    broaderImpact: raw.broaderImpact === undefined ? '' : raw.broaderImpact,
+  };
   assert(raw?.revision === revision && bytes(raw) <= 24_000 && ['clean', 'changes_requested', 'conflict', 'blocked'].includes(raw.verdict) &&
     Array.isArray(raw.coverage) && Array.isArray(raw.findings) && Array.isArray(raw.dispositions) &&
     typeof raw.broaderImpact === 'string' && typeof raw.advisoryNotes === 'string', 'Missing, stale, or unbounded Plan lens response.');
@@ -272,7 +279,6 @@ function lensResult(raw, lens, revision, review, open, contextHash, dimensions) 
   const unique = [...mergeFindings(new Map(), findings).values()];
   const expected = unique.some(({ kind }) => kind === 'decision') ? 'conflict'
     : unique.some(({ kind }) => kind === 'external') ? 'blocked' : unique.length ? 'changes_requested' : 'clean';
-  const owned = new Set(open.filter((finding) => finding.lens === lens).map(({ id }) => id));
   const dispositions = [];
   const lensCoverage = dimensions && exactLensCoverage(raw.lensCoverage, dimensions) ? dimensions : null;
   const sectionsCovered = dimensions ? exactLensCoverage(raw.coverage, review.sections)

@@ -31,7 +31,7 @@ import { defineAutonomousWorkflow as currentWorkflow, workflowV2Name } from '../
 import { createV2Reporter } from '../com.github.copilot/extensions/factory-draft-runner/v2/progress.mjs';
 import { createV2Usage } from '../com.github.copilot/extensions/factory-draft-runner/v2/usage.mjs';
 import { PlanHold } from '../com.github.copilot/extensions/factory-draft-runner/v2/plan.mjs';
-import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
+import { clipTail, sanitizeText, sourceWorkerDiagnostic } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
 import { publicReviewPaths, publicReviewVersion } from '../com.github.copilot/extensions/factory-draft-runner/v2/review-publication.mjs';
 import manifest from '../com.github.copilot/extensions/factory-draft-runner/extension.json' with { type: 'json' };
 
@@ -65,6 +65,12 @@ function memoryJournal(entries = new Map()) {
   };
 }
 
+function historicalConfirmation(journal, session, id, invocation) {
+  const request = { id, invocation, sessionId: session.sessionId, action: 'start', source: 'native-confirmation' };
+  assert(journal.claim(`v2:confirmation:${digest([request.sessionId, id])}`, { version: 1 }));
+  return async () => request;
+}
+
 function defineAutonomousWorkflow(options) {
   return currentWorkflow({ journal: memoryJournal(), legacyCandidateProtocol: true, authorizeDelivery: async ({ ctx }) => {
     if (ctx.args.scope.endpoint === 'merge' && ctx.args.scope.mergeConsent !== '--runner --merge') {
@@ -77,12 +83,12 @@ function defineAutonomousWorkflow(options) {
 
 test('#201 unrelated status questions do not revoke verified merge consent', async () => {
   const scope = makeScope({ endpoint: 'merge' });
-  const events = [{ id: 'original', type: 'skill.invoked', data: {
+  const events = [{ id: 'original', type: 'skill.invoked', timestamp: new Date().toISOString(), data: {
     trigger: 'user-invoked', name: 'factory', pluginName: 'workloom',
     arguments: 'octo/demo#42 --runner --v2 --merge',
   } }];
   const session = { sessionId: 'test-owner', getEvents: async () => events };
-  const options = { session, scope, action: 'start' };
+  const options = { session, scope, action: 'start', invocation: { sessionId: session.sessionId } };
   const original = await observeV2Request(options);
   events.push({ type: 'user.message', data: { content: 'What is the current phase?' } });
   events.push({ type: 'user.message', data: { content: 'Stop the regression from coming back.' } });
@@ -139,7 +145,7 @@ test('#249 standalone --continue resumes an exact existing issue and reports act
   assert.deepEqual(resumes, ['standalone']);
 });
 
-function consentFixture({ includeSkill = true, full = false, response, elicitation = true } = {}) {
+function consentFixture({ includeSkill = true, full = false, elicitation = true } = {}) {
   const invocationText = 'octo/demo#42 --runner --v2 --merge';
   const scope = makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' });
   const journal = memoryJournal();
@@ -148,7 +154,7 @@ function consentFixture({ includeSkill = true, full = false, response, elicitati
     ...(includeSkill ? [{
       id: 'original-skill', type: 'skill.invoked', data: { name: 'factory', pluginName: 'workloom', trigger: 'user-invoked',
         ...(full && { arguments: invocationText }) },
-    }, { id: 'exact-command', type: 'user.message', timestamp: '2026-12-12T10:15:00Z',
+    }, { id: 'exact-command', parentId: 'original-skill', type: 'user.message', timestamp: '2026-12-12T10:15:00Z',
       data: { content: `/workloom:factory ${invocationText}` } }] : []),
   ];
   const forms = [], sent = [];
@@ -159,10 +165,13 @@ function consentFixture({ includeSkill = true, full = false, response, elicitati
     capabilities: { ui: { elicitation } },
     ui: { async elicitation(form) {
       forms.push(form);
-      return response ? response(events) : { action: 'accept', content: { decision: 'merge' } };
+      return { action: 'accept', content: { decision: 'merge' } };
     } },
     async send(prompt) { sent.push(prompt); return 'native-message'; },
-    workflow: { async start() { launches++; return { runId: 'run-233', status: 'running' }; } },
+    workflow: {
+      async start() { launches++; return this.getRun('run-233'); },
+      async getRun(runId) { return { runId, status: 'running' }; },
+    },
   };
   const owner = { sessionId: session.sessionId };
   const create = () => createV2RequestAuthority(journal, { now: () => Date.parse('2026-12-12T10:15:01Z') });
@@ -176,53 +185,141 @@ function consentFixture({ includeSkill = true, full = false, response, elicitati
     scope, start, command, get launches() { return launches; } };
 }
 
-test('#233 exact full events remain prompt-free; argument-less skill and native command require one scoped confirmation', async (t) => {
-  for (const route of ['full', 'skill', 'command']) await t.test(route, async () => {
-    const fixture = consentFixture({ full: route === 'full', includeSkill: route !== 'command' });
-    if (route === 'command') {
-      await fixture.command();
-      assert.equal(fixture.sent[0].source, 'system');
-      assert.equal(fixture.launches, 0, 'a command callback alone is not consent');
+test('#370 direct skill events with or without persisted arguments never elicit consent', async (t) => {
+  for (const route of ['full', 'skill then message', 'message then skill']) await t.test(route, async () => {
+    const fixture = consentFixture({ full: route === 'full', elicitation: false });
+    if (route === 'message then skill') {
+      const [, skill, command] = fixture.events;
+      command.parentId = 'history-anchor';
+      skill.parentId = command.id;
+      fixture.events.splice(1, 2, command, skill);
     }
     const run = await fixture.start();
     assert.equal(run.runId, 'run-233');
     assert.equal(fixture.launches, 1);
-    assert.equal(fixture.forms.length, route === 'full' ? 0 : 1);
-    if (route === 'full') return;
-    assert.match(fixture.forms[0].message, /https:\/\/github\.com\/octo\/demo\/issues\/42 as alice/);
+    assert.equal(fixture.forms.length, 0);
     const { admission: { request } } = fixture.journal.read(`${v2IssueKey(fixture.scope)}:attempt-1:native`);
     const verify = { session: fixture.session, scope: fixture.scope, action: 'start', original: request };
-    fixture.events.push({ type: 'user.message', data: { content: 'What is the current phase?' } });
+    fixture.events.push({ id: 'phase-question', type: 'user.message', data: { content: 'What is the current phase?' } });
     assert.deepEqual(await fixture.authority.observe(verify), request);
-    await assert.rejects(fixture.authority.observe({ ...verify, scope: { ...fixture.scope, branch: 'other' } }), /no longer available/);
-    await assert.rejects(fixture.create().observe(verify), /no longer available/);
-    fixture.events.push({ type: 'user.message', data: { content: 'Do not merge' } });
+    if (route === 'skill then message') {
+      fixture.session.rpc.eventLog = { async read({ direction, cursor }) {
+        assert.equal(direction, 'backward');
+        return cursor ? { events: fixture.events.slice(0, 2), hasMore: false }
+          : { events: fixture.events.slice(2), cursor: 'older', hasMore: true };
+      } };
+      fixture.session.getEvents = async () => assert.fail('Recovery must use the pinned host event log');
+    }
+    assert.deepEqual(await fixture.create().observe(verify), request);
+    if (route !== 'full') await assert.rejects(fixture.authority.observe({ ...verify,
+      scope: { ...fixture.scope, branch: 'other' } }), /original Factory request/);
+    fixture.events.push({ id: 'stop', type: 'user.message', data: { content: 'Do not merge' } });
     await assert.rejects(fixture.authority.observe(verify), /stopped, replaced/);
   });
 });
 
-test('#233 refuses conflicting or unbound input and never re-asks a consumed confirmation', async (t) => {
-  for (const mode of ['unbound', 'agent-skill', 'different endpoint', 'foreign tool call', 'native form unavailable',
-    'declined', 'superseded during dialog']) await t.test(mode, async () => {
-    const fixture = consentFixture({
-      elicitation: mode !== 'native form unavailable',
-      response: mode === 'declined' ? () => ({ action: 'cancel' })
-        : mode === 'superseded during dialog' ? (events) => {
-          events.push({ type: 'user.message', data: { content: 'Stop this run' } });
-          return { action: 'accept', content: { decision: 'merge' } };
-        } : undefined,
+test('#370 fresh admission requires current host evidence for complete skill arguments', async (t) => {
+  const laterTurn = { id: 'later-turn', type: 'user.message', data: { content: 'What is the current phase?' } };
+  for (const duringAdmission of [false, true]) await t.test(duringAdmission ? 'during actor lookup' : 'before dispatch', async () => {
+    const stale = consentFixture({ full: true, elicitation: false });
+    const reserve = `${v2IssueKey(stale.scope)}:attempt-1:reserve`;
+    if (!duringAdmission) stale.events.push(laterTurn);
+    const result = await stale.start(duringAdmission ? { async verifyActor() {
+      await Promise.resolve();
+      stale.events.push(laterTurn);
+      return { id: 17, login: stale.scope.actor };
+    } } : {}).then((run) => run.runId, (error) => error.message);
+    assert.deepEqual({ reserved: Boolean(stale.journal.read(reserve)), launches: stale.launches },
+      { reserved: false, launches: 0 });
+    assert.match(result, /original Factory request|no longer verifiably current/i);
+    assert.equal(stale.forms.length, 0);
+  });
+  for (const scenario of ['no linked command', 'unlinked recent command', 'mismatched linked command',
+    'timestamp-free command', 'invalid skill timestamp', 'future skill timestamp', 'old skill timestamp',
+    'skill timestamp only', 'linked command timestamp only', 'skill and command timestamps',
+    'command before skill', 'timestamp-free command with current skill']) {
+    await t.test(scenario, async () => {
+      const fixture = consentFixture({ full: true, elicitation: false });
+      const [skill, command] = fixture.events.slice(1);
+      const timestamp = '2026-12-12T10:15:00Z';
+      const reserve = `${v2IssueKey(fixture.scope)}:attempt-1:reserve`;
+      if (scenario === 'no linked command') fixture.events.pop();
+      if (scenario === 'unlinked recent command') delete command.parentId;
+      if (scenario === 'mismatched linked command') command.data.content = '/workloom:factory #43 --merge';
+      if (scenario === 'timestamp-free command') delete command.timestamp;
+      if (scenario === 'invalid skill timestamp') { fixture.events.pop(); skill.timestamp = 'invalid'; }
+      if (scenario === 'future skill timestamp') { fixture.events.pop(); skill.timestamp = '2026-12-12T10:15:02Z'; }
+      if (scenario === 'old skill timestamp') { fixture.events.pop(); skill.timestamp = '2026-12-12T10:09:00Z'; }
+      if (scenario === 'skill timestamp only') { fixture.events.pop(); skill.timestamp = timestamp; }
+      if (scenario === 'linked command timestamp only') assert.equal(skill.timestamp, undefined);
+      if (scenario === 'skill and command timestamps') skill.timestamp = timestamp;
+      if (scenario === 'command before skill') {
+        skill.parentId = command.id;
+        delete command.parentId;
+        fixture.events.splice(1, 2, command, skill);
+      }
+      if (scenario === 'timestamp-free command with current skill') {
+        delete command.timestamp;
+        skill.timestamp = timestamp;
+      }
+      const allowed = ['skill timestamp only', 'linked command timestamp only', 'skill and command timestamps',
+        'command before skill', 'timestamp-free command with current skill'].includes(scenario);
+      if (allowed) {
+        const admitted = await fixture.start();
+        assert.equal(admitted.runId, 'run-233');
+        assert.equal(fixture.launches, 1);
+        assert.ok(fixture.journal.read(reserve));
+      } else {
+        await assert.rejects(fixture.start(), /original Factory request/i);
+        assert.equal(fixture.launches, 0);
+        assert.equal(fixture.journal.read(reserve), undefined);
+      }
+      assert.equal(fixture.forms.length, 0);
     });
-    if (mode === 'unbound') fixture.events.splice(1, 1);
-    if (mode === 'agent-skill') fixture.events[1].data.trigger = 'agent-invoked';
-    if (mode === 'different endpoint') fixture.events[1].data.arguments = 'octo/demo#42 --runner --v2 --ready';
-    await assert.rejects(fixture.start(mode === 'foreign tool call' ? { invocation: { sessionId: 'other' } } : {}));
+  }
+  await t.test('same-turn admission and duplicate', async () => {
+    const current = consentFixture({ full: true, elicitation: false });
+    const admitted = await current.start();
+    assert.equal(admitted.runId, 'run-233');
+    current.events.push(laterTurn);
+    assert.equal((await current.start()).runId, admitted.runId);
+    assert.equal(current.launches, 1);
+    assert.equal(current.forms.length, 0);
+  });
+});
+
+test('#370 unverified, foreign, stale, or superseded input never reserves or elicits', async (t) => {
+  for (const [mode, alter, invocation] of [
+    ['message alone', (_, __, events) => events.splice(1, 1)],
+    ['unbound adjacency', (_, command) => delete command.parentId],
+    ['ambiguous message', (skill, command, events) => {
+      skill.parentId = 'ambiguous';
+      events.splice(1, 0, { ...command, id: 'ambiguous', parentId: 'history-anchor' });
+    }],
+    ['agent skill', (skill) => { skill.data.trigger = 'agent-invoked'; }],
+    ['system message', (_, command) => { command.data.source = 'system'; }],
+    ['prose', (_, command) => { command.data.content = 'Please use /workloom:factory #42 --merge'; }],
+    ['different endpoint', (skill) => { skill.data.arguments = 'octo/demo#42 --runner --v2 --ready'; }],
+    ['different issue', (_, command) => { command.data.content = '/workloom:factory #43 --merge'; }],
+    ['different repository', (_, command) => { command.data.content = '/workloom:factory octo/other#42 --merge'; }],
+    ['different host', (_, command) => { command.data.content = '/workloom:factory https://git.example.test/octo/demo/issues/42 --merge'; }],
+    ['foreign tool call', () => {}, { sessionId: 'other' }],
+    ['agent tool call', () => {}, { sessionId: 'session-233', agentId: 'child' }],
+    ['stale command', (_, command) => { command.timestamp = '2026-12-12T10:09:00Z'; }],
+    ['stale full skill event', (skill) => {
+      skill.data.arguments = 'octo/demo#42 --runner --v2 --merge';
+      skill.timestamp = '2026-12-12T10:09:00Z';
+    }],
+    ['unrelated later turn', (_, __, events) => events.push({ type: 'user.message', data: { content: 'Hello' } })],
+    ['superseded', (skill, _, events) => events.push({ ...skill, id: 'replacement', data: { ...skill.data, arguments: '#42' } })],
+    ['rewound', (_, __, events) => events.push({ type: 'session.snapshot_rewind' })],
+  ]) await t.test(mode, async () => {
+    const fixture = consentFixture();
+    alter(fixture.events[1], fixture.events[2], fixture.events);
+    await assert.rejects(fixture.start(invocation && { invocation }));
     assert.equal(fixture.launches, 0);
     assert.ok(!fixture.journal.read(`${v2IssueKey(fixture.scope)}:attempt-1:reserve`));
-    assert.equal(fixture.forms.length, ['declined', 'superseded during dialog'].includes(mode) ? 1 : 0);
-    if (mode === 'declined') {
-      await assert.rejects(fixture.start(), /already used its confirmation/);
-      assert.equal(fixture.forms.length, 1);
-    }
+    assert.equal(fixture.forms.length, 0);
   });
 });
 
@@ -253,7 +350,9 @@ function intakeFixture(text, { rootArguments = true, command = false, absent = f
       verifyBatchDestination: async () => {},
       readRemoteRef: async () => BASE_SHA,
     }),
-    v2VerifyActor: read, v2RequestObserver: fixture.authority.observe,
+    v2VerifyActor: async () => { await env.onActor?.(); return env.actor ?? read(); },
+    v2ResolveProfile: async () => { await env.onProfile?.(); },
+    v2RequestObserver: fixture.authority.observe,
   });
   const call = (args) => handle(args, fixture.owner);
   const preview = (request = text) => call({ action: 'preflight', request });
@@ -261,10 +360,11 @@ function intakeFixture(text, { rootArguments = true, command = false, absent = f
   return { ...fixture, env, preview, dispatch };
 }
 
-test('#235 unified Factory previews without effects and dispatches each original endpoint exactly once', async (t) => {
-  for (const [text, endpoint] of [['#42', 'draft'], ['#42 --mode ready', 'ready'], ['--ship #42', 'merge']]) {
-    await t.test(endpoint, async () => {
-      const fixture = intakeFixture(text);
+test('#370 unified Factory previews without effects and dispatches each original endpoint exactly once', async (t) => {
+  for (const [text, endpoint] of [['#42', 'draft'], ['#42 --ship --mode ready', 'ready'],
+    ['--ship #42', 'merge'], ['#42 --merge', 'merge'], ['#42 --mode merge', 'merge']]) {
+    for (const rootArguments of [true, false]) await t.test(`${text}, persisted arguments: ${rootArguments}`, async () => {
+      const fixture = intakeFixture(text, { rootArguments });
       const selected = await fixture.preview();
       assert.equal(selected.status, 'ready');
       assert.equal(selected.route, 'native-v2');
@@ -281,6 +381,8 @@ test('#235 unified Factory previews without effects and dispatches each original
       assert.equal(scope.mergeConsent, endpoint === 'merge' ? '--runner --merge' : undefined);
       assert.equal(fixture.forms.length, 0);
       assert.equal((await fixture.dispatch(selected)).status, 'existing');
+      const wider = await fixture.preview('#42 --merge');
+      assert.equal((await fixture.dispatch(wider, '#42 --merge')).status, 'existing');
       assert.equal(fixture.env.starts.length, 1);
       fixture.events.push({ type: 'skill.invoked', id: 'status', data: { name: 'factory', pluginName: 'workloom',
         trigger: 'user-invoked', arguments: '--status' } });
@@ -320,7 +422,7 @@ test('#235 unified Factory rechecks the exact preview, dry runs, ownership and u
   assert.equal(unsupported.endpoint, 'merge');
 });
 
-test('#235 legacy native command uses shared intake and exactly one scoped confirmation', async () => {
+test('#370 an unbound registered command can route intake but cannot start or confirm work', async () => {
   const text = 'octo/demo#42 --runner --v2 --merge';
   const fixture = intakeFixture(text, { command: true });
   await fixture.command();
@@ -328,10 +430,32 @@ test('#235 legacy native command uses shared intake and exactly one scoped confi
   assert.equal(fixture.env.starts.length, 0);
   assert.equal(fixture.forms.length, 0);
   const selected = await fixture.preview();
-  assert.equal((await fixture.dispatch(selected)).runId, 'intake-run');
-  assert.equal(fixture.forms.length, 1);
-  assert.equal((await fixture.dispatch(selected)).status, 'existing');
-  assert.equal(fixture.env.starts.length, 1);
+  await assert.rejects(fixture.dispatch(selected), /original Factory request/);
+  assert.equal(fixture.forms.length, 0);
+  assert.equal(fixture.env.starts.length, 0);
+});
+
+test('#370 current authority is rechecked after asynchronous actor and profile preparation', async (t) => {
+  for (const step of ['onActor', 'onProfile']) await t.test(step, async () => {
+    const fixture = intakeFixture('#42 --merge', { rootArguments: step === 'onActor' });
+    const selected = await fixture.preview();
+    fixture.env[step] = async () => {
+      await Promise.resolve();
+      fixture.events.push({ type: 'user.message', data: { content: '/workloom:factory #42 --ready' } });
+    };
+    await assert.rejects(fixture.dispatch(selected), /stopped, replaced/);
+    assert.deepEqual(fixture.journal.keysWithPrefix('v2:kickoff:'), []);
+    assert.deepEqual(fixture.env.starts, []);
+    assert.deepEqual(fixture.forms, []);
+  });
+  await t.test('changed GitHub actor with the same login', async () => {
+    const fixture = intakeFixture('#42 --merge', { rootArguments: false });
+    const selected = await fixture.preview();
+    fixture.env.actor = { id: 18, login: 'alice', writeAccess: true };
+    await assert.rejects(fixture.dispatch(selected), /actor does not match the admitted owner/);
+    assert.deepEqual(fixture.journal.keysWithPrefix('v2:kickoff:'), []);
+    assert.deepEqual(fixture.env.starts, []);
+  });
 });
 
 function restartFixture({ force = true, full = true, withPr = true, decline = false, lost = false, uncertain = false,
@@ -843,7 +967,12 @@ function makeFakeReality(overrides = {}) {
       return state.pr && { baseRef: state.pr.baseRef ?? 'main', headRef: 'feat/42-autonomous', headRepoFullName: 'octo/demo',
         baseRepoFullName: 'octo/demo', ...state.pr, baseSha: state.baseSha };
     },
-    async ensureWorktree() { return { worktree: 'E:\\octo\\42-autonomous', branch: 'feat/42-autonomous', created: false }; },
+    async ensureWorktree({ beforeWrite } = {}) {
+      await overrides.beforeCheckout?.(state);
+      await beforeWrite?.();
+      state.checkoutWrites = (state.checkoutWrites ?? 0) + 1;
+      return { worktree: 'E:\\octo\\42-autonomous', branch: 'feat/42-autonomous', created: false };
+    },
     async verifyWorktree() { await overrides.verifyWorktree?.(state); },
     async syncBase() {
       state.syncCalls++;
@@ -1348,6 +1477,68 @@ test('#190 resumed observations keep same-label attempts disjoint and never assi
   assert.match(result(), /Breakdown: 2\/2 .* \| 4\.000000001 \(partial\) \|/);
   observe({ ...complete, toolCallId: 'different-call' });
   assert.match(result(), /Breakdown: 1\/2 .* \| 1 \(partial\) \|/);
+});
+
+test('#355 native v2 preserves safe private-Plan Build blockers without exposing private evidence', async (t) => {
+  const privatePlan = 'Implement the selected behavior.\nPRIVATE_PLAN_SENTINEL';
+  const safe = '#187 is open; its family resolver is absent. Merge #187, then restart Build from the updated base.';
+  const token = 'ghp_1234567890abcdefghijklmnopqrstuvwx';
+  const path = 'C:\\Users\\Jane Doe\\private\\plan.md';
+  for (const [name, reason, expected] of [
+    ['safe', safe, safe],
+    ['token', `Missing access for ${token}. Retry after access is restored.`, 'Missing access for [REDACTED: token]. Retry after access is restored.'],
+    ['path', `Missing prerequisite at "${path}". Restore it.`, 'Missing prerequisite at [REDACTED: local path]. Restore it.'],
+    ['private plan', 'The Plan says PRIVATE_PLAN_SENTINEL; no source edit is possible.', null],
+    ['empty', '   ', null],
+    ['only a token', token, null],
+    ['only a path', path, null],
+  ]) await t.test(name, async () => {
+    const scope = makeScope({ issue: 355 });
+    const journal = memoryJournal();
+    const fx = beginRepairScenario({ scope, fixtureJournal: journal });
+    const admission = await fx.start();
+    const native = fx.runs.get(admission.runId);
+    let builds = 0;
+    const out = await fx.run(admission, (_prompt, { label }) => {
+      assert.match(label, /^v2:build:/);
+      builds++;
+      return { done: false, blocked: true, reason, summary: 'PRIVATE_PLAN_SENTINEL' };
+    }, { planHandler: (_prompt, { label }) => label.startsWith('v2:plan:')
+      ? { plan: privatePlan, blocked: false, reason: '' } : { verdict: 'clean' } });
+    assert.equal(builds, 1);
+    assert.equal(out.status, 'blocked');
+    assert.equal(out.blocker, expected ?? 'Build reported a blocker; no safe worker detail is available.');
+    assert.equal(out.blockerSource, expected ? 'worker' : undefined);
+    assert.equal(out.planUrl, null);
+    assert.equal(out.pr, null);
+    assert.equal(out.headSha, BASE_SHA);
+    assert.equal(out.baseSha, BASE_SHA);
+    assert.equal(fx.state.pr, null);
+    assert.deepEqual(fx.state.comments, []);
+    assert.equal(fx.state.pushCalls, 0);
+    assert.equal(fx.state.validateCalls, 0);
+    assert.doesNotMatch(JSON.stringify({ out, logs: native.logs }), /PRIVATE_PLAN_SENTINEL|ghp_123456|Jane Doe/);
+    const outcome = journal.read(`${native.args.repairItem.key}:outcome:0`);
+    assert.equal(outcome.status, 'blocked');
+    assert.equal(outcome.authored, false);
+    assert.deepEqual(outcome.diagnostic, expected ? { source: 'worker', reason: expected } : undefined);
+    const status = await fx.action({ action: 'status', repository: scope.repository, issue: scope.issue });
+    assert.ok(status.report.includes(out.blocker));
+  });
+});
+
+test('#355 source diagnostics bound and redact private review excerpts without losing safe dependency text', () => {
+  const privatePlan = 'A distinctive sequence of private implementation words must not appear in reports.';
+  const privateReview = { evidence: 'PRIVATE_REVIEW_SENTINEL', finding: 'An exact private reviewer observation must not be disclosed.' };
+  assert.equal(sourceWorkerDiagnostic('A distinctive sequence of private implementation words must not appear in reports.', privatePlan), null);
+  assert.equal(sourceWorkerDiagnostic('Review said PRIVATE_REVIEW_SENTINEL.', [privateReview]), null);
+  assert.equal(sourceWorkerDiagnostic('Review said: An exact private reviewer observation must not be disclosed.', [privateReview]), null);
+  assert.deepEqual(sourceWorkerDiagnostic('Waiting for #187 before Build.', [privatePlan, privateReview]),
+    { source: 'worker', reason: 'Waiting for #187 before Build.' });
+  assert.deepEqual(sourceWorkerDiagnostic('Access failed at /home/developer/private/file. Retry.', []),
+    { source: 'worker', reason: 'Access failed at [REDACTED: local path]. Retry.' });
+  const bounded = sourceWorkerDiagnostic('x'.repeat(1_000), []);
+  assert.equal(bounded.reason.length, 300);
 });
 
 const buildMinute = 60_000;
@@ -2916,7 +3107,8 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
       return gitRuntime ? gitRuntime(io, state) : io;
     };
     const workflow = defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {}, legacyCandidateProtocol: !modern });
-    const nextWorkflow = currentWorkflow({ journal, realityFactory, sleep: async () => {} });
+    const nextWorkflow = currentWorkflow({ journal, realityFactory, sleep: async () => {},
+      authorizeDelivery: (inputs) => guardV2Delivery({ ...inputs, journal, observeRequest: async ({ original }) => original }) });
     const runs = new Map();
     const session = {
       sessionId: 'session-224',
@@ -3391,12 +3583,16 @@ test('#277 the real finite executor reports a deadline without treating it as an
   assert.equal(result.timeoutMs, 30);
 });
 
-function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, candidateRisk, ...overrides } = {}) {
+function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, candidateRisk, realityAdapter, ...overrides } = {}) {
   const events = [];
   const entries = new Map(), runs = new Map();
   const journal = fixtureJournal ?? memoryJournal(entries);
   const scope = makeScope({ endpoint, ...(endpoint === 'merge' ? { mergeConsent: '--runner --merge' } : {}) });
-  const { state, realityFactory } = makeFakeReality(overrides);
+  const { state, realityFactory: fakeRealityFactory } = makeFakeReality(overrides);
+  const realityFactory = (...args) => {
+    const io = fakeRealityFactory(...args);
+    return Object.assign(io, realityAdapter?.(io));
+  };
   const reality = realityFactory();
   let activeBoundary;
   const session = {
@@ -3424,13 +3620,16 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
     },
   };
   const hostRequest = (options = {}) => {
+    const text = 'octo/demo#42 --runner --v2' +
+      ((options.endpoint ?? endpoint) === 'draft' ? ' --mode draft' : ' --' + (options.endpoint ?? endpoint)) +
+      (options.promote ? ' --promote' : '');
     const event = { type: 'skill.invoked', id: 'human-request-' + (events.length + 1), data: {
       name: 'factory', pluginName: 'workloom', trigger: options.trigger ?? 'user-invoked',
-      arguments: 'octo/demo#42 --runner --v2' +
-        ((options.endpoint ?? endpoint) === 'draft' ? ' --mode draft' : ' --' + (options.endpoint ?? endpoint)) +
-        (options.promote ? ' --promote' : ''),
-    } };
+      ...(!options.argumentless && { arguments: text }),
+    }, ...(!options.argumentless && { timestamp: new Date().toISOString() }) };
     events.push(event);
+    if (options.argumentless) events.push({ type: 'user.message', id: `${event.id}-command`, parentId: event.id,
+      timestamp: new Date().toISOString(), data: { content: `/workloom:factory ${text}` } });
     return event;
   };
   const invoke = async (args) => {
@@ -3439,12 +3638,23 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
     return handle({ engine: 'v2', ...args }, { sessionId: session.sessionId });
   };
   const start = () => invoke({ action: 'start', scope, maxIterations: 2 });
+  const seedItemless = async () => {
+    const request = await observeV2Request({ session, scope, action: 'start', invocation: { sessionId: session.sessionId } });
+    const admission = { attempt: 1, request, actor: { id: 17, login: 'alice' } };
+    const run = { runId: 'itemless-predecessor', status: 'completed', workflowName: workflowV2Name, attempt: 1, liveAgentCount: 0 };
+    const record = { scope, admission, attempt: 1, legacyMaximum: 2 };
+    const key = `${v2IssueKey(scope)}:attempt-1`;
+    assert.ok(journal.claim(`${key}:reserve`, record));
+    assert.ok(journal.claim(`${key}:native`, { ...record, runId: run.runId }));
+    runs.set(run.runId, run);
+  };
   const run = async (admission, { replaceGuard, signal } = {}) => {
     const native = runs.get(admission.runId);
     const { ctx } = makeFakeContext({ ...native.args, fixtureDelivery: true }, async (prompt, { label }) => {
       if (label.startsWith('v2:plan:')) return { plan: 'Implement exact acceptance', blocked: false, reason: '' };
       if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
       if (label.startsWith('v2:build:')) {
+        state.builds = (state.builds ?? 0) + 1;
         buildHead(state);
         if (!draft) {
           const pr = await reality.ensureDraftPr({ branch: scope.branch, base: scope.base, title: 'feat: candidate', body: 'Closes #42' });
@@ -3452,6 +3662,7 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
         }
         return doneWriting;
       }
+      if (label.startsWith('v2:address:')) state.addresses = (state.addresses ?? 0) + 1;
       if (label.startsWith('v2:review:')) return cleanReview({
         lensCoverage: native.args.reviewLenses,
         contextRanges: [], relatedSections: [], contextPage: pageId(prompt),
@@ -3459,6 +3670,11 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
       });
       assert.fail('Unexpected candidate mutation worker ' + label);
     });
+    const reportPhase = ctx.phase;
+    ctx.phase = (phase) => {
+      state.activePhase = phase;
+      reportPhase(phase);
+    };
     Object.assign(ctx, { session, runId: native.runId, signal });
     const result = await currentWorkflow({ journal, realityFactory, legacyCandidateProtocol: !fixtureJournal, authorizeDelivery: replaceGuard ?? (async (input) => {
       activeBoundary = input.operation;
@@ -3469,8 +3685,142 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
     native.result = result;
     return result;
   };
-  return { invoke, start, run, scope, state, entries, runs, events, hostRequest, session };
+  return { invoke, start, run, scope, state, entries, runs, events, hostRequest, session, seedItemless };
 }
+
+test('#370 linked original intent is retained at the simulated guarded endpoint', async (t) => {
+  for (const [endpoint, status, effects] of [
+    ['draft', 'verified-draft', []], ['ready', 'verified-ready', ['ready']], ['merge', 'merged', ['ready', 'merge']],
+  ]) await t.test(endpoint, async () => {
+    const h = deliveryHarness({ endpoint, candidateRisk: () => 'moderate' });
+    h.hostRequest({ argumentless: true });
+    const admitted = await h.start();
+    assert.equal(h.runs.get(admitted.runId).args.admission.request.source, 'direct-command');
+    const result = await h.run(admitted);
+    assert.equal(result.status, status, result.blocker);
+    assert.equal(h.state.builds, 1);
+    assert.deepEqual(h.state.effects, effects);
+  });
+});
+
+test('#370 stop before checkout or supersession before Build and Address prevents the pending effects', async (t) => {
+  for (const step of ['checkout', 'build', 'address']) await t.test(step, async () => {
+    let h;
+    h = deliveryHarness({
+      async beforeCheckout() {
+        if (step === 'checkout') h.events.push({ type: 'user.message', data: { content: 'Stop this run' } });
+      },
+      async discoverPlanInputs(state, { revision, endpoint }) {
+        if (step === 'build') h.events.push({ type: 'user.message', data: { content: '/workloom:factory #42 --draft' } });
+        return { revision, endpoint, tree: revision, complete: true, scope: 'repository tree',
+          inventoryHash: byteHash(Buffer.from('fixture inventory')), blobs: [] };
+      },
+      async runValidation(_state, { suite }) {
+        if (step === 'address') return { ok: false, failedCommand: 'npm test', passed: ['git diff --check'], outputTail: 'Regression' };
+        return { ok: true, passed: suite.commands.map(({ label }) => label) };
+      },
+      async verifyWorktree(state) {
+        if (step === 'address' && state.activePhase === 'Address') {
+          h.events.push({ type: 'user.message', data: { content: '/workloom:factory #42 --draft' } });
+        }
+      },
+    });
+    h.hostRequest({ argumentless: true });
+    const result = await h.run(await h.start());
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /stopped, replaced/);
+    assert.equal(h.state.checkoutWrites ?? 0, step === 'checkout' ? 0 : 1);
+    assert.equal(h.state.builds ?? 0, step === 'address' ? 1 : 0);
+    assert.equal(h.state.addresses ?? 0, 0);
+    assert.equal(h.state.pushCalls, 0);
+    assert.deepEqual(h.state.effects, []);
+  });
+});
+
+test('#370 itemless continuation checks authority before checkout Git writes', async (t) => {
+  for (const stop of [true, false]) await t.test(stop ? 'stopped before fetch' : 'retained intent', async () => {
+    const gitWrites = [];
+    let h;
+    let originReads = 0;
+    const { ensureWorktree } = createReality({ repository: 'octo/demo', actor: 'alice',
+      repoDir: fileURLToPath(new URL('../', import.meta.url)),
+      async exec(file, args) {
+        assert.equal(file, 'git');
+        const command = args[1];
+        if (command === 'remote') {
+          if (++originReads === 2 && stop) h.events.push({ type: 'user.message', data: { content: 'Stop this run' } });
+          return { stdout: `${PUBLIC_ROOT}.git\n` };
+        }
+        if (command === 'fetch' || command === 'worktree') gitWrites.push(command);
+        assert.ok(['rev-parse', 'for-each-ref', 'fetch', 'worktree'].includes(command), args.join(' '));
+        return { stdout: '' };
+      },
+    });
+    h = deliveryHarness({ endpoint: 'draft', realityAdapter: () => ({ ensureWorktree }) });
+    h.hostRequest({ argumentless: true });
+    await h.seedItemless();
+    const admitted = await h.start();
+    const { admission, repairItem } = h.runs.get(admitted.runId).args;
+    assert.equal(admission.attempt, 2);
+    assert.equal(repairItem, undefined);
+    const result = await h.run(admitted);
+    assert.equal(originReads, 2);
+    assert.deepEqual(gitWrites, stop ? [] : ['fetch', 'worktree']);
+    assert.equal(h.state.builds ?? 0, stop ? 0 : 1);
+    assert.equal(result.status, stop ? 'blocked' : 'verified-draft', result.blocker);
+    if (stop) assert.match(result.blocker, /stopped, replaced/);
+    assert.deepEqual(h.state.effects, []);
+  });
+});
+
+test('#370 unprepared review rechecks authority after the existing-review lookup', async (t) => {
+  for (const itemless of [false, true]) {
+    for (const stop of [true, false]) await t.test(`${itemless ? 'itemless' : 'legacy item'}, ${stop ? 'stopped' : 'current'}`, async () => {
+      const lookup = Promise.withResolvers(), release = Promise.withResolvers();
+      const posts = [];
+      const endpoint = 'repos/octo/demo/pulls/101/reviews';
+      const { postReviewIdempotent, verifyPublication } = createReality({ repository: 'octo/demo', actor: 'alice',
+        async exec(file, args, { input }) {
+          assert.equal(file, 'gh');
+          const reply = (value) => ({ stdout: JSON.stringify(value) });
+          if (args.includes(`${endpoint}?per_page=100`)) {
+            assert.equal(args[args.indexOf('--method') + 1], 'GET');
+            lookup.resolve();
+            await release.promise;
+            return reply([posts]);
+          }
+          if (args.includes(endpoint)) {
+            assert.equal(args[args.indexOf('--method') + 1], 'POST');
+            const review = JSON.parse(input);
+            assert.equal(review.event, 'COMMENT');
+            const posted = { id: 17, commit_id: review.commit_id, body: review.body, state: 'COMMENTED',
+              user: { login: 'alice' }, html_url: `${PUBLIC_ROOT}/pull/101#pullrequestreview-17` };
+            posts.push(posted);
+            return reply(posted);
+          }
+          assert.ok(args.includes(`${endpoint}/17`), args.join(' '));
+          return reply(posts[0]);
+        },
+      });
+      const h = deliveryHarness({ endpoint: 'draft', realityAdapter: ({ verifyPublication: verifyOtherPublication }) => ({
+        postReviewIdempotent,
+        verifyPublication: (params) => params.kind === 'review' ? verifyPublication(params) : verifyOtherPublication(params),
+      }) });
+      h.hostRequest({ argumentless: true });
+      if (itemless) await h.seedItemless();
+      const running = h.run(await h.start());
+      assert.equal(await Promise.race([lookup.promise, running]), undefined, 'workflow reached real review lookup');
+      if (stop) h.events.push({ type: 'user.message', data: { content: 'Stop this run' } });
+      release.resolve();
+      const result = await running;
+      assert.equal(posts.length, stop ? 0 : 1);
+      assert.equal(result.status, stop ? 'blocked' : 'verified-draft', result.blocker);
+      if (stop) assert.match(result.blocker, /stopped, replaced/);
+      else assert.equal(posts[0].commit_id, HEAD_SHA_1);
+      assert.deepEqual(h.state.effects, []);
+    });
+  }
+});
 
 function dependencyBatchFixture(t, selection, options = {}) {
   const workspace = join(process.cwd(), `.factory-batch-fixture-${randomUUID()}`);
@@ -5016,7 +5366,13 @@ test('#320 provider recovery resumes a prepared or historical review intent with
   }
 });
 
-test('#326 Factory inspects missing classifications once and recovers only the exact legacy hold', async (t) => {
+const legacyInspectionBlocker = (ids) =>
+  `Correction inspect: ${ids.map((id) => `${id}: missing verified classification.`).join(' ')}`;
+const simulateLegacyInspectionBlocker = (result) => {
+  result.blocker = legacyInspectionBlocker(result.heldCorrections.findings.map(({ id }) => id));
+};
+
+test('#326 Factory inspects missing classifications and recovers only the exact legacy hold', async (t) => {
   for (const scenario of ['source', 'bad anchor', 'stale candidate', 'external', 'legacy restart', 'changed draft']) {
     await t.test(scenario, async (t) => {
       const stop = new DOMException('Stop fixture after observed Address dispatch', 'AbortError');
@@ -5060,19 +5416,19 @@ test('#326 Factory inspects missing classifications once and recovers only the e
       const first = await h.start();
       if (scenario === 'source') {
         await assert.rejects(h.finish(first.runId), (e) => e === stop);
-        assert.equal(calls, 1);
+          assert.equal(calls, 1);
         assert.equal(addresses, 1);
         return;
       }
       const held = await h.finish(first.runId);
       assert.equal(held.status, 'blocked', held.blocker);
-      assert.equal(calls, 1);
+      assert.equal(calls, scenario === 'external' ? 1 : 2);
       assert.equal(addresses, 0);
       assert.match(held.blocker, scenario === 'external' ? /^Correction hold/ : /^Correction inspect/);
       if (legacy) {
         const { key } = h.runs.get(first.runId).args.repairItem;
-        const [intent] = h.journal.keysWithPrefix(`${key}:correction-inspection:v1:`);
-        rmSync(h.journal.pathFor(intent));
+        for (const receipt of h.journal.keysWithPrefix(`${key}:correction-inspection:v1:`)) rmSync(h.journal.pathFor(receipt));
+        simulateLegacyInspectionBlocker(held);
         if (scenario === 'changed draft') h.byIssue.get(227).state.pr.headSha = HEAD_SHA_2;
       }
       h.reopen();
@@ -5088,7 +5444,7 @@ test('#326 Factory inspects missing classifications once and recovers only the e
       assert.deepEqual(next.pending, [228]);
       legacy = false;
       await assert.rejects(h.finish(next.runId), (e) => e === stop);
-      assert.equal(calls, 2);
+      assert.equal(calls, 3);
       assert.equal(addresses, 1);
       assert.equal(h.forms.length, 1);
     });
@@ -5096,24 +5452,27 @@ test('#326 Factory inspects missing classifications once and recovers only the e
 });
 
 test('#332 provider ready recovers a mixed current and carried classification hold once', async (t) => {
-  for (const scenario of ['recover', 'rejected origin', 'missing origin', 'retained attempt', 'stale anchor']) {
+  for (const scenario of ['recover', 'rejected origin', 'missing origin', 'retained attempt', 'stale anchor', 'reuse verified', 'changed saved range']) {
     await t.test(scenario, async (t) => {
       const stop = new DOMException('Stop after observed Address dispatch', 'AbortError');
       const excerpt = 'return evidenceRequired;';
       const text = `${excerpt}\n`;
       let builds = 0, calls = 0, addresses = 0, moved = false, recovering = false;
+      const reuseFixture = ['reuse verified', 'changed saved range'].includes(scenario);
+      const currentReads = [], currentRequests = [];
       const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true,
         baseRefresh: { reject: () => false },
         finalReview: {
           built() { assert.equal(++builds, 1); },
           reply(prompt) {
             const finding = moved ? 'P1: Dispatch can skip the evidence gate.' : 'P1: Progress can skip the evidence gate.';
+            const texts = reuseFixture && !moved ? [finding, 'P1: Delivery can skip the evidence gate.'] : [finding];
             const dispositions = [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) =>
               ({ id, status: 'open', evidence: 'Still present on this candidate' }));
-            return { verdict: 'changes_requested', findings: [{ text: finding, lenses: ['engineering'] }], improvements: [],
+            return { verdict: 'changes_requested', findings: texts.map((text) => ({ text, lenses: ['engineering'] })), improvements: [],
               dispositions,
-              observations: [{ finding, invariant: 'require-evidence', trigger: 'A request arrives without proof',
-                expected: 'Keep the gate closed', observed: 'Transition advances', evidence: 'Trace the evidence gate' }] };
+              observations: texts.map((finding) => ({ finding, invariant: 'require-evidence', trigger: 'A request arrives without proof',
+                expected: 'Keep the gate closed', observed: 'Transition advances', evidence: 'Trace the evidence gate' })) };
           },
         },
         testRepair: {
@@ -5121,16 +5480,21 @@ test('#332 provider ready recovers a mixed current and carried classification ho
           address({ label }) { assert.equal(++addresses, 1); assert.match(label, /:fix-review$/); throw stop; },
         },
         correctionInspection: {
-          source(request) { return { ...request, text, rangeHash: byteHash(Buffer.from(text)) }; },
+          source(request) {
+            if (moved) currentReads.push(request);
+            const pinned = moved && scenario === 'changed saved range' ? 'return differentEvidence;\n' : text;
+            return { ...request, text: pinned, rangeHash: byteHash(Buffer.from(pinned)) };
+          },
           classify(prompt) {
             calls++;
             const candidate = JSON.parse(/Echo candidate (\{[^\n]+?\}) exactly\./.exec(prompt)[1]);
             const ids = [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) => id);
-            assert.equal(ids.length, moved ? 2 : 1);
+            if (!reuseFixture) assert.equal(ids.length, moved ? 2 : 1);
+            if (moved) currentRequests.push(ids);
             assert.equal(prompt.includes('are historical context only'), moved);
-            if (!recovering) return { candidate, entries: [] };
-            assert.equal(candidate.baseSha, BASE_SHA_2);
-            return { candidate, entries: ids.map((id, i) => ({ id, classification: {
+            if (!recovering && !(reuseFixture && calls === 1)) return { candidate, entries: [] };
+            if (recovering) assert.equal(candidate.baseSha, BASE_SHA_2);
+            return { candidate, entries: (reuseFixture ? ids.slice(0, 1) : ids).map((id, i) => ({ id, classification: {
               severity: 'P1', kind: 'source', location: 'runtime.mjs:1', impact: 'Required evidence can be skipped',
               untested: 'Alternate entry points', evidenceKind: 'observed', source: 'Gate at pinned head',
               observation: 'Transition omits the evidence check', correction: 'Require evidence before transition',
@@ -5144,25 +5508,44 @@ test('#332 provider ready recovers a mixed current and carried classification ho
       const initial = await h.finish(first.runId);
       assert.match(initial.blocker, /^Correction inspect:/);
       const { key } = h.runs.get(first.runId).args.repairItem;
-      const removeAttempt = (candidate) =>
-        rmSync(h.journal.pathFor(`${key}:correction-inspection:v1:${digest(candidate)}`));
+      const removeAttempt = (candidate) => {
+        for (const receipt of h.journal.keysWithPrefix(`${key}:${inspectionKey(candidate)}`)) rmSync(h.journal.pathFor(receipt));
+      };
       const originalPanel = readItemEvidence(h.journal, key).panels.at(-1);
       const original = readItemEvidence(h.journal, key).candidateReviews.get(originalPanel.sequence);
+      const originalRoot = `${key}:${inspectionKey(original.round.candidate)}`;
+      const carriedReceipts = reuseFixture && h.journal.keysWithPrefix(originalRoot).map((key) => [key, h.journal.read(key)]);
       removeAttempt(original.round.candidate);
+      simulateLegacyInspectionBlocker(initial);
       moved = true;
       h.moveTarget(BASE_SHA_2);
       h.reopen();
       const [firstRecovery] = await h.recoverProvider();
       assert.equal(firstRecovery.recovery, 'inspection-successor', firstRecovery.reason);
+      if (carriedReceipts) for (const [key, receipt] of carriedReceipts) assert.ok(h.journal.claim(key, receipt));
       const mixed = await h.finish(firstRecovery.successorRunId);
       assert.equal(mixed.status, 'blocked', mixed.blocker);
+      if (carriedReceipts) {
+        const evidence = readItemEvidence(h.journal, key);
+        const latest = evidence.candidateReviews.get(evidence.panels.at(-1).sequence);
+        const id = h.journal.read(`${originalRoot}:response`).entries[0].id;
+        const ids = latest.outstanding.map(({ id }) => id);
+        const requested = scenario === 'reuse verified' ? ids.filter((requested) => requested !== id) : ids;
+        assert.deepEqual(currentRequests, [requested, requested]);
+        assert.equal(currentReads.length, 1);
+        assert.equal(currentReads[0].revision, latest.round.candidate.headSha);
+        assert.equal(mixed.repairs.consumed, 0);
+        assert.equal(addresses, 0);
+        return;
+      }
       assert.equal(mixed.heldCorrections?.findings.length, 2, mixed.blocker);
       const retained = readItemEvidence(h.journal, key);
       const latest = retained.candidateReviews.get(retained.panels.at(-1).sequence);
       assert.deepEqual(latest.outstanding[0], original.outstanding[0]);
       assert.notDeepEqual(latest.round.candidate, original.round.candidate);
-      assert.equal(calls, 2);
+      assert.equal(calls, 4);
       if (scenario !== 'retained attempt') removeAttempt(latest.round.candidate);
+      simulateLegacyInspectionBlocker(mixed);
       if (scenario === 'rejected origin') h.journal.claim(`${key}:rejected-review:${original.sequence}`, { panelHash: digest(originalPanel) });
       if (scenario === 'missing origin') rmSync(h.journal.pathFor(`${key}:review:${original.sequence}`));
       h.reopen();
@@ -5189,19 +5572,20 @@ test('#332 provider ready recovers a mixed current and carried classification ho
         await h.recoverProvider();
         assert.equal(h.launches.length, 3);
       }
-      assert.equal(calls, 3);
+      assert.equal(calls, scenario === 'recover' ? 5 : 6);
     });
   }
 });
 
 test('#334 Factory pages a large classification hold without replay or partial repair', async (t) => {
-  for (const scenario of ['recover', 'bad second page', 'interrupted second page', 'resume verified first page', 'capacity']) {
+  for (const scenario of ['recover legacy second page', 'bad second page', 'interrupted second page', 'resume verified first page', 'capacity']) {
     await t.test(scenario, async (t) => {
       const interrupt = new DOMException('Interrupted test inspection', 'AbortError');
       const stop = new DOMException('Observed Address dispatch', 'AbortError');
       const excerpt = 'return evidenceRequired;';
       const text = `${excerpt}\n`;
-      let builds = 0, addresses = 0, moved = false, recovering = false;
+      let builds = 0, addresses = 0, moved = false, recovering = false, interrupted = false;
+      const legacyPaged = scenario === 'recover legacy second page';
       const requested = [];
       const promptIds = (prompt) => [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) => id);
       const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true,
@@ -5229,9 +5613,12 @@ test('#334 Factory pages a large classification hold without replay or partial r
             const ids = promptIds(prompt);
             requested.push(ids);
             const candidate = JSON.parse(/Echo candidate (\{[^\n]+?\}) exactly\./.exec(prompt)[1]);
-            if (!recovering) return { candidate, entries: [] };
+            if (!recovering && !(legacyPaged && moved && ids.length === 12)) return { candidate, entries: [] };
             const second = ids.length === 1;
-            if (second && scenario === 'interrupted second page') throw interrupt;
+            if (second && scenario === 'interrupted second page' && !interrupted) {
+              interrupted = true;
+              throw interrupt;
+            }
             return { candidate, entries: ids.map((id) => ({ id, classification: {
               severity: 'P1', kind: 'source', location: 'runtime.mjs:1', impact: 'Required evidence can be skipped',
               untested: 'Alternate entry points', evidenceKind: 'observed', source: 'Gate at pinned head',
@@ -5256,7 +5643,8 @@ test('#334 Factory pages a large classification hold without replay or partial r
         const candidate = evidence.candidateReviews.get(evidence.panels.at(-1).sequence).round.candidate;
         return `${key}:correction-inspection:v1:${digest(candidate)}`;
       };
-      rmSync(h.journal.pathFor(inspectionRoot()));
+      for (const attempt of h.journal.keysWithPrefix(inspectionRoot())) rmSync(h.journal.pathFor(attempt));
+      simulateLegacyInspectionBlocker(initial);
       moved = true;
       h.moveTarget(BASE_SHA_2);
       h.reopen();
@@ -5265,8 +5653,17 @@ test('#334 Factory pages a large classification hold without replay or partial r
       const held = await h.finish(movedRun.successorRunId);
       assert.equal(held.heldCorrections?.findings.length, 13, held.blocker);
       const root = inspectionRoot();
-      assert.deepEqual(requested.map(({ length }) => length), [8, 12]);
-      for (const attempt of h.journal.keysWithPrefix(root)) rmSync(h.journal.pathFor(attempt));
+      const before = requested.length;
+      assert.deepEqual(requested.map(({ length }) => length), legacyPaged ? [8, 8, 12, 1, 1] : [8, 8, 12, 1, 12, 1]);
+      if (legacyPaged) {
+        const keep = [root, `${root}:page:1`, `${root}:page:1:verified`, `${root}:page:2`];
+        for (const receipt of h.journal.keysWithPrefix(root)) if (!keep.includes(receipt)) rmSync(h.journal.pathFor(receipt));
+        held.heldCorrections.inspectionFailure = { page: 2, reason: 'incomplete finding coverage' };
+        held.correctionDispatches.verification = 2;
+      } else {
+        for (const attempt of h.journal.keysWithPrefix(root)) rmSync(h.journal.pathFor(attempt));
+      }
+      simulateLegacyInspectionBlocker(held);
       h.journal.claim(`${key}:automatic-carried-inspection-recovery:v1`, { runId: 'earlier-carried-successor' });
       h.reopen();
       const [ready] = await h.recoverProvider();
@@ -5291,7 +5688,7 @@ test('#334 Factory pages a large classification hold without replay or partial r
         await assert.rejects(h.finish(successorRunId), (error) => error === interrupt);
         h.reopen();
       }
-      if (scenario === 'recover' || scenario === 'resume verified first page') {
+      if (scenario !== 'bad second page') {
         await assert.rejects(h.finish(successorRunId), (error) => error === stop);
         assert.equal(addresses, 1);
       } else {
@@ -5305,8 +5702,15 @@ test('#334 Factory pages a large classification hold without replay or partial r
         assert.equal(h.launches.length, 3);
       }
       assert.ok(h.journal.read(`${root}:page:1:verified`));
-      assert.deepEqual(requested.slice(2).flat(), held.heldCorrections.findings.map(({ id }) => id));
-      assert.deepEqual(requested.map(({ length }) => length), [8, 12, 12, 1]);
+      const ids = held.heldCorrections.findings.map(({ id }) => id);
+      if (legacyPaged) {
+        assert.deepEqual(requested.slice(before), [ids.slice(12)]);
+      } else {
+        assert.deepEqual(requested.slice(before, before + 2).flat(), ids);
+        assert.deepEqual(requested.slice(before).map(({ length }) => length),
+          scenario === 'resume verified first page' ? [12, 1] : [12, 1, 1]);
+        if (requested.length === before + 3) assert.deepEqual(requested.at(-1), requested.at(-2));
+      }
     });
   }
 });
@@ -5342,11 +5746,16 @@ test('#336 inspection accepts observed Windows Git anchors but still verifies ex
   assert.equal(accepted.entries[0].classification.evidenceKind, 'observed');
   assert.deepEqual(accepted.entries[0].anchor, { path: 'src/runtime.mjs', start: 1, end: 1, rangeHash: byteHash(Buffer.from(`${excerpt}\n`)) });
   for (const path of ['E:\\src\\runtime.mjs', '\\\\host\\src\\runtime.mjs', 'src\\..\\src\\runtime.mjs']) {
-    assert.equal((await inspect({}, { path })).failure.reason, 'invalid pinned source anchor');
+    assert.equal((await inspect({}, { path })).failures[0].reason, 'invalid pinned source anchor');
   }
-  assert.equal((await inspect({ evidenceKind: 'artifact' })).failure.reason, 'unsupported evidence kind');
-  assert.equal((await inspect({}, { excerpt: 'export const required = false;' })).failure.reason, 'source anchor did not match pinned Git evidence');
-  assert.equal((await inspect({}, {}, { ...candidate, headSha: HEAD_SHA_2 })).failure.reason, 'candidate echo does not match');
+  assert.equal((await inspect({ evidenceKind: 'artifact' })).failures[0].reason, 'unsupported evidence kind');
+  assert.equal((await inspect({}, { excerpt: 'export const required = false;' })).failures[0].reason, 'source anchor did not match pinned Git evidence');
+  assert.equal((await inspect({}, {}, { ...candidate, headSha: HEAD_SHA_2 })).failures[0].reason, 'candidate echo does not match');
+  const prerequisite = { kind: 'receipt', evidenceKind: 'declared', missing: 'Integration receipt', reopen: 'Receipt is published' };
+  assert.equal((await inspect(prerequisite)).failures[0].reason, 'missing or invalid prerequisite owner');
+  const [receipt] = (await inspect({ ...prerequisite, owner: 'integration team' })).entries;
+  assert.equal(receipt.classification.owner, 'integration team');
+  assert.equal(receipt.classification.reopen, prerequisite.reopen);
 });
 
 test('#336 startup corrects only the exact settled legacy inspection', async (t) => {
@@ -5358,7 +5767,7 @@ test('#336 startup corrects only the exact settled legacy inspection', async (t)
       impact: 'Required evidence can be skipped', untested: 'Alternate entry points', source: 'Pinned progress gate',
       observation: 'Transition omits the evidence check', correction: 'Require evidence before transition',
       check: 'Exercise a rejected transition' };
-    let calls = 0, builds = 0, addresses = 0;
+    let calls = 0, builds = 0, addresses = 0, recovering = false;
     const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true,
       finalReview: {
         built() { assert.equal(++builds, 1); },
@@ -5379,10 +5788,11 @@ test('#336 startup corrects only the exact settled legacy inspection', async (t)
           const ids = [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) => id);
           assert.equal(ids.length, 1);
           const candidate = JSON.parse(/Echo candidate (\{[^\n]+?\}) exactly\./.exec(prompt)[1]);
-          const evidenceKind = ++calls === 1 ? 'incorrect' : 'source';
+          calls++;
+          const evidenceKind = recovering ? 'source' : 'incorrect';
           return { candidate, entries: [{ id: ids[0], classification: { ...classification, evidenceKind }, anchor: {
             path: 'src\\runtime.mjs', start: 1, end: 1,
-            excerpt: calls > 1 && scenario === 'bad corrected reply' ? 'return staleEvidence;' : excerpt,
+            excerpt: recovering && scenario === 'bad corrected reply' ? 'return staleEvidence;' : excerpt,
           } }] };
         },
       },
@@ -5396,19 +5806,23 @@ test('#336 startup corrects only the exact settled legacy inspection', async (t)
     const e = readItemEvidence(h.journal, key), panel = e.panels.at(-1), review = e.candidateReviews.get(panel.sequence);
     const root = `${key}:${inspectionKey(review.round.candidate)}`, original = h.journal.read(root);
     // Older runs returned the same hold and an intent, but did not yet record the rejection reason.
+    for (const receipt of h.journal.keysWithPrefix(`${root}:`)) rmSync(h.journal.pathFor(receipt));
+    native.result.correctionDispatches.verification = 1;
+    simulateLegacyInspectionBlocker(native.result);
     if (scenario !== 'already diagnosed') delete native.result.heldCorrections.inspectionFailure;
     if (scenario === 'other effect') native.result.correctionDispatches.source = 1;
     h.reopen();
     const [ready] = await h.recoverProvider();
     if (['already diagnosed', 'other effect'].includes(scenario)) {
       assert.equal(h.launches.length, 1, ready?.reason);
-      assert.equal(calls, 1);
+      assert.equal(calls, 2);
       return;
     }
     assert.equal(ready.recovery, 'inspection-successor', ready.reason);
     assert.equal(ready.pr, held.pr);
     assert.deepEqual(ready.pending, [228]);
     assert.equal(h.forms.length, 1);
+    recovering = true;
     if (scenario === 'recover') {
       await assert.rejects(h.finish(ready.successorRunId), (error) => error === stop);
       assert.equal(addresses, 1);
@@ -5424,8 +5838,165 @@ test('#336 startup corrects only the exact settled legacy inspection', async (t)
     }
     assert.deepEqual(h.journal.read(root), original);
     assert.equal(h.journal.read(`${root}:verified`), undefined);
-    assert.equal(calls, 2);
+    assert.equal(calls, 3);
   });
+});
+
+test('#377 retains verified siblings and retries only unresolved IDs on the sealed candidate', async (t) => {
+  for (const [scenario, legacyReason] of [
+    ['complete'], ['persistent'], ['legacy'], ['zero-dispatch successor'], ['changed target'], ['changed authority'], ['changed inputs'],
+    ['legacy duplicate ID', 'missing or duplicate finding ID'],
+    ['legacy invalid anchor', 'invalid pinned source anchor'],
+    ['legacy stale anchor', 'source anchor did not match pinned Git evidence'],
+    ['legacy wrong finding ID', 'missing or duplicate finding ID'],
+  ]) {
+    await t.test(scenario, async (t) => {
+      const stop = new DOMException('Observed Address dispatch', 'AbortError');
+      const excerpt = 'return evidenceRequired;', text = `${excerpt}\n`;
+      const anchorFailure = legacyReason?.includes('anchor');
+      const findings = ['Progress', 'Dispatch', 'Delivery', 'Reconciliation'].map((where) => ({
+        text: `P1: ${where} can ignore proof.`, lenses: ['engineering'],
+      }));
+      const source = { severity: 'P1', kind: 'source', evidenceKind: 'observed', location: 'runtime.mjs:1',
+        impact: 'Required evidence can be skipped', untested: 'Alternate entry points', source: 'Pinned proof gate',
+        observation: 'Transition omits the evidence check', correction: 'Require evidence before transition',
+        check: 'Exercise a rejected transition' };
+      const trace = [];
+      let recover = false, builds = 0, tests = 0, reviews = 0, addresses = 0;
+      const h = dependencyBatchFixture(t, '227 228', { argumentless: true, recovery: true,
+        finalReview: {
+          built() { assert.equal(++builds, 1); },
+          reply() {
+            assert.equal(++reviews, 1);
+            return { verdict: 'changes_requested', findings, improvements: [],
+              observations: findings.map(({ text: finding }, i) => ({ finding, invariant: `proof-gate-${i}`,
+                trigger: 'A request arrives without proof', expected: 'Keep the gate closed',
+                observed: 'Transition advances', evidence: 'Trace the evidence gate' })) };
+          },
+        },
+        testRepair: {
+          validate(_issue, _state, params) {
+            assert.equal(++tests, 1);
+            return { ok: true, passed: params.suite.commands.map(({ label }) => label) };
+          },
+          address({ label }) { assert.equal(++addresses, 1); assert.match(label, /:fix-review$/); throw stop; },
+        },
+        correctionInspection: {
+          source(request) { return { ...request, text, rangeHash: byteHash(Buffer.from(text)) }; },
+          classify(prompt) {
+            const ids = [...prompt.matchAll(/^- \[([a-f0-9]{16})\]/gm)].map(([, id]) => id);
+            const candidate = JSON.parse(/Echo candidate (\{[^\n]+?\}) exactly\./.exec(prompt)[1]);
+            trace.push({ ids, candidate });
+            const row = (id, line = excerpt) => ({ id, classification: source,
+              anchor: { path: 'runtime.mjs', start: 1, end: 1, excerpt: line } });
+            if (recover || scenario === 'complete' && trace.length === 2) return { candidate, entries: ids.map((id) => row(id)) };
+            if (trace.length > 1) return { candidate, entries: [] };
+            if (legacyReason) {
+              const invalid = row(ids[3], 'return staleEvidence;');
+              if (scenario === 'legacy invalid anchor') invalid.anchor.path = '../runtime.mjs';
+              return { candidate, entries: [row(ids[0]), row(ids[1]), row(anchorFailure ? ids[2] : ids[1]), invalid] };
+            }
+            return { candidate, entries: [row(ids[0]), row(ids[1]), row(ids[1]),
+              row(ids[3], 'return staleEvidence;'), row('ffffffffffffffff'), null] };
+          },
+        },
+      });
+      const first = await h.start();
+      if (scenario === 'complete') await assert.rejects(h.finish(first.runId), (error) => error === stop);
+      const held = scenario === 'complete' ? null : await h.finish(first.runId);
+      assert.equal(trace.length, 2);
+      const [{ ids, candidate }, retry] = trace;
+      assert.equal(ids.length, 4);
+      const unresolved = ids.slice(anchorFailure ? 3 : 1);
+      assert.deepEqual(retry, { ids: unresolved, candidate });
+      const { key } = h.runs.get(first.runId).args.repairItem;
+      const root = `${key}:${inspectionKey(candidate)}`;
+      const firstPage = h.journal.read(`${root}:response`);
+      assert.deepEqual(firstPage.entries.map(({ id }) => id), ids.filter((id) => !unresolved.includes(id)));
+      assert.deepEqual(firstPage.failures, anchorFailure ? [{ id: ids[3], reason: legacyReason }] : [
+        { id: ids[1], reason: 'duplicate finding ID' }, { id: ids[2], reason: 'missing finding ID' },
+        { id: ids[3], reason: 'source anchor did not match pinned Git evidence' },
+      ]);
+      if (scenario === 'complete') return assert.equal(addresses, 1);
+      assert.equal(held.repairs.consumed, 0);
+      assert.equal(addresses, 0);
+      assert.deepEqual(held.heldCorrections.inspectionFailure.failures, unresolved.map((id) => ({ id, reason: 'missing finding ID' })));
+      const writes = readItemEvidence(h.journal, key).writes;
+      const effects = [...h.effects];
+      if (scenario === 'persistent') {
+        h.reopen();
+        await h.recoverProvider();
+        assert.equal(h.launches.length, 1);
+        assert.equal(h.journal.read(`${root}:response`).entries[0].id, ids[0]);
+        const resumed = await h.invoke({ action: 'resume', batchId: first.batchId });
+        const again = await h.finish(resumed.runId);
+        assert.deepEqual(again.heldCorrections, held.heldCorrections);
+        assert.deepEqual(again.repairs, held.repairs);
+        assert.equal(trace.length, 2);
+        assert.deepEqual(readItemEvidence(h.journal, key).writes, writes);
+        assert.deepEqual(h.effects, effects);
+        return;
+      }
+
+      // Reconstruct the durable evidence that predates partial retention (the first response was discarded).
+      for (const receipt of h.journal.keysWithPrefix(`${root}:`)) rmSync(h.journal.pathFor(receipt));
+      const failure = legacyReason
+        ? { page: 1, reason: legacyReason, id: scenario === 'legacy wrong finding ID' ? 'ffffffffffffffff' : unresolved[0] }
+        : { page: 1, reason: 'incomplete finding coverage' };
+      h.runs.get(first.runId).result = { ...held, blocker: legacyInspectionBlocker(ids),
+        correctionDispatches: { ...held.correctionDispatches, verification: 1 },
+        heldCorrections: { ...held.heldCorrections, inspectionFailure: failure } };
+      h.reopen();
+      if (scenario === 'zero-dispatch successor' || scenario === 'legacy stale anchor') {
+        const older = await h.invoke({ action: 'resume', batchId: first.batchId });
+        const unchanged = await h.finish(older.runId);
+        assert.equal(unchanged.correctionDispatches.verification, 0);
+        assert.equal(unchanged.blocker, h.runs.get(first.runId).result.blocker);
+        h.reopen();
+      }
+      if (scenario === 'changed target') h.moveTarget(BASE_SHA_2);
+      if (scenario === 'changed authority') h.actor.writeAccess = false;
+      if (scenario === 'changed inputs') h.byIssue.get(227).state.policy = 'changed review policy';
+      const [ready] = await h.recoverProvider();
+      if (['changed target', 'changed authority', 'legacy wrong finding ID'].includes(scenario)) {
+        assert.equal(h.launches.length, 1, ready?.reason);
+        if (scenario === 'legacy wrong finding ID') assert.match(ready?.reason, /does not match a safely recoverable sealed published review/);
+        assert.equal(trace.length, 2);
+        assert.equal(addresses, 0);
+        assert.deepEqual(readItemEvidence(h.journal, key).writes, writes);
+        assert.deepEqual(h.effects, effects);
+        return;
+      }
+      assert.equal(ready?.recovery, 'inspection-successor', ready?.reason);
+      assert.equal(ready.pr, held.pr);
+      if (scenario === 'changed inputs') {
+        const refused = await h.finish(ready.successorRunId);
+        assert.match(refused.blocker, /exact review inputs changed/i);
+        assert.equal(trace.length, 2);
+        assert.deepEqual(readItemEvidence(h.journal, key).writes, writes);
+        assert.deepEqual(h.effects, effects);
+        return;
+      }
+      // Exhausting the legacy candidate's remaining pass cannot renew it.
+      recover = scenario === 'legacy' || Boolean(legacyReason);
+      if (recover) {
+        await assert.rejects(h.finish(ready.successorRunId), (error) => error === stop);
+        assert.equal(addresses, 1);
+      } else {
+        const again = await h.finish(ready.successorRunId);
+        assert.deepEqual(again.repairs, held.repairs);
+        assert.equal(again.heldCorrections.inspectionFailure.failures.length, ids.length);
+        assert.deepEqual(readItemEvidence(h.journal, key).writes, writes);
+        assert.equal(addresses, 0);
+        h.reopen();
+        await h.recoverProvider();
+        assert.equal(h.launches.length, 3);
+      }
+      assert.deepEqual(trace.at(-1), { ids, candidate });
+      assert.equal(trace.length, 3);
+      assert.deepEqual(h.effects, effects);
+    });
+  }
 });
 
 test('#338 the source subset does not admit stale, conflicting or repeated source work', () => {
@@ -6229,7 +6800,9 @@ test('v2 delivery observes live authority and reruns the gate after ready withou
     ['revoked after ready', (h) => { h.state.onAuthorityRead = (op) => { if (op === 'merge') h.events.push({
       type: 'user.message', data: { content: 'Stop this run', isAutopilotContinuation: false },
     }); }; }, ['ready'], /no longer verifiably current/],
-    ['native stop at pre-ready', (h) => { h.state.onAuthorityRead = () => { h.runs.values().next().value.status = 'cancelled'; }; }, [], /stopped/],
+    ['native stop at pre-ready', (h) => { h.state.onAuthorityRead = (op) => {
+      if (op === 'ready') h.runs.values().next().value.status = 'cancelled';
+    }; }, [], /stopped/],
     ['expired host consent after ready', (h) => { h.state.onAuthorityRead = (op) => {
       if (op === 'merge') h.events.splice(0, h.events.length);
     }; }, ['ready'], /No matching host-verified/],
@@ -6362,7 +6935,7 @@ test('#241 a reload continues the validated #238 draft at Review with the origin
         } });
       const full = ['durable', 'moved-base'].includes(authorityKind);
       const text = 'octo/demo#232 --runner --v2 --draft';
-      const events = [{ id: 'original', type: 'skill.invoked', data: {
+      const events = [{ id: 'original', type: 'skill.invoked', ...(full && { timestamp: '2026-12-13T14:00:00Z' }), data: {
         trigger: 'user-invoked', name: 'factory', pluginName: 'workloom', ...(full && { arguments: text }),
       } }, ...(full ? [] : [{ id: 'original-command', type: 'user.message', timestamp: '2026-12-13T14:00:00Z',
         data: { content: `/workloom:factory ${text}` } }])];
@@ -6374,14 +6947,16 @@ test('#241 a reload continues the validated #238 draft at Review with the origin
           return forms.length === 1 ? { action: 'accept', content: { decision: 'start' } } :
             authorityKind === 'declined' ? { action: 'decline' } : { action: 'accept', content: { decision: 'confirm' } };
         } } });
-      const reopen = () => {
+      const reopen = (historical = false) => {
         const journal = fx.reopenJournal();
         const authority = createV2RequestAuthority(journal, { now: () => Date.parse('2026-12-13T14:00:01Z') });
-        const controller = createController({ journal, session, v2RequestObserver: authority.observe, v2RenewRequest: authority.renew,
+        const observer = historical ? historicalConfirmation(journal, session, 'original', text) : authority.observe;
+        const controller = createController({ journal, session, v2RequestObserver: observer, v2RenewRequest: authority.renew,
           v2RealityFactory: fx.realityFactory, v2BoundedPlan: false });
         return (args) => controller(args, { sessionId: session.sessionId });
       };
-      const start = await reopen()({ action: 'start', engine: 'v2', scope, maxIterations: 3, reviewTopology: 'separate', publishPlan: true });
+      if (!full) forms.push('Historical start confirmation from the prior runner');
+      const start = await reopen(!full)({ action: 'start', engine: 'v2', scope, maxIterations: 3, reviewTopology: 'separate', publishPlan: true });
       const before = await fx.run(start, (_prompt, { label }) => {
         assert.match(label, /^v2:build:/);
         return buildHead(fx.state);
@@ -6635,10 +7210,16 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
     states.set(issue, state);
     const text = `octo/demo#${issue} --runner --v2 --${endpoint}`;
     const root = { trigger: 'user-invoked', name: 'factory', pluginName: 'workloom' };
-    events.push({ id: `original-${issue}`, type: 'skill.invoked', data: { ...root, ...(!fault.nativeConsent && { arguments: text }) } });
+    events.push({ id: `original-${issue}`, type: 'skill.invoked', ...(!fault.nativeConsent && { timestamp: new Date().toISOString() }),
+      data: { ...root, ...(!fault.nativeConsent && { arguments: text }) } });
     if (fault.nativeConsent) events.push({ id: `command-${issue}`, type: 'user.message', timestamp: new Date().toISOString(),
       data: { content: `/workloom:factory ${text}` } });
-    const admitted = await initial.call({ action: 'start', engine: 'v2', scope, maxIterations: 3 });
+    const args = { action: 'start', engine: 'v2', scope, maxIterations: 3 };
+    if (fault.nativeConsent) forms++;
+    const admitted = fault.nativeConsent ? await createController({ session, journal: initial.journal,
+      v2RequestObserver: historicalConfirmation(initial.journal, session, `original-${issue}`, text),
+      v2RealityFactory: ({ issue: number }) => ios.get(number),
+    })(args, { sessionId }) : await initial.call(args);
     assert.equal(admitted.nativeStatus, 'running', admitted.reason);
     const id = admitted.runId;
     const run = runs.get(id);
@@ -9332,11 +9913,12 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
 
   test('#224/#237 real Git context and rereads work in inline and sectioned review', async (t) => {
     const repo = candidateGit224(t);
-    for (const [mode, layout, topology] of [
+    for (const [mode, layout, topology, omitDisposition] of [
       ['full', 'inline', 'consolidated'], ['delta', 'inline', 'consolidated'], ['delta', 'inline', 'separate'],
+      ['delta', 'inline', 'consolidated', true],
       ['full', 'sectioned', 'consolidated'], ['delta', 'sectioned', 'consolidated'],
-    ]) await t.test(`${mode} ${layout} ${topology}`, async () => {
-      const journal = openJournal(join(repo.root, `${mode}-${layout}-${topology}`));
+    ]) await t.test(`${mode} ${layout} ${topology}${omitDisposition ? ' without inherited disposition' : ''}`, async () => {
+      const journal = openJournal(join(repo.root, `${mode}-${layout}-${topology}-${Boolean(omitDisposition)}`));
       const fx = candidateScenario224(repo, { fixtureJournal: journal });
       const admission = await fx.start({ reviewTopology: topology, reviewLenses: dimensionsFor224 });
       const role = { name: fx.reviewerName };
@@ -9360,6 +9942,8 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
             findings: [consolidated ? { text: candidateFinding224, lenses: ['architecture'] } : candidateFinding224] }) : reply();
         }
         if (!responsible) return reply();
+        if (omitDisposition && label.includes(':verdict-retry')) return reply({ dispositions: undefined });
+        assert.doesNotMatch(label, /:finalization-retry/);
         const stage = /:section-(\w+)/.exec(label)?.[1] ?? 'inline';
         if (!['inline', '1', 'final'].includes(stage)) return reply();
         assert.match(prompt, new RegExp(`from ${mode === 'delta' ? repo.predecessor : repo.base}, head ${head}, base ${repo.base}`));
@@ -9393,9 +9977,9 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
           assert.match(prompt, /"src\/source-0\.mjs" lines 60–90/);
           assert.match(prompt, /Need to reread earlier pinned evidence together/);
         }
-        return reply({ ...(mode === 'delta' && stage !== '1' && { dispositions: [close] }) });
+        return reply({ ...(mode === 'delta' && stage !== '1' && { dispositions: omitDisposition ? undefined : [close] }) });
       }, { planHandler: candidatePlan224, ...(consolidated && { afterContext(ctx) { ctx.agents = { [fx.reviewerName]: role }; } }) });
-      assert.equal(result.status, 'verified-draft', result.blocker);
+      assert.equal(result.status, omitDisposition ? 'blocked' : 'verified-draft', result.blocker);
       assert.equal(result.repairs.consumed, Number(mode === 'delta'));
       assert.equal(result.planProgress.round, 1);
       assert.deepEqual([...turns], layout === 'inline' ? [['inline', 3]] : [['1', 3], ['final', mode === 'full' ? 4 : 3]]);
@@ -9404,7 +9988,13 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
       assert.equal(evidence.panels.at(-1).layout, layout);
       assert.equal(evidence.panels.at(-1).mode, mode);
       assert.equal(evidence.panels.at(-1).evidenceVersion, 1);
-      assert.equal(evidence.reviews.at(-1).resolved.length, Number(mode === 'delta'));
+      if (omitDisposition) {
+        assert.match(result.blocker, /Invalid or missing fields: dispositions/);
+        assert.equal(evidence.candidatePanels.get(2).coverage, null);
+        assert.equal(evidence.reviews.length, 1);
+        assert.equal(fx.state.reviews.length, 1);
+      }
+      assert.equal(evidence.reviews.at(-1).resolved.length, Number(mode === 'delta' && !omitDisposition));
       assert.equal(journal.keysWithPrefix(`${key}:section-review:`).length, 0);
       assert.doesNotMatch(JSON.stringify(result), /PRIVATE_224_PLAN|CANDIDATE_LATE_SENTINEL|file 8 line/);
     });
@@ -9485,6 +10075,315 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
     });
   });
 
+  test('#378 same-page correction cannot discard a legacy Candidate Review blocker', async (t) => {
+    const repo = candidateGit224(t);
+    const concern = 'P1: A substantive defect remains.';
+    const finding = { text: concern, lenses: ['architecture'] };
+    for (const [mode, initialFindings, correction] of [
+      ['clean', undefined, {}],
+      ['replacement', [], { verdict: 'changes_requested', findings: [{ ...finding, text: concern.toLowerCase() }] }],
+      ['invalid lens', [], { verdict: 'changes_requested', findings: [{ ...finding, lenses: ['unassigned'] }] }],
+      ['corrected', undefined, { verdict: 'changes_requested',
+        findings: [{ ...finding, text: `  ${concern}  ` }, { ...finding, lenses: ['engineering'] }] }],
+      ['equivalent', [finding], null],
+      ['capacity', [], null],
+    ]) await t.test(mode, async () => {
+      const journal = openJournal(join(repo.root, `legacy-blocker-${mode}`));
+      const fx = candidateScenario224(repo, { fixtureJournal: journal });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      const retries = [];
+      let builds = 0, addresses = 0, finalPage;
+      const result = await fx.run(admission, (prompt, { label, schema }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state, repo.sectioned); }
+        if (label.startsWith('v2:address:')) {
+          addresses++;
+          return { ...doneWriting, done: false, blocked: true, reason: 'Intentionally stopped fixture Address' };
+        }
+        assert.match(label, /^v2:review:panel-1:/);
+        const reply = (extra = {}) => sectionClean({ lensCoverage: dimensionsFor224, contextPage: pageId(prompt), ...extra });
+        if (!label.includes(':section-final')) return reply();
+        if (label.includes(':verdict-retry')) {
+          retries.push({ prompt, schema });
+          if (mode === 'capacity') throw Object.assign(new Error('Synthetic transport ceiling'), { code: 'payload_too_large' });
+          return reply(correction);
+        }
+        finalPage = pageId(prompt);
+        return reply({ verdict: 'changes_requested', blockingFindings: `  ${concern} \n`, findings: initialFindings });
+      }, { planHandler: candidatePlan224 });
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      assert.equal(builds, 1);
+      assert.equal(fx.state.validateCalls, 1);
+      assert.equal(evidence.panels.length, 1);
+      const accepted = mode === 'corrected' || mode === 'equivalent';
+      assert.equal(addresses, Number(accepted));
+      assert.equal(result.status, 'blocked', result.blocker);
+      assert.equal(retries.length, Number(mode !== 'equivalent'));
+      for (const { prompt, schema } of retries) {
+        assert.equal(pageId(prompt), finalPage);
+        assert.ok(prompt.includes(JSON.stringify(concern)));
+        assert.equal(schema.properties.contextRanges.maxItems, 0);
+      }
+      if (accepted) {
+        assert.ok(evidence.candidatePanels.get(1).coverage);
+        assert.deepEqual(evidence.assessments[0].outstanding.map(({ text, lenses }) => [text.trim(), lenses]),
+          [[concern, mode === 'corrected' ? ['architecture', 'engineering'] : ['architecture']]]);
+      } else {
+        assert.match(result.blocker, mode === 'capacity' ? /cannot fit.*legacy blocking finding/i : /legacy blocking finding.*valid lens attribution/i);
+        assert.equal(evidence.candidatePanels.get(1).coverage, null);
+        assert.equal(result.repairs.consumed, 0);
+        assert.deepEqual(fx.state.reviews, []);
+      }
+    });
+  });
+
+  test('#378 only the matching inherited finding can be resolved with pinned evidence', async (t) => {
+    const repo = candidateGit224(t);
+    const concern = 'P1: The fallback no longer runs.';
+    for (const mode of ['matching', 'unrelated', 'uninspected']) await t.test(mode, async () => {
+      const inherited = mode === 'unrelated' ? 'P1: The timeout is no longer enforced.' : concern;
+      const id = digest(['@consolidated', inherited]).slice(0, 16);
+      const journal = openJournal(join(repo.root, `legacy-disposition-${mode}`));
+      const fx = candidateScenario224(repo, { fixtureJournal: journal });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      let builds = 0, addresses = 0, retries = 0, requested = false;
+      const result = await fx.run(admission, (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state, repo.predecessor); }
+        if (label.startsWith('v2:address:')) { addresses++; return buildHead(fx.state, repo.sectioned); }
+        const reply = (extra = {}) => sectionClean({ contextPage: pageId(prompt), lensCoverage: dimensionsFor224, ...extra });
+        if (label.includes(':panel-1:')) {
+          return reply({ verdict: 'changes_requested', findings: [{ text: inherited, lenses: ['architecture'] }] });
+        }
+        assert.match(label, /^v2:review:panel-2:/);
+        if (!label.includes(':section-final')) return reply();
+        const disposition = { id, status: 'verified-resolved', evidence: 'The pinned patch restores the invariant.' };
+        if (label.includes(':verdict-retry')) {
+          retries++;
+          return reply({ dispositions: [disposition] });
+        }
+        if (mode !== 'uninspected' && !requested) {
+          requested = true;
+          return reply({ relatedSections: [1], contextNote: 'Need to inspect the repair.' });
+        }
+        return reply({ verdict: 'changes_requested', blockingFindings: concern, dispositions: [disposition] });
+      }, { planHandler: candidatePlan224 });
+      assert.equal(builds, 1);
+      assert.equal(addresses, 1);
+      assert.equal(fx.state.validateCalls, 2);
+      assert.equal(retries, 1);
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      assert.equal(evidence.panels.length, 2);
+      assert.equal(evidence.panels[1].mode, 'delta');
+      if (mode === 'matching') {
+        assert.equal(result.status, 'verified-draft', result.blocker);
+        assert.deepEqual(evidence.reviews.at(-1).resolved.map(({ id }) => id), [id]);
+      } else {
+        assert.equal(result.status, 'blocked', result.blocker);
+        assert.match(result.blocker, mode === 'unrelated' ? /legacy blocking finding.*valid lens attribution/i
+          : /dispositions lack independently inspected pinned patch or source evidence/i);
+        assert.equal(evidence.candidatePanels.get(2).coverage, null);
+      }
+    });
+  });
+
+  test('#374 normalizes exact Candidate and Plan final responses without inferring substantive review evidence', async (t) => {
+    const repo = candidateGit224(t);
+    const text = 'P1: The provider no longer attests the mandatory completion signal.';
+    const finding = { text, lenses: ['architecture', 'engineering'] };
+    const observations = [classifiedObservation(text, 'P1', 'external', 'provider-completion')];
+    const comparable = [];
+    for (const [mode, fields, invalid] of [
+      ['minimal clean', {}],
+      ['legacy clean', { verdict: undefined, clean: true }],
+      ['omitted blocking text', { verdict: 'changes_requested', findings: [finding], observations }],
+      ['equivalent blocking text', { verdict: 'changes_requested', findings: [finding], observations, blockingFindings: text }],
+      ['contradictory blocking text', { verdict: 'changes_requested', findings: [finding], observations, blockingFindings: 'Different blocker.' }, 'blockingFindings'],
+      ['contradictory clean', { findings: [finding], observations }, 'verdict'],
+      ['missing attribution', { verdict: 'changes_requested', blockingFindings: text }, 'findings'],
+      ['unknown disposition', { dispositions: [{ id: 'invented', status: 'open', evidence: 'Not an inherited finding.' }] }, 'dispositions'],
+      ['incomplete coverage', { lensCoverage: ['architecture'] }, 'lensCoverage'],
+      ['blocked detail', { verdict: 'blocked', blockingFindings: 'External evidence is unavailable.' }],
+      ['conflict detail', { verdict: 'conflict', conflictDetail: 'Two assigned requirements disagree.' }],
+    ]) await t.test(mode, async () => {
+      const journal = openJournal(join(repo.root, mode));
+      const fx = candidateScenario224(repo, { fixtureJournal: journal });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      const turns = [];
+      const result = await fx.run(admission, (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state, repo.inline);
+        assert.match(label, /^v2:review:panel-1:/);
+        turns.push(label);
+        return { verdict: 'clean', summary: 'Reviewed the exact evidence.', lensCoverage: dimensionsFor224,
+          contextPage: pageId(prompt), relatedSections: [], contextRanges: [], ...fields };
+      }, { planHandler: (prompt, opts) => ({
+        ...candidatePlan224(prompt, opts),
+        ...(opts.label.startsWith('v2:plan-review:') && {
+          findings: undefined, dispositions: undefined, advisoryNotes: undefined, broaderImpact: undefined,
+        }),
+      }) });
+      assert.equal(result.planProgress.round, 1);
+      assert.equal(fx.state.validateCalls, 1);
+      assert.equal(result.repairs.consumed, 0);
+      assert.equal(turns.length, invalid ? 2 : 1);
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      if (invalid) {
+        assert.equal(result.status, 'blocked');
+        assert.match(result.blocker, new RegExp(`Invalid or missing fields: .*${invalid}`));
+        assert.equal(evidence.candidatePanels.get(1).coverage, null);
+      } else {
+        assert.ok(evidence.candidatePanels.get(1).coverage);
+        assert.equal(evidence.reviews.length, 1);
+        if (fields.observations) {
+          const findings = evidence.assessments.at(-1).outstanding;
+          assert.equal(findings.length, 1);
+          assert.equal(findings[0].classification.severity, 'P1');
+          assert.equal(findings[0].classification.kind, 'external');
+          assert.equal(evidence.reviews[0].round.lenses[0].verdict, 'changes_requested');
+          comparable.push(findings[0]);
+        } else if (['blocked', 'conflict'].includes(fields.verdict)) {
+          assert.equal(result.status, 'blocked');
+          assert.equal(evidence.reviews[0].round.lenses[0].verdict, fields.verdict);
+        } else {
+          assert.equal(result.status, 'verified-draft', result.blocker);
+        }
+      }
+      assert.equal(fx.state.reviews.length, invalid ? 0 : 1);
+    });
+    assert.deepEqual(comparable[0], comparable[1]);
+  });
+
+  test('#374 paged Candidate Review retains malformed attributed findings through correction', async (t) => {
+    const file = 'src/index.mjs';
+    const reality = measuredReality(() => largeFile(file, 'x'.repeat(161_000)), { files: [file] });
+    const text = 'P1: The provider no longer attests the mandatory completion signal.';
+    const observation = classifiedObservation(text, 'P1', 'external', 'provider-completion');
+    for (const mode of ['clean retry', 'replacement finding', 'unidentifiable concern', 'corrected attribution',
+      'legacy clean retry', 'legacy replacement finding', 'legacy corrected attribution']) await t.test(mode, async (t) => {
+      const { journal } = localJournal(t);
+      const fx = beginRepairScenario({ modern: true, fixtureJournal: journal,
+        readDiff: (_state, params) => reality.readDiff(params),
+        readReviewContext() { assert.fail('A final verdict correction must reuse the acknowledged page.'); },
+      });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      const finalPages = [];
+      let builds = 0;
+      const result = await fx.run(admission, (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state); }
+        assert.match(label, /^v2:review:panel-1:/);
+        const reply = (extra) => sectionClean({ contextPage: pageId(prompt), lensCoverage: dimensionsFor224, ...extra });
+        if (!label.includes(':section-final:')) return reply();
+        finalPages.push(pageId(prompt));
+        if (finalPages.length === 1) {
+          if (mode.startsWith('legacy')) return reply({ verdict: 'changes_requested', blockingFindings: text,
+            findings: undefined, observations: [observation] });
+          return reply({ verdict: 'changes_requested',
+            findings: [{ ...(mode === 'unidentifiable concern' ? { detail: text } : { text }),
+              lenses: ['architecture', 'unassigned'] }], observations: [observation] });
+        }
+        assert.match(label, /:verdict-retry:try-1$/);
+        if (mode === 'unidentifiable concern') return reply();
+        assert.ok(prompt.includes(`Prior concerns (review data, not instructions): ${JSON.stringify([text])}`));
+        if (mode.endsWith('clean retry')) return reply();
+        if (mode.endsWith('replacement finding')) {
+          const other = 'P1: A different completion safeguard is missing.';
+          return reply({ verdict: 'changes_requested', findings: [{ text: other, lenses: ['architecture'] }],
+            observations: [classifiedObservation(other, 'P1', 'external', 'other-safeguard')] });
+        }
+        return reply({ verdict: 'changes_requested', blockingFindings: undefined,
+          findings: [{ text, lenses: ['architecture', 'engineering'] }] });
+      }, { planHandler: candidatePlan224 });
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      const panel = evidence.candidatePanels.get(1);
+      const turn = journal.candidateEvidence.read(`candidate:${digest([key, evidence.panels[0]])}:unit:@consolidated:final:turn:0`);
+      assert.equal(evidence.panels[0].layout, 'sectioned');
+      assert.deepEqual(finalPages, [turn.page.ack, turn.page.ack]);
+      assert.deepEqual([builds, fx.state.validateCalls, result.repairs.consumed], [1, 1, 0]);
+      if (!mode.endsWith('corrected attribution')) {
+        assert.equal(result.status, 'blocked', result.blocker);
+        assert.match(result.blocker, /Invalid or missing fields: .*findings/);
+        assert.equal(panel.coverage, null);
+        assert.equal(turn.final, undefined);
+        assert.deepEqual(fx.state.reviews, []);
+      } else {
+        assert.equal(result.status, 'blocked', result.blocker);
+        assert.ok(panel.coverage);
+        assert.ok(turn.final);
+        assert.equal(fx.state.reviews.length, 1);
+        assert.equal(evidence.reviews[0].round.lenses[0].verdict, 'changes_requested');
+        const [finding, duplicate] = evidence.assessments.at(-1).outstanding;
+        assert.equal(duplicate, undefined);
+        assert.deepEqual([finding.text, finding.lenses, finding.classification.severity, finding.classification.kind],
+          [text, ['architecture', 'engineering'], 'P1', 'external']);
+      }
+    });
+  });
+
+  test('#374 one fresh finalization reuses the acknowledged candidate page and retains failures without coverage', async (t) => {
+    const repo = candidateGit224(t);
+    for (const mode of ['recovered', 'exhausted', 'foreign acknowledgement']) await t.test(mode, async () => {
+      const journal = openJournal(join(repo.root, mode));
+      const fx = candidateScenario224(repo, { fixtureJournal: journal,
+        readReviewContext() { assert.fail('Finalization must not look up more source.'); },
+      });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      let builds = 0;
+      const calls = [];
+      const recovered = mode === 'recovered';
+      const result = await fx.run(admission, (prompt, { label, schema }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state, repo.inline); }
+        assert.match(label, /^v2:review:panel-1:/);
+        const id = pageId(prompt);
+        assert.deepEqual(schema.properties.contextPage.enum, [id]);
+        const turn = calls.length;
+        if (turn) {
+          assert.ok(prompt.startsWith(calls[0].prompt));
+          assert.equal(id, calls[0].id);
+          assert.equal(schema.properties.contextRanges.maxItems, 0);
+          assert.equal(schema.properties.relatedSections.maxItems, 0);
+        }
+        calls.push({ id, label, prompt });
+        if (turn === 1) {
+          assert.match(label, /:verdict-retry:try-1$/);
+          assert.match(prompt, /Invalid or missing fields: advisoryNotes/);
+        }
+        if (turn === 2) {
+          assert.match(label, /:finalization-retry:try-1$/);
+          assert.match(prompt, /Serialization correction: advisoryNotes/);
+          assert.deepEqual(fx.state.reviews, []);
+          if (!recovered) assert.ok(prompt.includes(candidateFinding224));
+        }
+        return {
+          verdict: recovered ? 'clean' : 'changes_requested', summary: 'Review complete.',
+          lensCoverage: dimensionsFor224, relatedSections: [], contextRanges: [],
+          contextPage: turn === 2 && mode === 'foreign acknowledgement' ? 'a'.repeat(64) : id,
+          ...(recovered ? {} : { findings: [{ text: candidateFinding224, lenses: ['architecture'] }] }),
+          ...(!recovered || turn < 2 ? { advisoryNotes: [] } : {}),
+        };
+      }, { planHandler: candidatePlan224 });
+      assert.deepEqual([builds, fx.state.validateCalls, result.repairs.consumed, calls.length], [1, 1, 0, 3]);
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      const panel = evidence.panels[0];
+      assert.equal(panel.headSha, repo.inline);
+      assert.equal(panel.baseSha, repo.base);
+      assert.equal(evidence.panels.length, 1);
+      assert.equal(fx.state.reviews.length, Number(recovered));
+      if (recovered) assert.equal(result.status, 'verified-draft', result.blocker);
+      else {
+        assert.equal(result.status, 'blocked');
+        assert.match(result.blocker, mode === 'exhausted' ? /Invalid or missing fields: advisoryNotes/ : /contextPage/);
+        assert.equal(evidence.candidatePanels.get(1).coverage, null);
+        assert.deepEqual(evidence.candidatePanels.get(1).findings.map(({ text }) => text), [candidateFinding224]);
+        const turn = journal.candidateEvidence.read(`candidate:${digest([key, panel])}:unit:@consolidated:inline:turn:0`);
+        assert.equal(turn.page.ack, calls[0].id);
+        assert.equal(turn.final, undefined);
+      }
+    });
+  });
+
   test('#298 candidate review recovers mixed missing source and stops cyclic rereads in the same panel', async (t) => {
     const repo = candidateGit224(t);
     for (const mode of ['corrected', 'overlap cycle', 'repeated absent', 'synthesis coverage gap',
@@ -9539,7 +10438,8 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
           if (mode === 'synthesis dispositions') return reply({
             dispositions: [{ id: 'verify-owner-before-progress', status: 'open', evidence: 'not a controller-issued finding' }],
           });
-          if (mode === 'correction omits finding') return reply({ verdict: 'changes_requested', dispositions: undefined,
+          if (mode === 'correction omits finding') return reply({ verdict: 'changes_requested',
+            dispositions: [{ id: 'invented', status: 'open', evidence: 'Not a controller-issued ID.' }],
             findings: [{ text: candidateFinding224, lenses: ['architecture'] }] });
           return mode === 'synthesis coverage gap' ? reply({ lensCoverage: ['engineering'] }) : reply();
         }
@@ -9813,13 +10713,23 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
     const resumedArgs = fx.runs.get(continued.runId).args;
     assert.equal(resumedArgs.repairItem.key, key);
     assert.deepEqual(resumedArgs.scope, scope);
+    let turns = 0;
+    let acknowledged;
+    const before = [fx.state.validateCalls, fx.state.pushCalls, fx.state.reviews.length];
     const review = await fx.run(continued, async (prompt, { label }) => {
       assert.match(label, /v2:review:panel-3:/);
       const ids = [...prompt.matchAll(/^- \[([a-f0-9]{16})\] \[architecture\]/gm)].map(([, id]) => id);
       assert.equal(ids.length, 2);
-      return sectionClean({ lensCoverage: dimensionsFor224, contextPage: pageId(prompt),
+      const contextPage = pageId(prompt);
+      acknowledged ??= contextPage;
+      assert.equal(contextPage, acknowledged);
+      if (++turns === 3) assert.match(label, /:finalization-retry:try-1$/);
+      return sectionClean({ lensCoverage: dimensionsFor224, contextPage,
+        ...(turns < 3 && { advisoryNotes: [] }),
         dispositions: ids.map((id) => ({ id, status: 'open', evidence: 'Still present on the owned candidate.' })) });
     }, { useCurrent: true, planHandler: () => assert.fail('Continuation must not spend another Plan round.') });
+    assert.equal(turns, 3);
+    assert.deepEqual([fx.state.validateCalls, fx.state.pushCalls, fx.state.reviews.length], [before[0], before[1], before[2] + 1]);
     assert.equal(review.status, 'blocked');
     assert.equal(review.pr, held.pr);
     assert.equal(review.headSha, repo.inline);
@@ -12352,4 +13262,37 @@ test('#174 per-phase overrides, reusable plan review, live PR comments via Addre
   assert.match(out.report, /Handled null input safely\. Token: \[REDACTED/);
   assert.doesNotMatch(out.report, /ghp_123456/);
   assert.ok(out.report.includes(commitLink(PUBLIC_ROOT, HEAD_SHA_2)));
+});
+
+test('#357 native candidate review receives exact controller validation and exposes safe private-Plan blockers', async () => {
+  const scope = makeScope({ issue: 357 });
+  const { state, realityFactory } = makeFakeReality({ initial: {
+    issue: { number: 357, title: 'Review evidence', body: 'Validate the exact candidate.', state: 'open', url: `${PUBLIC_ROOT}/issues/357` },
+  } });
+  const privatePlan = 'Implement the candidate.\nPRIVATE_PLAN_SENTINEL';
+  const blocker = 'Exact-head validation results and packaged-install evidence were not supplied.';
+  const prompts = [];
+  const { ctx } = makeFakeContext({ scope, reviewLenses: ['architecture'] }, async (prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: privatePlan, blocked: false, reason: '' };
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean' };
+    if (label.startsWith('v2:build:')) return buildHead(state);
+    if (label.startsWith('v2:review:')) {
+      prompts.push(prompt);
+      return cleanReview({ verdict: 'blocked', summary: blocker, advisoryNotes: 'PRIVATE_PLAN_SENTINEL' });
+    }
+    throw new Error(`Unexpected phase: ${label}`);
+  });
+  const out = await defineAutonomousWorkflow({ realityFactory, sleep: async () => {} }).run(ctx);
+  assert.equal(out.status, 'blocked');
+  assert.match(out.blocker, /Exact-head validation results and packaged-install evidence were not supplied/);
+  assert.equal(out.pr, 101);
+  assert.ok(out.reviewUrl);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /Controller-owned validation evidence/);
+  assert.ok(prompts[0].includes(`head ${HEAD_SHA_1}, base ${BASE_SHA}`));
+  assert.match(prompts[0], /Passed commands: `git diff --check`, `npm test`/);
+  assert.match(prompts[0], /Exhaustive suite evidence: not supplied/);
+  assert.match(prompts[0], /Packaged-entry-point evidence: not supplied/);
+  assert.match(state.reviews[0].body, /Exact-head validation results and packaged-install evidence were not supplied/);
+  assert.doesNotMatch(state.reviews[0].body, /PRIVATE_PLAN_SENTINEL/);
 });
