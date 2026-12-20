@@ -23,6 +23,7 @@ import { pendingRestart } from './restart.mjs';
 import { activeStatus, providerDisconnected, readRecoveryAttempt, RecoveryHold, resumableStatus, resumeNativeAttempt,
   resumeReceipt, verifyRecoveryEffects } from './recovery.mjs';
 import { inlineRescueKey, ownerSourceAdoptionKey } from './source-recovery.mjs';
+import { publicReviewVersion } from './review-publication.mjs';
 
 const isSha = (v) => typeof v === 'string' && /^[a-f0-9]{40}$/.test(v);
 // Strict Git ref check (leading alphanumeric, no control chars, no option-like leading '-', no '..' or '.lock').
@@ -758,6 +759,12 @@ function defaultModels() {
   }
 }
 
+function profileModels(profile) {
+  if (!profile?.selections) return;
+  return Object.fromEntries(Object.entries(profile.selections).map(([phase, selection]) =>
+    [phase, { model: selection.model, reasoningEffort: selection.reasoningEffort }]));
+}
+
 const validPhaseNames = new Set(['plan', 'build', 'test', 'review', 'address', 'prove', 'deliver']);
 const validEfforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 
@@ -887,7 +894,8 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   observeRequest = observeV2Request,
   verifyActor = (scope, signal) => realityFactory(scope).readDeliveryActor({ signal }),
   batchAdmission, batchPolicyPin, batchRecovery, foreignOwner = () => false,
-  renewRequest, observeBatch, automatic = false, selectedRun, listedRevision, restartAdmission, prepareRescue = false,
+  renewRequest, observeBatch, automatic = false, selectedRun, listedRevision, restartAdmission, prepareRescue = false, resolveProfile,
+  publicReviewSupport,
 }) {
   const action = args.action;
   assert(['start', 'status', 'resume', 'adopt-source', 'promote', 'continue'].includes(action), `Unsupported Factory v2 action "${action}"`);
@@ -1101,6 +1109,21 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     }
     invocation?.signal?.throwIfAborted();
     const admission = request ? { attempt: nextAttempt, request, actor } : undefined;
+    let profile = predecessor?.profile ?? previousItem?.profile;
+    if (resolveProfile && (!predecessor || restartAdmission) && !promoting) {
+      try { profile = await resolveProfile(scope, { initializeGlobal: true }); }
+      catch (error) {
+        invocation?.signal?.throwIfAborted();
+        const detail = /^[a-z]+: (?:family|model|configured reasoning)/.test(error?.message)
+          ? ` ${error.message}` : '';
+        return { engine: 'v2', status: 'blocked', issue: `${githubRoot(scope)}/issues/${scope.issue}`,
+          endpoint: endpointOf(scope), reason: `Could not verify the trusted Factory routing source and advertised model/effort selections before admission.${detail}` };
+      }
+    }
+    if (repairItem && !previousItem && profile?.config?.limits) {
+      repairItem.maximum = resolveCorrectionBudget(profile.config,
+        args.maxIterations === undefined ? {} : { maximum: args.maxIterations, consumed: 0 }).maximum;
+    }
     const promotion = promoting ? { runId: predecessor.runId, result: prior.result } : predecessor?.promotion;
     let batchPlanRecovery = predecessor?.batchPlanRecovery;
     if (batchRecovery && !batchPlanRecovery && !predecessor.planSettings?.handoffProtocol &&
@@ -1119,7 +1142,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       }
     }
     const validationSettings = predecessor ? predecessor.validationSettings : {
-      version: 1, defaults: readFactoryConfig().validation ?? { timeoutMs: 1_800_000 },
+      version: 1, defaults: profile?.config?.validation ?? readFactoryConfig().validation ?? { timeoutMs: 1_800_000 },
     };
     if (validationSettings !== undefined) {
       assert(validationSettings?.version === 1, 'Unsupported admitted validation protocol.');
@@ -1131,10 +1154,18 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       digest(record.validationSettings ?? null) === digest(validationSettings ?? null) &&
       digest(record.workflowArgs?.validationSettings ?? null) === digest(validationSettings ?? null)),
     'Retained validation settings disagree with the original admission.');
+    const publicReview = predecessor ? predecessor.publicReview : publicReviewSupport;
+    assert(publicReview === undefined || publicReview === publicReviewVersion && repairItem,
+      'Unsupported admitted public review protocol.');
+    assert(!predecessor || matching.every(({ reservation, record }) =>
+      reservation.publicReview === publicReview && record.publicReview === publicReview &&
+      record.workflowArgs?.publicReview === publicReview), 'Retained public review protocol differs from its admission.');
     const supersededPr = restartAdmission?.priorPr ?? predecessor?.supersededPr;
     const binding = {
       scope,
+      ...(profile && { profile }),
       ...(validationSettings && { validationSettings }),
+      ...(publicReview !== undefined && { publicReview }),
       ...(supersededPr && { supersededPr }),
       ...(admission ? { admission } : {}),
       ...(batchAdmission && { batchPolicyPin }),
@@ -1209,6 +1240,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     }
 
     const phaseSettings = normalizedPhases ?? previousItem?.phaseSettings;
+    const effectiveModels = profileModels(profile) ?? (predecessor?.workflowArgs?.models ?? undefined);
     const workflowArgs = {
       ...binding,
       ...(args.repoDir ? { repoDir: args.repoDir } : {}),
@@ -1224,7 +1256,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       ...(reviewLenses !== undefined ? { reviewLenses } : {}),
       planReviewLenses: planSettings.lenses,
       ...(phaseSettings ? { phases: phaseSettings } : {}),
-      models: models ?? defaultModels(),
+      models: { ...(effectiveModels ?? defaultModels()), ...(models ?? {}) },
       ...(predecessor?.workflowArgs?.productDecisionRunId && { productDecisionRunId: predecessor.workflowArgs.productDecisionRunId }),
     };
     assert(batchAdmission ? verifyBatchMember(journal, scope, request, batchRecovery?.released) : !batchForMember(journal, scope),
@@ -1336,7 +1368,10 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
     const attempt = latest.attempt + 1;
     const increment = answer.selection === 'grant-one' && request.kind === 'exhaustion' ? 1 : 0;
     const decisionSuccessor = { fromRunId: native.runId, requestId: request.id, increment, attempt };
-    const { scope, repairItem: priorItem, reviewLenses, planSettings, reviewTopology, phaseSettings } = latest.record;
+    const { scope, repairItem: priorItem, reviewLenses, planSettings, reviewTopology, phaseSettings, publicReview } = latest.record;
+    assert((publicReview === undefined || publicReview === publicReviewVersion && priorItem) &&
+      latest.reservation?.publicReview === publicReview && previousArgs.publicReview === publicReview,
+    'Decision successor public review protocol differs from its admission.');
     const repairItem = priorItem && { ...priorItem, predecessor: native.runId, attempt, maximum: priorItem.maximum + increment };
     const legacyMaximum = repairItem ? undefined : latest.record.legacyMaximum ?? request.budget.maximum;
     const legacyAllowance = repairItem ? undefined : (latest.record.legacyAllowance ?? 0) + increment;
@@ -1345,6 +1380,7 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
       'Decision budget differs from its predecessor admission.');
     const admission = originalAdmission && { ...originalAdmission, attempt };
     const record = { scope, decisionSuccessor, ...(admission && { admission }), planSettings,
+      ...(publicReview !== undefined && { publicReview }),
       ...(reviewTopology && { reviewTopology }), ...(phaseSettings && { phaseSettings }),
       ...(repairItem ? { repairItem, reviewLenses }
       : { legacyMaximum, legacyAllowance, predecessorRunIds }) };
@@ -1375,9 +1411,12 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
   const verifyOwner = () => {
     const current = latestV2Attempt(readV2Attempts(journal, baseKey));
     if (!latest.reservation || digest(current) !== digest(latest) || resetRunFence(journal, record.runId) ||
+        record.publicReview !== undefined && record.publicReview !== publicReviewVersion ||
+        native.args && native.args.publicReview !== record.publicReview ||
         ![latest.reservation, record].every((row) => digest(row.scope) === digest(scope) &&
           digest(row.admission ?? null) === digest(admission ?? null) &&
           digest(row.repairItem ?? null) === digest(record.repairItem ?? null) &&
+          row.publicReview === record.workflowArgs?.publicReview &&
           digest(row.validationSettings ?? null) === digest(record.workflowArgs?.validationSettings ?? null)) ||
         original?.sessionId !== session.sessionId || !Number.isSafeInteger(admission.actor?.id)) {
       throw new RecoveryHold('Original Factory reservation, authority or current owner could not be verified.');

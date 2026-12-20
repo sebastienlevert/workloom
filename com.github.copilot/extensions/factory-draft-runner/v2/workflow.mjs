@@ -29,7 +29,7 @@ import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.m
 import { correctedInspectionKey, inspectClassifications, inspectionBinding, inspectionKey, inspectionLimit, inspectionRequest,
   inspectionSelection, repairableReviewSubset, settledInspectionRecovery } from './correction-inspection.mjs';
 import { verifiedTestExecution } from './evidence.mjs';
-import { historicalReview, preparedReview, reviewIntentKey, reviewIntentPrefix as candidateReviewIntentPrefix,
+import { historicalReview, preparedReview, publicReviewVersion, renderPublicReview, reviewIntentKey, reviewIntentPrefix as candidateReviewIntentPrefix,
   reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
 import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
 import { createReality, PlanDiscoveryError } from './reality.mjs';
@@ -795,6 +795,9 @@ export function defineAutonomousWorkflow({
         chosenTradeoff = request.evidence.tradeoff;
       }
       let planScope = scope;
+      const { publicReview } = args;
+      assert(publicReview === undefined || publicReview === publicReviewVersion && item && candidateVersion !== undefined,
+        'Public review requires its admitted exact-candidate protocol.');
       assert(reviewTopology === undefined || item && ['consolidated', 'separate'].includes(reviewTopology),
         'Review topology must match a verified v2 item admission.');
       if (item) {
@@ -819,6 +822,9 @@ export function defineAutonomousWorkflow({
             sameLenses(record.reviewLenses ?? [], reviewLenses)) &&
             sameLenses(admission.planSettings?.lenses ?? [], planReviewLenses) &&
             admission.planSettings.maximum === maxPlanRounds), 'Review topology or lens coverage differs from its original reservation.');
+        assert(admission.publicReview === publicReview && current.publicReview === publicReview &&
+          (!native || native.publicReview === publicReview && native.workflowArgs?.publicReview === publicReview),
+        'Public review protocol differs from its original reservation.');
         if (current.planSettings && (current.planSettings.maximum !== maxPlanRounds ||
             !sameLenses(current.planSettings.lenses, planReviewLenses))) {
           throw new PlanHold('admission', 'The Plan allowance or lenses differ from the original reservation. Resume with the admitted settings.');
@@ -1881,9 +1887,17 @@ export function defineAutonomousWorkflow({
           : reviewCoverage(dispatch, (key) => item ? journal.read(`${item.key}:${key}`) : receipts.get(key));
         let capacity;
         let inventory;
-        const requestInventory = () => inventory ??= reality.readReviewInventory({
-          pr: prObj.number, base: scope.base, baseSha, headSha, mode: dispatch.mode, files: diff.files, signal: ctx.signal,
-        });
+        const requestInventory = async () => {
+          const result = await (inventory ??= reality.readReviewInventory({
+            pr: prObj.number, base: scope.base, baseSha, headSha, mode: dispatch.mode, files: diff.files,
+            ...(publicReview && { publicSummary: true }), signal: ctx.signal,
+          }));
+          if (!publicReview) return result;
+          assert(exactDigest(result?.hash) && Array.isArray(result.projection?.paths) &&
+            result.projection.paths.length + result.projection.omitted === diff.files.length,
+          'Missing bound public review inventory projection.');
+          return result.hash;
+        };
         const observedFindings = new Map(reviewScope?.outstanding?.map((finding) => [finding.id, finding]));
         let findingHold;
         const store = (key, value) => {
@@ -2044,6 +2058,7 @@ export function defineAutonomousWorkflow({
           missingLens,
           hold: hold?.hold,
           coverage,
+          ...(publicReview && coverage && !hold && { publicProjection: (await inventory).projection }),
           newFindings: rawResults.flatMap((result) => result?.newFindings ?? []),
           elapsedMs: now() - started,
           results: units.flatMap((lens, i) => {
@@ -3320,6 +3335,7 @@ export function defineAutonomousWorkflow({
             }
             const panel = intent.prepared && validateReviewIntent(key.slice(item.key.length + 1), intent, itemEvidence.panels);
             if (intent.prepared && (panel?.sequence !== itemEvidence.panels.at(-1)?.sequence ||
+                panel?.publicReview !== publicReview ||
                 itemEvidence.rejectedReviews.has(panel?.sequence) ||
                 !preparedReview(journal, item.key, intent, panel, itemEvidence.candidatePanels.get(panel?.sequence)) ||
                 !await matchesIndexedPatch(panel))) {
@@ -3359,6 +3375,9 @@ export function defineAutonomousWorkflow({
         let reused = false;
         let wideningReason = 'initial authored candidate';
         const savedPanel = itemEvidence?.panels.at(-1);
+        if (savedPanel && savedPanel.publicReview !== publicReview) {
+          candidateHold('Saved candidate review uses a different public review protocol.');
+        }
         const savedCoverage = savedPanel?.evidenceVersion !== undefined ? itemEvidence.candidatePanels.get(savedPanel.sequence)?.coverage
           : (hasCoverageReceipt(savedPanel) || baseline?.coverage)
             ? reviewCoverage(savedPanel, (key) => journal.read(`${item.key}:${key}`)) : null;
@@ -3489,6 +3508,7 @@ export function defineAutonomousWorkflow({
           }
           currentPanel = { sequence, ...range, inputs, reason: wideningReason, patchHash: patchHash(diff), lenses: reviewLenses,
             ...(consolidated && { reviewTopology }),
+            ...(publicReview && { publicReview }),
             ...(mode === 'delta' && { predecessor: baseline.sequence }),
             ...(index ? { pr: pr.number, onDemand: true, ...index.fields } : diff.sections && { manifest: patchManifest(diff) }) };
           if (index) await observed('Could not retain exact candidate index', async () =>
@@ -3666,7 +3686,16 @@ export function defineAutonomousWorkflow({
             const sequence = itemEvidence.panels.at(-1).sequence;
             claim(`assessment:${sequence}`, { sequence, ...findings });
           }
-          const body = reviewLines.join('\n');
+          const body = publicReview ? await observed('Could not render the bound public review; no review published', async () =>
+            renderPublicReview({
+              pr: pr.number, headSha, baseSha, mode: currentPanel.mode, fromSha: currentPanel.fromSha,
+              projection: panel.publicProjection, sections: currentPanel.sections.count,
+              lenses: panel.results.map(({ lens, verdict }) => ({ labels: consolidated ? currentPanel.lenses : [lens], verdict })),
+              open: findings.outstanding.map(({ id, lens, lenses }) => ({ id, labels: lenses ?? [lens] })),
+              resolved: findings.resolved.map(({ id, lens, lenses }) => ({ id, labels: lenses ?? [lens] })),
+              advisory: Boolean(advisorySections.length || improvements.length),
+              testPassed: controllerValidation && validation.ok === true && exactDigest(validation.receipt),
+            })) : reviewLines.join('\n');
           const marker = `<!-- workloom:v2-review:${digest([headSha, baseSha, inputs, body,
             ...(hasExactIndex(currentPanel) ? [currentPanel.mode, currentPanel.fromSha, currentPanel.patchHash] : []),
             ...(versioned ? [currentPanel.evidenceVersion, currentPanel.sequence, panel.coverage] : [])])} -->`;

@@ -94,3 +94,35 @@ unchanged and checks the rendered COMMENT against its 12,000 UTF-8 byte limit.
 If evidence is missing or cannot fit safely, report the affected lens and
 field without quoting the value. An invalid finding is not a clean review or
 permission to dispatch another reviewer.
+
+## Evidence-rich intake (version 3)
+
+New model-coordinated runs pin `intakeVersion: 3` in the attempt input before
+dispatch. Use that exact pin through consolidation, publication and resume.
+Unpinned and intake-2 attempts keep their original receipts and body bytes.
+
+Give each lens the intake-2 field limits plus the following instructions. Use
+only public, exact-candidate evidence; never include private plan material.
+Return `verdict` (`clean`, `changes_requested` or `insufficient_evidence`),
+`coverage` (inspected paths, contracts, callers or failure modes; 240 units),
+`assessment` (reason for the verdict, including the strongest failed objection
+or inspection limits; 240 units) and `checks` (observed checks and limits;
+180 units). An actionable finding includes `severity` (`P0`, `P1` or `P2`)
+and `location` when the exact file and lines are available (160 units).
+Keep all fields on one line. Insufficient required evidence holds; unavailable
+advisory evidence is visible as a gap. Do not start another review to fill
+missing fields or fit the publication budget.
+
+Consolidate corroborating reports under one public finding ID. An explicit
+replacement from a required lens retains the previous finding ID for that
+report, its corroborating lenses, and later dispositions. Conflicting
+required identity claims hold publication. Address still uses the current
+repair identity to distinguish corrections and detect repeated attempts.
+
+For fresh native v2 runs, the reviewer still uses the private accepted Plan.
+The controller publishes one deterministic summary using the exact reviewed
+comparison, verified coverage, a bounded sample of safe PR-relative paths,
+the admitted lenses and their verdicts, and finding IDs and dispositions.
+The summary never uses reviewer prose or infers test execution from review.
+Details supported only by private evidence stay with the owner who can act on
+them. Older v2 runs retain the originally admitted renderer and exact body.

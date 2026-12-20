@@ -14,6 +14,7 @@ import { digest } from '../journal.mjs';
 import { conflictUnexpectedFiles, matchesPrTarget } from './base-integration.mjs';
 import { sourceSnapshot } from './source-recovery.mjs';
 import { byteHash, exactUtf8, issueAcceptance, reviewLimits, sectionPatch, validContextPath, validSourceSelector } from './evidence.mjs';
+import { publicReviewPaths } from './review-publication.mjs';
 
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const MAX_DIRTY_BYTES = 64 * 1024 * 1024;
@@ -1178,7 +1179,7 @@ export function createReality({
     } };
   }
 
-  async function readReviewInventory({ pr, base, baseSha, headSha, mode, files, signal }) {
+  async function readReviewInventory({ pr, base, baseSha, headSha, mode, files, publicSummary, signal }) {
     const endpoint = `${repoRoot}/pulls/${pr}`;
     const snapshot = async () => {
       const live = await ghApi(endpoint, { signal });
@@ -1216,7 +1217,8 @@ export function createReality({
       assert(expanded.size === files.length && files.every((path) => expanded.has(path)),
         'GitHub inventory differs from the verified full Git comparison.');
     }
-    return digest([host, repository, pr, base, baseSha, headSha, mode, files, discovered]);
+    const hash = digest([host, repository, pr, base, baseSha, headSha, mode, files, discovered]);
+    return publicSummary ? { hash, projection: publicReviewPaths(files, expanded) } : hash;
   }
 
   async function readReviewContext({ worktree, revision, path, start, end, signal, evidenceVersion }) {

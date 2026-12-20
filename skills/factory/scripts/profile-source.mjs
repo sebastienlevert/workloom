@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, constants, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readSync,
+  realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { ghApiArgs, resolveGitHubTarget } from '../../setup-repo/scripts/github-target.mjs';
@@ -63,9 +64,8 @@ const sameFile = (before, after) => sameObject(before, after) && before.size ===
   before.mtimeNs === after.mtimeNs;
 const sameSnapshot = (before, after) => sameFile(before, after) && before.ctimeNs === after.ctimeNs;
 
-export function readPersonalProfile(target, homeDirectory = () => userInfo().homedir) {
+function readHomeProfile(components, homeDirectory, label) {
   try {
-    const components = ['.workloom', target.host, ...target.repository.split('/'), 'factory.json'];
     assert(components.every((component) => !component.endsWith('.') &&
       !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(component)));
     const home = homeDirectory();
@@ -128,6 +128,67 @@ export function readPersonalProfile(target, homeDirectory = () => userInfo().hom
       }
     }
   } catch {
-    throw new Error('Personal Factory routing could not be verified under a safe user-home path');
+    throw new Error(`${label} Factory routing could not be verified under a safe user-home path`);
+  }
+}
+
+export function readPersonalProfile(target, homeDirectory = () => userInfo().homedir) {
+  return readHomeProfile(['.workloom', target.host, ...target.repository.split('/'), 'factory.json'], homeDirectory, 'Personal');
+}
+
+export function readGlobalProfile(homeDirectory = () => userInfo().homedir) {
+  return readHomeProfile(['.workloom', 'factory.json'], homeDirectory, 'Global');
+}
+
+function stableGlobalProfile(homeDirectory) {
+  let failure;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try { return readGlobalProfile(homeDirectory); }
+    catch (error) {
+      failure = error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+  }
+  throw failure;
+}
+
+export function initializeGlobalProfile(bytes, homeDirectory = () => userInfo().homedir) {
+  try {
+    assert(Buffer.isBuffer(bytes) && bytes.length > 0 && bytes.length <= profileByteLimit);
+    const existing = stableGlobalProfile(homeDirectory);
+    if (existing) return { created: false, bytes: existing };
+    const home = resolve(homeDirectory());
+    const realHome = realpathSync.native(home);
+    assert(isAbsolute(home) && (process.platform === 'win32' ? realHome.toLowerCase() === home.toLowerCase() : realHome === home));
+    const directory = join(home, '.workloom');
+    if (!stat(directory)) {
+      try { mkdirSync(directory, { mode: 0o700 }); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+    }
+    const info = stat(directory);
+    const realDirectory = realpathSync.native(directory);
+    assert(info?.isDirectory() && info.ino > 0n &&
+      (process.platform === 'win32' ? realDirectory.toLowerCase() === directory.toLowerCase() : realDirectory === directory));
+    const target = join(directory, 'factory.json');
+    const temporary = join(directory, `.workloom-factory-${randomUUID()}.tmp`);
+    const fd = openSync(temporary, 'wx', 0o600);
+    try {
+      writeFileSync(fd, bytes);
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    let published = false;
+    try {
+      try { linkSync(temporary, target); published = true; }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+      const stored = stableGlobalProfile(homeDirectory);
+      assert(stored && (stored.equals(bytes) || stat(target)?.isFile()));
+      return { created: published && stored.equals(bytes), bytes: stored };
+    } finally {
+      if (stat(temporary)) unlinkSync(temporary);
+    }
+  } catch {
+    throw new Error('Global Factory routing could not be initialized under a safe user-home path');
   }
 }
