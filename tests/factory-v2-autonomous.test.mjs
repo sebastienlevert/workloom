@@ -5368,10 +5368,17 @@ test('#336 startup corrects only the exact settled legacy inspection', async (t)
 });
 
 test('#377 retains verified siblings and retries only unresolved IDs on the sealed candidate', async (t) => {
-  for (const scenario of ['complete', 'persistent', 'legacy', 'zero-dispatch successor', 'changed target', 'changed authority', 'changed inputs']) {
+  for (const [scenario, legacyReason] of [
+    ['complete'], ['persistent'], ['legacy'], ['zero-dispatch successor'], ['changed target'], ['changed authority'], ['changed inputs'],
+    ['legacy duplicate ID', 'missing or duplicate finding ID'],
+    ['legacy invalid anchor', 'invalid pinned source anchor'],
+    ['legacy stale anchor', 'source anchor did not match pinned Git evidence'],
+    ['legacy wrong finding ID', 'missing or duplicate finding ID'],
+  ]) {
     await t.test(scenario, async (t) => {
       const stop = new DOMException('Observed Address dispatch', 'AbortError');
       const excerpt = 'return evidenceRequired;', text = `${excerpt}\n`;
+      const anchorFailure = legacyReason?.includes('anchor');
       const findings = ['Progress', 'Dispatch', 'Delivery', 'Reconciliation'].map((where) => ({
         text: `P1: ${where} can ignore proof.`, lenses: ['engineering'],
       }));
@@ -5409,6 +5416,11 @@ test('#377 retains verified siblings and retries only unresolved IDs on the seal
               anchor: { path: 'runtime.mjs', start: 1, end: 1, excerpt: line } });
             if (recover || scenario === 'complete' && trace.length === 2) return { candidate, entries: ids.map((id) => row(id)) };
             if (trace.length > 1) return { candidate, entries: [] };
+            if (legacyReason) {
+              const invalid = row(ids[3], 'return staleEvidence;');
+              if (scenario === 'legacy invalid anchor') invalid.anchor.path = '../runtime.mjs';
+              return { candidate, entries: [row(ids[0]), row(ids[1]), row(anchorFailure ? ids[2] : ids[1]), invalid] };
+            }
             return { candidate, entries: [row(ids[0]), row(ids[1]), row(ids[1]),
               row(ids[3], 'return staleEvidence;'), row('ffffffffffffffff'), null] };
           },
@@ -5420,19 +5432,20 @@ test('#377 retains verified siblings and retries only unresolved IDs on the seal
       assert.equal(trace.length, 2);
       const [{ ids, candidate }, retry] = trace;
       assert.equal(ids.length, 4);
-      assert.deepEqual(retry, { ids: ids.slice(1), candidate });
+      const unresolved = ids.slice(anchorFailure ? 3 : 1);
+      assert.deepEqual(retry, { ids: unresolved, candidate });
       const { key } = h.runs.get(first.runId).args.repairItem;
       const root = `${key}:${inspectionKey(candidate)}`;
       const firstPage = h.journal.read(`${root}:response`);
-      assert.deepEqual(firstPage.entries.map(({ id }) => id), ids.slice(0, 1));
-      assert.deepEqual(firstPage.failures, [
+      assert.deepEqual(firstPage.entries.map(({ id }) => id), ids.filter((id) => !unresolved.includes(id)));
+      assert.deepEqual(firstPage.failures, anchorFailure ? [{ id: ids[3], reason: legacyReason }] : [
         { id: ids[1], reason: 'duplicate finding ID' }, { id: ids[2], reason: 'missing finding ID' },
         { id: ids[3], reason: 'source anchor did not match pinned Git evidence' },
       ]);
       if (scenario === 'complete') return assert.equal(addresses, 1);
       assert.equal(held.repairs.consumed, 0);
       assert.equal(addresses, 0);
-      assert.deepEqual(held.heldCorrections.inspectionFailure.failures, ids.slice(1).map((id) => ({ id, reason: 'missing finding ID' })));
+      assert.deepEqual(held.heldCorrections.inspectionFailure.failures, unresolved.map((id) => ({ id, reason: 'missing finding ID' })));
       const writes = readItemEvidence(h.journal, key).writes;
       const effects = [...h.effects];
       if (scenario === 'persistent') {
@@ -5452,11 +5465,14 @@ test('#377 retains verified siblings and retries only unresolved IDs on the seal
 
       // Reconstruct the durable evidence that predates partial retention (the first response was discarded).
       for (const receipt of h.journal.keysWithPrefix(`${root}:`)) rmSync(h.journal.pathFor(receipt));
+      const failure = legacyReason
+        ? { page: 1, reason: legacyReason, id: scenario === 'legacy wrong finding ID' ? 'ffffffffffffffff' : unresolved[0] }
+        : { page: 1, reason: 'incomplete finding coverage' };
       h.runs.get(first.runId).result = { ...held, blocker: legacyInspectionBlocker(ids),
         correctionDispatches: { ...held.correctionDispatches, verification: 1 },
-        heldCorrections: { ...held.heldCorrections, inspectionFailure: { page: 1, reason: 'incomplete finding coverage' } } };
+        heldCorrections: { ...held.heldCorrections, inspectionFailure: failure } };
       h.reopen();
-      if (scenario === 'zero-dispatch successor') {
+      if (scenario === 'zero-dispatch successor' || scenario === 'legacy stale anchor') {
         const older = await h.invoke({ action: 'resume', batchId: first.batchId });
         const unchanged = await h.finish(older.runId);
         assert.equal(unchanged.correctionDispatches.verification, 0);
@@ -5467,9 +5483,12 @@ test('#377 retains verified siblings and retries only unresolved IDs on the seal
       if (scenario === 'changed authority') h.actor.writeAccess = false;
       if (scenario === 'changed inputs') h.byIssue.get(227).state.policy = 'changed review policy';
       const [ready] = await h.recoverProvider();
-      if (['changed target', 'changed authority'].includes(scenario)) {
+      if (['changed target', 'changed authority', 'legacy wrong finding ID'].includes(scenario)) {
         assert.equal(h.launches.length, 1, ready?.reason);
+        if (scenario === 'legacy wrong finding ID') assert.match(ready?.reason, /does not match a safely recoverable sealed published review/);
         assert.equal(trace.length, 2);
+        assert.equal(addresses, 0);
+        assert.deepEqual(readItemEvidence(h.journal, key).writes, writes);
         assert.deepEqual(h.effects, effects);
         return;
       }
@@ -5484,7 +5503,7 @@ test('#377 retains verified siblings and retries only unresolved IDs on the seal
         return;
       }
       // Exhausting the legacy candidate's remaining pass cannot renew it.
-      recover = scenario === 'legacy';
+      recover = scenario === 'legacy' || Boolean(legacyReason);
       if (recover) {
         await assert.rejects(h.finish(ready.successorRunId), (error) => error === stop);
         assert.equal(addresses, 1);

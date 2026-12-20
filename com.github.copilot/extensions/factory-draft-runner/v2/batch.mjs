@@ -651,24 +651,27 @@ export function createBatchController({ session, journal, realityFactory, prepar
           digest(prior.repairs ?? null) === digest(result.repairs ?? null) && onlyInspection(prior.correctionDispatches) &&
           prior.heldCorrections?.disposition === 'inspect' &&
           digest(prior.heldCorrections.findings ?? null) === digest(held?.findings ?? null);
-        const provesCoverageFailure = (prior) => {
+        const provesLegacyRejection = (prior) => {
           const count = prior.correctionDispatches.verification;
           const failure = prior.heldCorrections?.inspectionFailure;
-          return Number.isSafeInteger(count) && count > 0 && count <= failedPage + 1 &&
-            failure?.reason === 'incomplete finding coverage' && (failure.page ?? 1) === failedPage + 1;
+          if (!Number.isSafeInteger(count) || count <= 0 || count > failedPage + 1 ||
+              !failure || (failure.page ?? 1) !== failedPage + 1) return false;
+          return failure.reason === 'incomplete finding coverage' ||
+            (pages[failedPage].ids.includes(failure.id) && ['missing or duplicate finding ID',
+              'invalid pinned source anchor', 'source anchor did not match pinned Git evidence'].includes(failure.reason));
         };
-        let coverageOrigin;
+        let legacyOrigin;
         if (coversLegacyAttempt && dispatches.verification === 0 && held && !held.inspectionFailure) {
           for (const predecessor of (record.attempts ?? []).slice(0, -1).reverse()) {
             const previous = await readNative(active, predecessor);
             if (!terminal(previous) || previous.result?.runId !== previous.runId || !sameHold(previous.result)) break;
             if (previous.result.correctionDispatches.verification !== 0 || previous.result.heldCorrections.inspectionFailure) {
-              if (provesCoverageFailure(previous.result)) coverageOrigin = previous.runId;
+              if (provesLegacyRejection(previous.result)) legacyOrigin = previous.runId;
               break;
             }
           }
-        } else if (coversLegacyAttempt && provesCoverageFailure(result)) coverageOrigin = current.runId;
-        const settledAttempt = coverageOrigin || legacyIntent && !selection.pageSize && !held?.inspectionFailure && dispatches.verification === 1;
+        } else if (coversLegacyAttempt && provesLegacyRejection(result)) legacyOrigin = current.runId;
+        const settledAttempt = legacyOrigin || legacyIntent && !selection.pageSize && !held?.inspectionFailure && dispatches.verification === 1;
         if (mixed) claimKind = 'mixed-review-repair';
         else if (settledAttempt) claimKind = 'settled-inspection';
         else if (selection?.pageSize) claimKind = 'paged-inspection';
@@ -685,7 +688,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
           !journal.read(automaticRecoveryKey(item, claimKind)),
         'The legacy inspection hold does not match a safely recoverable sealed published review.');
         const io = realityFactory({ ...batch, ...active.scope });
-        if (coverageOrigin) {
+        if (legacyOrigin) {
           const local = await io.worktreeState({ ...active.scope, baseSha: candidate.baseSha, includeDirtyContent: true, signal });
           requireEvidence(currentBase === candidate.baseSha && local.branch === active.scope.branch && local.headSha === candidate.headSha &&
             !local.dirtyFiles.length && !local.conflictFiles.length && !local.mergeHead,
@@ -697,7 +700,7 @@ export function createBatchController({ session, journal, realityFactory, prepar
           ref: review.publication, signal }), 'The original held review publication could not be verified.');
         witness = { panel: digest(panel), review: digest(review.publication), ...selection,
           ...(settledAttempt && { inspection: digest(binding) }),
-          ...(coverageOrigin && { coverage: { candidate, origin: coverageOrigin } }) };
+          ...(legacyOrigin && { coverage: { candidate, origin: legacyOrigin } }) };
       } else if (['publication-read', 'focused-repair'].includes(automaticKind)) {
         const io = realityFactory({ ...batch, ...active.scope });
         const local = await io.worktreeState({ ...active.scope, baseSha: result.baseSha, includeDirtyContent: true, signal });

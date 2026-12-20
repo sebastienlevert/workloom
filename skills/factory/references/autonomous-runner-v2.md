@@ -115,10 +115,12 @@ same-slot startup recovery, even when the smaller recovery claims were used.
 The inspection contract distinguishes source classification from observed
 evidence. A source alias and Windows separators are accepted only with an
 exact, repository-relative pinned Git anchor. Provider-ready recovery can
-continue one evidenced legacy incomplete-coverage hold on the same clean
-checkout, owned draft, and sealed published review. It does not replay
-Build, Test, Review or publication, or charge a source correction. A moved
-target or changed inputs must establish fresh evidence outside this recovery.
+continue one evidenced legacy hold for incomplete coverage, a missing or
+duplicate finding ID, or an invalid or mismatched pinned source anchor.
+The checkout must remain clean, with the same owned draft and sealed published
+review. The recovery does not replay Build, Test, Review or publication, or
+charge a source correction. A moved target or changed inputs must establish
+fresh evidence outside this recovery.
 A settled legacy one-call
 rejection can use one separately recorded corrected-contract inspection;
 verified or unknown effects are not replayed.
