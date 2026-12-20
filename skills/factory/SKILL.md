@@ -134,9 +134,11 @@ native preview.
   reason. Call `dispatch` once with the original `request` and the returned
   `intakeFingerprint`. For a single issue the current direct user invocation is
   the authorization. An unrelated later user turn cannot start work from an
-  earlier command. If the skill event omits arguments, the runner must link
-  the exact slash message to that root event in the owning session; otherwise
-  it holds without prompting. Bare issues select draft. `--merge`, `--mode merge`,
+  earlier command. A fresh full-argument invocation requires a recent host
+  timestamp on the skill event or an exact linked slash message. If the skill
+  event omits arguments, the runner must link the exact slash message to that
+  root event in the owning session; otherwise it holds without prompting.
+  Bare issues select draft. `--merge`, `--mode merge`,
   or `--ship` without a non-merge override supplies conditional consent for
   the same issue through Ship and guarded Merge; do not ask again. Draft and
   ready never authorize merge. Batch and destructive retirement confirmations

@@ -338,7 +338,9 @@ in-flight guard is not a host/process-isolation guarantee.
 - A current direct `/workloom:factory` single-issue command authorizes its
   exact endpoint (a full issue URL identifies a GitHub Enterprise host).
   For fresh admissions, even complete skill arguments from a previous user
-  turn do not authorize a start. An already-admitted run keeps its original
+  turn do not authorize a start. A complete invocation needs a recent host
+  timestamp on the skill event or an exact linked slash message; if neither
+  verifies freshness, it holds. An already-admitted run keeps its original
   request when the user asks an unrelated question.
   When the host omits the skill arguments, the runner requires a native
   event-chain link between the exact slash message and the root user-invoked

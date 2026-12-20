@@ -82,7 +82,7 @@ function defineAutonomousWorkflow(options) {
 
 test('#201 unrelated status questions do not revoke verified merge consent', async () => {
   const scope = makeScope({ endpoint: 'merge' });
-  const events = [{ id: 'original', type: 'skill.invoked', data: {
+  const events = [{ id: 'original', type: 'skill.invoked', timestamp: new Date().toISOString(), data: {
     trigger: 'user-invoked', name: 'factory', pluginName: 'workloom',
     arguments: 'octo/demo#42 --runner --v2 --merge',
   } }];
@@ -217,7 +217,7 @@ test('#370 direct skill events with or without persisted arguments never elicit 
   });
 });
 
-test('#370 fresh admission rejects a timestamp-free full event from a prior user turn', async (t) => {
+test('#370 fresh admission requires current host evidence for complete skill arguments', async (t) => {
   const laterTurn = { id: 'later-turn', type: 'user.message', data: { content: 'What is the current phase?' } };
   for (const duringAdmission of [false, true]) await t.test(duringAdmission ? 'during actor lookup' : 'before dispatch', async () => {
     const stale = consentFixture({ full: true, elicitation: false });
@@ -233,6 +233,49 @@ test('#370 fresh admission rejects a timestamp-free full event from a prior user
     assert.match(result, /original Factory request|no longer verifiably current/i);
     assert.equal(stale.forms.length, 0);
   });
+  for (const scenario of ['no linked command', 'unlinked recent command', 'mismatched linked command',
+    'timestamp-free command', 'invalid skill timestamp', 'future skill timestamp', 'old skill timestamp',
+    'skill timestamp only', 'linked command timestamp only', 'skill and command timestamps',
+    'command before skill', 'timestamp-free command with current skill']) {
+    await t.test(scenario, async () => {
+      const fixture = consentFixture({ full: true, elicitation: false });
+      const [skill, command] = fixture.events.slice(1);
+      const timestamp = '2026-12-12T10:15:00Z';
+      const reserve = `${v2IssueKey(fixture.scope)}:attempt-1:reserve`;
+      if (scenario === 'no linked command') fixture.events.pop();
+      if (scenario === 'unlinked recent command') delete command.parentId;
+      if (scenario === 'mismatched linked command') command.data.content = '/workloom:factory #43 --merge';
+      if (scenario === 'timestamp-free command') delete command.timestamp;
+      if (scenario === 'invalid skill timestamp') { fixture.events.pop(); skill.timestamp = 'invalid'; }
+      if (scenario === 'future skill timestamp') { fixture.events.pop(); skill.timestamp = '2026-12-12T10:15:02Z'; }
+      if (scenario === 'old skill timestamp') { fixture.events.pop(); skill.timestamp = '2026-12-12T10:09:00Z'; }
+      if (scenario === 'skill timestamp only') { fixture.events.pop(); skill.timestamp = timestamp; }
+      if (scenario === 'linked command timestamp only') assert.equal(skill.timestamp, undefined);
+      if (scenario === 'skill and command timestamps') skill.timestamp = timestamp;
+      if (scenario === 'command before skill') {
+        skill.parentId = command.id;
+        delete command.parentId;
+        fixture.events.splice(1, 2, command, skill);
+      }
+      if (scenario === 'timestamp-free command with current skill') {
+        delete command.timestamp;
+        skill.timestamp = timestamp;
+      }
+      const allowed = ['skill timestamp only', 'linked command timestamp only', 'skill and command timestamps',
+        'command before skill', 'timestamp-free command with current skill'].includes(scenario);
+      if (allowed) {
+        const admitted = await fixture.start();
+        assert.equal(admitted.runId, 'run-233');
+        assert.equal(fixture.launches, 1);
+        assert.ok(fixture.journal.read(reserve));
+      } else {
+        await assert.rejects(fixture.start(), /original Factory request/i);
+        assert.equal(fixture.launches, 0);
+        assert.equal(fixture.journal.read(reserve), undefined);
+      }
+      assert.equal(fixture.forms.length, 0);
+    });
+  }
   await t.test('same-turn admission and duplicate', async () => {
     const current = consentFixture({ full: true, elicitation: false });
     const admitted = await current.start();
@@ -3396,7 +3439,7 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
     const event = { type: 'skill.invoked', id: 'human-request-' + (events.length + 1), data: {
       name: 'factory', pluginName: 'workloom', trigger: options.trigger ?? 'user-invoked',
       ...(!options.argumentless && { arguments: text }),
-    } };
+    }, ...(!options.argumentless && { timestamp: new Date().toISOString() }) };
     events.push(event);
     if (options.argumentless) events.push({ type: 'user.message', id: `${event.id}-command`, parentId: event.id,
       timestamp: new Date().toISOString(), data: { content: `/workloom:factory ${text}` } });
@@ -6482,7 +6525,7 @@ test('#241 a reload continues the validated #238 draft at Review with the origin
         } });
       const full = ['durable', 'moved-base'].includes(authorityKind);
       const text = 'octo/demo#232 --runner --v2 --draft';
-      const events = [{ id: 'original', type: 'skill.invoked', data: {
+      const events = [{ id: 'original', type: 'skill.invoked', ...(full && { timestamp: '2026-12-13T14:00:00Z' }), data: {
         trigger: 'user-invoked', name: 'factory', pluginName: 'workloom', ...(full && { arguments: text }),
       } }, ...(full ? [] : [{ id: 'original-command', type: 'user.message', timestamp: '2026-12-13T14:00:00Z',
         data: { content: `/workloom:factory ${text}` } }])];
@@ -6757,7 +6800,8 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
     states.set(issue, state);
     const text = `octo/demo#${issue} --runner --v2 --${endpoint}`;
     const root = { trigger: 'user-invoked', name: 'factory', pluginName: 'workloom' };
-    events.push({ id: `original-${issue}`, type: 'skill.invoked', data: { ...root, ...(!fault.nativeConsent && { arguments: text }) } });
+    events.push({ id: `original-${issue}`, type: 'skill.invoked', timestamp: new Date().toISOString(),
+      data: { ...root, ...(!fault.nativeConsent && { arguments: text }) } });
     if (fault.nativeConsent) events.push({ id: `command-${issue}`, type: 'user.message', timestamp: new Date().toISOString(),
       data: { content: `/workloom:factory ${text}` } });
     const args = { action: 'start', engine: 'v2', scope, maxIterations: 3 };

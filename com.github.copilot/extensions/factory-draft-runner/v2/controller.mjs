@@ -328,7 +328,8 @@ function directRequest(events, input) {
     if (request && fresh) {
       const command = linkedCommand(events, index);
       const sameTurn = command && factoryMessage(command)[1].trim() === request.invocation.trim() ? command : undefined;
-      if (sameTurn?.timestamp !== undefined && !recentRequest(Date.parse(sameTurn.timestamp), now) ||
+      if ((!recentRequest(Date.parse(skill.timestamp), now) && !recentRequest(Date.parse(sameTurn?.timestamp), now)) ||
+          sameTurn?.timestamp !== undefined && !recentRequest(Date.parse(sameTurn.timestamp), now) ||
           events.slice(index + 1).some((row) => rootUserMessage(row) && row !== sameTurn)) return;
     }
     return request;
