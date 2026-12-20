@@ -145,4 +145,3 @@ worker split, but it does not approve this proposed portability boundary.
 This ADR becomes Accepted only through the repository's documented maintainer
 and review process. A Draft or Proposed status does not authorize code
 implementation or backend migration.
-

@@ -816,4 +816,3 @@ Planning verification for this document:
 Implementation verification belongs to #382-#392. The final migration proof
 must use the shared conformance corpus and distinguish offline fixtures from
 live-host observations.
-
