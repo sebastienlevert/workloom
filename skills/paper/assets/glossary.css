@@ -1,0 +1,18 @@
+#paper #terminology > table {
+  width: 100%;
+  table-layout: fixed;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#paper #terminology > table :is(th,td) {
+  min-width: 0;
+  text-align: left;
+  vertical-align: top;
+}
+#paper #terminology > table tr > :first-child { width: 34%; }
+#paper #terminology > table td > :first-child { margin-top: 0; }
+#paper #terminology > table td > :last-child { margin-bottom: 0; }
+#paper #terminology > table :is(code,pre) { white-space: pre-wrap; }
+@media (max-width: 480px) {
+  #paper #terminology > table :is(th,td) { padding: 8px; }
+}

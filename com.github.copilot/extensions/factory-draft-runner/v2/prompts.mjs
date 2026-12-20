@@ -482,6 +482,7 @@ export function reviewPrompt({
   pagedEvidence = false,
   planHandoff,
   refreshed,
+  validation,
 }) {
   const isPlan = subject === 'plan';
   const historyBlock = formatReviewHistory(reviewHistory);
@@ -514,6 +515,16 @@ export function reviewPrompt({
     ...(!isPlan ? [
       '',
       `Exact revisions: head ${headSha}, base ${baseSha}${previousHead ? `, last reviewed head ${previousHead}` : ''}.`,
+      ...(validation ? [
+        '## Controller-owned validation evidence',
+        `Exact candidate: head ${validation.headSha}, base ${validation.baseSha}.`,
+        `Passed commands: ${validation.passed.length ? validation.passed.map((label) => `\`${label}\``).join(', ') : 'none supplied'}.`,
+        ...(validation.receipt ? [`Receipt: ${validation.receipt}.`] : []),
+        ...(validation.omitted ? [`${validation.omitted} additional command label(s) were omitted from this bounded handoff.`] : []),
+        `Exhaustive suite evidence: ${validation.exhaustive ? 'supplied' : 'not supplied'}.`,
+        `Packaged-entry-point evidence: ${validation.packaged ? 'supplied' : 'not supplied'}.`,
+        'Only these controller-owned commands are verified. Do not infer an exhaustive suite or packaged installation from npm test or marketplace validation alone.',
+      ] : []),
       ...(productChoice ? [`Verified developer product choice: ${productChoice}. Still enforce original acceptance and all gates.`] : []),
       ...(mode === 'delta' ? [
         'Review scope: affected repair delta. Verify each targeted fix, trace newly affected callers and invariants, and report regressions introduced or exposed by the delta. Do not re-audit unchanged, unrelated areas.',
