@@ -1298,22 +1298,28 @@ test('v2 happy path: private Plan, compact logs through a retry, and verified dr
       reviewLenses: ['architecture'],
       phases: { plan: { model: 'gpt-6.2-sol', reasoningEffort: 'high' },
         review: { model: 'claude-opus-4.6', reasoningEffort: 'max' } },
-    }, async (_prompt, { label }) => {
+    }, async (prompt, { label }) => {
       calls.push(label);
       if (label.startsWith('v2:plan:')) {
+        assert.match(prompt, /Optional shared context:.*workloom:communicate for \{"kind":"issue","host":"github\.com","repository":"octo\/demo","issue":42\}/);
+        assert.match(prompt, /Consult read-only; propose any write/);
         if (label.endsWith('try-1')) {
           clock += 163_950;
           throw new Error('PRIVATE_RETRY_ERROR |\r\n\u2028 ghp_1234567890abcdefghijklmnopqrstuvwx');
         }
         return { plan: '## Plan\nEdit `src/index.mjs` and add tests.', blocked: false, reason: '' };
       }
-      if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Clear, minimal, and complete.' };
+      if (label.startsWith('v2:plan-review:')) {
+        assert.doesNotMatch(prompt, /Optional shared context:/);
+        return { verdict: 'clean', summary: 'Clear, minimal, and complete.' };
+      }
       if (label.startsWith('v2:build:')) {
         state.headSha = HEAD_SHA_1;
         state.commitsAhead = 1;
         return { done: true, summary: `Implemented change and committed. Local scratch hash: ${INPUT_SHA}.`, blocked: false, reason: '' };
       }
       if (label.startsWith('v2:review:')) {
+        assert.doesNotMatch(prompt, /Optional shared context:/);
         clock += 6_323_000;
         return { verdict: 'clean', summary: 'Looks solid.', aiCredits: 42.5 };
       }
@@ -1945,6 +1951,10 @@ test('v2 self-heals base merge conflicts, local test failures, long-prose review
     workerPrompts.map((b) => `${b.label.split(':')[1]}:${b.label.split(':').at(-1)}`),
     ['build:implement', 'address:resolve-conflicts', 'address:fix-tests', 'address:fix-review', 'address:fix-ci'],
   );
+  for (const { prompt } of workerPrompts) {
+    assert.match(prompt, /^Optional shared context: if relevant, authorized and supported by your existing tools, use workloom:communicate for \{"kind":"issue","host":"github\.com","repository":"octo\/demo","issue":42\}\.$/m);
+    assert.match(prompt, /A handoff or reply requires separate existing authorization/);
+  }
   assert.match(workerPrompts[1].prompt, /src\/index\.mjs/);
   assert.match(workerPrompts[2].prompt, /AssertionError: expected 2 to equal 1/);
   assert.match(workerPrompts[3].prompt, /intentionally well over 160 characters/);
@@ -4378,7 +4388,7 @@ test('#245 safe recovery adopts a separate historical merge and refuses live or 
         assert.deepEqual(result.completed, [227]);
       } else {
         assert.equal(result.status, 'blocked', result.reason);
-        assert.match(result.reason, /not verifiably settled|source write.*uncertain|was not confirmed|stopped, replaced/);
+        assert.match(result.reason, /not verifiably settled|source write.*uncertain|No attributable settled source checkpoint|was not confirmed|stopped, replaced/);
         assert.deepEqual(result.removed, []);
         assert.equal(h.launches.length, 1);
       }
@@ -4953,7 +4963,9 @@ test('#322 provider ready recovers a stable partial initial Build in the same ba
                 expected: 'Keep the gate closed', observed: 'Transition advances', evidence: 'Trace the progress gate' }] };
           },
         },
-        correctionInspection: { classify: () => null },
+        correctionInspection: { classify: (prompt) => ({
+          candidate: JSON.parse(/Echo candidate (\{[^\n]+?\}) exactly\./.exec(prompt)[1]), entries: [],
+        }) },
       }),
       partialBuild: {
         diverged: scenario === 'divergent target',
@@ -5021,16 +5033,16 @@ test('#322 provider ready recovers a stable partial initial Build in the same ba
       assert.equal(result.repairs.consumed, 1);
       const checkpoint = `${key}:source-checkpoint:v1:1`;
       assert.equal(h.journal.read(checkpoint).status, 'done');
-      const [intent] = h.journal.keysWithPrefix(`${key}:correction-inspection:v1:`);
-      rmSync(h.journal.pathFor(intent));
+      for (const intent of h.journal.keysWithPrefix(`${key}:correction-inspection:v1:`)) rmSync(h.journal.pathFor(intent));
       if (scenario.endsWith('missing successor checkpoint')) rmSync(h.journal.pathFor(checkpoint));
+      simulateLegacyInspectionBlocker(result);
       h.reopen();
       const [recovery] = await h.recoverProvider();
       if (scenario.endsWith('missing successor checkpoint')) {
         assert.equal(h.launches.length, 1);
-        assert.match(recovery.reason, /source write has an uncertain outcome/);
+        assert.match(recovery?.reason ?? '', /source write has an uncertain outcome/);
       } else {
-        assert.equal(recovery.recovery, 'inspection-successor', recovery.reason);
+        assert.equal(recovery?.recovery, 'inspection-successor', recovery?.reason);
         const next = await h.invoke({ action: 'status', batchId: run.batchId });
         assert.equal(next.pr, result.pr);
         assert.deepEqual(next.pending, [228]);
@@ -6970,7 +6982,7 @@ test('#241 a reload continues the validated #238 draft at Review with the origin
       if (authorityKind === 'moved-base') fx.state.baseSha = BASE_SHA_2;
       const call = reopen();
       if (authorityKind === 'changed-scope') {
-        await assert.rejects(call({ action: 'resume', runId: start.runId, endpoint: 'merge' }), /not endpoint/);
+        await assert.rejects(call({ action: 'resume', runId: start.runId, endpoint: 'merge' }), /exact native run ID/);
         assert.equal(fx.runs.size, 1);
         assert.equal(forms.length, 1);
         return;
@@ -12079,7 +12091,7 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
       assert.match(first.blocker, /Checkout changed without an attributable source outcome/);
       const next = await fx.run(await fx.start(), (_prompt, { label }) => assert.fail(`Unexpected dispatch: ${label}`));
       assert.equal(next.status, 'blocked');
-      assert.match(next.blocker, /Uncertain corrective effects/);
+      assert.match(next.blocker, /No attributable settled source checkpoint.*do not replay/);
       assert.equal(fx.state.pr, null);
     });
 
@@ -12168,7 +12180,7 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
       } : {});
     });
     assert.equal(first.status, 'blocked');
-    assert.match(first.blocker, /Could not retain open review findings.*evidence bound/);
+    assert.match(first.blocker, /Independent reviewer \(architecture\) did not return a usable verdict after retries/);
     const next = await fx.run(await fx.start(), async (_prompt, { label }) => assert.fail(`Unexpected dispatch: ${label}`));
     assert.equal(next.status, 'blocked');
     assert.equal(next.blocker, first.blocker);
@@ -12293,7 +12305,7 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
       const result = await fx.run(following, work);
       assert.equal(calls, 1);
       assert.deepEqual(result.repairs, { maximum: 1, consumed: 1, remaining: 0 });
-      assert.match(result.blocker, observed ? /Repair budget exhausted/ : /Uncertain corrective effects/);
+      assert.match(result.blocker, observed ? /Repair budget exhausted/ : /No attributable settled source checkpoint.*do not replay/);
       assert.equal(fx.state.pr, null);
     });
   });
@@ -12337,17 +12349,19 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
     const result = await fx.run(admission, work);
     assert.equal(result.status, 'verified-ready', result.blocker);
     assert.equal(hadSync, true);
-    assert.equal(panels, 1);
+    assert.equal(panels, 2, 'The independently changed base requires a widened review after CI reconnects');
     assert.deepEqual(source, ['v2:address:batch-1:resolve-conflicts']);
     assert.equal(result.repairs.consumed, 1);
     assert.equal(fx.state.readyCalls, 1);
-    assert.equal(fx.state.comments.length, 1);
+    assert.equal(fx.state.comments.length, 2, 'The changed base publishes a distinct revision-bound proof');
+    assert.notEqual(fx.state.comments[0].marker, fx.state.comments[1].marker);
     const following = await fx.start({ maxIterations: 9 });
     const reused = await fx.run(following, async (_prompt, { label }) => {
       assert.fail(`Unexpected repeat work after PR delivery: ${label}`);
     });
     assert.equal(reused.status, 'verified-ready', reused.blocker);
     assert.deepEqual(reused.repairs, { maximum: 1, consumed: 1, remaining: 0 });
+    assert.equal(fx.state.comments.length, 2);
   });
 
   const handoffReady = () => makeScope({ issue: 212, endpoint: 'ready' });
@@ -12543,7 +12557,8 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
       gitRuntime(io, state) {
         observe = () => io.worktreeState();
         return { ...io, readRemoteRef: async () => liveTarget,
-          isAncestor: (params) => fault === 'persistent stale base' && params.fromSha === BASE_SHA && liveTarget !== BASE_SHA
+          isAncestor: (params) => params.toSha === INPUT_SHA ||
+            fault === 'persistent stale base' && params.fromSha === BASE_SHA && liveTarget !== BASE_SHA
             ? false : io.isAncestor(params),
           async readPr(number) {
             const pr = await io.readPr(number);
@@ -12870,7 +12885,7 @@ describe('Isolated owned base integration', { concurrency: 2 }, () => {
     assert.equal(x.fx.journal.read(`${x.firstEffect}:resolved`), undefined);
     const following = await x.fx.start();
     const hold = await x.fx.run(following, () => assert.fail('No replay of uncertain Address'));
-    assert.match(hold.blocker, /Uncertain corrective effects/);
+    assert.match(hold.blocker, /original clean source or competing corrective effects do not match the integration intent/);
     assert.equal(x.fx.state.pushCalls, x.initialPush);
     assert.equal(x.counts().merges, 1);
   });

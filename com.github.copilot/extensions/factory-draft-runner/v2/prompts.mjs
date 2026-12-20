@@ -1,5 +1,6 @@
 import { sanitizeText } from './sanitize.mjs';
 import { explainFinding, findingLensLabel, reviewUnitLabel } from './evidence.mjs';
+import { githubHost, isCanonicalGitHubRepository } from '../../../../skills/setup-repo/scripts/github-target.mjs';
 
 const objectArray = (properties, required = Object.keys(properties)) => ({
   type: 'array', items: { type: 'object', properties, required },
@@ -255,12 +256,27 @@ function prerequisiteBlock(discovery) {
   ];
 }
 
-export function plannerPrompt({ issue, repository, base, baseSha, worktree, endpoint, discovery, priorPlan, open, preflightCorrection, recovery,
+function communicationBlock({ host, repository, issue, readOnly }) {
+  const repo = typeof repository === 'string' && repository.toLowerCase();
+  if (!isCanonicalGitHubRepository(repo) || !Number.isSafeInteger(issue) || issue < 1) return [];
+  let hostname;
+  try { hostname = githubHost(host); } catch { return []; }
+  const scope = JSON.stringify({ kind: 'issue', host: hostname, repository: repo, issue });
+  return [
+    `Optional shared context: if relevant, authorized and supported by your existing tools, use workloom:communicate for ${scope}.`,
+    readOnly
+      ? 'Consult read-only; propose any write for an authorized owner.'
+      : 'Consult only within existing access. A handoff or reply requires separate existing authorization; source-write access does not grant it.',
+  ];
+}
+
+export function plannerPrompt({ issue, repository, host, base, baseSha, worktree, endpoint, discovery, priorPlan, open, preflightCorrection, recovery,
   guidance, feedback, responseIssues, handoffProtocol }) {
   return [
     `You are the Planner for ${repository}#${issue.number} (base ${base} @ ${baseSha.slice(0, 12)}).`,
     'Inspect the repository read-only (do NOT edit files, commit, push, or post to GitHub).',
     `Read pinned source with git show ${baseSha}:<path> from ${worktree}; do not read mutable checkout content as evidence. Endpoint: ${endpoint}.`,
+    ...communicationBlock({ host, repository, issue: issue.number, readOnly: true }),
     handoffProtocol === 2
       ? 'Write a short Markdown brief: desired outcome and scope, main approach and tradeoffs, meaningful risks or open questions, and how to verify the result. Build owns file-by-file implementation details. Cite pinned evidence for consequential facts and actual prerequisites.'
       : 'Write a concise Markdown plan. Separate exact issue requirements, non-goals, hypotheses, and verified facts; cite the pinned sources for applicable policies, validation, templates, delivery prerequisites, and existing behavior exposed by the change.',
@@ -382,7 +398,7 @@ function handoffBlock(handoff) {
 
 const sourceCheckpointInstruction = 'After all commands settle, report sourceHead as the exact commit from git rev-parse HEAD. If you stopped with unfinished in-scope changes still present in the assigned checkout, report partial=true and done=false rather than claiming completion.';
 
-export function builderPrompt({ issue, repository, plan, worktree, branch, base, details, guidance, planHandoff, controllerValidation, sourceRecovery }) {
+export function builderPrompt({ issue, repository, host, plan, worktree, branch, base, details, guidance, planHandoff, controllerValidation, sourceRecovery }) {
   return [
     `You are the Builder (Build phase) for ${repository}#${issue.number} in worktree ${worktree} (branch ${branch}, base ${base}).`,
     `Implement the ${planHandoff ? 'handed-off' : 'accepted'} plan completely in the task worktree. Add focused tests, run targeted checks, and commit your changes with a Conventional Commit message (no push, no PR creation — the controller handles pushing and PRs).`,
@@ -393,6 +409,7 @@ export function builderPrompt({ issue, repository, plan, worktree, branch, base,
     ] : []),
     'Preserve applicable existing checks. An unrelated improvement or optional new executor is not a prerequisite for Build. If an actual blocker applies, identify the source, impact and next action.',
     'Keep private plan text and review evidence out of committed files and worker summaries.',
+    ...communicationBlock({ host, repository, issue: issue.number }),
     ...(sourceRecovery ? [sourceCheckpointInstruction] : []),
     'Set blocked=true ONLY if an external permission, missing credential, or unresolvable contradiction prevents proceeding; explain concretely in reason.',
     ...guidanceBlock(guidance),
@@ -416,7 +433,7 @@ const addressInstructions = {
   'resume-source': 'Inspect and continue the verified partial source on this exact checkout. Preserve staged, unstaged, and untracked work; do not restart, reset, stash, or delete it. Finish the missing in-scope changes, run focused checks, and commit before handing off to controller Test.',
 };
 
-export function addressPrompt({ issue, repository, plan, worktree, branch, base, taskKind, details, reviewHistory, guidance, planHandoff, controllerValidation, sourceRecovery }) {
+export function addressPrompt({ issue, repository, host, plan, worktree, branch, base, taskKind, details, reviewHistory, guidance, planHandoff, controllerValidation, sourceRecovery }) {
   const historyBlock = formatReviewHistory(reviewHistory);
   return [
     `You are the Address engineer (Address phase: ${taskKind}) for ${repository}#${issue.number} in worktree ${worktree} (branch ${branch}, base ${base}).`,
@@ -431,6 +448,7 @@ export function addressPrompt({ issue, repository, plan, worktree, branch, base,
       'For each classified source finding, run its decisive behavior check at the real affected entry point. Before editing, observe the reported failure; on the corrected candidate show both the rejected input and the intended successful path. Return one focusedChecks row per supplied finding ID with exact before/after commit SHAs, entryPoint, command, and concrete failure, rejection and success results. A generic successful test command is not a result. If you cannot establish these outcomes, say what is missing; the controller will not start the next panel from worker prose.'] : []),
     'Work ONLY inside the assigned worktree. Never push directly to the base branch, never force-push, never merge the PR, and never weaken tests or gates to appear green.',
     'Fix the named in-scope defect or applicable requirement. Do not promote unrelated advice into another prerequisite.',
+    ...communicationBlock({ host, repository, issue: issue.number }),
     'If the requirements appear incompatible, set conflict=true (and blocked=true), and provide the shared trigger, both incompatible expected results, the decisive check, and why no design can satisfy both. Do not edit for an unresolved tradeoff.',
     'Set blocked=true ONLY for an unresolvable external prerequisite, permission issue, or genuine cross-lens contradiction.',
     ...(sourceRecovery ? [sourceCheckpointInstruction] : []),

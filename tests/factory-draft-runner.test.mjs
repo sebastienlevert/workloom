@@ -2582,7 +2582,7 @@ test('checkpoint continuation pauses before dispatch and resumes on the original
   assert.equal((await origin.settle()).result.phase, 'proof');
   const checkpoint = await origin.invoke({ action: 'checkpoint', ...select });
   const local = { ...scope, authorityRef: 'checkpoint-consent', worktree: 'F:\\different\\checkout' };
-  const planning = { model: 'gpt-6.2-astra', reasoningEffort: 'xhigh' };
+  const planning = { model: 'gpt-6.2-astra', reasoningEffort: 'high' };
   let configuration = routingGit(local, JSON.stringify({ version: 1, phases: { planning } }));
   let recoveryCalls = 0;
   const other = await harness(t, {
@@ -4845,7 +4845,6 @@ test('the native runner pins the winning bytes and exact dispatch through reconc
   let current = initial;
   const profileReaders = {
     readGit: (args) => current.readGit(args),
-    homeDirectory: () => assert.fail('Repository profile must not probe personal config'),
   };
   const interrupted = await harness(t, { profileReaders, respond({ attempt, mode, result }) {
     if (attempt.phase === 'triage' && mode === 'execute') return undefined;
@@ -4859,24 +4858,28 @@ test('the native runner pins the winning bytes and exact dispatch through reconc
   assert(reads >= 4);
   assert.equal((await interrupted.settle()).status, 'paused');
   const original = interrupted.read(issueKey(scope));
-  assert.deepEqual(original.binding.profile.selections.planning, first);
+  assert.deepEqual(original.binding.profile.selections.planning, { ...first, escalationEffort: 'xhigh' });
   const source = original.binding.profile.profileSource;
-  assert.deepEqual(source, { version: 1, host: 'github.com', repository: scope.repository,
+  const { sources, fieldSources, ...identity } = source;
+  assert.deepEqual(identity, { version: 1, host: 'github.com', repository: scope.repository,
     baseSha: scope.baseSha, source: 'repository', sha256: hashBody(routing(first)) });
+  assert.equal(sources.planning, 'repository');
+  assert.equal(fieldSources.planning.model, 'repository');
+  assert.equal(fieldSources.planning.escalationEffort, 'global');
   current = later;
   interrupted.connect();
   assert.equal((await interrupted.invoke({ action: 'status', ...select })).nativeStatus, 'paused');
   assert.equal((await interrupted.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
   const [before, after] = interrupted.calls.map(({ attempt }) => attempt);
   assert.equal(after.binding, before.binding);
-  assert.deepEqual(after.selection, { ...first, phase: 'planning', profileSource: source });
+  assert.deepEqual(after.selection, { ...first, escalationEffort: 'xhigh', phase: 'planning', profileSource: source });
   assert.equal(later.calls.length, 0);
   assert.equal(initial.calls.length, reads);
   assert.equal(interrupted.read(issueKey(scope)).fingerprint, original.fingerprint);
   const fresh = await harness(t, { profileReaders });
   await fresh.invoke(start);
   assert.equal((await fresh.settle()).result.status, 'verified-draft');
-  assert.deepEqual(fresh.read(issueKey(scope)).binding.profile.selections.planning, next);
+  assert.deepEqual(fresh.read(issueKey(scope)).binding.profile.selections.planning, { ...next, escalationEffort: 'xhigh' });
   assert.notEqual(fresh.read(issueKey(scope)).binding.profile.profileSource.sha256, source.sha256);
 });
 
@@ -5082,6 +5085,54 @@ test('prior authoring handoffs match the exact owner pin while resumed prompts k
     digest(prior), false), /Pinned owning skills changed/);
   assert.throws(() => pinnedOwnerInstructions({ review: live.triage }, digest({ review: prior.triage }), false),
     /Pinned owning skills changed/);
+});
+
+test('pinned owners accept only the exact communication addition without changing historical prompts', () => {
+  const packaged = readFileSync(new URL('../skills/triage/SKILL.md', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  const addition = packaged.slice(packaged.indexOf('\n## Shared communication\n'));
+  for (const newline of ['\n', '\r\n']) {
+    const prior = { triage: `Original owner.${newline}` };
+    const footer = addition.replaceAll('\n', newline);
+    const live = { triage: prior.triage + footer };
+    assert.deepEqual(pinnedOwnerInstructions(live, digest(live), false), live);
+    assert.deepEqual(pinnedOwnerInstructions(live, digest(prior), false), prior);
+
+    const withHostGuide = `${prior.triage}${newline}<!-- workloom:github-target:v1 -->${newline}Host guide.${newline}`;
+    const clean = { triage: withHostGuide + footer };
+    assert.deepEqual(pinnedOwnerInstructions(clean, digest(prior), true), prior);
+    for (const altered of [footer.replace('does', 'may'), footer + footer, footer + 'Extra instructions']) {
+      assert.throws(() => pinnedOwnerInstructions({ triage: withHostGuide + altered }, digest(prior), true),
+        /shared communication guidance/);
+    }
+    assert.throws(() => pinnedOwnerInstructions({ triage: live.triage.replace('Original', 'Changed') },
+      digest(prior), true), /Pinned owning skills changed/);
+  }
+});
+
+test('pinned owners preserve review output and optional communication independently', () => {
+  const addition = '\n## Shared communication\n\nWhen relevant and authorized, use [workloom:communicate](../communicate/SKILL.md)\nwithin this skill\'s existing authority and tool access. Loading this skill does\nnot trigger storage calls.\n';
+  for (const newline of ['\n', '\r\n']) {
+    const original = `Original owner.${newline}`;
+    const footer = addition.replaceAll('\n', newline);
+    for (const owner of ['review', 'post']) {
+      const guide = `<!-- workloom:review-output:v1 -->${newline}Review output.${newline}`;
+      const prior = { [owner]: original };
+      const withGuide = { [owner]: original + guide };
+      const withFooter = { [owner]: original + footer };
+      const live = { [owner]: original + guide + footer };
+      assert.deepEqual(pinnedOwnerInstructions(live, digest(live), false), live);
+      assert.deepEqual(pinnedOwnerInstructions(live, digest(withGuide), false), withGuide);
+      assert.deepEqual(pinnedOwnerInstructions(live, digest(prior), false), prior);
+      assert.deepEqual(pinnedOwnerInstructions(withFooter, digest(prior), false), prior);
+      assert.deepEqual(pinnedOwnerInstructions(withGuide, digest(prior), false), prior);
+      assert.throws(() => pinnedOwnerInstructions({ [owner]: `${original}${guide}${footer.replace('does', 'may')}` },
+        digest(prior), false), /shared communication guidance/);
+      assert.throws(() => pinnedOwnerInstructions({ [owner]: `${original}${guide}${guide}${footer}` },
+        digest(prior), false), /Ambiguous Review output guidance/);
+      assert.throws(() => pinnedOwnerInstructions({ [owner]: `${original.replace('Original', 'Changed')}${guide}${footer}` },
+        digest(prior), false), /Pinned owning skills changed/);
+    }
+  }
 });
 
 test('an explicit-public batch reuses the historical public reservation and derived run ID', async (t) => {
@@ -5456,7 +5507,7 @@ test('the promotion action reserves one merge successor without replaying a sett
 
 test('promotion pauses before revalidation and resumes with the same pinned planning selection', async (t) => {
   for (const missing of ['model', 'effort']) await t.test(missing, async (t) => {
-    const pinned = { model: 'gpt-6.2-astra', reasoningEffort: 'xhigh' };
+    const pinned = { model: 'gpt-6.2-astra', reasoningEffort: 'high' };
     const routing = (planning) => routingGit(scope, JSON.stringify({ version: 1, phases: { planning } }));
     const initial = routing(pinned);
     const changed = routing({ model: 'gpt-6.2-sol', reasoningEffort: 'low' });

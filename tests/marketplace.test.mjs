@@ -9,6 +9,18 @@ import { validateMarketplace, validatePortableManifest } from '../scripts/valida
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
+test('every bundled skill can resolve the shared workloom:communicate owner', () => {
+  const inventory = readSkillInventory(root);
+  const owner = inventory.find(({ name }) => name === 'communicate');
+  assert(owner, 'workloom:communicate must be packaged');
+  assert.match(owner.body, /`workloom:communicate` owns optional communication/);
+  for (const { name, body } of inventory) {
+    if (name === owner.name) continue;
+    assert.match(body, /^## Shared communication\r?\n\r?\nWhen relevant and authorized, use \[workloom:communicate\]\(\.\.\/communicate\/SKILL\.md\)\r?\nwithin this skill's existing authority and tool access\./m,
+      `${name} must reference the shared owner without widening access`);
+  }
+});
+
 function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'workloom-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
