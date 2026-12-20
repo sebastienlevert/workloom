@@ -33,7 +33,8 @@ import { historicalReview, preparedReview, publicReviewVersion, renderPublicRevi
   reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
 import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
 import { createReality, PlanDiscoveryError } from './reality.mjs';
-import { sanitizeText } from './sanitize.mjs';
+import { sanitizeText, sourceWorkerDiagnostic } from './sanitize.mjs';
+import { safeReviewDetail, validationForReview } from './review-evidence.mjs';
 import { createPlanReview, PlanHold } from './plan.mjs';
 import { digest, journalRecordFits } from '../journal.mjs';
 import {
@@ -1303,10 +1304,10 @@ export function defineAutonomousWorkflow({
         }
         return prior;
       };
-      const recordSource = (write, wt, status, focused) => {
+      const recordSource = (write, wt, status, focused, diagnostic) => {
         if (!existingPr) requireTrees(wt);
         const outcome = sourceOutcome(write, wt, status);
-        candidateClaim(`outcome:${write.ordinal}`, { ...outcome, ...(focused && { focused }) });
+        candidateClaim(`outcome:${write.ordinal}`, { ...outcome, ...(focused && { focused }), ...(diagnostic && { diagnostic }) });
         authored = outcome.authored;
       };
       const observeSync = async (sync, expected) => {
@@ -1871,7 +1872,7 @@ export function defineAutonomousWorkflow({
         { statusLabel: existingPr ? 'Reusing open PR' : 'Worktree ready', elapsedMs: now() - discoverStart }
       );
 
-      async function runCandidatePanel({ labelPrefix, plan, prObj, headSha, baseSha, diff, lenses, history, reviewScope, dispatch, index }) {
+      async function runCandidatePanel({ labelPrefix, plan, prObj, headSha, baseSha, diff, lenses, history, reviewScope, dispatch, index, validation }) {
         ctx.phase('Review');
         const cfg = phaseCfg('review');
         const started = now();
@@ -1947,6 +1948,7 @@ export function defineAutonomousWorkflow({
               sectionReview,
               inlineContext,
               pagedEvidence: versioned,
+              validation,
             });
             let normalized;
             let newFindings = [];
@@ -2715,6 +2717,9 @@ export function defineAutonomousWorkflow({
           }
           const phaseName = isBuild ? 'Build' : 'Address';
           const cfg = phaseCfg(isBuild ? 'build' : 'address');
+          const workerDiagnostic = (result) => result?.blocked
+            ? sourceWorkerDiagnostic(result.reason, [acceptedPlan, planReview.handoff?.open, planReview.handoff?.reviewGaps, reviewHistory])
+            : null;
           ctx.phase(phaseName);
           let workElapsed;
           let workMetadata = cfg.modelOpts;
@@ -2931,7 +2936,7 @@ export function defineAutonomousWorkflow({
                 !await reality.verifyIntegrationCommit({ ...checkout, intent: resolvingIntegration.intent, headSha }))) {
               candidateHold('Owned base integration write is uncertain: Address did not produce an attributable clean resolution with both recorded parents; do not replay or refund.');
             }
-            recordSource(sourceClaim, wt, status, focusedRepairReceipt(correction, workerResult, wt.headSha));
+            recordSource(sourceClaim, wt, status, focusedRepairReceipt(correction, workerResult, wt.headSha), workerDiagnostic(workerResult));
             if (resolvingIntegration) {
               if (!journal.claim(`${resolvingIntegration.key}:resolved`, { intent: sourceClaim.integration, ordinal, headSha })) {
                 candidateHold('Owned base integration resolution receipt is competing; no further writes are allowed.');
@@ -2967,7 +2972,7 @@ export function defineAutonomousWorkflow({
                 candidateHold('Checkout changed without an attributable source outcome; reconcile the claimed source batch.');
               }
               const focused = focusedRepairReceipt(correction, workerResult, wt.headSha);
-              recordSource(legacyWrite, wt, status, focused);
+              recordSource(legacyWrite, wt, status, focused, workerDiagnostic(workerResult));
               if (!journal && correction) localRepairs.push({ ...correction, status, focused });
             } else {
               const beforeCheckout = checkoutFingerprint(wt);
@@ -2997,10 +3002,14 @@ export function defineAutonomousWorkflow({
                   candidateHold('Legacy worker changed the checkout without an attributable source outcome.');
                 }
                 const focused = focusedRepairReceipt(correction, workerResult, wt.headSha);
+                const diagnostic = workerDiagnostic(workerResult);
                 if (!journal && correction) localRepairs.push({ ...correction, status: 'settled', focused });
                 journal?.claim(`${key}:outcome`, { checkout: checkoutFingerprint(wt), ...(focused && { focused }), result: workerResult && {
                   done: workerResult.done, conflict: workerResult.conflict, blocked: workerResult.blocked,
-                  summary: boundedText(workerResult.summary), reason: boundedText(workerResult.reason),
+                  ...(workerResult.blocked ? {
+                    reason: diagnostic?.reason ?? '',
+                    ...(diagnostic && { diagnostic }),
+                  } : { summary: boundedText(workerResult.summary), reason: boundedText(workerResult.reason) }),
                 } });
                 await reality.verifyWorktree(checkout);
               }
@@ -3031,8 +3040,10 @@ export function defineAutonomousWorkflow({
             continue;
           }
           if (workerResult.blocked) {
-            const reason = acceptedPlan ? `${phaseName} reported a blocker; see the private worker result.`
-              : workerResult.reason || `${phaseName} reported a blocker during ${nextTask}.`;
+            const diagnostic = workerDiagnostic(workerResult);
+            const reason = diagnostic?.reason ?? (acceptedPlan
+              ? `${phaseName} reported a blocker; no safe worker detail is available.`
+              : `${phaseName} reported a blocker during ${nextTask}.`);
             reporter.logPhase(phaseName, 'blocked', reason, workProgress);
             return finish({
               status: 'blocked',
@@ -3045,6 +3056,7 @@ export function defineAutonomousWorkflow({
               reviewUrl,
               iterations: iter,
               blocker: reason,
+              ...(diagnostic && { blockerSource: diagnostic.source }),
             });
           }
 
@@ -3539,7 +3551,7 @@ export function defineAutonomousWorkflow({
           panel = await runCandidatePanel({
             labelPrefix: item ? `v2:review:panel-${itemEvidence.panels.at(-1).sequence}:${headSha}` : `v2:review:iter-${iter}`,
             plan: acceptedPlan, prObj: pr, headSha, baseSha, diff, lenses: reviewLenses, history: reviewHistory,
-            reviewScope: panelScope, dispatch: currentPanel, index,
+            reviewScope: panelScope, dispatch: currentPanel, index, validation: validationForReview(validation, headSha, baseSha),
           });
           if (item) refreshEvidence();
           if (panel.hold) candidateHold(panel.hold);
@@ -3637,7 +3649,11 @@ export function defineAutonomousWorkflow({
         })();
         // Reviewers who saw the private Plan cannot author public prose, even indirectly.
         const privateReview = Boolean(acceptedPlan);
-        const detail = (text) => privateReview ? 'Details retained in the private review evidence.' : text;
+        const privateReviewEvidence = [acceptedPlan, planReview.handoff?.open, planReview.handoff?.reviewGaps, ...reviewHistory];
+        const detail = (text) => privateReview
+          ? safeReviewDetail(text, privateReviewEvidence) ??
+            'Details retained in the private review evidence.'
+          : text;
         const reviewLines = [
           `## Factory v2 Independent Review (head \`${headSha}\`, base \`${baseSha}\`)`,
           ...(item ? [`Scope: ${panelScope?.mode ?? baseline?.mode}.`] : []),

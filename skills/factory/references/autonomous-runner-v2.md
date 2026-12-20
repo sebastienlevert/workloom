@@ -170,6 +170,19 @@ the next due gate; a verified partial checkpoint goes to Address on the same
 checkout and uses the original repair budget. A checkpoint never replaces
 Plan acceptance, Test, or delivery evidence.
 
+When a settled Build or Address worker reports a blocker, Factory shows its
+bounded, sanitized reason even when Plan is private. The result identifies it
+as worker-reported; it is not controller verification or permission to proceed.
+Private Plan or review excerpts, local paths, and credentials are not displayed
+or retained as diagnostics. If no safe detail remains, Factory reports that
+explicitly instead of directing the developer to an inaccessible worker.
+
+Candidate reviewers receive a bounded controller-owned Test receipt for the
+exact head and base. It lists only completed commands and explicitly distinguishes
+missing exhaustive-suite and packaged-entry-point evidence; a quick smoke command
+does not imply either. Safe reviewer blocker details can be shown without
+disclosing private Plan or review excerpts, local paths, or credentials.
+
 If a write crossed its dispatch fence without a verifiable outcome, Factory
 preserves any changes and reports the missing evidence. An unchanged HEAD,
 a clean checkout or a stopped worker alone does not permit another write.
