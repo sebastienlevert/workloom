@@ -739,8 +739,8 @@ export async function guardV2Delivery({ ctx, journal, observeRequest = observeV2
       await observeBatch({ batch, original: admission.request });
       const authority = batchReplacementAuthority(journal, batch, scope, ctx.args.releasedBatchMember);
       if (authority) await observeV2Request({ session, scope, action: authority.action, original: authority, batch });
-    } else if (singleEffect) await verifySingleEffect();
-  }
+    }
+  } else if (singleEffect) await verifySingleEffect();
   if (!singleEffect && !cleanup && endpointEffect) await verifyResetDestination();
   const after = await readNative();
   assert(after?.runId === ctx.runId && after.attempt === nativeAttempt && after.status === 'running',

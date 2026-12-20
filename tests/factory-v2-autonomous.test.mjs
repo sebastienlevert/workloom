@@ -6454,7 +6454,9 @@ test('v2 delivery observes live authority and reruns the gate after ready withou
     ['revoked after ready', (h) => { h.state.onAuthorityRead = (op) => { if (op === 'merge') h.events.push({
       type: 'user.message', data: { content: 'Stop this run', isAutopilotContinuation: false },
     }); }; }, ['ready'], /no longer verifiably current/],
-    ['native stop at pre-ready', (h) => { h.state.onAuthorityRead = () => { h.runs.values().next().value.status = 'cancelled'; }; }, [], /stopped/],
+    ['native stop at pre-ready', (h) => { h.state.onAuthorityRead = (op) => {
+      if (op === 'ready') h.runs.values().next().value.status = 'cancelled';
+    }; }, [], /stopped/],
     ['expired host consent after ready', (h) => { h.state.onAuthorityRead = (op) => {
       if (op === 'merge') h.events.splice(0, h.events.length);
     }; }, ['ready'], /No matching host-verified/],
@@ -6862,11 +6864,12 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
     states.set(issue, state);
     const text = `octo/demo#${issue} --runner --v2 --${endpoint}`;
     const root = { trigger: 'user-invoked', name: 'factory', pluginName: 'workloom' };
-    events.push({ id: `original-${issue}`, type: 'skill.invoked', timestamp: new Date().toISOString(),
+    events.push({ id: `original-${issue}`, type: 'skill.invoked', ...(!fault.nativeConsent && { timestamp: new Date().toISOString() }),
       data: { ...root, ...(!fault.nativeConsent && { arguments: text }) } });
     if (fault.nativeConsent) events.push({ id: `command-${issue}`, type: 'user.message', timestamp: new Date().toISOString(),
       data: { content: `/workloom:factory ${text}` } });
     const args = { action: 'start', engine: 'v2', scope, maxIterations: 3 };
+    if (fault.nativeConsent) forms++;
     const admitted = fault.nativeConsent ? await createController({ session, journal: initial.journal,
       v2RequestObserver: historicalConfirmation(initial.journal, session, `original-${issue}`, text),
       v2RealityFactory: ({ issue: number }) => ios.get(number),
