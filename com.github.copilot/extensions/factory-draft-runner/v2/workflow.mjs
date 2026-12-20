@@ -90,21 +90,16 @@ function indexedCandidate(diff, fromSha, headSha) {
   return { sections, ...candidateIndex({ diff, sections }) };
 }
 
-function boundCandidateResult(raw, normalized) {
-  if (!normalized || normalized.__failed) return normalized;
-  if (!['clean', 'changes_requested', 'conflict', 'blocked'].includes(raw.verdict) ||
-      typeof raw.summary !== 'string' || typeof raw.blockingFindings !== 'string' ||
-      !Array.isArray(raw.findings) || raw.findings.some((text) => typeof text !== 'string' || !text.trim()) ||
-      !Array.isArray(raw.dispositions) || typeof raw.broaderImpact !== 'string' ||
-      raw.verdict === 'clean' && (raw.findings.length || raw.blockingFindings.trim()) ||
-      raw.verdict === 'changes_requested' && !raw.findings.length && !raw.blockingFindings.trim()) return null;
+function boundCandidateResult(raw, classificationRequired) {
+  const findings = raw.findings.map((item) => typeof item === 'string' ? item : item.text);
+  const normalized = normalizeReviewResult({ ...raw, findings });
   return {
     ...Object.fromEntries(Object.entries(normalized).map(([key, value]) => [key, boundedText(value)])),
-    findings: [...new Set(raw.findings.length ? raw.findings
-      : raw.blockingFindings.trim() ? [raw.blockingFindings] : [])],
+    findings: raw.findings,
     dispositions: raw.dispositions,
     observations: raw.observations,
-    ...(Array.isArray(raw.improvements) && { classificationRequired: true, improvements: verifiedImprovements(raw.improvements) }),
+    ...(classificationRequired && { classificationRequired: true }),
+    improvements: verifiedImprovements(raw.improvements),
     broaderImpact: boundedText(raw.broaderImpact, 500),
     ...(raw.risk && ['low', 'moderate', 'high', 'unknown'].includes(raw.risk.value) &&
       typeof raw.risk.recovery === 'string' ? { risk: { value: raw.risk.value, recovery: boundedText(raw.risk.recovery, 450) } } : {}),
@@ -120,31 +115,80 @@ function consolidatedFindings(raw, dimensions) {
   });
 }
 
-function candidateVerdict(raw, dimensions, outstanding, findings, legacy = true) {
-  const normalize = (response) => normalizeReviewResult(response?.verdict === 'changes_requested' && response?.findings?.length
-    ? { ...response, blockingFindings: response.findings.join('\n') } : response);
-  if (!dimensions || !raw || raw.__failed) return boundCandidateResult(raw, normalize(raw));
-  if (!Array.isArray(raw.findings) || typeof raw.summary !== 'string' || !raw.summary.trim()) return null;
-  const malformedFindings = findings.length !== raw.findings.length;
-  const response = { ...raw, findings: findings.map(({ text }) => text) };
-  const verdictConsistent = raw.verdict === 'clean' ? !raw.findings.length && typeof raw.blockingFindings === 'string' && !raw.blockingFindings.trim()
-    : raw.verdict !== 'changes_requested' || findings.length > 0;
-  if (raw.verdict === 'clean' && typeof raw.blockingFindings === 'string') {
-    response.findings = [];
-    response.blockingFindings = '';
+function candidateFindings(raw, dimensions, { legacy = true } = {}) {
+  const actual = raw?.findings === undefined ? [] : raw.findings;
+  if (!Array.isArray(actual)) return { findings: [], malformed: true };
+  if (dimensions) {
+    const findings = consolidatedFindings(raw, dimensions);
+    return { findings, malformed: findings.length !== actual.length };
   }
-  const verdict = boundCandidateResult(response, normalize(response));
-  if (!verdict) return null;
-  const openIds = new Set(outstanding.map(({ id }) => id));
-  const validDispositions = raw.dispositions.every((entry) => openIds.delete(entry?.id) &&
-    ['verified-resolved', 'open'].includes(entry.status) && typeof entry.evidence === 'string' &&
-    (entry.status === 'open' || entry.evidence.trim())) &&
-    (!legacy || Buffer.byteLength(JSON.stringify(raw.dispositions)) <= reviewLimits.findingBytes);
-  if (!validDispositions) return null;
-  const complete = !malformedFindings && verdictConsistent && exactLensCoverage(raw.lensCoverage, dimensions);
-  return { ...verdict, findings,
-    dispositions: complete ? verdict.dispositions : [], lensCoverage: complete ? dimensions : null,
-    ...(malformedFindings && { malformedFindings }) };
+  const supplied = !actual.length && typeof raw?.blockingFindings === 'string' && raw.blockingFindings.trim() &&
+    (raw.verdict === 'changes_requested' || legacy && ['blocked', 'conflict'].includes(raw.verdict))
+    ? [raw.blockingFindings] : actual;
+  const findings = supplied.filter((text) => typeof text === 'string' && sanitizeText(text).trim() &&
+    sanitizeText(text).length <= 4_000);
+  return { findings: [...new Set(findings)], malformed: findings.length !== supplied.length };
+}
+
+function evaluateCandidateResult(raw, dimensions, outstanding, parsed, { exact = false } = {}) {
+  if (!raw || raw.__failed) return { invalid: ['response'] };
+  const invalid = new Set();
+  const serialization = new Set();
+  const response = { ...raw };
+  if ((raw.verdict === undefined && raw.clean === true) || raw.verdict === 'accept') response.verdict = 'clean';
+  if (!['clean', 'changes_requested', 'conflict', 'blocked'].includes(response.verdict) ||
+      typeof raw.clean === 'boolean' && raw.clean !== (response.verdict === 'clean')) invalid.add('verdict');
+
+  const { findings, malformed } = parsed;
+  response.findings = findings;
+  const canonical = (text) => text.replace(/\r\n/g, '\n').trim();
+  const reported = [...new Set(findings.map((item) => canonical(dimensions ? item.text : item)))].join('\n');
+  const legacyText = typeof raw.blockingFindings === 'string' ? canonical(raw.blockingFindings) : '';
+  if (malformed || response.verdict === 'changes_requested' && !reported ||
+      !reported && Array.isArray(raw.observations) && raw.observations.length) invalid.add('findings');
+  if (response.verdict === 'clean' && (reported || legacyText || typeof raw.conflictDetail === 'string' && raw.conflictDetail.trim())) {
+    invalid.add('verdict');
+  }
+  if (reported && legacyText && reported !== legacyText) invalid.add('blockingFindings');
+  if (raw.blockingFindings !== undefined && typeof raw.blockingFindings !== 'string') {
+    (reported && !malformed ? serialization : invalid).add('blockingFindings');
+  }
+  response.blockingFindings = reported || legacyText;
+
+  for (const field of ['advisoryNotes', 'conflictDetail', 'broaderImpact']) {
+    if (raw[field] === undefined) response[field] = '';
+    else if (typeof raw[field] !== 'string') (field === 'advisoryNotes' ? serialization : invalid).add(field);
+  }
+  for (const field of ['observations', 'improvements']) {
+    if (raw[field] === undefined) response[field] = [];
+    else if (!Array.isArray(raw[field])) invalid.add(field);
+  }
+  if (typeof raw.summary !== 'string' || (exact || dimensions) && !raw.summary.trim()) {
+    (['clean', 'changes_requested'].includes(response.verdict) ? serialization : invalid).add('summary');
+  }
+  if (raw.risk !== undefined && (!['low', 'moderate', 'high', 'unknown'].includes(raw.risk?.value) ||
+      typeof raw.risk.recovery !== 'string')) invalid.add('risk');
+  if (raw.dispositions === undefined && !outstanding.length) response.dispositions = [];
+  if (!Array.isArray(response.dispositions)) invalid.add('dispositions');
+  if (dimensions && !exactLensCoverage(raw.lensCoverage, dimensions)) invalid.add('lensCoverage');
+  return { response, invalid: [...invalid, ...serialization], serializationOnly: !invalid.size && serialization.size > 0 };
+}
+
+function candidateVerdict(raw, dimensions, outstanding, parsed = candidateFindings(raw, dimensions)) {
+  if (!raw || raw.__failed) return raw;
+  const { response, invalid } = evaluateCandidateResult(raw, dimensions, outstanding, parsed);
+  if (invalid.some((field) => field !== 'lensCoverage' && (field !== 'findings' || !dimensions || !parsed.malformed))) return null;
+  if (dimensions) {
+    const openIds = new Set(outstanding.map(({ id }) => id));
+    if (!response.dispositions.every((entry) => openIds.delete(entry?.id) &&
+      ['verified-resolved', 'open'].includes(entry.status) && typeof entry.evidence === 'string' &&
+      (entry.status === 'open' || entry.evidence.trim())) ||
+      Buffer.byteLength(JSON.stringify(response.dispositions)) > reviewLimits.findingBytes) return null;
+  }
+  const verdict = boundCandidateResult(response, Array.isArray(raw.improvements));
+  if (!dimensions) return verdict;
+  return { ...verdict, dispositions: invalid.length ? [] : verdict.dispositions,
+    lensCoverage: invalid.length ? null : dimensions, ...(parsed.malformed && { malformedFindings: true }) };
 }
 
 const defaultSleep = (ms, signal) => new Promise((resolve, reject) => {
@@ -241,9 +285,9 @@ function retainPanelFindings({ verdict, findings, lens, newFindings, store, key,
 
 function panelVerdict(raw, outstanding, receipt) {
   const { dimensions } = receipt;
-  const findings = dimensions ? consolidatedFindings(raw, dimensions) : undefined;
-  if (dimensions) retainPanelFindings({ ...receipt, findings });
-  const verdict = candidateVerdict(raw, dimensions, outstanding, findings);
+  const parsed = candidateFindings(raw, dimensions);
+  if (dimensions) retainPanelFindings({ ...receipt, findings: parsed.findings });
+  const verdict = candidateVerdict(raw, dimensions, outstanding, parsed);
   if (!dimensions) retainPanelFindings({ ...receipt, verdict });
   return verdict;
 }
@@ -321,8 +365,8 @@ async function reviewSections({ ctx, label, panel, diff, lens, dimensions, revie
           privateEvidence ? `${scope}: complete finding evidence` : `${scope}: ${boundedText(error.message, 240)}`) });
       if (!verdict || verdict.__failed || !raw.summary.trim() ||
           !Array.isArray(raw.relatedSections) || !Array.isArray(raw.contextRanges) ||
-          !raw.dispositions.every((d) => typeof d?.id === 'string' && ['verified-resolved', 'open'].includes(d.status) &&
-            typeof d.evidence === 'string') || Buffer.byteLength(JSON.stringify(raw.dispositions)) > reviewLimits.findingBytes) {
+          !verdict.dispositions.every((d) => typeof d?.id === 'string' && ['verified-resolved', 'open'].includes(d.status) &&
+            typeof d.evidence === 'string') || Buffer.byteLength(JSON.stringify(verdict.dispositions)) > reviewLimits.findingBytes) {
         stop('one usable result per lens and section (up to 3 attempts)', 'missing or malformed verdict');
       }
       if (verdict.malformedFindings) stop('valid lens attribution for each finding', 'incomplete consolidated response');
@@ -331,7 +375,7 @@ async function reviewSections({ ctx, label, panel, diff, lens, dimensions, revie
         if (dimensions && !verdict.lensCoverage) {
           stop('complete assigned lens coverage and current dispositions', 'incomplete consolidated response');
         }
-        if (!section && !related.size && !context.size && raw.dispositions.some(({ id, status }) =>
+        if (!section && !related.size && !context.size && verdict.dispositions.some(({ id, status }) =>
           status === 'verified-resolved' && outstanding.some((finding) => finding.id === id && finding.lens === lens))) {
           stop('final disposition backed by actual revision-pinned evidence', 'no section or source range read');
         }
@@ -1952,32 +1996,22 @@ export function defineAutonomousWorkflow({
                   dimensions, reviewerRole, diff, ...index, requirements: render(undefined, []),
                   outstanding: reviewScope.outstanding, isHardAbort, requestInventory,
                   prUrl: `${githubRoot(scope)}/pull/${prObj.number}`,
-                  send: (turn, prompt, opts, onCapacity, synthesis) =>
+                  send: (turn, prompt, opts, onCapacity, synthesis, singleAttempt) =>
                     sendReview(turn, prompt, { ...opts, ...cfg.modelOpts },
-                      { capacityError: onCapacity, ...(synthesis && { retryErrors: false }) }),
+                      { capacityError: onCapacity, ...(synthesis && { retryErrors: false }),
+                        ...(singleAttempt && { maxAttempts: 1 }) }),
                   getCapacity: () => capacity ??= advertisedCapacity(cfg.modelOpts.model, 'max_prompt_bytes').catch((error) => {
                     if (isHardAbort(error) || ctx.signal?.aborted) throw error;
                     return undefined;
                   }),
                   readContext: (request) => reality.readReviewContext({ worktree: scope.worktree, ...request, signal: ctx.signal }),
-                  parseFindings(raw) {
-                    const actual = raw?.findings ?? [];
-                    if (!Array.isArray(actual)) return { findings: [], malformed: true };
-                    if (dimensions) {
-                      const findings = consolidatedFindings(raw, dimensions);
-                      return { findings, malformed: findings.length !== actual.length };
-                    }
-                    const supplied = actual.length || raw?.verdict !== 'changes_requested' ||
-                      typeof raw.blockingFindings !== 'string' || !raw.blockingFindings.trim()
-                      ? actual : [raw.blockingFindings];
-                    const findings = supplied.filter((text) => typeof text === 'string' && sanitizeText(text).trim() &&
-                      sanitizeText(text).length <= 4_000);
-                    return { findings, malformed: findings.length !== supplied.length };
-                  },
-                  finalVerdict(raw, open, findings) {
-                    if (!Array.isArray(raw.findings) || typeof raw.summary !== 'string' || !raw.summary.trim() ||
-                        typeof raw.advisoryNotes !== 'string' || typeof raw.conflictDetail !== 'string') return null;
-                    return candidateVerdict(raw, dimensions, open, findings, false);
+                  parseFindings: (raw) => candidateFindings(raw, dimensions, { legacy: false }),
+                  evaluateFinal(raw, inherited, parsed) {
+                    const checked = evaluateCandidateResult(raw, dimensions, inherited, parsed, { exact: true });
+                    return { ...checked, result: checked.invalid.length ? null : {
+                      ...boundCandidateResult(checked.response, Array.isArray(raw.improvements)),
+                      ...(dimensions && { lensCoverage: dimensions }),
+                    } };
                   },
                 }));
               } catch (error) {

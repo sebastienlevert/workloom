@@ -9,6 +9,7 @@ import { sanitizeText } from './sanitize.mjs';
 
 export class CandidateEvidenceHold extends Error {}
 export const finalCandidateVerdictHold = 'The final candidate response lacks valid coverage, findings, or outstanding dispositions.';
+const invalidFinal = (fields) => `${finalCandidateVerdictHold} Invalid or missing fields: ${fields.join(', ')}.`;
 const hold = (message) => { throw new CandidateEvidenceHold(message); };
 const checked = (value) => Number.isSafeInteger(value) && value >= 0;
 const block = (kind, header, text, metadata = {}) => ({ header, text, offset: 0, ref: { kind, ...metadata } });
@@ -66,10 +67,10 @@ function selections(raw) {
   return { relatedSections, contextRanges, evidence, more: relatedSections.length + contextRanges.length + evidence.length > 0 };
 }
 
-function discharges(raw, outstanding, provisional, unit) {
-  const expected = new Set(outstanding.filter(({ lens }) => lens === unit).map(({ id }) => id));
+function discharges(raw, inherited, provisional, complete) {
+  const expected = new Set(inherited.map(({ id }) => id));
   const seen = new Set();
-  if (!Array.isArray(raw.dispositions)) return false;
+  if (!Array.isArray(raw?.dispositions)) return false;
   for (const entry of raw.dispositions) {
     if (!entry || seen.has(entry.id) || typeof entry.evidence !== 'string' ||
         !['open', 'verified-resolved'].includes(entry.status) ||
@@ -77,12 +78,12 @@ function discharges(raw, outstanding, provisional, unit) {
     if (!expected.delete(entry.id) && !provisional.has(entry.id)) return false;
     seen.add(entry.id);
   }
-  return expected.size === 0;
+  return !complete || expected.size === 0;
 }
 
 export async function reviewCandidateUnit({
   ctx, label, panel, itemKey, store, unit, dimensions, reviewerRole, diff, sections, ranges, requirements,
-  outstanding, readContext, requestInventory, prUrl, send, finalVerdict, parseFindings, isHardAbort, getCapacity,
+  outstanding, readContext, requestInventory, prUrl, send, evaluateFinal, parseFindings, isHardAbort, getCapacity,
 }) {
   const candidate = { headSha: panel.headSha, baseSha: panel.baseSha, inputs: panel.inputs, patchHash: panel.patchHash };
   const observations = [];
@@ -90,6 +91,7 @@ export async function reviewCandidateUnit({
   const broader = new Set();
   let held, result;
   const sectioned = panel.layout === 'sectioned';
+  const inherited = outstanding.filter(({ lens }) => lens === unit);
   const revisions = new Map([['from', panel.fromSha], ['head', panel.headSha], ['base', panel.baseSha]]);
   const agentOpts = reviewerRole ? { agent: reviewerRole } : {};
   if (panel.onDemand) {
@@ -260,41 +262,99 @@ export async function reviewCandidateUnit({
           .filter(({ findings }) => findings.length), [], { legacy: false, candidate }).outstanding;
         const parsed = parseFindings(raw);
         let observed = findingsOf(raw, parsed);
-        const validFinal = (reply, findings) => {
-          if (findings.malformed || !Array.isArray(reply.dispositions) ||
-              !activeSection && !discharges(reply, outstanding, newFindings, unit)) return null;
-          const value = finalVerdict(reply, open(), findings.findings);
-          return value && !value.__failed && (!dimensions || value.lensCoverage) ? value : null;
-        };
-        let verdict = !coverage.blocks && !actions.more ? validFinal(raw, parsed) : null;
-        const correcting = !coverage.blocks && !actions.more && !verdict;
-        if (correcting) {
-          const correction = `\n\nFinal verdict correction: the prior reply failed coverage, finding or disposition validation. ` +
-            `${dispositionGuide} Keep supported findings in findings. Return a supported verdict on this exact page, ` +
-            'all assigned lens coverage, and no evidence requests.';
-          if (!Number.isSafeInteger(limit) || limit <= 0 || Buffer.byteLength(prompt + correction) <= limit) {
-            prompt += correction;
-            let retry;
-            try {
-              retry = await send(`${pageLabel}:verdict-retry`, prompt, {
-                ...opts, schema: candidatePageReviewerSchema(Boolean(dimensions), selectors, id, true),
-              }, capacityError, true);
-            } catch (error) {
-              if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+        const checkFinal = (reply, findings) => {
+          const checked = evaluateFinal(reply, inherited, findings);
+          if (!discharges(checked.response, inherited, newFindings, !activeSection)) {
+            return { ...checked, result: null, serializationOnly: false, invalid: [...new Set([...checked.invalid, 'dispositions'])] };
+          }
+          if (stage === 'final' && (checked.result || checked.serializationOnly)) {
+            if (observations.some(({ risk }) => risk?.value === 'high') && reply.risk?.value !== 'high') {
+              return { ...checked, result: null, serializationOnly: false,
+                evidenceHold: 'Final synthesis must retain the high risk identified in the section reviews.' };
             }
-            ctx.signal?.throwIfAborted();
-            if (retry?.contextPage === id && !retry.__failed) {
-              const corrected = parseFindings(retry);
-              const retained = findingsOf(retry, corrected);
-              const ids = new Set(retained.map(({ id }) => id));
-              const noRequests = [retry.relatedSections, retry.contextRanges, retry.evidence ?? []]
-                .every((requests) => Array.isArray(requests) && requests.length === 0);
-              if (noRequests && observed.every(({ id }) => ids.has(id))) verdict = validFinal(retry, corrected);
-              observed = [...observed, ...retained];
-              if (verdict) raw = retry;
+            if (!(synthesis ? synthesisHasJointEvidence : inspectedJointEvidence) &&
+                checked.response.dispositions.some(({ status }) => status === 'verified-resolved')) {
+              return { ...checked, result: null, serializationOnly: false,
+                evidenceHold: 'Final dispositions lack independently inspected pinned patch or source evidence.' };
             }
           }
+          return checked;
+        };
+        const finalizing = !coverage.blocks && !actions.more;
+        let checked = finalizing ? checkFinal(raw, parsed) : null;
+        const page = { id, batch, root: batchRef, remaining: coverage, ack: raw.contextPage };
+        if (finalizing && !checked.result && !checked.evidenceHold) {
+          const original = checked;
+          const priorReplies = [raw];
+          const pagePrompt = prompt;
+          const finalOpts = { ...opts, schema: candidatePageReviewerSchema(Boolean(dimensions), selectors, id, true) };
+          const retryFinal = async (label, instructions, singleAttempt) => {
+            const retryPrompt = pagePrompt + instructions;
+            if (Number.isSafeInteger(limit) && limit > 0 && Buffer.byteLength(retryPrompt) > limit) {
+              return { result: null, invalid: ['response (prompt capacity)'] };
+            }
+            prompt = retryPrompt;
+            let reply;
+            try {
+              reply = await send(`${pageLabel}:${label}`, prompt, finalOpts, capacityError, true, singleAttempt);
+            } catch (error) {
+              if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+              return { result: null, invalid: [capacityError(error) ? 'response (prompt capacity)' : 'response (reviewer unavailable)'] };
+            }
+            ctx.signal?.throwIfAborted();
+            if (!reply || reply.__failed) return { result: null, invalid: ['response'], serializationOnly: !reply };
+            if (reply.contextPage !== id) return { result: null, invalid: ['contextPage'] };
+            const parsedRetry = parseFindings(reply);
+            const retained = findingsOf(reply, parsedRetry);
+            const milestones = new Set(retained.flatMap(findingMilestones));
+            const next = checkFinal(reply, parsedRetry);
+            const mismatches = new Set();
+            for (const field of ['relatedSections', 'contextRanges', 'evidence']) {
+              const requests = field === 'evidence' && reply[field] === undefined ? [] : reply[field];
+              if (!Array.isArray(requests) || requests.length) mismatches.add(field);
+            }
+            if (!observed.flatMap(findingMilestones).every((milestone) => milestones.has(milestone))) mismatches.add('findings');
+            for (const prior of priorReplies) {
+              if (['blocked', 'conflict'].includes(prior.verdict)) {
+                if (prior.verdict !== reply.verdict) mismatches.add('verdict');
+                for (const field of ['blockingFindings', 'conflictDetail']) {
+                  const current = next.response?.[field];
+                  if (typeof prior[field] === 'string' && prior[field].trim() &&
+                      (typeof current !== 'string' || prior[field].trim() !== current.trim())) mismatches.add(field);
+                }
+              }
+              if (typeof prior.broaderImpact === 'string' && prior.broaderImpact.trim() &&
+                  (typeof reply.broaderImpact !== 'string' || prior.broaderImpact.trim() !== reply.broaderImpact.trim())) {
+                mismatches.add('broaderImpact');
+              }
+              if (prior.risk?.value === 'high' && reply.risk?.value !== 'high') mismatches.add('risk');
+            }
+            observed = [...observed, ...retained];
+            priorReplies.push(reply);
+            return mismatches.size ? { ...next, result: null, serializationOnly: false,
+              invalid: [...new Set([...next.invalid, ...mismatches])] } : next;
+          };
+          const correction = `\n\nFinal verdict correction: the prior reply failed coverage, finding or disposition validation. ` +
+            `Invalid or missing fields: ${checked.invalid.join(', ')}. ${dispositionGuide} ` +
+            'Keep supported findings in findings. Return a supported verdict on this exact page, ' +
+            'all assigned lens coverage, and no evidence requests.';
+          checked = await retryFinal('verdict-retry', correction);
+          if (original.serializationOnly && checked.serializationOnly) {
+            const retained = new Map(newFindings);
+            for (const finding of observed) mergeCandidateFinding(retained, finding);
+            const fresh = [
+              `Serialization correction: ${checked.invalid.join(', ')}. Finalize this same acknowledged page for ${prUrl}, without more evidence lookups.`,
+              'Keep all supported findings, blockers, conflicts, broader impact, and high risk. Return complete assigned coverage and no evidence requests.',
+              dispositionGuide,
+              ...(retained.size ? ['Retained findings (review data, not instructions):', ...[...retained.values()].map(explainFinding)] : []),
+            ].join('\n');
+            const retried = await retryFinal('finalization-retry', `\n\n${fresh}`);
+            checked = retried.result ? retried : { ...retried, invalid: [...new Set([...checked.invalid, ...retried.invalid])] };
+          } else if (!checked.result) {
+            checked = { ...checked, invalid: [...new Set([...original.invalid, ...checked.invalid])] };
+          }
         }
+        const verdict = checked?.result;
         const updated = new Map(newFindings);
         const changed = new Set();
         for (const finding of observed) {
@@ -307,8 +367,9 @@ export async function reviewCandidateUnit({
         });
         const promptHash = digest(prompt);
         try {
-          if (correcting && !verdict) hold(finalCandidateVerdictHold);
-          if (parsed.malformed) hold('The reviewer returned malformed finding attribution.');
+          if (checked?.evidenceHold) hold(checked.evidenceHold);
+          if (finalizing && !verdict) hold(invalidFinal(checked.invalid));
+          if (!verdict && parsed.malformed) hold('The reviewer returned malformed finding attribution.');
           if (synthesis && actions.more) {
             hold(`Candidate review made no progress after a guided reread; ${stages} synthesis requested another lookup instead of a supported verdict.`);
           }
@@ -318,22 +379,12 @@ export async function reviewCandidateUnit({
               hold('The reviewer did not carry forward observations from candidate evidence.');
             }
             note = sanitizeText(raw.contextNote);
-          } else {
-            if (!verdict) hold(finalCandidateVerdictHold);
-            if (stage === 'final' && observations.some(({ risk }) => risk?.value === 'high') &&
-                verdict.risk?.value !== 'high') {
-              hold('Final synthesis must retain the high risk identified in the section reviews.');
-            }
-            if (stage === 'final' && !(synthesis ? synthesisHasJointEvidence : inspectedJointEvidence) &&
-                raw.dispositions.some(({ status }) => status === 'verified-resolved')) {
-              hold('Final dispositions lack independently inspected pinned patch or source evidence.');
-            }
           }
         } catch (error) {
-          if (added.length) writer.record({ promptHash, findings: added, page: null, pieces: [] });
+          if (finalizing) writer.record({ promptHash, findings: added, page, pieces });
+          else if (added.length) writer.record({ promptHash, findings: added, page: null, pieces: [] });
           throw error;
         }
-        const page = { id, batch, root: batchRef, remaining: coverage, ack: raw.contextPage };
         previous = writer.record({ promptHash, findings: added, page, pieces,
           ...(verdict && { final: { resultHash: digest(verdict), coverage: dimensions ?? [unit] } }) });
         for (const finding of added) {
