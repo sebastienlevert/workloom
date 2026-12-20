@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Script } from 'node:vm';
-import { atlas, base, example, families, fixture, layouts, receiptFor, runPaper, types } from './helpers/paper-fixture.mjs';
+import { atlas, base, example, families, fixture, glossaryHeader, layouts, receiptFor, runPaper, types } from './helpers/paper-fixture.mjs';
 import { validateMarketplace } from '../scripts/validate-marketplace.mjs';
 
 test('one discoverable paper skill replaces the legacy invocation and has linked local contracts', () => {
@@ -45,6 +45,7 @@ test('template regeneration remains portable when Git checks out CRLF without at
     join(portable, 'assets', 'paper.html'),
     join(portable, 'assets', 'product-story.html'),
     join(portable, 'assets', 'reading.css'),
+    join(portable, 'assets', 'glossary.css'),
     join(portable, 'assets', 'product-story.css'),
     ...families.flatMap((layout) => ['css', 'html'].map((suffix) => join(portable, 'assets', `${layout}.${suffix}`))),
     ...types.map((selected) => join(portable, 'templates', `${selected.id}.html`)),
@@ -162,8 +163,8 @@ test('structural holds catch local source links, duplicate/broken IDs, missing t
     assert(checked.data.issues.some((issue) => issue.includes(expected)), JSON.stringify(checked.data));
   }
   const value = fixture(t);
-  writeFileSync(value.paper, readFileSync(value.paper, 'utf8').replace(/<dt>Fixture<\/dt><dd>[^<]*<\/dd>/, ''));
-  assert(runPaper('review', value.paper).data.issues.some((issue) => issue.includes('terms')));
+  writeFileSync(value.paper, readFileSync(value.paper, 'utf8').replace('id="terminology"', 'id="removed-glossary"'));
+  assert(runPaper('review', value.paper).data.issues.some((issue) => issue.includes('Glossary')));
 });
 
 test('core budget includes the argument while leaving genuine visible technical reference available', (t) => {
@@ -188,7 +189,8 @@ test('all six layouts preserve each outcome, IDs, fragments and definitions acro
       assert.equal(checked.status, 0, `${label}: ${JSON.stringify(checked.data)}`);
       assert.equal(checked.data.status, 'needs-author-review');
       assert.equal(source.match(/<section id="paper-section-/g).length, 5);
-      assert.match(source, /<dt>Fixture<\/dt><dd>A synthetic test input/);
+      assert.match(source, /id="terminology"><h3 id="terminology-heading">Glossary<a[^>]+href="#terminology-heading"/);
+      assert(source.includes(`</h3>${value.fields.TERMINOLOGY_HTML}`), label);
       assert.match(source, /href="#deep-target"/);
       assert.doesNotMatch(source, /id="(?:component-library|paper-reader-persona|paper-palette|paper-use-default)"|Where the hold happens|<footer\b|<details\b/);
       if (template !== 'enriched') assert(source.includes(`data-template-variant="${template}"`));
@@ -203,6 +205,110 @@ test('all six layouts preserve each outcome, IDs, fragments and definitions acro
       }
     }
   }
+});
+
+test('Glossary tables keep authored bytes in init and same- and cross-layout copies', (t) => {
+  const table = `<TABLE id='authored-glossary'>\r\n<caption id="table-caption">Working definitions</caption>\r\n${glossaryHeader}` +
+    "\r\n<tbody>\r\n<tr><th scope='row'><code>Clearance&#160;&amp; limits</code></th>" +
+    '<td><p><strong>Not approval.</strong> See <a class="heading-anchor" href="#sources">source &amp; notes</a>.</p></td></tr>\r\n</tbody>\r\n</TABLE>';
+  const value = fixture(t, 'delivery-roadmap', { fields: { TERMINOLOGY_HTML: table } });
+  const original = readFileSync(value.paper);
+  assert(original.includes(Buffer.from(table)), 'compare with the authored table, not a normalized copy');
+  writeFileSync(value.receipt, JSON.stringify(receiptFor(value.paper, value.selected)));
+  for (const template of ['enriched', 'decision-brief']) {
+    const copy = join(value.directory, `table-${template}.html`);
+    const result = runPaper('restyle', value.paper, copy, '--template', template);
+    assert.equal(result.status, 0, result.stdout);
+    const bytes = readFileSync(copy);
+    assert(bytes.includes(Buffer.from(table)), template);
+    const checked = runPaper('review', copy, '--author-review', value.receipt).data;
+    if (template === 'enriched') {
+      assert.deepEqual(bytes, original);
+      assert.equal(checked.status, 'ready');
+    } else assert(checked.issues.some((issue) => issue.includes('stale')));
+  }
+  assert.deepEqual(readFileSync(value.paper), original);
+});
+
+test('both legacy Glossary inputs preserve links, IDs, content and nested markup during migration', (t) => {
+  for (const list of [true, false]) {
+    const term = '<em>Proof &amp; limits</em>';
+    const definition = '<p>A <strong>bounded</strong> observation <a href="https://example.com/a?x=1&amp;y=2">with source</a>.</p>';
+    const legacy = list
+      ? `<dl id='legacy-list'>\r\n<dt id="historical-term">${term}</dt><dd id="legacy-definition">${definition}</dd>\r\n</dl>`
+      : `<p id="historical-term">${term}</p>\r\n<blockquote id="legacy-definition">${definition}</blockquote>`;
+    const value = fixture(t, 'research-and-investigation', { template: 'field-notes', fields: {
+      TERMINOLOGY_HTML: legacy, DATE: '2025-03-17', AUDIENCE: 'A. Example, author',
+    } });
+    const generated = readFileSync(value.paper, 'utf8');
+    assert(generated.includes(`<td id="historical-term">${term}</td>`));
+    assert(generated.includes(`<td id="legacy-definition">${definition}</td>`));
+    if (list) assert(generated.includes("<tbody id='legacy-list'>\r\n"));
+    assert.equal(runPaper('review', value.paper, '--structure-only').status, 0);
+    const receipt = receiptFor(value.paper, value.selected);
+    const old = generated.replace(/(<h3 id="terminology-heading">)Glossary(.*?)Link to Glossary/,
+      '$1Terminology$2Link to Terminology')
+      .replace(/(<h3 id="terminology-heading">.*?<\/h3>)<table>[\s\S]*?<\/table>/, `$1${legacy}`)
+      .replace(/<style id="paper-glossary-style">[\s\S]*?<\/style>/, '')
+      .replace('</main>', '<p><a href="#historical-term">Historical link</a></p></main>');
+    writeFileSync(value.paper, old);
+    const legacyReview = runPaper('review', value.paper, '--structure-only').data;
+    assert.equal(legacyReview.status, 'hold');
+    receipt.sha256 = legacyReview.sha256;
+    writeFileSync(value.receipt, JSON.stringify(receipt));
+    for (const template of ['field-notes', 'enriched']) {
+      const copy = join(value.directory, `migrated-${template}.html`);
+      const outcome = runPaper('restyle', value.paper, copy, '--template', template);
+      assert.equal(outcome.status, 0, outcome.stdout);
+      const migrated = readFileSync(copy, 'utf8');
+      assert(migrated.includes(generated.match(/<div class="paper-terminology"[\s\S]*?<\/div>/)[0]));
+      assert.match(migrated, /<style id="paper-glossary-style">/);
+      for (const text of ['2025-03-17', 'A. Example, author', 'href="#historical-term"', 'This is a synthetic verification fixture.']) {
+        assert(migrated.includes(text), text);
+      }
+      assert.equal(runPaper('review', copy, '--structure-only').status, 0);
+      assert(runPaper('review', copy, '--author-review', value.receipt).data.issues.some((issue) => issue.includes('stale')));
+    }
+    assert.equal(readFileSync(value.paper, 'utf8'), old);
+  }
+});
+
+test('malformed, hidden, merged and empty Glossary markup holds in init, review and restyle', (t) => {
+  const value = fixture(t);
+  const source = readFileSync(value.paper, 'utf8');
+  const original = value.fields.TERMINOLOGY_HTML;
+  const invalid = join(value.directory, 'invalid.html');
+  for (const [fragment, issue] of [
+    ['', /table/],
+    [original.replace('Definition', 'Meaning'), /column headers/],
+    [original.replace('<tbody>', '<tbody aria-hidden="true">'), /visible/],
+    [original.replace('<tr><td>', '<tr style="visibility: collapse"><td>'), /visible/],
+    [original.replace('<table>', '<table role="presentation">'), /native table semantics/],
+    [original.replace('<td>Fixture', '<td colspan="2">Fixture'), /merged/],
+    [original.replace('<td>Fixture', '<td rowspan="0">Fixture'), /merged/],
+    [original.replace('Fixture', '<span hidden>Not visible</span>&nbsp;'), /nonempty/],
+    [original.replace('<td>Fixture</td>', '<td>Fixture'), /malformed/],
+    [original.replace('<td>Fixture', '<td hidden hidden="false">Fixture'), /malformed/],
+    [original.replace('<tr><td>', '<tr>Stray text<td>'), /loose text/i],
+    [`<table>${glossaryHeader}<tbody></tbody></table>`, /entry row/],
+    [`${original}${original}`, /one native table/],
+    ['<dl><dd>Reversed definition</dd><dt>Term</dt></dl>', /ordered/],
+  ]) {
+    writeFileSync(value.input, JSON.stringify({ TERMINOLOGY_HTML: fragment }));
+    const init = runPaper('init', invalid, '--type', value.selected.id, '--content', value.input);
+    assert.equal(init.status, 1, fragment);
+    assert.match(init.data.error, issue);
+    writeFileSync(value.paper, source.replace(original, fragment));
+    const review = runPaper('review', value.paper, '--structure-only');
+    assert.equal(review.status, 1, fragment);
+    assert(review.data.issues.some((text) => text.includes('Glossary')), review.stdout);
+    const restyle = runPaper('restyle', value.paper, invalid, '--template', 'enriched');
+    assert.equal(restyle.status, 1, fragment);
+    assert.match(restyle.data.error, issue);
+    assert(!existsSync(invalid));
+  }
+  writeFileSync(value.paper, source.replace('<section id="paper-section-1">', '<section id="paper-section-1" hidden>'));
+  assert(runPaper('review', value.paper, '--structure-only').data.issues.some((issue) => issue.includes('ancestors visible')));
 });
 
 test('switching a copied paper from its original slots preserves authored bytes and rejects stale review', (t) => {
