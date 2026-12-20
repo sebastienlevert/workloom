@@ -699,6 +699,11 @@ export function defineAutonomousWorkflow({
         if (typeof authorizeDelivery !== 'function') throw new CandidateHold('No supported source of current scoped delivery authority.');
         return authorizeDelivery({ ctx, reality, operation, cleanup });
       };
+      const authorizeSingleWrite = item && admission && !batchMember ? async () => {
+        await authorize('execute');
+        verifyNotReset();
+        ctx.signal?.throwIfAborted();
+      } : undefined;
 
       const finish = (fields, mergeRepository) => {
         const outcome = JSON.parse(JSON.stringify({
@@ -1071,8 +1076,9 @@ export function defineAutonomousWorkflow({
         };
         try {
           verifyNotReset();
+          await authorizeSingleWrite?.();
           const sync = await reality.syncBase({ ...checkout, base: scope.base, expectedHead: expected?.headSha ?? decisionBoundary?.headSha,
-            expectedBase: decisionBoundary?.baseSha, integration });
+            expectedBase: decisionBoundary?.baseSha, integration, beforeWrite: authorizeSingleWrite });
           if (integration && sync.status === 'conflicts' && !effect?.result) {
             throw new CandidateHold('Unattributable checkout: no verified conflict witness from an owned integration.');
           }
@@ -1758,7 +1764,9 @@ export function defineAutonomousWorkflow({
         await reality.verifyWorktree(checkout);
       } else {
         verifyNotReset();
-        const created = await reality.ensureWorktree({ ...checkout, base: scope.base, createOnly: batchMember });
+        await authorizeSingleWrite?.();
+        const created = await reality.ensureWorktree({ ...checkout, base: scope.base, createOnly: batchMember,
+          beforeWrite: authorizeSingleWrite });
         if (batchMember) {
           if (created.worktree !== scope.worktree || created.reused) throw new CandidateHold('Batch checkout creation is not attributable.');
           candidateClaim('batch-created-checkout', { worktree: scope.worktree, branch: scope.branch });
@@ -2492,6 +2500,7 @@ export function defineAutonomousWorkflow({
               if ((await liveInputs(inputs, 'Could not verify P2 issue-creation scope')).baseMoved) return null;
               const actor = await reality.readDeliveryActor({ signal: ctx.signal });
               if (!actor?.writeAccess || actor.login?.toLowerCase() !== scope.actor.toLowerCase()) return null;
+              await authorizeSingleWrite?.();
             }
             correctionDispatches[reconcileOnly ? 'reconciliation' : 'issue']++;
             return ctx.agent([
@@ -2678,6 +2687,7 @@ export function defineAutonomousWorkflow({
                   if (await verifyPlan() !== plan || Boolean(planReview.handoff) !== bounded) {
                     throw new PlanHold('stale', 'The verified Plan changed before optional publication. Reconcile before publishing.');
                   }
+                  await authorizeSingleWrite?.();
                   if (item) candidateClaim(key, { hash: digest(`${marker}\n${sanitizeText(body)}`) });
                 },
               });
@@ -2838,6 +2848,7 @@ export function defineAutonomousWorkflow({
                 start.headTree !== wt.headTree || checkoutFingerprint(start) !== checkoutFingerprint(wt))) {
               candidateHold('Source checkout changed before the dispatch fence.');
             }
+            await authorizeSingleWrite?.();
             verifyNotReset();
             ctx.signal?.throwIfAborted();
             const sourceClaim = { ordinal, label, runId: ctx.runId, claimedAt: now(), headSha: wt.headSha, baseSha,
@@ -3197,13 +3208,15 @@ export function defineAutonomousWorkflow({
             candidateClaim('batch-publication-intent', { headSha, baseSha });
           }
         }
+        if (!publishedCandidate) await authorizeSingleWrite?.();
         verifyNotReset();
         const candidatePublication = item && !publishedCandidate &&
           `candidate-publication:${digest([headSha, baseSha])}`;
         if (candidatePublication) candidateClaim(`${candidatePublication}:intent`, {
           headSha, baseSha, ...(pr && { pr: pr.number, nodeId: pr.nodeId }),
         });
-        const pushedHead = publishedCandidate?.headSha ?? await reality.pushBranch({ ...checkout, expectedHead: headSha });
+        const pushedHead = publishedCandidate?.headSha ?? await reality.pushBranch({ ...checkout, expectedHead: headSha,
+          beforeWrite: authorizeSingleWrite });
         if (pushedHead !== headSha) candidateHold('Pushed head differs from the locally validated revision.');
         const prTitle = conventionalTitle(issue);
         const prBody = [
@@ -3224,6 +3237,7 @@ export function defineAutonomousWorkflow({
         if (!publishedCandidate && checkResetConflicts) {
           await observed('Could not verify abandoned candidate disposition', () => checkResetConflicts({ ctx, reality }));
         }
+        if (!publishedCandidate) await authorizeSingleWrite?.();
         verifyNotReset();
         pr = publishedCandidate ?? await reality.ensureDraftPr({
           branch: scope.branch,
@@ -3232,6 +3246,7 @@ export function defineAutonomousWorkflow({
           title: prTitle,
           body: prBody,
           signal: ctx.signal,
+          beforeWrite: authorizeSingleWrite,
         });
         const livePr = publishedCandidate ?? await reality.readPr(pr.number, ctx.signal);
         if (candidatePublication) await observed('Could not verify candidate publication', () => reconcileCandidatePublication({
@@ -3311,6 +3326,7 @@ export function defineAutonomousWorkflow({
           const live = await liveInputs(inputs, 'Could not verify candidate at review publication boundary');
           if (live.baseMoved) candidateHold('Target moved before the independent review publication write.');
           if (batchMember) await authorize('execute');
+          await authorizeSingleWrite?.();
           verifyNotReset();
           ctx.signal?.throwIfAborted();
           if (historicalReview(journal, key, intent) || journal.read(`${key}:published`) ||
@@ -3757,6 +3773,7 @@ export function defineAutonomousWorkflow({
           if (batchMember && !reconcileOnly) {
             await observed('Factory batch review publication authority could not be verified', () => authorize('execute'));
           }
+          if (!reconcileOnly && !publicationIntent?.prepared) await authorizeSingleWrite?.();
           verifyNotReset();
           const postedReview = await observed('Independent review publication could not be verified', () => reality.postReviewIdempotent({
             pr: pr.number, headSha, marker, body, verify: true, reconcileOnly, signal: ctx.signal,
@@ -4018,10 +4035,12 @@ export function defineAutonomousWorkflow({
           if (batchMember) {
             await observed('Factory batch proof publication authority could not be verified', () => authorize('execute'));
           }
+          await authorizeSingleWrite?.();
           candidateClaim(proofKey, { marker: proofMarker, hash: proofHash });
           verifyNotReset();
           const postedProof = await observed('Delivery proof publication could not be verified', () => reality.postCommentIdempotent({
             number: pr.number, marker: proofMarker, body: proofBody, verify: true, signal: ctx.signal,
+            beforeWrite: authorizeSingleWrite,
           }));
           proofRef = publicationRef(postedProof, proofMarker, proofBody);
           await verifyPublication('proof', proofRef);

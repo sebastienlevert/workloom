@@ -602,7 +602,7 @@ export function createReality({
     await git(repoDir, ['update-ref', '-d', `refs/heads/${scope.branch}`, expected], { signal });
   }
 
-  async function ensureWorktree({ worktree, branch, base, signal, createOnly = false }) {
+  async function ensureWorktree({ worktree, branch, base, signal, createOnly = false, beforeWrite }) {
     if (existsSync(join(worktree, '.git'))) {
       if (createOnly) throw new Error('The batch destination is already occupied; no owned creation was recorded.');
       await verifyWorktree({ worktree, branch, signal });
@@ -610,12 +610,14 @@ export function createReality({
     }
     const baseRepo = await resolveBaseRepo(worktree, signal);
     await verifyOrigin(baseRepo, signal);
+    await beforeWrite?.();
     await git(baseRepo, ['fetch', 'origin', '--prune', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
     let branchExists = false;
     try {
       const ref = await git(baseRepo, ['for-each-ref', '--format=%(refname)', '--', `refs/heads/${branch}`], { signal });
       branchExists = ref.trim() === `refs/heads/${branch}`;
     } catch { /* Treat missing ref as new branch. */ }
+    await beforeWrite?.();
     if (branchExists && !createOnly) {
       await git(baseRepo, ['worktree', 'add', '--', worktree, branch], { signal });
     } else {
@@ -650,8 +652,9 @@ export function createReality({
     assert(flags.every((entry) => entry.startsWith('H ')), 'Checkout index has unsupported visibility flags.');
   }
 
-  async function fetchIntegrationTarget({ worktree, branch, base, signal }) {
+  async function fetchIntegrationTarget({ worktree, branch, base, signal, beforeWrite }) {
     await verifyWorktree({ worktree, branch, signal });
+    await beforeWrite?.();
     await git(worktree, ['fetch', 'origin', '--', `refs/heads/${base}:refs/remotes/origin/${base}`], { signal });
     return git(worktree, ['rev-parse', `refs/remotes/origin/${base}`], { signal });
   }
@@ -667,9 +670,9 @@ export function createReality({
     return state;
   }
 
-  async function syncBase({ worktree, branch, base, expectedHead, expectedBase, signal, integration }) {
+  async function syncBase({ worktree, branch, base, expectedHead, expectedBase, signal, integration, beforeWrite }) {
     if (integration) assertWorktreeEnvironment();
-    const baseSha = await fetchIntegrationTarget({ worktree, branch, base, signal });
+    const baseSha = await fetchIntegrationTarget({ worktree, branch, base, signal, beforeWrite });
     let headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
     if (expectedHead && headSha !== expectedHead) throw new Error('Checkout head changed before base sync.');
     if (expectedBase && baseSha !== expectedBase) throw new Error('Target base changed before decision continuation.');
@@ -696,13 +699,14 @@ export function createReality({
       try {
         await integration.beforeWrite(intent);
         await verifyIntegrationStart({ worktree, branch, intent, signal });
+        await beforeWrite?.();
         signal?.throwIfAborted();
       } catch (error) {
         integration.recordNotStarted?.(intent);
         throw error;
       }
       integration.recordLaunch?.(intent);
-    }
+    } else await beforeWrite?.();
     try {
       await git(worktree, [...(integration ? ['-c', 'rerere.enabled=false'] : []),
         'merge', ...(integration ? ['-s', 'ort'] : []), '--no-ff', '--no-edit', baseSha], { signal });
@@ -1801,10 +1805,11 @@ export function createReality({
     }
   }
 
-  async function pushBranch({ worktree, branch, expectedHead, signal }) {
+  async function pushBranch({ worktree, branch, expectedHead, signal, beforeWrite }) {
     await verifyWorktree({ worktree, branch, signal });
     const headSha = await git(worktree, ['rev-parse', 'HEAD'], { signal });
     if (expectedHead && headSha !== expectedHead) throw new Error('Checkout head changed before push.');
+    await beforeWrite?.();
     await git(worktree, ['push', 'origin', `${expectedHead ?? 'HEAD'}:refs/heads/${branch}`], { signal });
     const remoteSha = await readRemoteRef(branch, signal);
     if (remoteSha !== headSha) {
@@ -1813,7 +1818,7 @@ export function createReality({
     return headSha;
   }
 
-  async function ensureDraftPr({ branch, base, issue, title, body, signal }) {
+  async function ensureDraftPr({ branch, base, issue, title, body, signal, beforeWrite }) {
     const existing = await findPrByBranch(branch, signal);
     if (existing && existing.state === 'open') {
       if (existing.baseRef && existing.baseRef !== base) {
@@ -1821,6 +1826,7 @@ export function createReality({
       }
       return { ...existing, created: false };
     }
+    await beforeWrite?.();
     const created = await ghApi(`${repoRoot}/pulls`, {
       method: 'POST',
       body: { title, head: branch, base, body: sanitizeText(body), draft: true },

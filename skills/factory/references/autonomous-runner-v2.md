@@ -335,20 +335,25 @@ in-flight guard is not a host/process-isolation guarantee.
 
 ## Delivery authority and recovery
 
-- Use an exact issue with the user-invoked Factory skill (a full issue URL
-  identifies a GitHub Enterprise host explicitly). A full
-  host-verified invocation needs no second confirmation. When the CLI omits
-  the arguments on a directly user-invoked skill, a matching explicit merge
-  command can route one native confirmation for the exact issue and actor.
-  The legacy native shortcut routes through that same intake and confirmation.
-  A native command
-  callback supplies arguments, not necessarily verified human origin.
-  The accepted confirmation supplies consent; generated flags, messages and
-  saved references do not. An unavailable or rejected confirmation leaves
-  the run unstarted. After a restart, a current durable confirmation can be
-  reused. Missing or unverifiable confirmation holds rather than replaying the
-  original command. Same-item continuations preserve the endpoint, owner, original
-  request, branch, checkout, and repair budget.
+- A current direct `/workloom:factory` single-issue command authorizes its
+  exact endpoint (a full issue URL identifies a GitHub Enterprise host).
+  When the host omits the skill arguments, the runner requires a native
+  event-chain link between the exact slash message and the root user-invoked
+  Factory skill in the owning session. Missing, stale, or ambiguous evidence
+  holds without a dialog. Prose, generated flags, agent calls, unbound native
+  command callbacks, and intake fingerprints do not provide authority.
+- A bare issue selects draft. `--merge`, `--mode merge`, or `--ship` without
+  a non-merge override supplies conditional merge consent for that issue
+  through Implement, Ship and guarded Merge or queue admission, without a
+  second question. Draft and ready cannot merge. This does not bypass review,
+  validation, proof, current-head packaging, approvals, or repository rules.
+- The runner rechecks the original request, current actor, and ownership
+  before reserving work, mutating the checkout, launching a writer, or making
+  a guarded delivery write. Same-item continuations (including after provider
+  recreation) preserve the original endpoint, owner, request, branch, checkout,
+  and repair budget. A changed scope is not a continuation. Historical
+  confirmation receipts and separate batch and destructive retirement gates
+  retain their recovery rules.
 - The runner pins supported regular root policy files and verified absences
   from the exact base tree. It evaluates supported sidecars with the bundled
   evaluator and enforces the supported Workloom Markdown policy by blob
