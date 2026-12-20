@@ -30,7 +30,7 @@ import { candidateIndex, candidatePageId, candidateStageBinding, candidateStageW
 import { defineAutonomousWorkflow as currentWorkflow, workflowV2Name } from '../com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs';
 import { createV2Reporter } from '../com.github.copilot/extensions/factory-draft-runner/v2/progress.mjs';
 import { PlanHold } from '../com.github.copilot/extensions/factory-draft-runner/v2/plan.mjs';
-import { clipTail, sanitizeText } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
+import { clipTail, sanitizeText, sourceWorkerDiagnostic } from '../com.github.copilot/extensions/factory-draft-runner/v2/sanitize.mjs';
 import { publicReviewPaths, publicReviewVersion } from '../com.github.copilot/extensions/factory-draft-runner/v2/review-publication.mjs';
 import manifest from '../com.github.copilot/extensions/factory-draft-runner/extension.json' with { type: 'json' };
 
@@ -1237,6 +1237,68 @@ test('v2 happy path: private Plan, compact logs through a retry, and verified dr
   assert.ok(mismatchEvents.some(([pr, , status]) => pr === 'none' && status === 'Publication not verified'));
   assert.ok(mismatchEvents.some(([pr, , status]) => pr === 'PR #101' && status === 'Review passed'));
   assert.ok(mismatchEvents.every(([pr]) => pr !== 'PR #999'));
+});
+
+test('#355 native v2 preserves safe private-Plan Build blockers without exposing private evidence', async (t) => {
+  const privatePlan = 'Implement the selected behavior.\nPRIVATE_PLAN_SENTINEL';
+  const safe = '#187 is open; its family resolver is absent. Merge #187, then restart Build from the updated base.';
+  const token = 'ghp_1234567890abcdefghijklmnopqrstuvwx';
+  const path = 'C:\\Users\\Jane Doe\\private\\plan.md';
+  for (const [name, reason, expected] of [
+    ['safe', safe, safe],
+    ['token', `Missing access for ${token}. Retry after access is restored.`, 'Missing access for [REDACTED: token]. Retry after access is restored.'],
+    ['path', `Missing prerequisite at "${path}". Restore it.`, 'Missing prerequisite at [REDACTED: local path]. Restore it.'],
+    ['private plan', 'The Plan says PRIVATE_PLAN_SENTINEL; no source edit is possible.', null],
+    ['empty', '   ', null],
+    ['only a token', token, null],
+    ['only a path', path, null],
+  ]) await t.test(name, async () => {
+    const scope = makeScope({ issue: 355 });
+    const journal = memoryJournal();
+    const fx = beginRepairScenario({ scope, fixtureJournal: journal });
+    const admission = await fx.start();
+    const native = fx.runs.get(admission.runId);
+    let builds = 0;
+    const out = await fx.run(admission, (_prompt, { label }) => {
+      assert.match(label, /^v2:build:/);
+      builds++;
+      return { done: false, blocked: true, reason, summary: 'PRIVATE_PLAN_SENTINEL' };
+    }, { planHandler: (_prompt, { label }) => label.startsWith('v2:plan:')
+      ? { plan: privatePlan, blocked: false, reason: '' } : { verdict: 'clean' } });
+    assert.equal(builds, 1);
+    assert.equal(out.status, 'blocked');
+    assert.equal(out.blocker, expected ?? 'Build reported a blocker; no safe worker detail is available.');
+    assert.equal(out.blockerSource, expected ? 'worker' : undefined);
+    assert.equal(out.planUrl, null);
+    assert.equal(out.pr, null);
+    assert.equal(out.headSha, BASE_SHA);
+    assert.equal(out.baseSha, BASE_SHA);
+    assert.equal(fx.state.pr, null);
+    assert.deepEqual(fx.state.comments, []);
+    assert.equal(fx.state.pushCalls, 0);
+    assert.equal(fx.state.validateCalls, 0);
+    assert.doesNotMatch(JSON.stringify({ out, logs: native.logs }), /PRIVATE_PLAN_SENTINEL|ghp_123456|Jane Doe/);
+    const outcome = journal.read(`${native.args.repairItem.key}:outcome:0`);
+    assert.equal(outcome.status, 'blocked');
+    assert.equal(outcome.authored, false);
+    assert.deepEqual(outcome.diagnostic, expected ? { source: 'worker', reason: expected } : undefined);
+    const status = await fx.action({ action: 'status', repository: scope.repository, issue: scope.issue });
+    assert.ok(status.report.includes(out.blocker));
+  });
+});
+
+test('#355 source diagnostics bound and redact private review excerpts without losing safe dependency text', () => {
+  const privatePlan = 'A distinctive sequence of private implementation words must not appear in reports.';
+  const privateReview = { evidence: 'PRIVATE_REVIEW_SENTINEL', finding: 'An exact private reviewer observation must not be disclosed.' };
+  assert.equal(sourceWorkerDiagnostic('A distinctive sequence of private implementation words must not appear in reports.', privatePlan), null);
+  assert.equal(sourceWorkerDiagnostic('Review said PRIVATE_REVIEW_SENTINEL.', [privateReview]), null);
+  assert.equal(sourceWorkerDiagnostic('Review said: An exact private reviewer observation must not be disclosed.', [privateReview]), null);
+  assert.deepEqual(sourceWorkerDiagnostic('Waiting for #187 before Build.', [privatePlan, privateReview]),
+    { source: 'worker', reason: 'Waiting for #187 before Build.' });
+  assert.deepEqual(sourceWorkerDiagnostic('Access failed at /home/developer/private/file. Retry.', []),
+    { source: 'worker', reason: 'Access failed at [REDACTED: local path]. Retry.' });
+  const bounded = sourceWorkerDiagnostic('x'.repeat(1_000), []);
+  assert.equal(bounded.reason.length, 300);
 });
 
 const buildMinute = 60_000;
