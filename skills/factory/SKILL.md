@@ -133,7 +133,8 @@ native preview.
 - `ready` with `native-v2`: report target, selected work, endpoint and route
   reason. Call `dispatch` once with the original `request` and the returned
   `intakeFingerprint`. For a single issue the current direct user invocation is
-  the authorization. If the skill event omits arguments, the runner must link
+  the authorization. An unrelated later user turn cannot start work from an
+  earlier command. If the skill event omits arguments, the runner must link
   the exact slash message to that root event in the owning session; otherwise
   it holds without prompting. Bare issues select draft. `--merge`, `--mode merge`,
   or `--ship` without a non-merge override supplies conditional consent for

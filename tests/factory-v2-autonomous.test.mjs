@@ -167,7 +167,10 @@ function consentFixture({ includeSkill = true, full = false, elicitation = true 
       return { action: 'accept', content: { decision: 'merge' } };
     } },
     async send(prompt) { sent.push(prompt); return 'native-message'; },
-    workflow: { async start() { launches++; return { runId: 'run-233', status: 'running' }; } },
+    workflow: {
+      async start() { launches++; return this.getRun('run-233'); },
+      async getRun(runId) { return { runId, status: 'running' }; },
+    },
   };
   const owner = { sessionId: session.sessionId };
   const create = () => createV2RequestAuthority(journal, { now: () => Date.parse('2026-12-12T10:15:01Z') });
@@ -211,6 +214,33 @@ test('#370 direct skill events with or without persisted arguments never elicit 
       scope: { ...fixture.scope, branch: 'other' } }), /original Factory request/);
     fixture.events.push({ id: 'stop', type: 'user.message', data: { content: 'Do not merge' } });
     await assert.rejects(fixture.authority.observe(verify), /stopped, replaced/);
+  });
+});
+
+test('#370 fresh admission rejects a timestamp-free full event from a prior user turn', async (t) => {
+  const laterTurn = { id: 'later-turn', type: 'user.message', data: { content: 'What is the current phase?' } };
+  for (const duringAdmission of [false, true]) await t.test(duringAdmission ? 'during actor lookup' : 'before dispatch', async () => {
+    const stale = consentFixture({ full: true, elicitation: false });
+    const reserve = `${v2IssueKey(stale.scope)}:attempt-1:reserve`;
+    if (!duringAdmission) stale.events.push(laterTurn);
+    const result = await stale.start(duringAdmission ? { async verifyActor() {
+      await Promise.resolve();
+      stale.events.push(laterTurn);
+      return { id: 17, login: stale.scope.actor };
+    } } : {}).then((run) => run.runId, (error) => error.message);
+    assert.deepEqual({ reserved: Boolean(stale.journal.read(reserve)), launches: stale.launches },
+      { reserved: false, launches: 0 });
+    assert.match(result, /original Factory request|no longer verifiably current/i);
+    assert.equal(stale.forms.length, 0);
+  });
+  await t.test('same-turn admission and duplicate', async () => {
+    const current = consentFixture({ full: true, elicitation: false });
+    const admitted = await current.start();
+    assert.equal(admitted.runId, 'run-233');
+    current.events.push(laterTurn);
+    assert.equal((await current.start()).runId, admitted.runId);
+    assert.equal(current.launches, 1);
+    assert.equal(current.forms.length, 0);
   });
 });
 
@@ -3323,12 +3353,16 @@ test('#277 the real finite executor reports a deadline without treating it as an
   assert.equal(result.timeoutMs, 30);
 });
 
-function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, candidateRisk, ...overrides } = {}) {
+function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, candidateRisk, realityAdapter, ...overrides } = {}) {
   const events = [];
   const entries = new Map(), runs = new Map();
   const journal = fixtureJournal ?? memoryJournal(entries);
   const scope = makeScope({ endpoint, ...(endpoint === 'merge' ? { mergeConsent: '--runner --merge' } : {}) });
-  const { state, realityFactory } = makeFakeReality(overrides);
+  const { state, realityFactory: fakeRealityFactory } = makeFakeReality(overrides);
+  const realityFactory = (...args) => {
+    const io = fakeRealityFactory(...args);
+    return Object.assign(io, realityAdapter?.(io));
+  };
   const reality = realityFactory();
   let activeBoundary;
   const session = {
@@ -3374,6 +3408,16 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
     return handle({ engine: 'v2', ...args }, { sessionId: session.sessionId });
   };
   const start = () => invoke({ action: 'start', scope, maxIterations: 2 });
+  const seedItemless = async () => {
+    const request = await observeV2Request({ session, scope, action: 'start', invocation: { sessionId: session.sessionId } });
+    const admission = { attempt: 1, request, actor: { id: 17, login: 'alice' } };
+    const run = { runId: 'itemless-predecessor', status: 'completed', workflowName: workflowV2Name, attempt: 1, liveAgentCount: 0 };
+    const record = { scope, admission, attempt: 1, legacyMaximum: 2 };
+    const key = `${v2IssueKey(scope)}:attempt-1`;
+    assert.ok(journal.claim(`${key}:reserve`, record));
+    assert.ok(journal.claim(`${key}:native`, { ...record, runId: run.runId }));
+    runs.set(run.runId, run);
+  };
   const run = async (admission, { replaceGuard, signal } = {}) => {
     const native = runs.get(admission.runId);
     const { ctx } = makeFakeContext({ ...native.args, fixtureDelivery: true }, async (prompt, { label }) => {
@@ -3411,7 +3455,7 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
     native.result = result;
     return result;
   };
-  return { invoke, start, run, scope, state, entries, runs, events, hostRequest, session };
+  return { invoke, start, run, scope, state, entries, runs, events, hostRequest, session, seedItemless };
 }
 
 test('#370 linked original intent is retained at the simulated guarded endpoint', async (t) => {
@@ -3461,6 +3505,91 @@ test('#370 stop before checkout or supersession before Build and Address prevent
     assert.equal(h.state.pushCalls, 0);
     assert.deepEqual(h.state.effects, []);
   });
+});
+
+test('#370 itemless continuation checks authority before checkout Git writes', async (t) => {
+  for (const stop of [true, false]) await t.test(stop ? 'stopped before fetch' : 'retained intent', async () => {
+    const gitWrites = [];
+    let h;
+    let originReads = 0;
+    const { ensureWorktree } = createReality({ repository: 'octo/demo', actor: 'alice',
+      repoDir: fileURLToPath(new URL('../', import.meta.url)),
+      async exec(file, args) {
+        assert.equal(file, 'git');
+        const command = args[1];
+        if (command === 'remote') {
+          if (++originReads === 2 && stop) h.events.push({ type: 'user.message', data: { content: 'Stop this run' } });
+          return { stdout: `${PUBLIC_ROOT}.git\n` };
+        }
+        if (command === 'fetch' || command === 'worktree') gitWrites.push(command);
+        assert.ok(['rev-parse', 'for-each-ref', 'fetch', 'worktree'].includes(command), args.join(' '));
+        return { stdout: '' };
+      },
+    });
+    h = deliveryHarness({ endpoint: 'draft', realityAdapter: () => ({ ensureWorktree }) });
+    h.hostRequest({ argumentless: true });
+    await h.seedItemless();
+    const admitted = await h.start();
+    const { admission, repairItem } = h.runs.get(admitted.runId).args;
+    assert.equal(admission.attempt, 2);
+    assert.equal(repairItem, undefined);
+    const result = await h.run(admitted);
+    assert.equal(originReads, 2);
+    assert.deepEqual(gitWrites, stop ? [] : ['fetch', 'worktree']);
+    assert.equal(h.state.builds ?? 0, stop ? 0 : 1);
+    assert.equal(result.status, stop ? 'blocked' : 'verified-draft', result.blocker);
+    if (stop) assert.match(result.blocker, /stopped, replaced/);
+    assert.deepEqual(h.state.effects, []);
+  });
+});
+
+test('#370 unprepared review rechecks authority after the existing-review lookup', async (t) => {
+  for (const itemless of [false, true]) {
+    for (const stop of [true, false]) await t.test(`${itemless ? 'itemless' : 'legacy item'}, ${stop ? 'stopped' : 'current'}`, async () => {
+      const lookup = Promise.withResolvers(), release = Promise.withResolvers();
+      const posts = [];
+      const endpoint = 'repos/octo/demo/pulls/101/reviews';
+      const { postReviewIdempotent, verifyPublication } = createReality({ repository: 'octo/demo', actor: 'alice',
+        async exec(file, args, { input }) {
+          assert.equal(file, 'gh');
+          const reply = (value) => ({ stdout: JSON.stringify(value) });
+          if (args.includes(`${endpoint}?per_page=100`)) {
+            assert.equal(args[args.indexOf('--method') + 1], 'GET');
+            lookup.resolve();
+            await release.promise;
+            return reply([posts]);
+          }
+          if (args.includes(endpoint)) {
+            assert.equal(args[args.indexOf('--method') + 1], 'POST');
+            const review = JSON.parse(input);
+            assert.equal(review.event, 'COMMENT');
+            const posted = { id: 17, commit_id: review.commit_id, body: review.body, state: 'COMMENTED',
+              user: { login: 'alice' }, html_url: `${PUBLIC_ROOT}/pull/101#pullrequestreview-17` };
+            posts.push(posted);
+            return reply(posted);
+          }
+          assert.ok(args.includes(`${endpoint}/17`), args.join(' '));
+          return reply(posts[0]);
+        },
+      });
+      const h = deliveryHarness({ endpoint: 'draft', realityAdapter: ({ verifyPublication: verifyOtherPublication }) => ({
+        postReviewIdempotent,
+        verifyPublication: (params) => params.kind === 'review' ? verifyPublication(params) : verifyOtherPublication(params),
+      }) });
+      h.hostRequest({ argumentless: true });
+      if (itemless) await h.seedItemless();
+      const running = h.run(await h.start());
+      assert.equal(await Promise.race([lookup.promise, running]), undefined, 'workflow reached real review lookup');
+      if (stop) h.events.push({ type: 'user.message', data: { content: 'Stop this run' } });
+      release.resolve();
+      const result = await running;
+      assert.equal(posts.length, stop ? 0 : 1);
+      assert.equal(result.status, stop ? 'blocked' : 'verified-draft', result.blocker);
+      if (stop) assert.match(result.blocker, /stopped, replaced/);
+      else assert.equal(posts[0].commit_id, HEAD_SHA_1);
+      assert.deepEqual(h.state.effects, []);
+    });
+  }
 });
 
 function dependencyBatchFixture(t, selection, options = {}) {

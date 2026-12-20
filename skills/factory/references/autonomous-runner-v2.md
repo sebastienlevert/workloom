@@ -337,6 +337,9 @@ in-flight guard is not a host/process-isolation guarantee.
 
 - A current direct `/workloom:factory` single-issue command authorizes its
   exact endpoint (a full issue URL identifies a GitHub Enterprise host).
+  For fresh admissions, even complete skill arguments from a previous user
+  turn do not authorize a start. An already-admitted run keeps its original
+  request when the user asks an unrelated question.
   When the host omits the skill arguments, the runner requires a native
   event-chain link between the exact slash message and the root user-invoked
   Factory skill in the owning session. Missing, stale, or ambiguous evidence
@@ -348,9 +351,10 @@ in-flight guard is not a host/process-isolation guarantee.
   second question. Draft and ready cannot merge. This does not bypass review,
   validation, proof, current-head packaging, approvals, or repository rules.
 - The runner rechecks the original request, current actor, and ownership
-  before reserving work, mutating the checkout, launching a writer, or making
-  a guarded delivery write. Same-item continuations (including after provider
-  recreation) preserve the original endpoint, owner, request, branch, checkout,
+  before reserving work, mutating the checkout, launching a writer, posting an
+  independent review, or making a guarded delivery write. Same-item
+  continuations (including after provider recreation) preserve the original
+  endpoint, owner, request, branch, checkout,
   and repair budget. A changed scope is not a continuation. Historical
   confirmation receipts and separate batch and destructive retirement gates
   retain their recovery rules.

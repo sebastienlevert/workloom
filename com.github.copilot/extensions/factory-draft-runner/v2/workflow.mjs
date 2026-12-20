@@ -699,12 +699,6 @@ export function defineAutonomousWorkflow({
         if (typeof authorizeDelivery !== 'function') throw new CandidateHold('No supported source of current scoped delivery authority.');
         return authorizeDelivery({ ctx, reality, operation, cleanup });
       };
-      const authorizeSingleWrite = item && admission && !batchMember ? async () => {
-        await authorize('execute');
-        verifyNotReset();
-        ctx.signal?.throwIfAborted();
-      } : undefined;
-
       const finish = (fields, mergeRepository) => {
         const outcome = JSON.parse(JSON.stringify({
           engine: 'v2',
@@ -910,6 +904,11 @@ export function defineAutonomousWorkflow({
           throw new CandidateHold(`${label}: ${boundedText(error.message ?? String(error), 450)}`);
         }
       };
+      const authorizeSingleWrite = admission && !batchMember ? async () => {
+        await observed('Could not verify current Factory write authority', () => authorize('execute'));
+        verifyNotReset();
+        ctx.signal?.throwIfAborted();
+      } : undefined;
       const feedbackLedger = createFeedbackLedger(journal, !journal ? [] : item ? [`${item.key}:pr-feedback`]
         : legacyRuns.filter(Boolean).map((runId) => `v2:run:${runId}:pr-feedback`));
       const readFreshFeedback = async (pr) => {
@@ -3321,14 +3320,17 @@ export function defineAutonomousWorkflow({
         }
         if (decisionBoundary && pr?.headSha !== decisionBoundary.headSha) candidateHold('Published head changed before reassessing the decision.');
         const reviewIntentPrefix = item && candidateReviewIntentPrefix({ pr: pr.number, headSha, baseSha, inputs });
-        const beforeReviewWrite = (key, intent) => async () => {
-          verifyNotReset();
-          const live = await liveInputs(inputs, 'Could not verify candidate at review publication boundary');
-          if (live.baseMoved) candidateHold('Target moved before the independent review publication write.');
+        const authorizeReviewWrite = async () => {
           if (batchMember) await authorize('execute');
           await authorizeSingleWrite?.();
           verifyNotReset();
           ctx.signal?.throwIfAborted();
+        };
+        const beforeReviewWrite = (key, intent) => async () => {
+          verifyNotReset();
+          const live = await liveInputs(inputs, 'Could not verify candidate at review publication boundary');
+          if (live.baseMoved) candidateHold('Target moved before the independent review publication write.');
+          await authorizeReviewWrite();
           if (historicalReview(journal, key, intent) || journal.read(`${key}:published`) ||
               !journal.claim(`${key}:launched`, { intent: digest(intent), runId: ctx.runId })) {
             candidateHold('A competing review publication owns the prepared payload; no write replayed.');
@@ -3773,11 +3775,13 @@ export function defineAutonomousWorkflow({
           if (batchMember && !reconcileOnly) {
             await observed('Factory batch review publication authority could not be verified', () => authorize('execute'));
           }
-          if (!reconcileOnly && !publicationIntent?.prepared) await authorizeSingleWrite?.();
+          const prepared = Boolean(publicationIntent?.prepared);
+          if (!reconcileOnly && !prepared) await authorizeSingleWrite?.();
           verifyNotReset();
           const postedReview = await observed('Independent review publication could not be verified', () => reality.postReviewIdempotent({
-            pr: pr.number, headSha, marker, body, verify: true, reconcileOnly, signal: ctx.signal,
-            ...(publicationIntent?.prepared && { beforeWrite: beforeReviewWrite(`${item.key}:${intentKey}`, publicationIntent) }),
+            pr: pr.number, headSha, marker, body, verify: true, strict: prepared, reconcileOnly, signal: ctx.signal,
+            beforeWrite: prepared ? beforeReviewWrite(`${item.key}:${intentKey}`, publicationIntent)
+              : !reconcileOnly && (batchMember || authorizeSingleWrite) ? authorizeReviewWrite : undefined,
           }));
           reviewUrl = postedReview.url;
           reviewRef = publicationRef(postedReview, marker, body);

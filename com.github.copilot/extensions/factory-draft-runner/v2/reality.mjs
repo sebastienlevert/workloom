@@ -1895,12 +1895,13 @@ export function createReality({
     return { id, url, hash: digest(body) };
   }
 
-  async function postReviewIdempotent({ pr, headSha, marker, body, verify = false, reconcileOnly = false, beforeWrite, signal }) {
+  async function postReviewIdempotent({ pr, headSha, marker, body, verify = false, reconcileOnly = false, beforeWrite,
+    strict = Boolean(beforeWrite), signal }) {
     const safeBody = `${marker}\n${sanitizeText(body)}`;
     const matchesReview = (review) => review?.commit_id === headSha &&
       review.state === 'COMMENTED' && matchesPublication(review, safeBody);
     const reviews = await ghApi(`${repoRoot}/pulls/${pr}/reviews?per_page=100`, { paginate: true, signal });
-    const existing = beforeWrite ? strictReviewMatch(reviews, marker, matchesReview)[0]
+    const existing = strict ? strictReviewMatch(reviews, marker, matchesReview)[0]
       : reviews.find((r) => verify ? matchesReview(r) : r.commit_id === headSha &&
         r.state === 'COMMENTED' && typeof r.body === 'string' && r.body.includes(marker));
     if (existing) {

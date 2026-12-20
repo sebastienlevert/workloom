@@ -316,18 +316,27 @@ const recentRequest = (time, now) => Number.isFinite(time) && now >= time && now
 
 function directRequest(events, input) {
   const { session, scope, action, original, expectedInvocation, invocation, matchesRun, now = Date.now() } = input;
+  const fresh = !original || input.fresh === true;
   if (!original && (invocation?.sessionId !== session.sessionId || invocation.agentId)) return;
   if (original?.source && original.source !== 'direct-command') return;
   const index = original ? events.findIndex(({ id }) => id === original.id) : events.findLastIndex(userFactoryEvent);
   const skill = events[index];
   if (!skill?.id || !userFactoryEvent(skill)) return;
-  if (!original && skill.timestamp !== undefined && !recentRequest(Date.parse(skill.timestamp), now)) return;
-  if (skill.data.arguments !== undefined) return fullRequest(events, input, index);
+  if (fresh && skill.timestamp !== undefined && !recentRequest(Date.parse(skill.timestamp), now)) return;
+  if (skill.data.arguments !== undefined) {
+    const request = fullRequest(events, input, index);
+    if (request && fresh) {
+      const command = linkedCommand(events, index);
+      const sameTurn = command && factoryMessage(command)[1].trim() === request.invocation.trim() ? command : undefined;
+      if (sameTurn?.timestamp !== undefined && !recentRequest(Date.parse(sameTurn.timestamp), now) ||
+          events.slice(index + 1).some((row) => rootUserMessage(row) && row !== sameTurn)) return;
+    }
+    return request;
+  }
   if (action !== 'start') return;
   const command = linkedCommand(events, index);
   const text = command && factoryMessage(command)?.[1];
-  if (!text || expectedInvocation !== undefined && text.trim() !== expectedInvocation ||
-      !original && (!recentRequest(Date.parse(command.timestamp), now) || command !== events.findLast(rootUserMessage))) return;
+  if (!text || expectedInvocation !== undefined && text.trim() !== expectedInvocation) return;
   const selection = requestSelection(text, scope, Boolean(original) || expectedInvocation !== undefined);
   if (selection?.action !== action || selection.endpoint !== scope.endpoint) return;
   if (factoryStartOptions(text).restart) return; // Retirement has its own authority contract.
@@ -336,11 +345,12 @@ function directRequest(events, input) {
     commandId: command.id, anchor: events[Math.min(index, commandIndex)].id, scope: commandScope(scope) };
   if (original && digest(original) !== digest(request)) return;
   checkRequestCurrent(events, Math.min(index, commandIndex), scope, request, undefined, matchesRun);
+  if (fresh && (!recentRequest(Date.parse(command.timestamp), now) || command !== events.findLast(rootUserMessage))) return;
   return request;
 }
 
 export async function observeV2Request(input) {
-  const events = await requestEvents(input.session, input.original?.anchor ?? input.original?.id);
+  const events = await requestEvents(input.session, input.fresh ? undefined : input.original?.anchor ?? input.original?.id);
   const request = input.batch ? fullRequest(events, input) : directRequest(events, input);
   if (!request) throw new Error('No matching host-verified original Factory request for this endpoint and item.');
   return request;
@@ -603,7 +613,8 @@ export function createV2RequestAuthority(journal, { now = Date.now, confirm = el
     async observe(input) {
       const { session, scope, action, original, expectedInvocation } = input;
       const unified = expectedInvocation !== undefined || Boolean(original);
-      const events = await requestEvents(session, original?.source === 'native-confirmation' ? undefined : original?.anchor ?? original?.id);
+      const events = await requestEvents(session, input.fresh || original?.source === 'native-confirmation' ?
+        undefined : original?.anchor ?? original?.id);
       if (original?.source === 'native-confirmation') {
         const live = supplemental.get(original.id);
         if (!live) {
@@ -1215,7 +1226,8 @@ export async function handleV2Action({ session, journal, workflowV2, args, invoc
         assert(current?.id === actor.id && current.login?.toLowerCase() === scope.actor.toLowerCase(),
           'GitHub actor changed during Factory admission.');
       }
-      const observed = await observeRequest({ session, scope, action: request.action, original: request, invocation });
+      const observed = await observeRequest({ session, scope, action: request.action, original: request, invocation,
+        fresh: !predecessor || promoting });
       assert(observed && digest(observed) === digest(request), 'Original Factory authority changed before admission.');
     }
     invocation?.signal?.throwIfAborted();
