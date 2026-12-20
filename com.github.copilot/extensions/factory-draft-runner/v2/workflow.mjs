@@ -111,7 +111,7 @@ function candidateFindings(raw, dimensions, { legacy = true } = {}) {
     if (!actual.length && raw?.verdict === 'changes_requested' && typeof raw.blockingFindings === 'string' &&
         raw.blockingFindings.trim()) {
       const text = sanitizeText(raw.blockingFindings);
-      unattributed.push(text.trim() && text.length <= 4_000 ? raw.blockingFindings : null);
+      unattributed.push(text.trim() && text.length <= 4_000 ? raw.blockingFindings.trim() : null);
     }
     return { findings, malformed: unattributed.length > 0, unattributed };
   }

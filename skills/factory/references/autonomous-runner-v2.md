@@ -620,8 +620,11 @@ checkout and repository write preflights still apply where required.
   consolidated finding with malformed lens attribution must receive valid
   attribution for the same concern on the same page or hold; a clean reply
   cannot erase it. A consolidated legacy blocker without structured findings
-  must be re-attributed unchanged; a clean correction cannot erase it or
-  publish clean coverage. Exhaustion retains acknowledged evidence and valid
+  must be re-attributed unchanged or resolved through the matching inherited
+  finding with independently inspected evidence; a clean correction cannot
+  erase it or publish clean coverage. If the exact concern cannot fit safely
+  within the finding or prompt bounds, Review holds without redispatching.
+  Exhaustion retains acknowledged evidence and valid
   provisional findings without recording final coverage or publishing a
   review, and names the invalid fields.
   Overlapping ranges

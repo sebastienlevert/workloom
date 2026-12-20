@@ -9950,6 +9950,118 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
     });
   });
 
+  test('#378 same-page correction cannot discard a legacy Candidate Review blocker', async (t) => {
+    const repo = candidateGit224(t);
+    const concern = 'P1: A substantive defect remains.';
+    const finding = { text: concern, lenses: ['architecture'] };
+    for (const [mode, initialFindings, correction] of [
+      ['clean', undefined, {}],
+      ['replacement', [], { verdict: 'changes_requested', findings: [{ ...finding, text: concern.toLowerCase() }] }],
+      ['invalid lens', [], { verdict: 'changes_requested', findings: [{ ...finding, lenses: ['unassigned'] }] }],
+      ['corrected', undefined, { verdict: 'changes_requested',
+        findings: [{ ...finding, text: `  ${concern}  ` }, { ...finding, lenses: ['engineering'] }] }],
+      ['equivalent', [finding], null],
+      ['capacity', [], null],
+    ]) await t.test(mode, async () => {
+      const journal = openJournal(join(repo.root, `legacy-blocker-${mode}`));
+      const fx = candidateScenario224(repo, { fixtureJournal: journal });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      const retries = [];
+      let builds = 0, addresses = 0, finalPage;
+      const result = await fx.run(admission, (prompt, { label, schema }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state, repo.sectioned); }
+        if (label.startsWith('v2:address:')) {
+          addresses++;
+          return { ...doneWriting, done: false, blocked: true, reason: 'Intentionally stopped fixture Address' };
+        }
+        assert.match(label, /^v2:review:panel-1:/);
+        const reply = (extra = {}) => sectionClean({ lensCoverage: dimensionsFor224, contextPage: pageId(prompt), ...extra });
+        if (!label.includes(':section-final')) return reply();
+        if (label.includes(':verdict-retry')) {
+          retries.push({ prompt, schema });
+          if (mode === 'capacity') throw Object.assign(new Error('Synthetic transport ceiling'), { code: 'payload_too_large' });
+          return reply(correction);
+        }
+        finalPage = pageId(prompt);
+        return reply({ verdict: 'changes_requested', blockingFindings: `  ${concern} \n`, findings: initialFindings });
+      }, { planHandler: candidatePlan224 });
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      assert.equal(builds, 1);
+      assert.equal(fx.state.validateCalls, 1);
+      assert.equal(evidence.panels.length, 1);
+      const accepted = mode === 'corrected' || mode === 'equivalent';
+      assert.equal(addresses, Number(accepted));
+      assert.equal(result.status, 'blocked', result.blocker);
+      assert.equal(retries.length, Number(mode !== 'equivalent'));
+      for (const { prompt, schema } of retries) {
+        assert.equal(pageId(prompt), finalPage);
+        assert.ok(prompt.includes(JSON.stringify(concern)));
+        assert.equal(schema.properties.contextRanges.maxItems, 0);
+      }
+      if (accepted) {
+        assert.ok(evidence.candidatePanels.get(1).coverage);
+        assert.deepEqual(evidence.assessments[0].outstanding.map(({ text, lenses }) => [text.trim(), lenses]),
+          [[concern, mode === 'corrected' ? ['architecture', 'engineering'] : ['architecture']]]);
+      } else {
+        assert.match(result.blocker, mode === 'capacity' ? /cannot fit.*legacy blocking finding/i : /legacy blocking finding.*valid lens attribution/i);
+        assert.equal(evidence.candidatePanels.get(1).coverage, null);
+        assert.equal(result.repairs.consumed, 0);
+        assert.deepEqual(fx.state.reviews, []);
+      }
+    });
+  });
+
+  test('#378 only the matching inherited finding can be resolved with pinned evidence', async (t) => {
+    const repo = candidateGit224(t);
+    const concern = 'P1: The fallback no longer runs.';
+    for (const mode of ['matching', 'unrelated', 'uninspected']) await t.test(mode, async () => {
+      const inherited = mode === 'unrelated' ? 'P1: The timeout is no longer enforced.' : concern;
+      const id = digest(['@consolidated', inherited]).slice(0, 16);
+      const journal = openJournal(join(repo.root, `legacy-disposition-${mode}`));
+      const fx = candidateScenario224(repo, { fixtureJournal: journal });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      let builds = 0, addresses = 0, retries = 0, requested = false;
+      const result = await fx.run(admission, (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state, repo.predecessor); }
+        if (label.startsWith('v2:address:')) { addresses++; return buildHead(fx.state, repo.sectioned); }
+        const reply = (extra = {}) => sectionClean({ contextPage: pageId(prompt), lensCoverage: dimensionsFor224, ...extra });
+        if (label.includes(':panel-1:')) {
+          return reply({ verdict: 'changes_requested', findings: [{ text: inherited, lenses: ['architecture'] }] });
+        }
+        assert.match(label, /^v2:review:panel-2:/);
+        if (!label.includes(':section-final')) return reply();
+        const disposition = { id, status: 'verified-resolved', evidence: 'The pinned patch restores the invariant.' };
+        if (label.includes(':verdict-retry')) {
+          retries++;
+          return reply({ dispositions: [disposition] });
+        }
+        if (mode !== 'uninspected' && !requested) {
+          requested = true;
+          return reply({ relatedSections: [1], contextNote: 'Need to inspect the repair.' });
+        }
+        return reply({ verdict: 'changes_requested', blockingFindings: concern, dispositions: [disposition] });
+      }, { planHandler: candidatePlan224 });
+      assert.equal(builds, 1);
+      assert.equal(addresses, 1);
+      assert.equal(fx.state.validateCalls, 2);
+      assert.equal(retries, 1);
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      assert.equal(evidence.panels.length, 2);
+      assert.equal(evidence.panels[1].mode, 'delta');
+      if (mode === 'matching') {
+        assert.equal(result.status, 'verified-draft', result.blocker);
+        assert.deepEqual(evidence.reviews.at(-1).resolved.map(({ id }) => id), [id]);
+      } else {
+        assert.equal(result.status, 'blocked', result.blocker);
+        assert.match(result.blocker, mode === 'unrelated' ? /legacy blocking finding.*valid lens attribution/i
+          : /dispositions lack independently inspected pinned patch or source evidence/i);
+        assert.equal(evidence.candidatePanels.get(2).coverage, null);
+      }
+    });
+  });
+
   test('#374 normalizes exact Candidate and Plan final responses without inferring substantive review evidence', async (t) => {
     const repo = candidateGit224(t);
     const text = 'P1: The provider no longer attests the mandatory completion signal.';
