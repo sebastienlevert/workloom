@@ -22,7 +22,7 @@ const requireEvidence = (ok, reason) => { if (!ok) throw new BatchHold(reason); 
 const idPattern = /^[a-f0-9]{64}$/;
 const sha = /^[a-f0-9]{40}$/;
 export const settledRecoveryKind = (blocker) =>
-  blocker === finalCandidateVerdictHold ? 'review' : blocker === integrationRefreshHold ? 'base' :
+  blocker?.startsWith(finalCandidateVerdictHold) ? 'review' : blocker === integrationRefreshHold ? 'base' :
     blocker === focusedRepairHold ? 'focused-repair' :
     blocker === conflictObservationHold ? 'conflict' : inspectionHold.test(blocker ?? '') ? 'inspection' :
       blocker === `Could not verify authorized inputs before publication: ${publicationReadExhausted}` ||

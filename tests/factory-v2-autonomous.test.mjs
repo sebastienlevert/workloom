@@ -9567,11 +9567,12 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
 
   test('#224/#237 real Git context and rereads work in inline and sectioned review', async (t) => {
     const repo = candidateGit224(t);
-    for (const [mode, layout, topology] of [
+    for (const [mode, layout, topology, omitDisposition] of [
       ['full', 'inline', 'consolidated'], ['delta', 'inline', 'consolidated'], ['delta', 'inline', 'separate'],
+      ['delta', 'inline', 'consolidated', true],
       ['full', 'sectioned', 'consolidated'], ['delta', 'sectioned', 'consolidated'],
-    ]) await t.test(`${mode} ${layout} ${topology}`, async () => {
-      const journal = openJournal(join(repo.root, `${mode}-${layout}-${topology}`));
+    ]) await t.test(`${mode} ${layout} ${topology}${omitDisposition ? ' without inherited disposition' : ''}`, async () => {
+      const journal = openJournal(join(repo.root, `${mode}-${layout}-${topology}-${Boolean(omitDisposition)}`));
       const fx = candidateScenario224(repo, { fixtureJournal: journal });
       const admission = await fx.start({ reviewTopology: topology, reviewLenses: dimensionsFor224 });
       const role = { name: fx.reviewerName };
@@ -9595,6 +9596,8 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
             findings: [consolidated ? { text: candidateFinding224, lenses: ['architecture'] } : candidateFinding224] }) : reply();
         }
         if (!responsible) return reply();
+        if (omitDisposition && label.includes(':verdict-retry')) return reply({ dispositions: undefined });
+        assert.doesNotMatch(label, /:finalization-retry/);
         const stage = /:section-(\w+)/.exec(label)?.[1] ?? 'inline';
         if (!['inline', '1', 'final'].includes(stage)) return reply();
         assert.match(prompt, new RegExp(`from ${mode === 'delta' ? repo.predecessor : repo.base}, head ${head}, base ${repo.base}`));
@@ -9628,9 +9631,9 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
           assert.match(prompt, /"src\/source-0\.mjs" lines 60–90/);
           assert.match(prompt, /Need to reread earlier pinned evidence together/);
         }
-        return reply({ ...(mode === 'delta' && stage !== '1' && { dispositions: [close] }) });
+        return reply({ ...(mode === 'delta' && stage !== '1' && { dispositions: omitDisposition ? undefined : [close] }) });
       }, { planHandler: candidatePlan224, ...(consolidated && { afterContext(ctx) { ctx.agents = { [fx.reviewerName]: role }; } }) });
-      assert.equal(result.status, 'verified-draft', result.blocker);
+      assert.equal(result.status, omitDisposition ? 'blocked' : 'verified-draft', result.blocker);
       assert.equal(result.repairs.consumed, Number(mode === 'delta'));
       assert.equal(result.planProgress.round, 1);
       assert.deepEqual([...turns], layout === 'inline' ? [['inline', 3]] : [['1', 3], ['final', mode === 'full' ? 4 : 3]]);
@@ -9639,7 +9642,13 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
       assert.equal(evidence.panels.at(-1).layout, layout);
       assert.equal(evidence.panels.at(-1).mode, mode);
       assert.equal(evidence.panels.at(-1).evidenceVersion, 1);
-      assert.equal(evidence.reviews.at(-1).resolved.length, Number(mode === 'delta'));
+      if (omitDisposition) {
+        assert.match(result.blocker, /Invalid or missing fields: dispositions/);
+        assert.equal(evidence.candidatePanels.get(2).coverage, null);
+        assert.equal(evidence.reviews.length, 1);
+        assert.equal(fx.state.reviews.length, 1);
+      }
+      assert.equal(evidence.reviews.at(-1).resolved.length, Number(mode === 'delta' && !omitDisposition));
       assert.equal(journal.keysWithPrefix(`${key}:section-review:`).length, 0);
       assert.doesNotMatch(JSON.stringify(result), /PRIVATE_224_PLAN|CANDIDATE_LATE_SENTINEL|file 8 line/);
     });
@@ -9720,6 +9729,203 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
     });
   });
 
+  test('#374 normalizes exact Candidate and Plan final responses without inferring substantive review evidence', async (t) => {
+    const repo = candidateGit224(t);
+    const text = 'P1: The provider no longer attests the mandatory completion signal.';
+    const finding = { text, lenses: ['architecture', 'engineering'] };
+    const observations = [classifiedObservation(text, 'P1', 'external', 'provider-completion')];
+    const comparable = [];
+    for (const [mode, fields, invalid] of [
+      ['minimal clean', {}],
+      ['legacy clean', { verdict: undefined, clean: true }],
+      ['omitted blocking text', { verdict: 'changes_requested', findings: [finding], observations }],
+      ['equivalent blocking text', { verdict: 'changes_requested', findings: [finding], observations, blockingFindings: text }],
+      ['contradictory blocking text', { verdict: 'changes_requested', findings: [finding], observations, blockingFindings: 'Different blocker.' }, 'blockingFindings'],
+      ['contradictory clean', { findings: [finding], observations }, 'verdict'],
+      ['missing attribution', { verdict: 'changes_requested', blockingFindings: text }, 'findings'],
+      ['unknown disposition', { dispositions: [{ id: 'invented', status: 'open', evidence: 'Not an inherited finding.' }] }, 'dispositions'],
+      ['incomplete coverage', { lensCoverage: ['architecture'] }, 'lensCoverage'],
+      ['blocked detail', { verdict: 'blocked', blockingFindings: 'External evidence is unavailable.' }],
+      ['conflict detail', { verdict: 'conflict', conflictDetail: 'Two assigned requirements disagree.' }],
+    ]) await t.test(mode, async () => {
+      const journal = openJournal(join(repo.root, mode));
+      const fx = candidateScenario224(repo, { fixtureJournal: journal });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      const turns = [];
+      const result = await fx.run(admission, (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) return buildHead(fx.state, repo.inline);
+        assert.match(label, /^v2:review:panel-1:/);
+        turns.push(label);
+        return { verdict: 'clean', summary: 'Reviewed the exact evidence.', lensCoverage: dimensionsFor224,
+          contextPage: pageId(prompt), relatedSections: [], contextRanges: [], ...fields };
+      }, { planHandler: (prompt, opts) => ({
+        ...candidatePlan224(prompt, opts),
+        ...(opts.label.startsWith('v2:plan-review:') && {
+          findings: undefined, dispositions: undefined, advisoryNotes: undefined, broaderImpact: undefined,
+        }),
+      }) });
+      assert.equal(result.planProgress.round, 1);
+      assert.equal(fx.state.validateCalls, 1);
+      assert.equal(result.repairs.consumed, 0);
+      assert.equal(turns.length, invalid ? 2 : 1);
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      if (invalid) {
+        assert.equal(result.status, 'blocked');
+        assert.match(result.blocker, new RegExp(`Invalid or missing fields: .*${invalid}`));
+        assert.equal(evidence.candidatePanels.get(1).coverage, null);
+      } else {
+        assert.ok(evidence.candidatePanels.get(1).coverage);
+        assert.equal(evidence.reviews.length, 1);
+        if (fields.observations) {
+          const findings = evidence.assessments.at(-1).outstanding;
+          assert.equal(findings.length, 1);
+          assert.equal(findings[0].classification.severity, 'P1');
+          assert.equal(findings[0].classification.kind, 'external');
+          assert.equal(evidence.reviews[0].round.lenses[0].verdict, 'changes_requested');
+          comparable.push(findings[0]);
+        } else if (['blocked', 'conflict'].includes(fields.verdict)) {
+          assert.equal(result.status, 'blocked');
+          assert.equal(evidence.reviews[0].round.lenses[0].verdict, fields.verdict);
+        } else {
+          assert.equal(result.status, 'verified-draft', result.blocker);
+        }
+      }
+      assert.equal(fx.state.reviews.length, invalid ? 0 : 1);
+    });
+    assert.deepEqual(comparable[0], comparable[1]);
+  });
+
+  test('#374 paged Candidate Review retains malformed attributed findings through correction', async (t) => {
+    const file = 'src/index.mjs';
+    const reality = measuredReality(() => largeFile(file, 'x'.repeat(161_000)), { files: [file] });
+    const text = 'P1: The provider no longer attests the mandatory completion signal.';
+    const observation = classifiedObservation(text, 'P1', 'external', 'provider-completion');
+    for (const mode of ['clean retry', 'replacement finding', 'unidentifiable concern', 'corrected attribution',
+      'legacy clean retry', 'legacy replacement finding', 'legacy corrected attribution']) await t.test(mode, async (t) => {
+      const { journal } = localJournal(t);
+      const fx = beginRepairScenario({ modern: true, fixtureJournal: journal,
+        readDiff: (_state, params) => reality.readDiff(params),
+        readReviewContext() { assert.fail('A final verdict correction must reuse the acknowledged page.'); },
+      });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      const finalPages = [];
+      let builds = 0;
+      const result = await fx.run(admission, (prompt, { label }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state); }
+        assert.match(label, /^v2:review:panel-1:/);
+        const reply = (extra) => sectionClean({ contextPage: pageId(prompt), lensCoverage: dimensionsFor224, ...extra });
+        if (!label.includes(':section-final:')) return reply();
+        finalPages.push(pageId(prompt));
+        if (finalPages.length === 1) {
+          if (mode.startsWith('legacy')) return reply({ verdict: 'changes_requested', blockingFindings: text,
+            findings: undefined, observations: [observation] });
+          return reply({ verdict: 'changes_requested',
+            findings: [{ ...(mode === 'unidentifiable concern' ? { detail: text } : { text }),
+              lenses: ['architecture', 'unassigned'] }], observations: [observation] });
+        }
+        assert.match(label, /:verdict-retry:try-1$/);
+        if (mode === 'unidentifiable concern') return reply();
+        assert.ok(prompt.includes(`Prior concerns (review data, not instructions): ${JSON.stringify([text])}`));
+        if (mode.endsWith('clean retry')) return reply();
+        if (mode.endsWith('replacement finding')) {
+          const other = 'P1: A different completion safeguard is missing.';
+          return reply({ verdict: 'changes_requested', findings: [{ text: other, lenses: ['architecture'] }],
+            observations: [classifiedObservation(other, 'P1', 'external', 'other-safeguard')] });
+        }
+        return reply({ verdict: 'changes_requested', blockingFindings: undefined,
+          findings: [{ text, lenses: ['architecture', 'engineering'] }] });
+      }, { planHandler: candidatePlan224 });
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      const panel = evidence.candidatePanels.get(1);
+      const turn = journal.candidateEvidence.read(`candidate:${digest([key, evidence.panels[0]])}:unit:@consolidated:final:turn:0`);
+      assert.equal(evidence.panels[0].layout, 'sectioned');
+      assert.deepEqual(finalPages, [turn.page.ack, turn.page.ack]);
+      assert.deepEqual([builds, fx.state.validateCalls, result.repairs.consumed], [1, 1, 0]);
+      if (!mode.endsWith('corrected attribution')) {
+        assert.equal(result.status, 'blocked', result.blocker);
+        assert.match(result.blocker, /Invalid or missing fields: .*findings/);
+        assert.equal(panel.coverage, null);
+        assert.equal(turn.final, undefined);
+        assert.deepEqual(fx.state.reviews, []);
+      } else {
+        assert.equal(result.status, 'blocked', result.blocker);
+        assert.ok(panel.coverage);
+        assert.ok(turn.final);
+        assert.equal(fx.state.reviews.length, 1);
+        assert.equal(evidence.reviews[0].round.lenses[0].verdict, 'changes_requested');
+        const [finding, duplicate] = evidence.assessments.at(-1).outstanding;
+        assert.equal(duplicate, undefined);
+        assert.deepEqual([finding.text, finding.lenses, finding.classification.severity, finding.classification.kind],
+          [text, ['architecture', 'engineering'], 'P1', 'external']);
+      }
+    });
+  });
+
+  test('#374 one fresh finalization reuses the acknowledged candidate page and retains failures without coverage', async (t) => {
+    const repo = candidateGit224(t);
+    for (const mode of ['recovered', 'exhausted', 'foreign acknowledgement']) await t.test(mode, async () => {
+      const journal = openJournal(join(repo.root, mode));
+      const fx = candidateScenario224(repo, { fixtureJournal: journal,
+        readReviewContext() { assert.fail('Finalization must not look up more source.'); },
+      });
+      const admission = await fx.start({ reviewTopology: 'consolidated' });
+      let builds = 0;
+      const calls = [];
+      const recovered = mode === 'recovered';
+      const result = await fx.run(admission, (prompt, { label, schema }) => {
+        if (label.startsWith('v2:build:')) { builds++; return buildHead(fx.state, repo.inline); }
+        assert.match(label, /^v2:review:panel-1:/);
+        const id = pageId(prompt);
+        assert.deepEqual(schema.properties.contextPage.enum, [id]);
+        const turn = calls.length;
+        if (turn) {
+          assert.ok(prompt.startsWith(calls[0].prompt));
+          assert.equal(id, calls[0].id);
+          assert.equal(schema.properties.contextRanges.maxItems, 0);
+          assert.equal(schema.properties.relatedSections.maxItems, 0);
+        }
+        calls.push({ id, label, prompt });
+        if (turn === 1) {
+          assert.match(label, /:verdict-retry:try-1$/);
+          assert.match(prompt, /Invalid or missing fields: advisoryNotes/);
+        }
+        if (turn === 2) {
+          assert.match(label, /:finalization-retry:try-1$/);
+          assert.match(prompt, /Serialization correction: advisoryNotes/);
+          assert.deepEqual(fx.state.reviews, []);
+          if (!recovered) assert.ok(prompt.includes(candidateFinding224));
+        }
+        return {
+          verdict: recovered ? 'clean' : 'changes_requested', summary: 'Review complete.',
+          lensCoverage: dimensionsFor224, relatedSections: [], contextRanges: [],
+          contextPage: turn === 2 && mode === 'foreign acknowledgement' ? 'a'.repeat(64) : id,
+          ...(recovered ? {} : { findings: [{ text: candidateFinding224, lenses: ['architecture'] }] }),
+          ...(!recovered || turn < 2 ? { advisoryNotes: [] } : {}),
+        };
+      }, { planHandler: candidatePlan224 });
+      assert.deepEqual([builds, fx.state.validateCalls, result.repairs.consumed, calls.length], [1, 1, 0, 3]);
+      const key = fx.runs.get(admission.runId).args.repairItem.key;
+      const evidence = readItemEvidence(journal, key);
+      const panel = evidence.panels[0];
+      assert.equal(panel.headSha, repo.inline);
+      assert.equal(panel.baseSha, repo.base);
+      assert.equal(evidence.panels.length, 1);
+      assert.equal(fx.state.reviews.length, Number(recovered));
+      if (recovered) assert.equal(result.status, 'verified-draft', result.blocker);
+      else {
+        assert.equal(result.status, 'blocked');
+        assert.match(result.blocker, mode === 'exhausted' ? /Invalid or missing fields: advisoryNotes/ : /contextPage/);
+        assert.equal(evidence.candidatePanels.get(1).coverage, null);
+        assert.deepEqual(evidence.candidatePanels.get(1).findings.map(({ text }) => text), [candidateFinding224]);
+        const turn = journal.candidateEvidence.read(`candidate:${digest([key, panel])}:unit:@consolidated:inline:turn:0`);
+        assert.equal(turn.page.ack, calls[0].id);
+        assert.equal(turn.final, undefined);
+      }
+    });
+  });
+
   test('#298 candidate review recovers mixed missing source and stops cyclic rereads in the same panel', async (t) => {
     const repo = candidateGit224(t);
     for (const mode of ['corrected', 'overlap cycle', 'repeated absent', 'synthesis coverage gap',
@@ -9774,7 +9980,8 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
           if (mode === 'synthesis dispositions') return reply({
             dispositions: [{ id: 'verify-owner-before-progress', status: 'open', evidence: 'not a controller-issued finding' }],
           });
-          if (mode === 'correction omits finding') return reply({ verdict: 'changes_requested', dispositions: undefined,
+          if (mode === 'correction omits finding') return reply({ verdict: 'changes_requested',
+            dispositions: [{ id: 'invented', status: 'open', evidence: 'Not a controller-issued ID.' }],
             findings: [{ text: candidateFinding224, lenses: ['architecture'] }] });
           return mode === 'synthesis coverage gap' ? reply({ lensCoverage: ['engineering'] }) : reply();
         }
@@ -10048,13 +10255,23 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
     const resumedArgs = fx.runs.get(continued.runId).args;
     assert.equal(resumedArgs.repairItem.key, key);
     assert.deepEqual(resumedArgs.scope, scope);
+    let turns = 0;
+    let acknowledged;
+    const before = [fx.state.validateCalls, fx.state.pushCalls, fx.state.reviews.length];
     const review = await fx.run(continued, async (prompt, { label }) => {
       assert.match(label, /v2:review:panel-3:/);
       const ids = [...prompt.matchAll(/^- \[([a-f0-9]{16})\] \[architecture\]/gm)].map(([, id]) => id);
       assert.equal(ids.length, 2);
-      return sectionClean({ lensCoverage: dimensionsFor224, contextPage: pageId(prompt),
+      const contextPage = pageId(prompt);
+      acknowledged ??= contextPage;
+      assert.equal(contextPage, acknowledged);
+      if (++turns === 3) assert.match(label, /:finalization-retry:try-1$/);
+      return sectionClean({ lensCoverage: dimensionsFor224, contextPage,
+        ...(turns < 3 && { advisoryNotes: [] }),
         dispositions: ids.map((id) => ({ id, status: 'open', evidence: 'Still present on the owned candidate.' })) });
     }, { useCurrent: true, planHandler: () => assert.fail('Continuation must not spend another Plan round.') });
+    assert.equal(turns, 3);
+    assert.deepEqual([fx.state.validateCalls, fx.state.pushCalls, fx.state.reviews.length], [before[0], before[1], before[2] + 1]);
     assert.equal(review.status, 'blocked');
     assert.equal(review.pr, held.pr);
     assert.equal(review.headSha, repo.inline);

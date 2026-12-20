@@ -602,11 +602,21 @@ checkout and repository write preflights still apply where required.
   Section coverage applies to that section; final synthesis still evaluates
   the complete comparison and its outstanding findings.
   The reviewer must acknowledge the evidence, cover every assigned lens, and
-  account for outstanding findings using only controller-issued IDs. A final
-  verdict with invalid findings, coverage or dispositions gets one correction
-  on the same evidence page if it fits. The correction cannot request more
-  evidence or drop supported findings. A further lookup or still-invalid
-  verdict holds Review instead of redispatching indefinitely. Overlapping ranges
+  account for outstanding findings using only controller-issued IDs. Factory
+  normalizes controller-known empty fields and equivalent legacy finding text
+  before validating the verdict; missing substantive evidence never counts as
+  clean. An invalid final reply gets one correction on the same evidence page
+  if it fits. If only serialization errors remain after a serialization-only
+  failure, Factory can ask a fresh reviewer to finalize that same page once.
+  Neither turn can request more evidence or drop supported findings. A
+  consolidated finding with malformed lens attribution must receive valid
+  attribution for the same concern on the same page or hold; a clean reply
+  cannot erase it. A consolidated legacy blocker without structured findings
+  must be re-attributed unchanged; a clean correction cannot erase it or
+  publish clean coverage. Exhaustion retains acknowledged evidence and valid
+  provisional findings without recording final coverage or publishing a
+  review, and names the invalid fields.
+  Overlapping ranges
   only count as new evidence when they expose new bytes. Actual capacity
   paging and new review stages are not subject to this no-progress check.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`

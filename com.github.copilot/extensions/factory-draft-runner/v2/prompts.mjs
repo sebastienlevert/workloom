@@ -41,7 +41,7 @@ export const boundedPlannerSchema = {
 
 export const planReviewerSchema = {
   type: 'object',
-  required: ['revision', 'verdict', 'coverage', 'findings', 'dispositions', 'advisoryNotes', 'broaderImpact', 'boundaryVerified', 'fullPlan', 'contextRanges'],
+  required: ['revision', 'verdict', 'coverage', 'boundaryVerified', 'fullPlan', 'contextRanges'],
   properties: {
     revision: string,
     verdict: kind('clean', 'changes_requested', 'conflict', 'blocked'),
@@ -122,7 +122,7 @@ export const reviewerSchema = {
 
 export const candidateReviewerSchema = {
   ...reviewerSchema,
-  required: [...reviewerSchema.required, 'findings', 'observations', 'dispositions', 'broaderImpact', 'improvements'],
+  required: ['verdict', 'summary'],
   properties: {
     ...reviewerSchema.properties,
     findings: { type: 'array', items: { type: 'string' } },
