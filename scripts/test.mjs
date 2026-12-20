@@ -15,6 +15,9 @@ const directory = fileURLToPath(new URL('../tests/', import.meta.url));
 const contracts = ['factory-config.test.mjs', 'glossary.test.mjs', 'ship-consent.test.mjs', 'writing.test.mjs'];
 const lifecycle = [
   'v2 happy path: private Plan, compact logs through a retry, and verified draft despite a throwing sink',
+  '#190 reconciles v2 progress and totals with the exact native attempts',
+  '#190 resumed observations keep same-label attempts disjoint and never assign ambiguous usage',
+  '#190 the existing Build heartbeat reports native credits so far',
   'v2 happy path: publishPlan=true publishes plan comment and merge mode merges exact HEAD',
   '#280 reports exact-attempt Build progress at five-minute boundaries without backfilling',
   '#280 stops Build progress on early settlement, pause, reset, phase exit and replacement',
