@@ -26,12 +26,13 @@ import { assertIntegrationWitness, assertLiveIntegration, IntegrationTargetChang
   verifyOwnedIntegration } from './base-integration.mjs';
 import { resetAttemptAbandoned, resetBatchFence, resetRunFence } from './reset-fence.mjs';
 import { CandidateEvidenceHold, reviewCandidateUnit } from './candidate-review.mjs';
-import { correctedInspectionKey, inspectClassifications, inspectionBinding, inspectionKey, inspectionLimit, inspectionRequest,
-  inspectionSelection, repairableReviewSubset, settledInspectionRecovery } from './correction-inspection.mjs';
+import { correctedInspectionKey, inspectClassifications, inspectionBinding, inspectionKey, inspectionLimit, inspectionPages,
+  inspectionProtocolKey, inspectionRequest, inspectionRetryBinding, inspectionSelection, repairableReviewSubset,
+  retainedInspectionResponse, retainedInspectionSeed, reuseCarriedClassifications, settledInspectionRecovery } from './correction-inspection.mjs';
 import { verifiedTestExecution } from './evidence.mjs';
 import { historicalReview, preparedReview, publicReviewVersion, renderPublicReview, reviewIntentKey, reviewIntentPrefix as candidateReviewIntentPrefix,
   reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
-import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
+import { candidateEvidenceVersion, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
 import { createReality, PlanDiscoveryError } from './reality.mjs';
 import { sanitizeText, sourceWorkerDiagnostic } from './sanitize.mjs';
 import { safeReviewDetail, validationForReview } from './review-evidence.mjs';
@@ -39,8 +40,9 @@ import { createPlanReview, PlanHold } from './plan.mjs';
 import { digest, journalRecordFits } from '../journal.mjs';
 import {
   assessFindings, boundedText, byteHash, completeDiff, deliveryLedger, defaultReviewLenses, exactLensCoverage, findingLensLabel,
-  explainFinding, formatFinding, inlineReviewReceiptKey, issueAcceptance, itemProgress, mergeCandidateFinding, outstandingDelivery, reopenedInvariants, patchManifest,
-  readItemEvidence, retainedReviewChain, reviewCoverage, reviewDiffProblem, reviewDispatchBinding, reviewLimits, sectionPatch, sectionReceiptKey, verifySections,
+  explainFinding, formatFinding, indexedCandidate, inlineReviewReceiptKey, issueAcceptance, itemProgress, matchesReviewPatch,
+  mergeCandidateFinding, outstandingDelivery, reopenedInvariants, patchManifest,
+  readItemEvidence, retainedReviewChain, reviewCoverage, reviewDiffProblem, reviewDispatchBinding, reviewLimits, sectionReceiptKey,
   reviewUnitLabel, reviewUnits, touchesBroadContract, validContextRange, validFindingLenses,
 } from './evidence.mjs';
 import { createFeedbackLedger, feedbackPrompt, feedbackSchema, verifiedFeedbackAssessments } from './feedback.mjs';
@@ -76,19 +78,6 @@ function reviewHold(panel, bytes, limit, missing) {
     ? `limit: ${limit}. Split the change or arrange a complete independent review within the evidence limits, then retry.`
     : `required: ${limit}.`;
   return new CandidateHold(`Complete ${panel.mode} patch review held (from ${panel.fromSha}, head ${panel.headSha}, base ${panel.baseSha}; ${bytes} measured patch bytes): missing ${missing}; ${bound}`);
-}
-
-function indexedCandidate(diff, fromSha, headSha) {
-  assert(diff.evidenceVersion === candidateEvidenceVersion && diff.fromSha === fromSha && diff.headSha === headSha,
-    'Candidate patch is not bound to the requested revisions and evidence format.');
-  const { bytes, hash, inventoryBytes, inventoryHash } = diff;
-  assert(Number.isSafeInteger(bytes) && bytes >= 0 && exactDigest(hash) &&
-    Number.isSafeInteger(inventoryBytes) && inventoryBytes >= 0 && exactDigest(inventoryHash),
-  'Candidate patch or inventory lacks complete byte measurements.');
-  const sections = diff.sections ?? (bytes ? sectionPatch(Buffer.from(diff.patch), hash, { legacy: false }) : []);
-  assert(bytes ? verifySections({ sections, bytes, hash }, { legacy: false })
-    : hash === byteHash(Buffer.alloc(0)), 'Candidate patch did not reconstruct exactly.');
-  return { sections, ...candidateIndex({ diff, sections }) };
 }
 
 function boundCandidateResult(raw, classificationRequired) {
@@ -1047,12 +1036,16 @@ export function defineAutonomousWorkflow({
         effect.result = { status: 'not-started' };
         reporter.logDiagnostic('Discover', `Retired an unlaunched integration of ${baseCommit(effect.intent.baseSha)}.`);
       };
+      let settlingInspection;
       const syncOnce = async (expected, published, previousBase) => {
         await ensureCandidateIntentClear();
         if (readIntegrations().pending) throw new CandidateHold('Base integration write is uncertain or awaiting Address; do not replay.');
         let effect;
         const integration = item && published?.state === 'open' && {
           beforeTarget: async (target) => {
+            if (settlingInspection && target !== settlingInspection.coverage.candidate.baseSha) {
+              throw new CandidateHold('The target changed before settled correction inspection could continue.');
+            }
             const floor = readIntegrations().last?.intent.baseSha ?? previousBase;
             if (target === floor) return;
             const forward = await reality.isAncestor({ ...checkout, fromSha: floor, toSha: target }).catch((error) => {
@@ -1064,6 +1057,7 @@ export function defineAutonomousWorkflow({
             }
           },
           beforeMerge: async ({ headSha, baseSha, identity, launchProtocol }) => {
+            if (settlingInspection) throw new CandidateHold('Settled correction inspection cannot integrate a different checkout.');
             const after = itemEvidence.writes.at(-1)?.ordinal ?? 'admission';
             const retained = retainedPublishedCheckout();
             if (!expected || !isCleanCheckout(expected) || expected.headSha !== headSha ||
@@ -1175,6 +1169,8 @@ export function defineAutonomousWorkflow({
       const memReceipts = new Map();
       const sourceKey = item?.key ?? `${planKey}:checkout`;
       const candidateRead = (key) => journal ? journal.read(`${sourceKey}:${key}`) : memReceipts.get(key);
+      const settledInspection = item?.predecessor && candidateRead(settledInspectionRecovery);
+      if (settledInspection?.coverage && settledInspection.runId === item.predecessor) settlingInspection = settledInspection;
       const candidateKeys = (prefix) => journal ? journal.keysWithPrefix(`${sourceKey}:${prefix}`) :
         [...memReceipts.keys()].filter((key) => key.startsWith(prefix)).map((key) => `${sourceKey}:${key}`);
       const candidateClaim = (key, value) => {
@@ -1242,6 +1238,7 @@ export function defineAutonomousWorkflow({
           reporter.logPhase('Test', 'passed', `Reused verified Test result: ${labels.join(', ')}.`, { statusLabel: 'Reused Test result' });
           return { ok: true, passed: retained.passed, receipt: digest(retained) };
         }
+        if (settlingInspection) throw new CandidateHold('Settled correction inspection requires the original verified Test receipt.');
         ctx.phase('Test');
         const started = now();
         verifyNotReset();
@@ -1897,6 +1894,14 @@ export function defineAutonomousWorkflow({
         if (allowedStart) candidateClaim('starting-checkout', { headSha: current.headSha, checkout: fingerprint,
           headTree: current.headTree, authored: false });
       }
+      if (settlingInspection) {
+        const { candidate } = settlingInspection.coverage;
+        if (recoveredConflict || recoveredSource || !recoveryCheckout || !isCleanCheckout(recoveryCheckout) ||
+            recoveryCheckout.headSha !== candidate.headSha || !existingPr?.isDraft || existingPr.headSha !== candidate.headSha ||
+            await reality.readRemoteRef(scope.base, ctx.signal) !== candidate.baseSha) {
+          throw new CandidateHold('The owned draft, target or clean checkout changed before settled correction inspection.');
+        }
+      }
       const initialSync = recoveredConflict ?? (recoveredSource
         ? { status: 'up-to-date', baseSha: recoveredSource.write.baseSha, headSha: recoveryCheckout.headSha }
         : await syncCheckout(recoveryCheckout, existingPr, syncReceipts().latest?.baseSha ?? existingPr?.baseSha ?? scope.baseSha));
@@ -2190,8 +2195,10 @@ export function defineAutonomousWorkflow({
               ...(classification.missing && { missing: classification.missing, owner: classification.owner, reopen: classification.reopen }),
             }) }))),
         };
+        const reasons = new Map(inspectionFailure?.failures?.map(({ id, reason }) => [id, reason]));
         const missing = gate.missing?.map(({ id, classification: row }) => row?.missing
-          ? `${id}: ${row.missing}; owner: ${row.owner}; reopen when ${row.reopen}.` : `${id}: missing verified classification.`);
+          ? `${id}: ${row.missing}; owner: ${row.owner}; reopen when ${row.reopen}.`
+          : `${id}: ${reasons.get(id) ?? 'missing verified classification'}.`);
         if (gate.action === 'inspect' && missing?.length > inspectionLimit) {
           candidateHold(`Correction inspection capacity: ${missing.length} findings exceed the ${inspectionLimit}-finding limit; no inspection dispatched.`);
         }
@@ -2459,21 +2466,7 @@ export function defineAutonomousWorkflow({
         }
         candidateClaim(`${key}:verified`, { current, evidence: digest(result.checks) });
       };
-      const matchesIndexedPatch = async (dispatch) => {
-        const measured = await reality.readDiff({
-          worktree: scope.worktree, baseSha: dispatch.fromSha, headSha: dispatch.headSha,
-          maxBytes: dispatch.mode === 'full' ? reviewLimits.fullInline : reviewLimits.deltaInline, signal: ctx.signal,
-          evidenceVersion: dispatch.evidenceVersion,
-        });
-        if (dispatch.evidenceVersion === candidateEvidenceVersion && completeDiff(measured)) {
-          const { fields } = indexedCandidate(measured, dispatch.fromSha, dispatch.headSha);
-          return patchHash(measured) === dispatch.patchHash &&
-            Object.entries(fields).every(([key, value]) => digest(value) === digest(dispatch[key]));
-        }
-        return completeDiff(measured) && measured.sections && measured.fromSha === dispatch.fromSha &&
-          measured.headSha === dispatch.headSha && patchHash(measured) === dispatch.patchHash &&
-          digest(patchManifest(measured)) === digest(dispatch.manifest);
-      };
+      const matchesIndexedPatch = (dispatch) => matchesReviewPatch(reality, scope.worktree, dispatch, ctx.signal);
 
       if (priorIters >= maxIterations) {
         if (priorDecision?.kind === 'tradeoff') {
@@ -2572,7 +2565,7 @@ export function defineAutonomousWorkflow({
         const priorRepairs = repairsSoFar();
         const retainedGate = correctionAdmission(retainedCouncil?.outstanding ?? [], priorRepairs);
         const retainedImprovements = retainedCouncil?.round.lenses.flatMap(({ improvements }) => improvements ?? []) ?? [];
-        if (retainedImprovements.length) {
+        if (!settlingInspection && retainedImprovements.length) {
           await trackImprovements(retainedImprovements, retainedCouncil.publication.url, retainedCouncil.inputs, false);
         }
         const reviewedAfterRepair = retainedCouncil?.headSha !== priorRepairs.at(-1)?.candidate.headSha;
@@ -2648,7 +2641,13 @@ export function defineAutonomousWorkflow({
         // 3c. Determine whether Build (initial implementation) or Address (repairs/comments/conflicts) is due
         let wt = item || !existingPr ? observedCheckout : await readCheckout(baseSha);
         if (isCleanCheckout(wt)) await reevaluateIntegratedPlan(baseSha, pr);
-        const feedback = await assessCurrentFeedback(observedFeedback, wt);
+        if (settlingInspection) {
+          const { candidate } = settlingInspection.coverage;
+          if (headSha !== candidate.headSha || baseSha !== candidate.baseSha || await readInputs() !== candidate.inputs) {
+            candidateHold('The exact review inputs changed before settled correction inspection.');
+          }
+        }
+        const feedback = settlingInspection ? [] : await assessCurrentFeedback(observedFeedback, wt);
         if (nextTask === 'fix-comments') {
           nextTask = null; // Recompute after sync; checkout cleanup must precede hosted feedback repair.
           taskDetails = '';
@@ -2681,6 +2680,7 @@ export function defineAutonomousWorkflow({
         }
 
         if (nextTask) {
+          if (settlingInspection) candidateHold('Settled correction inspection cannot dispatch unrelated source work.');
           const correction = nextTask === 'fix-review' && repairAdmission?.receipt;
           if (correction) {
             const currentInputs = await readInputs();
@@ -3234,6 +3234,7 @@ export function defineAutonomousWorkflow({
             if (live.headSha === headSha) publishedCandidate = live;
           }
         }
+        if (settlingInspection && !publishedCandidate) candidateHold('Settled correction inspection cannot republish the candidate.');
         await ensureCandidateIntentClear();
         const publicationKey = successorKey && !publishedCandidate &&
           `${successorKey}:decision-publication:candidate:${digest([headSha, baseSha])}`;
@@ -3391,6 +3392,7 @@ export function defineAutonomousWorkflow({
             reviewIntentKey.test(key.slice(item.key.length + 1)) &&
             (!journal.read(`${key}:published`) || journal.read(key)?.prepared && !journal.read(
               `${item.key}:review:${journal.read(key).prepared.review?.sequence}`)));
+          if (settlingInspection && pending.length) candidateHold('Settled correction inspection found a competing review publication.');
           if (pending.length > 1) candidateHold('Competing review publication intents exist for this candidate.');
           for (const key of pending) {
             const intent = journal.read(key);
@@ -3541,6 +3543,7 @@ export function defineAutonomousWorkflow({
           return [...ledger.values()];
         };
         while (!panel) {
+          if (settlingInspection) candidateHold('Settled correction inspection requires the original sealed review.');
           const mode = wideningReason ? 'full' : 'delta';
           latestPanelScope = { mode, reason: wideningReason };
           if (mode === 'full') {
@@ -3887,7 +3890,7 @@ export function defineAutonomousWorkflow({
           if (!candidateRead(key)) candidateClaim(key, { review: reviewRef.id });
         }
 
-        if (improvements.length) await trackImprovements(improvements, reviewUrl, inputs, !reused);
+        if (!settlingInspection && improvements.length) await trackImprovements(improvements, reviewUrl, inputs, !reused);
 
         const open = findings?.outstanding ?? [];
         const correctionOptions = { candidate: reviewedCandidate };
@@ -3909,87 +3912,144 @@ export function defineAutonomousWorkflow({
           const originalKey = selection && inspectionKey(reviewedCandidate);
           const original = originalKey && inspectionBinding(reviewedCandidate, reviewedDispatch, reviewRef, selection);
           const recovery = originalKey && batchMember && candidateRead(settledInspectionRecovery);
+          if (settlingInspection && settlingInspection.inspection !== digest(original ?? null)) {
+            candidateHold('The sealed review or ordered finding IDs changed before settled correction inspection.');
+          }
           const correctedKey = originalKey && correctedInspectionKey(originalKey);
-          const corrected = recovery?.inspection === digest(original ?? null) &&
+          const recovered = recovery?.inspection === digest(original ?? null) &&
             digest(candidateRead(originalKey) ?? null) === recovery.inspection && !candidateRead(`${originalKey}:verified`) &&
             (item.predecessor === recovery.runId || candidateRead(correctedKey));
+          const legacyCoverage = recovered && recovery.coverage;
+          const corrected = recovered && !legacyCoverage;
           const key = corrected ? correctedKey : originalKey;
           const attempt = key && candidateRead(key);
           const binding = corrected ? { ...original, recovery: digest(recovery) } : original;
-          if (key && (!attempt || digest(attempt) === digest(binding) && (selection.pageSize || candidateRead(`${key}:verified`))) &&
+          const protocolKey = key && inspectionProtocolKey(key);
+          const protocol = protocolKey && candidateRead(protocolKey);
+          const canInspect = protocol ? protocol.binding === digest(binding) && (!attempt || digest(attempt) === digest(binding))
+            : !attempt || digest(attempt) === digest(binding) && (legacyCoverage || selection.pageSize || candidateRead(`${key}:verified`));
+          if (key && canInspect &&
               isCleanCheckout(wt) && verifyDurableCoverage?.() &&
               await matchesIndexedPatch(reviewedDispatch)) {
             await requireUnchangedCheckout(wt, baseSha, 'correction inspection');
-            if ((await verifiedInputs(inputs, 'Could not verify candidate before correction inspection')).baseMoved) continue converge;
+            if ((await verifiedInputs(inputs, 'Could not verify candidate before correction inspection')).baseMoved) {
+              if (legacyCoverage) candidateHold('The target changed before settled correction inspection could continue.');
+              continue converge;
+            }
             if (batchMember) await authorize('execute');
             verifyNotReset();
             ctx.signal?.throwIfAborted();
             const { ids, carried, pageSize } = selection;
-            const size = pageSize ?? ids.length;
-            const pages = Array.from({ length: Math.ceil(ids.length / size) }, (_, index) => {
-              const start = index * size, page = index + 1;
-              const pageKey = pageSize ? `${key}:page:${page}` : key;
-              const pageIds = ids.slice(start, start + size);
-              return { page, pageKey, ids: pageIds, findings: correctionGate.missing.slice(start, start + size),
-                binding: pageSize ? { inspection: digest(binding), page, ids: pageIds } : binding,
-                attempt: candidateRead(pageKey), saved: candidateRead(`${pageKey}:verified`) };
-            });
-            const ordered = pages.every((page, index) => (!page.saved || page.attempt) &&
-              (!page.attempt || pages.slice(0, index).every(({ saved }) => saved)) &&
-              (!pageSize || attempt || !page.attempt));
-            const entries = [];
-            if (ordered) {
-              if (pageSize && !attempt) candidateClaim(key, binding);
-              for (const page of pages) {
-                const { pageKey, findings } = page;
-                const signature = digest(page.binding);
-                let verified;
-                if (page.attempt) {
-                  if (page.saved?.binding === signature && digest(page.attempt) === signature &&
-                      Array.isArray(page.saved.entries) && digest(page.saved.entries.map(({ id }) => id)) === digest(page.ids)) {
-                    verified = page.saved.entries;
-                  }
-                } else {
-                  verifyNotReset();
-                  ctx.signal?.throwIfAborted();
-                  candidateClaim(pageKey, page.binding);
-                  const { prompt, schema } = inspectionRequest({ candidate: reviewedCandidate, checkout: scope.worktree,
-                    findings, ids: page.ids, carried: carried?.filter(({ id }) => page.ids.includes(id)) });
-                  const cfg = phaseCfg('review');
-                  const label = pageSize ? ` page ${page.page}/${pages.length}` : '';
-                  reporter.logPhase('Review (classification)', 'started', `Inspecting${label}: ${page.ids.length} unclassified blocking finding(s), read-only.`,
-                    { ...cfg.modelOpts, usage: 'pending', record: false });
-                  const report = await readAgent('Review (classification)', `v2:correction-inspection:${signature}`,
-                    prompt, { ...cfg.modelOpts, schema }, { maxAttempts: 1, beforeAttempt: () => { correctionDispatches.verification++; } });
-                  const checked = await inspectClassifications({ result: report, candidate: reviewedCandidate, findings,
-                    readSource: (selector) => reality.readReviewContext({ ...checkout, ...selector, evidenceVersion: reviewedDispatch.evidenceVersion }),
-                  }).catch((error) => {
-                    if (isHardAbort(error) || ctx.signal?.aborted) throw error;
-                    return { failure: { reason: 'could not read pinned Git evidence' } };
-                  });
-                  await requireUnchangedCheckout(wt, baseSha, 'retaining correction classifications');
-                  if ((await verifiedInputs(inputs, 'Could not verify candidate after correction inspection')).baseMoved) continue converge;
-                  verified = checked.entries;
-                  if (checked.failure) {
-                    inspectionFailure = { page: page.page, ...checked.failure };
-                    const { reason, id } = checked.failure;
-                    reporter.logPhase('Review (classification)', 'blocked',
-                      `Inspection${label} rejected: ${reason}${id ? ` for ${id}` : ''}. No repair admitted.`);
-                  }
-                  if (verified) candidateClaim(`${pageKey}:verified`, { binding: signature, entries: verified });
-                }
-                if (!verified) break;
-                entries.push(...verified);
+            const pages = inspectionPages(key, binding, ids, pageSize);
+            if (pages.some((page) => {
+              const prior = candidateRead(page.key);
+              return prior && digest(prior) !== digest(page.binding);
+            })) candidateHold('Correction inspection history does not match the exact candidate and ordered IDs.');
+            // Write the protocol receipt before any dispatch, so an interrupted new attempt is never mistaken for a legacy hold.
+            if (!protocol && (!attempt || legacyCoverage || corrected)) candidateClaim(protocolKey, { binding: digest(binding) });
+            if (pageSize && !attempt) candidateClaim(key, binding);
+            const byId = new Map(correctionGate.missing.map((finding) => [finding.id, finding]));
+            const readSource = async (selector) => {
+              try {
+                return await reality.readReviewContext({ ...checkout, ...selector, evidenceVersion: reviewedDispatch.evidenceVersion });
+              } catch (error) {
+                if (isHardAbort(error) || ctx.signal?.aborted) throw error;
+                return null;
               }
+            };
+            const stillCurrent = async () => {
+              await requireUnchangedCheckout(wt, baseSha, 'retaining correction classifications');
+              return !(await verifiedInputs(inputs, 'Could not verify candidate after correction inspection')).baseMoved;
+            };
+            const classify = async (attemptKey, requestBinding, requestIds, reused = []) => {
+              const allIds = new Set([...requestIds, ...reused.map(({ id }) => id)]);
+              const orderedIds = ids.filter((id) => allIds.has(id));
+              if (candidateRead(attemptKey)) {
+                const saved = retainedInspectionResponse(candidateRead, attemptKey, requestBinding, orderedIds);
+                if (saved) return saved;
+                return { entries: reused, failures: requestIds.map((id) =>
+                  ({ id, reason: 'inspection attempt has no verified response' })) };
+              }
+              if (batchMember) await authorize('execute');
+              verifyNotReset();
+              ctx.signal?.throwIfAborted();
+              candidateClaim(attemptKey, requestBinding);
+              const signature = digest(requestBinding);
+              let checked = { entries: [], failures: [] };
+              if (requestIds.length) {
+                const findings = requestIds.map((id) => byId.get(id));
+                const { prompt, schema } = inspectionRequest({ candidate: reviewedCandidate, checkout: scope.worktree,
+                  findings, ids: requestIds, carried: carried?.filter(({ id }) => requestIds.includes(id)) });
+                const cfg = phaseCfg('review');
+                reporter.logPhase('Review (classification)', 'started', `Inspecting ${requestIds.length} unclassified blocking finding(s), read-only.`,
+                  { ...cfg.modelOpts, usage: 'pending', record: false });
+                const report = await readAgent('Review (classification)', `v2:correction-inspection:${signature}`,
+                  prompt, { ...cfg.modelOpts, schema }, { maxAttempts: 1, beforeAttempt: () => { correctionDispatches.verification++; } });
+                checked = await inspectClassifications({ result: report, candidate: reviewedCandidate, findings, readSource });
+              }
+              if (!await stillCurrent()) return;
+              verifyNotReset();
+              const retained = new Map([...reused, ...checked.entries].map((row) => [row.id, row]));
+              const entries = orderedIds.filter((id) => retained.has(id)).map((id) => retained.get(id));
+              candidateClaim(`${attemptKey}:${checked.failures.length ? 'response' : 'verified'}`,
+                { binding: signature, entries, ...(checked.failures.length && { failures: checked.failures }) });
+              return { entries, failures: checked.failures };
+            };
+            const results = [];
+            for (const page of pages) {
+              const seedKey = `${page.key}:carried`;
+              const saved = retainedInspectionSeed(candidateRead, page);
+              if (!saved && candidateRead(seedKey)) candidateHold('Retained carried classifications do not match the ordered inspection page.');
+              const canReuse = carried && !candidateRead(page.key);
+              const reused = saved ?? (canReuse
+                ? await reuseCarriedClassifications({ findings: page.ids.map((id) => byId.get(id)), candidate: reviewedCandidate,
+                  panel: reviewedDispatch, evidence: itemEvidence, read: candidateRead, readSource }) : []);
+              if (!saved && reused.length) {
+                if (!await stillCurrent()) {
+                  if (legacyCoverage) candidateHold('The target changed during settled correction inspection.');
+                  continue converge;
+                }
+                candidateClaim(seedKey, { binding: digest(page.binding), entries: reused });
+              }
+              const first = await classify(page.key, page.binding, page.ids.filter((id) => !reused.some((row) => row.id === id)), reused);
+              if (!first) {
+                if (legacyCoverage) candidateHold('The target changed during settled correction inspection.');
+                continue converge;
+              }
+              results.push({ page, ...first });
+            }
+            const entries = [], failures = [];
+            for (const result of results) {
+              entries.push(...result.entries);
+              if (!result.failures.length) continue;
+              if (corrected || !candidateRead(protocolKey)) {
+                failures.push(...result.failures);
+                continue;
+              }
+              const retryIds = result.failures.map(({ id }) => id);
+              const retried = await classify(`${result.page.key}:retry`, inspectionRetryBinding(result.page, retryIds), retryIds);
+              if (!retried) {
+                if (legacyCoverage) candidateHold('The target changed during settled correction inspection.');
+                continue converge;
+              }
+              entries.push(...retried.entries);
+              failures.push(...retried.failures);
+            }
+            if (failures.length) {
+              inspectionFailure = { ...failures[0], failures };
+              correctionGate = { ...correctionGate, missing: correctionGate.missing.filter(({ id }) => failures.some((row) => row.id === id)) };
+              reporter.logPhase('Review (classification)', 'blocked', `${failures.length} finding(s) lack verified classification. No repair admitted.`);
             }
             if (entries.length === ids.length && verifyDurableCoverage?.() &&
                 digest(select(readItemEvidence(journal, item.key)) ?? null) === digest(selection)) {
               const classifications = new Map(entries.map(({ id, classification }) => [id, classification]));
               correctionGate = correctionAdmission(open.map((finding) => classifications.has(finding.id)
                 ? { ...finding, candidate: reviewedCandidate, classification: classifications.get(finding.id) } : finding), correctionHistory, correctionOptions);
+              settlingInspection = undefined;
             }
           }
         }
+        if (settlingInspection && correctionGate.action !== 'inspect') candidateHold('Settled correction inspection did not reach normal correction admission.');
         if (['refresh', 'hold', 'inspect', 'stalled', 'reconcile'].includes(correctionGate.action)) {
           if (correctionGate.action === 'refresh' &&
               await refreshPrerequisites(correctionGate, baseline ?? legacyReviews.at(-1), wt)) continue;

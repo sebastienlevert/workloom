@@ -88,11 +88,11 @@ candidate. When a verified target fast-forwards, an attributable prior advisory
 intent with complete readback may be recorded as historical (not as delivered).
 Factory then evaluates the new candidate without replaying the old review.
 When a sealed candidate Review lacks classifications for blocking findings,
-Factory can inspect the exact missing IDs once, read-only. Source repair
-requires current pinned source evidence and the original correction gates;
-missing or contradictory evidence still holds. Provider-ready recovery can
-continue one matching legacy inspection hold on the original draft, without
-changing its budget. Moved targets still require current review evidence.
+Factory inspects the exact missing IDs read-only. It retains independently
+verified entries and makes one retry pass over only missing, duplicate or
+invalid IDs. Source repair still requires current pinned source evidence and
+normal correction admission. If the retry is exhausted, the hold reports a
+reason for each unresolved ID and keeps the verified entries.
 For focused repair checks, the controller owns policy/input freshness. The
 independent verifier observes rejection and success on the exact Git candidate,
 not an opaque policy digest. An attributable settled legacy hold after base
@@ -100,20 +100,28 @@ integration can continue once on the same tested draft under this contract.
 An in-flight or failed new-contract verification is not replayed.
 An unresolved finding carried into a fresh sealed Review can be inspected
 alongside new findings when its exact origin is an earlier sealed, unrejected
-Review on the same PR. The origin only proves continuity; repair still needs
-a fresh classification and pinned current source evidence. A settled legacy
+Review on the same PR. Factory reuses a saved source classification only if
+the finding and its behavioral evidence are unchanged and a fresh Git read
+at the current head matches the saved source range hash. A settled legacy
 hold for this case gets one separate same-slot recovery, not a repeated
 inspection of a candidate with a retained attempt.
 An exact candidate can have up to four classification pages of 12 findings.
-Verified pages can be reused for that candidate after interruption; an attempted
-page without verified results is not replayed. No classifications are admitted
-until all pages verify. A larger set reports an explicit capacity hold. A legacy
+Verified entries survive interruption. An unresolved ID may use its remaining
+retry, but a launched retry is never repeated. This inspection sends the ordered
+set to correction admission only after all requested IDs verify. A larger set
+reports an explicit capacity hold. A legacy
 hold that never dispatched because it needed multiple pages has one separate
 same-slot startup recovery, even when the smaller recovery claims were used.
 The inspection contract distinguishes source classification from observed
 evidence. A source alias and Windows separators are accepted only with an
-exact, repository-relative pinned Git anchor. Rejections report the first
-failed check without exposing the worker response. A settled legacy one-call
+exact, repository-relative pinned Git anchor. Provider-ready recovery can
+continue one evidenced legacy hold for incomplete coverage, a missing or
+duplicate finding ID, or an invalid or mismatched pinned source anchor.
+The checkout must remain clean, with the same owned draft and sealed published
+review. The recovery does not replay Build, Test, Review or publication, or
+charge a source correction. A moved target or changed inputs must establish
+fresh evidence outside this recovery.
+A settled legacy one-call
 rejection can use one separately recorded corrected-contract inspection;
 verified or unknown effects are not replayed.
 When a sealed current Review already has an admissible source subset, Factory
