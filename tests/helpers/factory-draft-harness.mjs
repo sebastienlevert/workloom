@@ -110,9 +110,11 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   const config = readFactoryConfig();
   if (correctionLimit !== undefined) config.limits.correctionCycles = correctionLimit;
   const models = [...new Set(Object.values(config.phases).map((phase) => phase.model))].map((modelId) => ({
-    modelId, needsEnablement: false, reasoningEfforts: Object.values(config.phases)
-      .filter((phase) => phase.model === modelId).flatMap(({ reasoningEffort, escalationEffort }) =>
-        [reasoningEffort, escalationEffort].filter(Boolean)),
+    modelId, needsEnablement: false, reasoningEfforts: [...new Set([
+      ...Object.values(config.phases).filter((phase) => phase.model === modelId)
+        .flatMap(({ reasoningEffort, escalationEffort }) => [reasoningEffort, escalationEffort].filter(Boolean)),
+      ...(modelId === 'gpt-6.2-sol' ? ['xhigh'] : []),
+    ])],
   }));
   let unavailable;
   const model = {
@@ -465,7 +467,8 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
       capabilityProtocol: capability ? 1 : 0,
       nativeAssessmentSupport: assessmentSupport,
       ownerContextReality, v2VerifyActor,
-      ...(profileReaders ? { profileReaders } : { resolveProfile: async () => projectProfile(profile) }) });
+      ...(profileReaders ? { profileReaders: { homeDirectory: () => path, ...profileReaders } }
+        : { resolveProfile: async () => projectProfile(profile) }) });
   };
   connect();
   return { invoke: (args, owner = invoker) => controller(args, owner), settle, connect, lenses, decisions,

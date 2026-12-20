@@ -184,9 +184,9 @@ test('real GitHub reader consumes every blocked-by page and verifies historical 
   pages = [[]];
   assert.deepEqual(await reality.readBatchPrerequisites(4), []);
   pages = [[first], [first]];
-  await assert.rejects(reality.readBatchPrerequisites(4), /Inconsistent/);
+  await assert.rejects(reality.readBatchPrerequisites(4), /inconsistent/i);
   pages = [];
-  await assert.rejects(reality.readBatchPrerequisites(4), /Incomplete/);
+  await assert.rejects(reality.readBatchPrerequisites(4), /incomplete/i);
   const exact = { pr: 3, nodeId: 'PR_3', headSha: head, mergeCommitSha: commit };
   assert.deepEqual(await reality.readHistoricalBatchDelivery({ issue: 2, base: 'main', exact }), { ...exact, base: 'main' });
   assert.equal(await reality.readHistoricalBatchDelivery({ issue: 2, base: 'main', exact: { ...exact, headSha: tip } }), null);
