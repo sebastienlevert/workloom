@@ -30,6 +30,11 @@ but it does not share one executable state machine or one result contract.
 Native workflow prompts, journal interpretation, retry handling, and harness
 telemetry can therefore drift.
 
+Pinned current boundaries are visible in the
+[native workflow](https://github.com/sebastienlevert/workloom/blob/b8f4c7c29a663aabf84054488af51dfd21e3c264/com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs),
+[operation layer](https://github.com/sebastienlevert/workloom/blob/b8f4c7c29a663aabf84054488af51dfd21e3c264/com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs),
+and [Factory skill](https://github.com/sebastienlevert/workloom/blob/b8f4c7c29a663aabf84054488af51dfd21e3c264/skills/factory/SKILL.md).
+
 Issues #374, #377, and #378 demonstrate the recurring risk. A response can lose
 substantive state, and a partial useful response can be rejected as a whole.
 The controller must retain accepted semantic state independently of raw agent

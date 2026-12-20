@@ -38,6 +38,11 @@ state transitions, evidence, authority, and deterministic effects. Owner skills
 own phase reasoning. Frontends own transport, scheduling, model selection,
 sessions, progress, and optional native value.
 
+The current boundaries are visible in the pinned
+[native workflow](https://github.com/sebastienlevert/workloom/blob/b8f4c7c29a663aabf84054488af51dfd21e3c264/com.github.copilot/extensions/factory-draft-runner/v2/workflow.mjs),
+[operation layer](https://github.com/sebastienlevert/workloom/blob/b8f4c7c29a663aabf84054488af51dfd21e3c264/com.github.copilot/extensions/factory-draft-runner/v2/reality.mjs),
+and [shared intake](https://github.com/sebastienlevert/workloom/blob/b8f4c7c29a663aabf84054488af51dfd21e3c264/skills/factory/scripts/intake.mjs).
+
 An issue delivered through a skills-only harness and the same issue delivered
 through a workflow harness SHOULD reach the same valid core transition for
 identical pinned inputs. Harness-specific telemetry MAY differ. Core meaning,
