@@ -7,11 +7,16 @@ Substantive problems are corrected or explicitly held before delivery.
 ## What is checked
 
 The helper checks the HTML-only five-group ceiling, required semantic coverage,
-actual terminology, native heading IDs, absence of reader dropdowns/collapsibles/
+the semantic Glossary table, native heading IDs, absence of reader dropdowns/collapsibles/
 footers, core narrative budget, unresolved drafting
 slots, author-library removal, duplicate IDs, fragment links, HTTPS-only source
 links, SVG-only visuals and offline resources. It accepts merged coverage marked
 on real content. Recommended coverage is advisory.
+
+Structural review holds missing, malformed, hidden or merged Glossary cells,
+empty entries, and legacy lists. It does not repair the file. Check the actual
+table and long entries on a narrow phone and in print, including any authored
+CSS that affects what is visible.
 
 The author then answers four shared questions: claim/source traceability,
 reasoning/alternatives, scope/commitments and reader depth/terminology. Each type

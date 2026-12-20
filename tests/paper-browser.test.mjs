@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
-import { atlas, base, example, families, fixture, layouts, root, runPaper } from './helpers/paper-fixture.mjs';
+import { atlas, base, example, families, fixture, glossaryHeader, layouts, root, runPaper } from './helpers/paper-fixture.mjs';
 
 const options = { skip: !process.env.PAPER_BROWSER, timeout: 120_000 };
 
@@ -218,13 +218,48 @@ test('phone diagrams retain full fit, pinch and expanded view, with a vertical p
 test('native content and source permalinks work without JavaScript; keyboard and print remain readable', options, async (t) => {
   const browser = await browserFor(t);
   for (const template of layouts) {
-    const value = fixture(t, 'delivery-roadmap', { palette: 'forest', template });
-    const plain = await open(await contextFor(browser, { javaScriptEnabled: false, viewport: { width: 320, height: 740 } }), value.paper);
-    assert.equal(await plain.page.locator('#terminology dt').count(), 1);
+    const long = 'LongUnbrokenGlossaryEntry'.repeat(7);
+    const value = fixture(t, 'delivery-roadmap', { palette: 'forest', template, fields: {
+      TERMINOLOGY_HTML: `<table>${glossaryHeader}<tbody><tr><td><code>${long}</code></td>` +
+        `<td>A bounded definition with a <a href="#deep-target">${long}</a>.</td></tr></tbody></table>`,
+    } });
+    const context = await contextFor(browser, { javaScriptEnabled: false, offline: true, viewport: { width: 320, height: 740 } });
+    const plain = await open(context, value.paper);
+    const glossary = plain.page.locator('#terminology');
+    assert.match(await glossary.locator('h3').innerText(), /^Glossary/);
+    const table = glossary.getByRole('table');
+    assert.deepEqual(await table.getByRole('columnheader').allTextContents(), ['Term', 'Definition']);
+    assert.deepEqual(await table.locator('tbody').getByRole('cell').allTextContents(),
+      [long, `A bounded definition with a ${long}.`]);
+    await glossary.locator('h3 a[href="#terminology-heading"]').click();
+    assert.equal(new URL(plain.page.url()).hash, '#terminology-heading');
+    async function assertFits(table) {
+      assert(await table.isVisible(), template);
+      assert(await table.evaluate((node) => {
+        const bounds = node.getBoundingClientRect();
+        return bounds.left >= 0 && bounds.right <= innerWidth && document.documentElement.scrollWidth <= innerWidth
+          && Array.from(node.querySelectorAll('th,td')).every((cell) =>
+            cell.getBoundingClientRect().width > 0 && cell.scrollWidth <= cell.clientWidth + 1);
+      }), template);
+    }
+    await assertFits(table);
     assert(await plain.page.locator('#deep-target').isVisible());
-    await plain.page.locator('a[href="#deep-target"]').click();
+    await table.locator('a[href="#deep-target"]').click();
     assert.equal(new URL(plain.page.url()).hash, '#deep-target');
     assert.match(await plain.page.locator('body').evaluate((node) => getComputedStyle(node).fontFamily), /Georgia/);
+    assert.deepEqual(plain.requests, []);
+    assert.deepEqual(plain.errors, []);
+    await context.close();
+    const darkFile = join(value.directory, 'dark.html');
+    writeFileSync(darkFile, readFileSync(value.paper, 'utf8').replace('<html ', '<html data-theme="dark" '));
+    const darkContext = await contextFor(browser, { javaScriptEnabled: false, offline: true, viewport: { width: 320, height: 740 } });
+    const dark = await open(darkContext, darkFile);
+    await assertFits(dark.page.locator('#terminology').getByRole('table'));
+    assert.notEqual(await dark.page.locator('#terminology thead').evaluate((node) => getComputedStyle(node).backgroundColor),
+      'rgba(0, 0, 0, 0)');
+    assert.deepEqual(dark.requests, []);
+    assert.deepEqual(dark.errors, []);
+    await darkContext.close();
     const result = await open(await contextFor(browser, { reducedMotion: 'reduce', viewport: { width: 430, height: 932 } }), value.paper);
     await result.page.keyboard.press('Tab');
     assert.equal(await result.page.locator(':focus').getAttribute('href'), '#paper');
@@ -233,7 +268,12 @@ test('native content and source permalinks work without JavaScript; keyboard and
     await result.page.emulateMedia({ media: 'print' });
     assert(await result.page.locator('#paper').isVisible());
     assert(await result.page.locator('#deep-target').isVisible());
+    const printTable = result.page.locator('#terminology').getByRole('table');
+    await assertFits(printTable);
+    assert.equal(await printTable.locator('thead').evaluate((node) => getComputedStyle(node).display), 'table-header-group');
+    assert.equal((await result.page.pdf()).subarray(0, 5).toString(), '%PDF-');
     await clean(result);
+    await result.page.context().close();
   }
 });
 

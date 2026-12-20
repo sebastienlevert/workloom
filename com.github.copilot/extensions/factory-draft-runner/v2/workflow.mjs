@@ -32,9 +32,10 @@ import { correctedInspectionKey, inspectClassifications, inspectionBinding, insp
 import { verifiedTestExecution } from './evidence.mjs';
 import { historicalReview, preparedReview, publicReviewVersion, renderPublicReview, reviewIntentKey, reviewIntentPrefix as candidateReviewIntentPrefix,
   reviewWasLaunched, validateReviewIntent } from './review-publication.mjs';
-import { candidateEvidenceVersion, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
+import { candidateEvidenceVersion, candidateIndex, exactDigest, readCandidatePanel, writeCandidateIndex, writeCandidateOutcome } from './candidate-store.mjs';
 import { createReality, PlanDiscoveryError } from './reality.mjs';
-import { sanitizeText } from './sanitize.mjs';
+import { sanitizeText, sourceWorkerDiagnostic } from './sanitize.mjs';
+import { safeReviewDetail, validationForReview } from './review-evidence.mjs';
 import { createPlanReview, PlanHold } from './plan.mjs';
 import { digest, journalRecordFits } from '../journal.mjs';
 import {
@@ -79,61 +80,121 @@ function reviewHold(panel, bytes, limit, missing) {
   return new CandidateHold(`Complete ${panel.mode} patch review held (from ${panel.fromSha}, head ${panel.headSha}, base ${panel.baseSha}; ${bytes} measured patch bytes): missing ${missing}; ${bound}`);
 }
 
-function boundCandidateResult(raw, normalized) {
-  if (!normalized || normalized.__failed) return normalized;
-  if (!['clean', 'changes_requested', 'conflict', 'blocked'].includes(raw.verdict) ||
-      typeof raw.summary !== 'string' || typeof raw.blockingFindings !== 'string' ||
-      !Array.isArray(raw.findings) || raw.findings.some((text) => typeof text !== 'string' || !text.trim()) ||
-      !Array.isArray(raw.dispositions) || typeof raw.broaderImpact !== 'string' ||
-      raw.verdict === 'clean' && (raw.findings.length || raw.blockingFindings.trim()) ||
-      raw.verdict === 'changes_requested' && !raw.findings.length && !raw.blockingFindings.trim()) return null;
+function indexedCandidate(diff, fromSha, headSha) {
+  assert(diff.evidenceVersion === candidateEvidenceVersion && diff.fromSha === fromSha && diff.headSha === headSha,
+    'Candidate patch is not bound to the requested revisions and evidence format.');
+  const { bytes, hash, inventoryBytes, inventoryHash } = diff;
+  assert(Number.isSafeInteger(bytes) && bytes >= 0 && exactDigest(hash) &&
+    Number.isSafeInteger(inventoryBytes) && inventoryBytes >= 0 && exactDigest(inventoryHash),
+  'Candidate patch or inventory lacks complete byte measurements.');
+  const sections = diff.sections ?? (bytes ? sectionPatch(Buffer.from(diff.patch), hash, { legacy: false }) : []);
+  assert(bytes ? verifySections({ sections, bytes, hash }, { legacy: false })
+    : hash === byteHash(Buffer.alloc(0)), 'Candidate patch did not reconstruct exactly.');
+  return { sections, ...candidateIndex({ diff, sections }) };
+}
+
+function boundCandidateResult(raw, classificationRequired) {
+  const findings = raw.findings.map((item) => typeof item === 'string' ? item : item.text);
+  const normalized = normalizeReviewResult({ ...raw, findings });
   return {
     ...Object.fromEntries(Object.entries(normalized).map(([key, value]) => [key, boundedText(value)])),
-    findings: [...new Set(raw.findings.length ? raw.findings
-      : raw.blockingFindings.trim() ? [raw.blockingFindings] : [])],
+    findings: raw.findings,
     dispositions: raw.dispositions,
     observations: raw.observations,
-    ...(Array.isArray(raw.improvements) && { classificationRequired: true, improvements: verifiedImprovements(raw.improvements) }),
+    ...(classificationRequired && { classificationRequired: true }),
+    improvements: verifiedImprovements(raw.improvements),
     broaderImpact: boundedText(raw.broaderImpact, 500),
     ...(raw.risk && ['low', 'moderate', 'high', 'unknown'].includes(raw.risk.value) &&
       typeof raw.risk.recovery === 'string' ? { risk: { value: raw.risk.value, recovery: boundedText(raw.risk.recovery, 450) } } : {}),
   };
 }
 
-function consolidatedFindings(raw, dimensions) {
-  if (raw?.__failed || !Array.isArray(raw?.findings)) return [];
-  return raw.findings.flatMap((item) => {
-    if (typeof item?.text !== 'string' || !validFindingLenses(item.lenses, dimensions)) return [];
-    const text = sanitizeText(item.text);
-    return text.trim() && text.length <= 4_000 ? [{ text: item.text, lenses: item.lenses }] : [];
-  });
+function candidateFindings(raw, dimensions, { legacy = true } = {}) {
+  const actual = raw?.findings === undefined ? [] : raw.findings;
+  if (!Array.isArray(actual)) return { findings: [], malformed: true, ...(dimensions && { unattributed: [null] }) };
+  if (dimensions) {
+    const findings = [];
+    const unattributed = [];
+    for (const item of actual) {
+      const text = sanitizeText(item?.text);
+      if (!text.trim() || text.length > 4_000) unattributed.push(null);
+      else if (!validFindingLenses(item.lenses, dimensions)) unattributed.push(item.text);
+      else findings.push({ text: item.text, lenses: item.lenses });
+    }
+    if (!actual.length && raw?.verdict === 'changes_requested' && typeof raw.blockingFindings === 'string' &&
+        raw.blockingFindings.trim()) {
+      const text = sanitizeText(raw.blockingFindings);
+      unattributed.push(text.trim() && text.length <= 4_000 ? raw.blockingFindings : null);
+    }
+    return { findings, malformed: unattributed.length > 0, unattributed };
+  }
+  const supplied = !actual.length && typeof raw?.blockingFindings === 'string' && raw.blockingFindings.trim() &&
+    (raw.verdict === 'changes_requested' || legacy && ['blocked', 'conflict'].includes(raw.verdict))
+    ? [raw.blockingFindings] : actual;
+  const findings = supplied.filter((text) => typeof text === 'string' && sanitizeText(text).trim() &&
+    sanitizeText(text).length <= 4_000);
+  return { findings: [...new Set(findings)], malformed: findings.length !== supplied.length };
 }
 
-function candidateVerdict(raw, dimensions, outstanding, findings, legacy = true) {
-  const normalize = (response) => normalizeReviewResult(response?.verdict === 'changes_requested' && response?.findings?.length
-    ? { ...response, blockingFindings: response.findings.join('\n') } : response);
-  if (!dimensions || !raw || raw.__failed) return boundCandidateResult(raw, normalize(raw));
-  if (!Array.isArray(raw.findings) || typeof raw.summary !== 'string' || !raw.summary.trim()) return null;
-  const malformedFindings = findings.length !== raw.findings.length;
-  const response = { ...raw, findings: findings.map(({ text }) => text) };
-  const verdictConsistent = raw.verdict === 'clean' ? !raw.findings.length && typeof raw.blockingFindings === 'string' && !raw.blockingFindings.trim()
-    : raw.verdict !== 'changes_requested' || findings.length > 0;
-  if (raw.verdict === 'clean' && typeof raw.blockingFindings === 'string') {
-    response.findings = [];
-    response.blockingFindings = '';
+function evaluateCandidateResult(raw, dimensions, outstanding, parsed, { exact = false } = {}) {
+  if (!raw || raw.__failed) return { invalid: ['response'] };
+  const invalid = new Set();
+  const serialization = new Set();
+  const response = { ...raw };
+  if ((raw.verdict === undefined && raw.clean === true) || raw.verdict === 'accept') response.verdict = 'clean';
+  if (!['clean', 'changes_requested', 'conflict', 'blocked'].includes(response.verdict) ||
+      typeof raw.clean === 'boolean' && raw.clean !== (response.verdict === 'clean')) invalid.add('verdict');
+
+  const { findings, malformed } = parsed;
+  response.findings = findings;
+  const canonical = (text) => text.replace(/\r\n/g, '\n').trim();
+  const reported = [...new Set(findings.map((item) => canonical(dimensions ? item.text : item)))].join('\n');
+  const legacyText = typeof raw.blockingFindings === 'string' ? canonical(raw.blockingFindings) : '';
+  if (malformed || response.verdict === 'changes_requested' && !reported ||
+      !reported && Array.isArray(raw.observations) && raw.observations.length) invalid.add('findings');
+  if (response.verdict === 'clean' && (reported || legacyText || typeof raw.conflictDetail === 'string' && raw.conflictDetail.trim())) {
+    invalid.add('verdict');
   }
-  const verdict = boundCandidateResult(response, normalize(response));
-  if (!verdict) return null;
-  const openIds = new Set(outstanding.map(({ id }) => id));
-  const validDispositions = raw.dispositions.every((entry) => openIds.delete(entry?.id) &&
-    ['verified-resolved', 'open'].includes(entry.status) && typeof entry.evidence === 'string' &&
-    (entry.status === 'open' || entry.evidence.trim())) &&
-    (!legacy || Buffer.byteLength(JSON.stringify(raw.dispositions)) <= reviewLimits.findingBytes);
-  if (!validDispositions) return null;
-  const complete = !malformedFindings && verdictConsistent && exactLensCoverage(raw.lensCoverage, dimensions);
-  return { ...verdict, findings,
-    dispositions: complete ? verdict.dispositions : [], lensCoverage: complete ? dimensions : null,
-    ...(malformedFindings && { malformedFindings }) };
+  if (reported && legacyText && reported !== legacyText) invalid.add('blockingFindings');
+  if (raw.blockingFindings !== undefined && typeof raw.blockingFindings !== 'string') {
+    (reported && !malformed ? serialization : invalid).add('blockingFindings');
+  }
+  response.blockingFindings = reported || legacyText;
+
+  for (const field of ['advisoryNotes', 'conflictDetail', 'broaderImpact']) {
+    if (raw[field] === undefined) response[field] = '';
+    else if (typeof raw[field] !== 'string') (field === 'advisoryNotes' ? serialization : invalid).add(field);
+  }
+  for (const field of ['observations', 'improvements']) {
+    if (raw[field] === undefined) response[field] = [];
+    else if (!Array.isArray(raw[field])) invalid.add(field);
+  }
+  if (typeof raw.summary !== 'string' || (exact || dimensions) && !raw.summary.trim()) {
+    (['clean', 'changes_requested'].includes(response.verdict) ? serialization : invalid).add('summary');
+  }
+  if (raw.risk !== undefined && (!['low', 'moderate', 'high', 'unknown'].includes(raw.risk?.value) ||
+      typeof raw.risk.recovery !== 'string')) invalid.add('risk');
+  if (raw.dispositions === undefined && !outstanding.length) response.dispositions = [];
+  if (!Array.isArray(response.dispositions)) invalid.add('dispositions');
+  if (dimensions && !exactLensCoverage(raw.lensCoverage, dimensions)) invalid.add('lensCoverage');
+  return { response, invalid: [...invalid, ...serialization], serializationOnly: !invalid.size && serialization.size > 0 };
+}
+
+function candidateVerdict(raw, dimensions, outstanding, parsed = candidateFindings(raw, dimensions)) {
+  if (!raw || raw.__failed) return raw;
+  const { response, invalid } = evaluateCandidateResult(raw, dimensions, outstanding, parsed);
+  if (invalid.some((field) => field !== 'lensCoverage' && (field !== 'findings' || !dimensions || !parsed.malformed))) return null;
+  if (dimensions) {
+    const openIds = new Set(outstanding.map(({ id }) => id));
+    if (!response.dispositions.every((entry) => openIds.delete(entry?.id) &&
+      ['verified-resolved', 'open'].includes(entry.status) && typeof entry.evidence === 'string' &&
+      (entry.status === 'open' || entry.evidence.trim())) ||
+      Buffer.byteLength(JSON.stringify(response.dispositions)) > reviewLimits.findingBytes) return null;
+  }
+  const verdict = boundCandidateResult(response, Array.isArray(raw.improvements));
+  if (!dimensions) return verdict;
+  return { ...verdict, dispositions: invalid.length ? [] : verdict.dispositions,
+    lensCoverage: invalid.length ? null : dimensions, ...(parsed.malformed && { malformedFindings: true }) };
 }
 
 const defaultSleep = (ms, signal) => new Promise((resolve, reject) => {
@@ -230,9 +291,9 @@ function retainPanelFindings({ verdict, findings, lens, newFindings, store, key,
 
 function panelVerdict(raw, outstanding, receipt) {
   const { dimensions } = receipt;
-  const findings = dimensions ? consolidatedFindings(raw, dimensions) : undefined;
-  if (dimensions) retainPanelFindings({ ...receipt, findings });
-  const verdict = candidateVerdict(raw, dimensions, outstanding, findings);
+  const parsed = candidateFindings(raw, dimensions);
+  if (dimensions) retainPanelFindings({ ...receipt, findings: parsed.findings });
+  const verdict = candidateVerdict(raw, dimensions, outstanding, parsed);
   if (!dimensions) retainPanelFindings({ ...receipt, verdict });
   return verdict;
 }
@@ -310,8 +371,8 @@ async function reviewSections({ ctx, label, panel, diff, lens, dimensions, revie
           privateEvidence ? `${scope}: complete finding evidence` : `${scope}: ${boundedText(error.message, 240)}`) });
       if (!verdict || verdict.__failed || !raw.summary.trim() ||
           !Array.isArray(raw.relatedSections) || !Array.isArray(raw.contextRanges) ||
-          !raw.dispositions.every((d) => typeof d?.id === 'string' && ['verified-resolved', 'open'].includes(d.status) &&
-            typeof d.evidence === 'string') || Buffer.byteLength(JSON.stringify(raw.dispositions)) > reviewLimits.findingBytes) {
+          !verdict.dispositions.every((d) => typeof d?.id === 'string' && ['verified-resolved', 'open'].includes(d.status) &&
+            typeof d.evidence === 'string') || Buffer.byteLength(JSON.stringify(verdict.dispositions)) > reviewLimits.findingBytes) {
         stop('one usable result per lens and section (up to 3 attempts)', 'missing or malformed verdict');
       }
       if (verdict.malformedFindings) stop('valid lens attribution for each finding', 'incomplete consolidated response');
@@ -320,7 +381,7 @@ async function reviewSections({ ctx, label, panel, diff, lens, dimensions, revie
         if (dimensions && !verdict.lensCoverage) {
           stop('complete assigned lens coverage and current dispositions', 'incomplete consolidated response');
         }
-        if (!section && !related.size && !context.size && raw.dispositions.some(({ id, status }) =>
+        if (!section && !related.size && !context.size && verdict.dispositions.some(({ id, status }) =>
           status === 'verified-resolved' && outstanding.some((finding) => finding.id === id && finding.lens === lens))) {
           stop('final disposition backed by actual revision-pinned evidence', 'no section or source range read');
         }
@@ -688,7 +749,6 @@ export function defineAutonomousWorkflow({
         if (typeof authorizeDelivery !== 'function') throw new CandidateHold('No supported source of current scoped delivery authority.');
         return authorizeDelivery({ ctx, reality, operation, cleanup });
       };
-
       const finish = (fields, mergeRepository) => {
         const outcome = JSON.parse(JSON.stringify({
           engine: 'v2',
@@ -894,6 +954,11 @@ export function defineAutonomousWorkflow({
           throw new CandidateHold(`${label}: ${boundedText(error.message ?? String(error), 450)}`);
         }
       };
+      const authorizeSingleWrite = admission && !batchMember ? async () => {
+        await observed('Could not verify current Factory write authority', () => authorize('execute'));
+        verifyNotReset();
+        ctx.signal?.throwIfAborted();
+      } : undefined;
       const feedbackLedger = createFeedbackLedger(journal, !journal ? [] : item ? [`${item.key}:pr-feedback`]
         : legacyRuns.filter(Boolean).map((runId) => `v2:run:${runId}:pr-feedback`));
       const readFreshFeedback = async (pr) => {
@@ -1065,8 +1130,9 @@ export function defineAutonomousWorkflow({
         };
         try {
           verifyNotReset();
+          await authorizeSingleWrite?.();
           const sync = await reality.syncBase({ ...checkout, base: scope.base, expectedHead: expected?.headSha ?? decisionBoundary?.headSha,
-            expectedBase: decisionBoundary?.baseSha, integration });
+            expectedBase: decisionBoundary?.baseSha, integration, beforeWrite: authorizeSingleWrite });
           if (integration && sync.status === 'conflicts' && !effect?.result) {
             throw new CandidateHold('Unattributable checkout: no verified conflict witness from an owned integration.');
           }
@@ -1295,10 +1361,10 @@ export function defineAutonomousWorkflow({
         }
         return prior;
       };
-      const recordSource = (write, wt, status, focused) => {
+      const recordSource = (write, wt, status, focused, diagnostic) => {
         if (!existingPr) requireTrees(wt);
         const outcome = sourceOutcome(write, wt, status);
-        candidateClaim(`outcome:${write.ordinal}`, { ...outcome, ...(focused && { focused }) });
+        candidateClaim(`outcome:${write.ordinal}`, { ...outcome, ...(focused && { focused }), ...(diagnostic && { diagnostic }) });
         authored = outcome.authored;
       };
       const observeSync = async (sync, expected) => {
@@ -1755,7 +1821,9 @@ export function defineAutonomousWorkflow({
         await reality.verifyWorktree(checkout);
       } else {
         verifyNotReset();
-        const created = await reality.ensureWorktree({ ...checkout, base: scope.base, createOnly: batchMember });
+        await authorizeSingleWrite?.();
+        const created = await reality.ensureWorktree({ ...checkout, base: scope.base, createOnly: batchMember,
+          beforeWrite: authorizeSingleWrite });
         if (batchMember) {
           if (created.worktree !== scope.worktree || created.reused) throw new CandidateHold('Batch checkout creation is not attributable.');
           candidateClaim('batch-created-checkout', { worktree: scope.worktree, branch: scope.branch });
@@ -1869,7 +1937,7 @@ export function defineAutonomousWorkflow({
         { statusLabel: existingPr ? 'Reusing open PR' : 'Worktree ready', elapsedMs: now() - discoverStart }
       );
 
-      async function runCandidatePanel({ labelPrefix, plan, prObj, headSha, baseSha, diff, lenses, history, reviewScope, dispatch, index }) {
+      async function runCandidatePanel({ labelPrefix, plan, prObj, headSha, baseSha, diff, lenses, history, reviewScope, dispatch, index, validation }) {
         ctx.phase('Review');
         const cfg = phaseCfg('review');
         const started = now();
@@ -1945,6 +2013,7 @@ export function defineAutonomousWorkflow({
               sectionReview,
               inlineContext,
               pagedEvidence: versioned,
+              validation,
             });
             let normalized;
             let newFindings = [];
@@ -1957,32 +2026,22 @@ export function defineAutonomousWorkflow({
                   dimensions, reviewerRole, diff, ...index, requirements: render(undefined, []),
                   outstanding: reviewScope.outstanding, isHardAbort, requestInventory,
                   prUrl: `${githubRoot(scope)}/pull/${prObj.number}`,
-                  send: (turn, prompt, opts, onCapacity, synthesis) =>
+                  send: (turn, prompt, opts, onCapacity, synthesis, singleAttempt) =>
                     sendReview(turn, prompt, { ...opts, ...cfg.modelOpts },
-                      { capacityError: onCapacity, ...(synthesis && { retryErrors: false }) }),
+                      { capacityError: onCapacity, ...(synthesis && { retryErrors: false }),
+                        ...(singleAttempt && { maxAttempts: 1 }) }),
                   getCapacity: () => capacity ??= advertisedCapacity(cfg.modelOpts.model, 'max_prompt_bytes').catch((error) => {
                     if (isHardAbort(error) || ctx.signal?.aborted) throw error;
                     return undefined;
                   }),
                   readContext: (request) => reality.readReviewContext({ worktree: scope.worktree, ...request, signal: ctx.signal }),
-                  parseFindings(raw) {
-                    const actual = raw?.findings ?? [];
-                    if (!Array.isArray(actual)) return { findings: [], malformed: true };
-                    if (dimensions) {
-                      const findings = consolidatedFindings(raw, dimensions);
-                      return { findings, malformed: findings.length !== actual.length };
-                    }
-                    const supplied = actual.length || raw?.verdict !== 'changes_requested' ||
-                      typeof raw.blockingFindings !== 'string' || !raw.blockingFindings.trim()
-                      ? actual : [raw.blockingFindings];
-                    const findings = supplied.filter((text) => typeof text === 'string' && sanitizeText(text).trim() &&
-                      sanitizeText(text).length <= 4_000);
-                    return { findings, malformed: findings.length !== supplied.length };
-                  },
-                  finalVerdict(raw, open, findings) {
-                    if (!Array.isArray(raw.findings) || typeof raw.summary !== 'string' || !raw.summary.trim() ||
-                        typeof raw.advisoryNotes !== 'string' || typeof raw.conflictDetail !== 'string') return null;
-                    return candidateVerdict(raw, dimensions, open, findings, false);
+                  parseFindings: (raw) => candidateFindings(raw, dimensions, { legacy: false }),
+                  evaluateFinal(raw, inherited, parsed) {
+                    const checked = evaluateCandidateResult(raw, dimensions, inherited, parsed, { exact: true });
+                    return { ...checked, result: checked.invalid.length ? null : {
+                      ...boundCandidateResult(checked.response, Array.isArray(raw.improvements)),
+                      ...(dimensions && { lensCoverage: dimensions }),
+                    } };
                   },
                 }));
               } catch (error) {
@@ -2485,6 +2544,7 @@ export function defineAutonomousWorkflow({
               if ((await liveInputs(inputs, 'Could not verify P2 issue-creation scope')).baseMoved) return null;
               const actor = await reality.readDeliveryActor({ signal: ctx.signal });
               if (!actor?.writeAccess || actor.login?.toLowerCase() !== scope.actor.toLowerCase()) return null;
+              await authorizeSingleWrite?.();
             }
             correctionDispatches[reconcileOnly ? 'reconciliation' : 'issue']++;
             return ctx.agent([
@@ -2678,6 +2738,7 @@ export function defineAutonomousWorkflow({
                   if (await verifyPlan() !== plan || Boolean(planReview.handoff) !== bounded) {
                     throw new PlanHold('stale', 'The verified Plan changed before optional publication. Reconcile before publishing.');
                   }
+                  await authorizeSingleWrite?.();
                   if (item) candidateClaim(key, { hash: digest(`${marker}\n${sanitizeText(body)}`) });
                 },
               });
@@ -2706,6 +2767,9 @@ export function defineAutonomousWorkflow({
           }
           const phaseName = isBuild ? 'Build' : 'Address';
           const cfg = phaseCfg(isBuild ? 'build' : 'address');
+          const workerDiagnostic = (result) => result?.blocked
+            ? sourceWorkerDiagnostic(result.reason, [acceptedPlan, planReview.handoff?.open, planReview.handoff?.reviewGaps, reviewHistory])
+            : null;
           ctx.phase(phaseName);
           let workElapsed;
           let workMetadata = cfg.modelOpts;
@@ -2838,6 +2902,7 @@ export function defineAutonomousWorkflow({
                 start.headTree !== wt.headTree || checkoutFingerprint(start) !== checkoutFingerprint(wt))) {
               candidateHold('Source checkout changed before the dispatch fence.');
             }
+            await authorizeSingleWrite?.();
             verifyNotReset();
             ctx.signal?.throwIfAborted();
             const sourceClaim = { ordinal, label, runId: ctx.runId, claimedAt: now(), headSha: wt.headSha, baseSha,
@@ -2921,7 +2986,7 @@ export function defineAutonomousWorkflow({
                 !await reality.verifyIntegrationCommit({ ...checkout, intent: resolvingIntegration.intent, headSha }))) {
               candidateHold('Owned base integration write is uncertain: Address did not produce an attributable clean resolution with both recorded parents; do not replay or refund.');
             }
-            recordSource(sourceClaim, wt, status, focusedRepairReceipt(correction, workerResult, wt.headSha));
+            recordSource(sourceClaim, wt, status, focusedRepairReceipt(correction, workerResult, wt.headSha), workerDiagnostic(workerResult));
             if (resolvingIntegration) {
               if (!journal.claim(`${resolvingIntegration.key}:resolved`, { intent: sourceClaim.integration, ordinal, headSha })) {
                 candidateHold('Owned base integration resolution receipt is competing; no further writes are allowed.');
@@ -2957,7 +3022,7 @@ export function defineAutonomousWorkflow({
                 candidateHold('Checkout changed without an attributable source outcome; reconcile the claimed source batch.');
               }
               const focused = focusedRepairReceipt(correction, workerResult, wt.headSha);
-              recordSource(legacyWrite, wt, status, focused);
+              recordSource(legacyWrite, wt, status, focused, workerDiagnostic(workerResult));
               if (!journal && correction) localRepairs.push({ ...correction, status, focused });
             } else {
               const beforeCheckout = checkoutFingerprint(wt);
@@ -2987,10 +3052,14 @@ export function defineAutonomousWorkflow({
                   candidateHold('Legacy worker changed the checkout without an attributable source outcome.');
                 }
                 const focused = focusedRepairReceipt(correction, workerResult, wt.headSha);
+                const diagnostic = workerDiagnostic(workerResult);
                 if (!journal && correction) localRepairs.push({ ...correction, status: 'settled', focused });
                 journal?.claim(`${key}:outcome`, { checkout: checkoutFingerprint(wt), ...(focused && { focused }), result: workerResult && {
                   done: workerResult.done, conflict: workerResult.conflict, blocked: workerResult.blocked,
-                  summary: boundedText(workerResult.summary), reason: boundedText(workerResult.reason),
+                  ...(workerResult.blocked ? {
+                    reason: diagnostic?.reason ?? '',
+                    ...(diagnostic && { diagnostic }),
+                  } : { summary: boundedText(workerResult.summary), reason: boundedText(workerResult.reason) }),
                 } });
                 await reality.verifyWorktree(checkout);
               }
@@ -3021,8 +3090,10 @@ export function defineAutonomousWorkflow({
             continue;
           }
           if (workerResult.blocked) {
-            const reason = acceptedPlan ? `${phaseName} reported a blocker; see the private worker result.`
-              : workerResult.reason || `${phaseName} reported a blocker during ${nextTask}.`;
+            const diagnostic = workerDiagnostic(workerResult);
+            const reason = diagnostic?.reason ?? (acceptedPlan
+              ? `${phaseName} reported a blocker; no safe worker detail is available.`
+              : `${phaseName} reported a blocker during ${nextTask}.`);
             reporter.logPhase(phaseName, 'blocked', reason, workProgress);
             return finish({
               status: 'blocked',
@@ -3035,6 +3106,7 @@ export function defineAutonomousWorkflow({
               reviewUrl,
               iterations: iter,
               blocker: reason,
+              ...(diagnostic && { blockerSource: diagnostic.source }),
             });
           }
 
@@ -3198,13 +3270,15 @@ export function defineAutonomousWorkflow({
             candidateClaim('batch-publication-intent', { headSha, baseSha });
           }
         }
+        if (!publishedCandidate) await authorizeSingleWrite?.();
         verifyNotReset();
         const candidatePublication = item && !publishedCandidate &&
           `candidate-publication:${digest([headSha, baseSha])}`;
         if (candidatePublication) candidateClaim(`${candidatePublication}:intent`, {
           headSha, baseSha, ...(pr && { pr: pr.number, nodeId: pr.nodeId }),
         });
-        const pushedHead = publishedCandidate?.headSha ?? await reality.pushBranch({ ...checkout, expectedHead: headSha });
+        const pushedHead = publishedCandidate?.headSha ?? await reality.pushBranch({ ...checkout, expectedHead: headSha,
+          beforeWrite: authorizeSingleWrite });
         if (pushedHead !== headSha) candidateHold('Pushed head differs from the locally validated revision.');
         const prTitle = conventionalTitle(issue);
         const prBody = [
@@ -3225,6 +3299,7 @@ export function defineAutonomousWorkflow({
         if (!publishedCandidate && checkResetConflicts) {
           await observed('Could not verify abandoned candidate disposition', () => checkResetConflicts({ ctx, reality }));
         }
+        if (!publishedCandidate) await authorizeSingleWrite?.();
         verifyNotReset();
         pr = publishedCandidate ?? await reality.ensureDraftPr({
           branch: scope.branch,
@@ -3233,6 +3308,7 @@ export function defineAutonomousWorkflow({
           title: prTitle,
           body: prBody,
           signal: ctx.signal,
+          beforeWrite: authorizeSingleWrite,
         });
         const livePr = publishedCandidate ?? await reality.readPr(pr.number, ctx.signal);
         if (candidatePublication) await observed('Could not verify candidate publication', () => reconcileCandidatePublication({
@@ -3307,13 +3383,17 @@ export function defineAutonomousWorkflow({
         }
         if (decisionBoundary && pr?.headSha !== decisionBoundary.headSha) candidateHold('Published head changed before reassessing the decision.');
         const reviewIntentPrefix = item && candidateReviewIntentPrefix({ pr: pr.number, headSha, baseSha, inputs });
+        const authorizeReviewWrite = async () => {
+          if (batchMember) await authorize('execute');
+          await authorizeSingleWrite?.();
+          verifyNotReset();
+          ctx.signal?.throwIfAborted();
+        };
         const beforeReviewWrite = (key, intent) => async () => {
           verifyNotReset();
           const live = await liveInputs(inputs, 'Could not verify candidate at review publication boundary');
           if (live.baseMoved) candidateHold('Target moved before the independent review publication write.');
-          if (batchMember) await authorize('execute');
-          verifyNotReset();
-          ctx.signal?.throwIfAborted();
+          await authorizeReviewWrite();
           if (historicalReview(journal, key, intent) || journal.read(`${key}:published`) ||
               !journal.claim(`${key}:launched`, { intent: digest(intent), runId: ctx.runId })) {
             candidateHold('A competing review publication owns the prepared payload; no write replayed.');
@@ -3524,7 +3604,7 @@ export function defineAutonomousWorkflow({
           panel = await runCandidatePanel({
             labelPrefix: item ? `v2:review:panel-${itemEvidence.panels.at(-1).sequence}:${headSha}` : `v2:review:iter-${iter}`,
             plan: acceptedPlan, prObj: pr, headSha, baseSha, diff, lenses: reviewLenses, history: reviewHistory,
-            reviewScope: panelScope, dispatch: currentPanel, index,
+            reviewScope: panelScope, dispatch: currentPanel, index, validation: validationForReview(validation, headSha, baseSha),
           });
           if (item) refreshEvidence();
           if (panel.hold) candidateHold(panel.hold);
@@ -3622,7 +3702,11 @@ export function defineAutonomousWorkflow({
         })();
         // Reviewers who saw the private Plan cannot author public prose, even indirectly.
         const privateReview = Boolean(acceptedPlan);
-        const detail = (text) => privateReview ? 'Details retained in the private review evidence.' : text;
+        const privateReviewEvidence = [acceptedPlan, planReview.handoff?.open, planReview.handoff?.reviewGaps, ...reviewHistory];
+        const detail = (text) => privateReview
+          ? safeReviewDetail(text, privateReviewEvidence) ??
+            'Details retained in the private review evidence.'
+          : text;
         const reviewLines = [
           `## Factory v2 Independent Review (head \`${headSha}\`, base \`${baseSha}\`)`,
           ...(item ? [`Scope: ${panelScope?.mode ?? baseline?.mode}.`] : []),
@@ -3760,10 +3844,13 @@ export function defineAutonomousWorkflow({
           if (batchMember && !reconcileOnly) {
             await observed('Factory batch review publication authority could not be verified', () => authorize('execute'));
           }
+          const prepared = Boolean(publicationIntent?.prepared);
+          if (!reconcileOnly && !prepared) await authorizeSingleWrite?.();
           verifyNotReset();
           const postedReview = await observed('Independent review publication could not be verified', () => reality.postReviewIdempotent({
-            pr: pr.number, headSha, marker, body, verify: true, reconcileOnly, signal: ctx.signal,
-            ...(publicationIntent?.prepared && { beforeWrite: beforeReviewWrite(`${item.key}:${intentKey}`, publicationIntent) }),
+            pr: pr.number, headSha, marker, body, verify: true, strict: prepared, reconcileOnly, signal: ctx.signal,
+            beforeWrite: prepared ? beforeReviewWrite(`${item.key}:${intentKey}`, publicationIntent)
+              : !reconcileOnly && (batchMember || authorizeSingleWrite) ? authorizeReviewWrite : undefined,
           }));
           reviewUrl = postedReview.url;
           reviewRef = publicationRef(postedReview, marker, body);
@@ -4078,10 +4165,12 @@ export function defineAutonomousWorkflow({
           if (batchMember) {
             await observed('Factory batch proof publication authority could not be verified', () => authorize('execute'));
           }
+          await authorizeSingleWrite?.();
           candidateClaim(proofKey, { marker: proofMarker, hash: proofHash });
           verifyNotReset();
           const postedProof = await observed('Delivery proof publication could not be verified', () => reality.postCommentIdempotent({
             number: pr.number, marker: proofMarker, body: proofBody, verify: true, signal: ctx.signal,
+            beforeWrite: authorizeSingleWrite,
           }));
           proofRef = publicationRef(postedProof, proofMarker, proofBody);
           await verifyPublication('proof', proofRef);

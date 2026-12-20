@@ -178,6 +178,19 @@ the next due gate; a verified partial checkpoint goes to Address on the same
 checkout and uses the original repair budget. A checkpoint never replaces
 Plan acceptance, Test, or delivery evidence.
 
+When a settled Build or Address worker reports a blocker, Factory shows its
+bounded, sanitized reason even when Plan is private. The result identifies it
+as worker-reported; it is not controller verification or permission to proceed.
+Private Plan or review excerpts, local paths, and credentials are not displayed
+or retained as diagnostics. If no safe detail remains, Factory reports that
+explicitly instead of directing the developer to an inaccessible worker.
+
+Candidate reviewers receive a bounded controller-owned Test receipt for the
+exact head and base. It lists only completed commands and explicitly distinguishes
+missing exhaustive-suite and packaged-entry-point evidence; a quick smoke command
+does not imply either. Safe reviewer blocker details can be shown without
+disclosing private Plan or review excerpts, local paths, or credentials.
+
 If a write crossed its dispatch fence without a verifiable outcome, Factory
 preserves any changes and reports the missing evidence. An unchanged HEAD,
 a clean checkout or a stopped worker alone does not permit another write.
@@ -343,20 +356,31 @@ in-flight guard is not a host/process-isolation guarantee.
 
 ## Delivery authority and recovery
 
-- Use an exact issue with the user-invoked Factory skill (a full issue URL
-  identifies a GitHub Enterprise host explicitly). A full
-  host-verified invocation needs no second confirmation. When the CLI omits
-  the arguments on a directly user-invoked skill, a matching explicit merge
-  command can route one native confirmation for the exact issue and actor.
-  The legacy native shortcut routes through that same intake and confirmation.
-  A native command
-  callback supplies arguments, not necessarily verified human origin.
-  The accepted confirmation supplies consent; generated flags, messages and
-  saved references do not. An unavailable or rejected confirmation leaves
-  the run unstarted. After a restart, a current durable confirmation can be
-  reused. Missing or unverifiable confirmation holds rather than replaying the
-  original command. Same-item continuations preserve the endpoint, owner, original
-  request, branch, checkout, and repair budget.
+- A current direct `/workloom:factory` single-issue command authorizes its
+  exact endpoint (a full issue URL identifies a GitHub Enterprise host).
+  For fresh admissions, even complete skill arguments from a previous user
+  turn do not authorize a start. A complete invocation needs a recent host
+  timestamp on the skill event or an exact linked slash message; if neither
+  verifies freshness, it holds. An already-admitted run keeps its original
+  request when the user asks an unrelated question.
+  When the host omits the skill arguments, the runner requires a native
+  event-chain link between the exact slash message and the root user-invoked
+  Factory skill in the owning session. Missing, stale, or ambiguous evidence
+  holds without a dialog. Prose, generated flags, agent calls, unbound native
+  command callbacks, and intake fingerprints do not provide authority.
+- A bare issue selects draft. `--merge`, `--mode merge`, or `--ship` without
+  a non-merge override supplies conditional merge consent for that issue
+  through Implement, Ship and guarded Merge or queue admission, without a
+  second question. Draft and ready cannot merge. This does not bypass review,
+  validation, proof, current-head packaging, approvals, or repository rules.
+- The runner rechecks the original request, current actor, and ownership
+  before reserving work, mutating the checkout, launching a writer, posting an
+  independent review, or making a guarded delivery write. Same-item
+  continuations (including after provider recreation) preserve the original
+  endpoint, owner, request, branch, checkout,
+  and repair budget. A changed scope is not a continuation. Historical
+  confirmation receipts and separate batch and destructive retirement gates
+  retain their recovery rules.
 - The runner pins supported regular root policy files and verified absences
   from the exact base tree. It evaluates supported sidecars with the bundled
   evaluator and enforces the supported Workloom Markdown policy by blob
@@ -586,11 +610,21 @@ checkout and repository write preflights still apply where required.
   Section coverage applies to that section; final synthesis still evaluates
   the complete comparison and its outstanding findings.
   The reviewer must acknowledge the evidence, cover every assigned lens, and
-  account for outstanding findings using only controller-issued IDs. A final
-  verdict with invalid findings, coverage or dispositions gets one correction
-  on the same evidence page if it fits. The correction cannot request more
-  evidence or drop supported findings. A further lookup or still-invalid
-  verdict holds Review instead of redispatching indefinitely. Overlapping ranges
+  account for outstanding findings using only controller-issued IDs. Factory
+  normalizes controller-known empty fields and equivalent legacy finding text
+  before validating the verdict; missing substantive evidence never counts as
+  clean. An invalid final reply gets one correction on the same evidence page
+  if it fits. If only serialization errors remain after a serialization-only
+  failure, Factory can ask a fresh reviewer to finalize that same page once.
+  Neither turn can request more evidence or drop supported findings. A
+  consolidated finding with malformed lens attribution must receive valid
+  attribution for the same concern on the same page or hold; a clean reply
+  cannot erase it. A consolidated legacy blocker without structured findings
+  must be re-attributed unchanged; a clean correction cannot erase it or
+  publish clean coverage. Exhaustion retains acknowledged evidence and valid
+  provisional findings without recording final coverage or publishing a
+  review, and names the invalid fields.
+  Overlapping ranges
   only count as new evidence when they expose new bytes. Actual capacity
   paging and new review stages are not subject to this no-progress check.
 - **Durable repair budget:** New admissions pin Factory's `correctionCycles`
