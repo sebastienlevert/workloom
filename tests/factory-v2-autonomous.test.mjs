@@ -64,6 +64,12 @@ function memoryJournal(entries = new Map()) {
   };
 }
 
+function historicalConfirmation(journal, session, id, invocation) {
+  const request = { id, invocation, sessionId: session.sessionId, action: 'start', source: 'native-confirmation' };
+  assert(journal.claim(`v2:confirmation:${digest([request.sessionId, id])}`, { version: 1 }));
+  return async () => request;
+}
+
 function defineAutonomousWorkflow(options) {
   return currentWorkflow({ journal: memoryJournal(), legacyCandidateProtocol: true, authorizeDelivery: async ({ ctx }) => {
     if (ctx.args.scope.endpoint === 'merge' && ctx.args.scope.mergeConsent !== '--runner --merge') {
@@ -76,12 +82,12 @@ function defineAutonomousWorkflow(options) {
 
 test('#201 unrelated status questions do not revoke verified merge consent', async () => {
   const scope = makeScope({ endpoint: 'merge' });
-  const events = [{ id: 'original', type: 'skill.invoked', data: {
+  const events = [{ id: 'original', type: 'skill.invoked', timestamp: new Date().toISOString(), data: {
     trigger: 'user-invoked', name: 'factory', pluginName: 'workloom',
     arguments: 'octo/demo#42 --runner --v2 --merge',
   } }];
   const session = { sessionId: 'test-owner', getEvents: async () => events };
-  const options = { session, scope, action: 'start' };
+  const options = { session, scope, action: 'start', invocation: { sessionId: session.sessionId } };
   const original = await observeV2Request(options);
   events.push({ type: 'user.message', data: { content: 'What is the current phase?' } });
   events.push({ type: 'user.message', data: { content: 'Stop the regression from coming back.' } });
@@ -138,7 +144,7 @@ test('#249 standalone --continue resumes an exact existing issue and reports act
   assert.deepEqual(resumes, ['standalone']);
 });
 
-function consentFixture({ includeSkill = true, full = false, response, elicitation = true } = {}) {
+function consentFixture({ includeSkill = true, full = false, elicitation = true } = {}) {
   const invocationText = 'octo/demo#42 --runner --v2 --merge';
   const scope = makeScope({ endpoint: 'merge', mergeConsent: '--runner --merge' });
   const journal = memoryJournal();
@@ -147,7 +153,7 @@ function consentFixture({ includeSkill = true, full = false, response, elicitati
     ...(includeSkill ? [{
       id: 'original-skill', type: 'skill.invoked', data: { name: 'factory', pluginName: 'workloom', trigger: 'user-invoked',
         ...(full && { arguments: invocationText }) },
-    }, { id: 'exact-command', type: 'user.message', timestamp: '2026-12-12T10:15:00Z',
+    }, { id: 'exact-command', parentId: 'original-skill', type: 'user.message', timestamp: '2026-12-12T10:15:00Z',
       data: { content: `/workloom:factory ${invocationText}` } }] : []),
   ];
   const forms = [], sent = [];
@@ -158,10 +164,13 @@ function consentFixture({ includeSkill = true, full = false, response, elicitati
     capabilities: { ui: { elicitation } },
     ui: { async elicitation(form) {
       forms.push(form);
-      return response ? response(events) : { action: 'accept', content: { decision: 'merge' } };
+      return { action: 'accept', content: { decision: 'merge' } };
     } },
     async send(prompt) { sent.push(prompt); return 'native-message'; },
-    workflow: { async start() { launches++; return { runId: 'run-233', status: 'running' }; } },
+    workflow: {
+      async start() { launches++; return this.getRun('run-233'); },
+      async getRun(runId) { return { runId, status: 'running' }; },
+    },
   };
   const owner = { sessionId: session.sessionId };
   const create = () => createV2RequestAuthority(journal, { now: () => Date.parse('2026-12-12T10:15:01Z') });
@@ -175,53 +184,141 @@ function consentFixture({ includeSkill = true, full = false, response, elicitati
     scope, start, command, get launches() { return launches; } };
 }
 
-test('#233 exact full events remain prompt-free; argument-less skill and native command require one scoped confirmation', async (t) => {
-  for (const route of ['full', 'skill', 'command']) await t.test(route, async () => {
-    const fixture = consentFixture({ full: route === 'full', includeSkill: route !== 'command' });
-    if (route === 'command') {
-      await fixture.command();
-      assert.equal(fixture.sent[0].source, 'system');
-      assert.equal(fixture.launches, 0, 'a command callback alone is not consent');
+test('#370 direct skill events with or without persisted arguments never elicit consent', async (t) => {
+  for (const route of ['full', 'skill then message', 'message then skill']) await t.test(route, async () => {
+    const fixture = consentFixture({ full: route === 'full', elicitation: false });
+    if (route === 'message then skill') {
+      const [, skill, command] = fixture.events;
+      command.parentId = 'history-anchor';
+      skill.parentId = command.id;
+      fixture.events.splice(1, 2, command, skill);
     }
     const run = await fixture.start();
     assert.equal(run.runId, 'run-233');
     assert.equal(fixture.launches, 1);
-    assert.equal(fixture.forms.length, route === 'full' ? 0 : 1);
-    if (route === 'full') return;
-    assert.match(fixture.forms[0].message, /https:\/\/github\.com\/octo\/demo\/issues\/42 as alice/);
+    assert.equal(fixture.forms.length, 0);
     const { admission: { request } } = fixture.journal.read(`${v2IssueKey(fixture.scope)}:attempt-1:native`);
     const verify = { session: fixture.session, scope: fixture.scope, action: 'start', original: request };
-    fixture.events.push({ type: 'user.message', data: { content: 'What is the current phase?' } });
+    fixture.events.push({ id: 'phase-question', type: 'user.message', data: { content: 'What is the current phase?' } });
     assert.deepEqual(await fixture.authority.observe(verify), request);
-    await assert.rejects(fixture.authority.observe({ ...verify, scope: { ...fixture.scope, branch: 'other' } }), /no longer available/);
-    await assert.rejects(fixture.create().observe(verify), /no longer available/);
-    fixture.events.push({ type: 'user.message', data: { content: 'Do not merge' } });
+    if (route === 'skill then message') {
+      fixture.session.rpc.eventLog = { async read({ direction, cursor }) {
+        assert.equal(direction, 'backward');
+        return cursor ? { events: fixture.events.slice(0, 2), hasMore: false }
+          : { events: fixture.events.slice(2), cursor: 'older', hasMore: true };
+      } };
+      fixture.session.getEvents = async () => assert.fail('Recovery must use the pinned host event log');
+    }
+    assert.deepEqual(await fixture.create().observe(verify), request);
+    if (route !== 'full') await assert.rejects(fixture.authority.observe({ ...verify,
+      scope: { ...fixture.scope, branch: 'other' } }), /original Factory request/);
+    fixture.events.push({ id: 'stop', type: 'user.message', data: { content: 'Do not merge' } });
     await assert.rejects(fixture.authority.observe(verify), /stopped, replaced/);
   });
 });
 
-test('#233 refuses conflicting or unbound input and never re-asks a consumed confirmation', async (t) => {
-  for (const mode of ['unbound', 'agent-skill', 'different endpoint', 'foreign tool call', 'native form unavailable',
-    'declined', 'superseded during dialog']) await t.test(mode, async () => {
-    const fixture = consentFixture({
-      elicitation: mode !== 'native form unavailable',
-      response: mode === 'declined' ? () => ({ action: 'cancel' })
-        : mode === 'superseded during dialog' ? (events) => {
-          events.push({ type: 'user.message', data: { content: 'Stop this run' } });
-          return { action: 'accept', content: { decision: 'merge' } };
-        } : undefined,
+test('#370 fresh admission requires current host evidence for complete skill arguments', async (t) => {
+  const laterTurn = { id: 'later-turn', type: 'user.message', data: { content: 'What is the current phase?' } };
+  for (const duringAdmission of [false, true]) await t.test(duringAdmission ? 'during actor lookup' : 'before dispatch', async () => {
+    const stale = consentFixture({ full: true, elicitation: false });
+    const reserve = `${v2IssueKey(stale.scope)}:attempt-1:reserve`;
+    if (!duringAdmission) stale.events.push(laterTurn);
+    const result = await stale.start(duringAdmission ? { async verifyActor() {
+      await Promise.resolve();
+      stale.events.push(laterTurn);
+      return { id: 17, login: stale.scope.actor };
+    } } : {}).then((run) => run.runId, (error) => error.message);
+    assert.deepEqual({ reserved: Boolean(stale.journal.read(reserve)), launches: stale.launches },
+      { reserved: false, launches: 0 });
+    assert.match(result, /original Factory request|no longer verifiably current/i);
+    assert.equal(stale.forms.length, 0);
+  });
+  for (const scenario of ['no linked command', 'unlinked recent command', 'mismatched linked command',
+    'timestamp-free command', 'invalid skill timestamp', 'future skill timestamp', 'old skill timestamp',
+    'skill timestamp only', 'linked command timestamp only', 'skill and command timestamps',
+    'command before skill', 'timestamp-free command with current skill']) {
+    await t.test(scenario, async () => {
+      const fixture = consentFixture({ full: true, elicitation: false });
+      const [skill, command] = fixture.events.slice(1);
+      const timestamp = '2026-12-12T10:15:00Z';
+      const reserve = `${v2IssueKey(fixture.scope)}:attempt-1:reserve`;
+      if (scenario === 'no linked command') fixture.events.pop();
+      if (scenario === 'unlinked recent command') delete command.parentId;
+      if (scenario === 'mismatched linked command') command.data.content = '/workloom:factory #43 --merge';
+      if (scenario === 'timestamp-free command') delete command.timestamp;
+      if (scenario === 'invalid skill timestamp') { fixture.events.pop(); skill.timestamp = 'invalid'; }
+      if (scenario === 'future skill timestamp') { fixture.events.pop(); skill.timestamp = '2026-12-12T10:15:02Z'; }
+      if (scenario === 'old skill timestamp') { fixture.events.pop(); skill.timestamp = '2026-12-12T10:09:00Z'; }
+      if (scenario === 'skill timestamp only') { fixture.events.pop(); skill.timestamp = timestamp; }
+      if (scenario === 'linked command timestamp only') assert.equal(skill.timestamp, undefined);
+      if (scenario === 'skill and command timestamps') skill.timestamp = timestamp;
+      if (scenario === 'command before skill') {
+        skill.parentId = command.id;
+        delete command.parentId;
+        fixture.events.splice(1, 2, command, skill);
+      }
+      if (scenario === 'timestamp-free command with current skill') {
+        delete command.timestamp;
+        skill.timestamp = timestamp;
+      }
+      const allowed = ['skill timestamp only', 'linked command timestamp only', 'skill and command timestamps',
+        'command before skill', 'timestamp-free command with current skill'].includes(scenario);
+      if (allowed) {
+        const admitted = await fixture.start();
+        assert.equal(admitted.runId, 'run-233');
+        assert.equal(fixture.launches, 1);
+        assert.ok(fixture.journal.read(reserve));
+      } else {
+        await assert.rejects(fixture.start(), /original Factory request/i);
+        assert.equal(fixture.launches, 0);
+        assert.equal(fixture.journal.read(reserve), undefined);
+      }
+      assert.equal(fixture.forms.length, 0);
     });
-    if (mode === 'unbound') fixture.events.splice(1, 1);
-    if (mode === 'agent-skill') fixture.events[1].data.trigger = 'agent-invoked';
-    if (mode === 'different endpoint') fixture.events[1].data.arguments = 'octo/demo#42 --runner --v2 --ready';
-    await assert.rejects(fixture.start(mode === 'foreign tool call' ? { invocation: { sessionId: 'other' } } : {}));
+  }
+  await t.test('same-turn admission and duplicate', async () => {
+    const current = consentFixture({ full: true, elicitation: false });
+    const admitted = await current.start();
+    assert.equal(admitted.runId, 'run-233');
+    current.events.push(laterTurn);
+    assert.equal((await current.start()).runId, admitted.runId);
+    assert.equal(current.launches, 1);
+    assert.equal(current.forms.length, 0);
+  });
+});
+
+test('#370 unverified, foreign, stale, or superseded input never reserves or elicits', async (t) => {
+  for (const [mode, alter, invocation] of [
+    ['message alone', (_, __, events) => events.splice(1, 1)],
+    ['unbound adjacency', (_, command) => delete command.parentId],
+    ['ambiguous message', (skill, command, events) => {
+      skill.parentId = 'ambiguous';
+      events.splice(1, 0, { ...command, id: 'ambiguous', parentId: 'history-anchor' });
+    }],
+    ['agent skill', (skill) => { skill.data.trigger = 'agent-invoked'; }],
+    ['system message', (_, command) => { command.data.source = 'system'; }],
+    ['prose', (_, command) => { command.data.content = 'Please use /workloom:factory #42 --merge'; }],
+    ['different endpoint', (skill) => { skill.data.arguments = 'octo/demo#42 --runner --v2 --ready'; }],
+    ['different issue', (_, command) => { command.data.content = '/workloom:factory #43 --merge'; }],
+    ['different repository', (_, command) => { command.data.content = '/workloom:factory octo/other#42 --merge'; }],
+    ['different host', (_, command) => { command.data.content = '/workloom:factory https://git.example.test/octo/demo/issues/42 --merge'; }],
+    ['foreign tool call', () => {}, { sessionId: 'other' }],
+    ['agent tool call', () => {}, { sessionId: 'session-233', agentId: 'child' }],
+    ['stale command', (_, command) => { command.timestamp = '2026-12-12T10:09:00Z'; }],
+    ['stale full skill event', (skill) => {
+      skill.data.arguments = 'octo/demo#42 --runner --v2 --merge';
+      skill.timestamp = '2026-12-12T10:09:00Z';
+    }],
+    ['unrelated later turn', (_, __, events) => events.push({ type: 'user.message', data: { content: 'Hello' } })],
+    ['superseded', (skill, _, events) => events.push({ ...skill, id: 'replacement', data: { ...skill.data, arguments: '#42' } })],
+    ['rewound', (_, __, events) => events.push({ type: 'session.snapshot_rewind' })],
+  ]) await t.test(mode, async () => {
+    const fixture = consentFixture();
+    alter(fixture.events[1], fixture.events[2], fixture.events);
+    await assert.rejects(fixture.start(invocation && { invocation }));
     assert.equal(fixture.launches, 0);
     assert.ok(!fixture.journal.read(`${v2IssueKey(fixture.scope)}:attempt-1:reserve`));
-    assert.equal(fixture.forms.length, ['declined', 'superseded during dialog'].includes(mode) ? 1 : 0);
-    if (mode === 'declined') {
-      await assert.rejects(fixture.start(), /already used its confirmation/);
-      assert.equal(fixture.forms.length, 1);
-    }
+    assert.equal(fixture.forms.length, 0);
   });
 });
 
@@ -252,7 +349,9 @@ function intakeFixture(text, { rootArguments = true, command = false, absent = f
       verifyBatchDestination: async () => {},
       readRemoteRef: async () => BASE_SHA,
     }),
-    v2VerifyActor: read, v2RequestObserver: fixture.authority.observe,
+    v2VerifyActor: async () => { await env.onActor?.(); return env.actor ?? read(); },
+    v2ResolveProfile: async () => { await env.onProfile?.(); },
+    v2RequestObserver: fixture.authority.observe,
   });
   const call = (args) => handle(args, fixture.owner);
   const preview = (request = text) => call({ action: 'preflight', request });
@@ -260,10 +359,11 @@ function intakeFixture(text, { rootArguments = true, command = false, absent = f
   return { ...fixture, env, preview, dispatch };
 }
 
-test('#235 unified Factory previews without effects and dispatches each original endpoint exactly once', async (t) => {
-  for (const [text, endpoint] of [['#42', 'draft'], ['#42 --mode ready', 'ready'], ['--ship #42', 'merge']]) {
-    await t.test(endpoint, async () => {
-      const fixture = intakeFixture(text);
+test('#370 unified Factory previews without effects and dispatches each original endpoint exactly once', async (t) => {
+  for (const [text, endpoint] of [['#42', 'draft'], ['#42 --ship --mode ready', 'ready'],
+    ['--ship #42', 'merge'], ['#42 --merge', 'merge'], ['#42 --mode merge', 'merge']]) {
+    for (const rootArguments of [true, false]) await t.test(`${text}, persisted arguments: ${rootArguments}`, async () => {
+      const fixture = intakeFixture(text, { rootArguments });
       const selected = await fixture.preview();
       assert.equal(selected.status, 'ready');
       assert.equal(selected.route, 'native-v2');
@@ -280,6 +380,8 @@ test('#235 unified Factory previews without effects and dispatches each original
       assert.equal(scope.mergeConsent, endpoint === 'merge' ? '--runner --merge' : undefined);
       assert.equal(fixture.forms.length, 0);
       assert.equal((await fixture.dispatch(selected)).status, 'existing');
+      const wider = await fixture.preview('#42 --merge');
+      assert.equal((await fixture.dispatch(wider, '#42 --merge')).status, 'existing');
       assert.equal(fixture.env.starts.length, 1);
       fixture.events.push({ type: 'skill.invoked', id: 'status', data: { name: 'factory', pluginName: 'workloom',
         trigger: 'user-invoked', arguments: '--status' } });
@@ -319,7 +421,7 @@ test('#235 unified Factory rechecks the exact preview, dry runs, ownership and u
   assert.equal(unsupported.endpoint, 'merge');
 });
 
-test('#235 legacy native command uses shared intake and exactly one scoped confirmation', async () => {
+test('#370 an unbound registered command can route intake but cannot start or confirm work', async () => {
   const text = 'octo/demo#42 --runner --v2 --merge';
   const fixture = intakeFixture(text, { command: true });
   await fixture.command();
@@ -327,10 +429,32 @@ test('#235 legacy native command uses shared intake and exactly one scoped confi
   assert.equal(fixture.env.starts.length, 0);
   assert.equal(fixture.forms.length, 0);
   const selected = await fixture.preview();
-  assert.equal((await fixture.dispatch(selected)).runId, 'intake-run');
-  assert.equal(fixture.forms.length, 1);
-  assert.equal((await fixture.dispatch(selected)).status, 'existing');
-  assert.equal(fixture.env.starts.length, 1);
+  await assert.rejects(fixture.dispatch(selected), /original Factory request/);
+  assert.equal(fixture.forms.length, 0);
+  assert.equal(fixture.env.starts.length, 0);
+});
+
+test('#370 current authority is rechecked after asynchronous actor and profile preparation', async (t) => {
+  for (const step of ['onActor', 'onProfile']) await t.test(step, async () => {
+    const fixture = intakeFixture('#42 --merge', { rootArguments: step === 'onActor' });
+    const selected = await fixture.preview();
+    fixture.env[step] = async () => {
+      await Promise.resolve();
+      fixture.events.push({ type: 'user.message', data: { content: '/workloom:factory #42 --ready' } });
+    };
+    await assert.rejects(fixture.dispatch(selected), /stopped, replaced/);
+    assert.deepEqual(fixture.journal.keysWithPrefix('v2:kickoff:'), []);
+    assert.deepEqual(fixture.env.starts, []);
+    assert.deepEqual(fixture.forms, []);
+  });
+  await t.test('changed GitHub actor with the same login', async () => {
+    const fixture = intakeFixture('#42 --merge', { rootArguments: false });
+    const selected = await fixture.preview();
+    fixture.env.actor = { id: 18, login: 'alice', writeAccess: true };
+    await assert.rejects(fixture.dispatch(selected), /actor does not match the admitted owner/);
+    assert.deepEqual(fixture.journal.keysWithPrefix('v2:kickoff:'), []);
+    assert.deepEqual(fixture.env.starts, []);
+  });
 });
 
 function restartFixture({ force = true, full = true, withPr = true, decline = false, lost = false, uncertain = false,
@@ -842,7 +966,12 @@ function makeFakeReality(overrides = {}) {
       return state.pr && { baseRef: state.pr.baseRef ?? 'main', headRef: 'feat/42-autonomous', headRepoFullName: 'octo/demo',
         baseRepoFullName: 'octo/demo', ...state.pr, baseSha: state.baseSha };
     },
-    async ensureWorktree() { return { worktree: 'E:\\octo\\42-autonomous', branch: 'feat/42-autonomous', created: false }; },
+    async ensureWorktree({ beforeWrite } = {}) {
+      await overrides.beforeCheckout?.(state);
+      await beforeWrite?.();
+      state.checkoutWrites = (state.checkoutWrites ?? 0) + 1;
+      return { worktree: 'E:\\octo\\42-autonomous', branch: 'feat/42-autonomous', created: false };
+    },
     async verifyWorktree() { await overrides.verifyWorktree?.(state); },
     async syncBase() {
       state.syncCalls++;
@@ -2853,7 +2982,8 @@ test('createReality.readPrFeedback cannot retire feedback from a mixed paginated
       return gitRuntime ? gitRuntime(io, state) : io;
     };
     const workflow = defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {}, legacyCandidateProtocol: !modern });
-    const nextWorkflow = currentWorkflow({ journal, realityFactory, sleep: async () => {} });
+    const nextWorkflow = currentWorkflow({ journal, realityFactory, sleep: async () => {},
+      authorizeDelivery: (inputs) => guardV2Delivery({ ...inputs, journal, observeRequest: async ({ original }) => original }) });
     const runs = new Map();
     const session = {
       sessionId: 'session-224',
@@ -3328,12 +3458,16 @@ test('#277 the real finite executor reports a deadline without treating it as an
   assert.equal(result.timeoutMs, 30);
 });
 
-function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, candidateRisk, ...overrides } = {}) {
+function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, candidateRisk, realityAdapter, ...overrides } = {}) {
   const events = [];
   const entries = new Map(), runs = new Map();
   const journal = fixtureJournal ?? memoryJournal(entries);
   const scope = makeScope({ endpoint, ...(endpoint === 'merge' ? { mergeConsent: '--runner --merge' } : {}) });
-  const { state, realityFactory } = makeFakeReality(overrides);
+  const { state, realityFactory: fakeRealityFactory } = makeFakeReality(overrides);
+  const realityFactory = (...args) => {
+    const io = fakeRealityFactory(...args);
+    return Object.assign(io, realityAdapter?.(io));
+  };
   const reality = realityFactory();
   let activeBoundary;
   const session = {
@@ -3361,13 +3495,16 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
     },
   };
   const hostRequest = (options = {}) => {
+    const text = 'octo/demo#42 --runner --v2' +
+      ((options.endpoint ?? endpoint) === 'draft' ? ' --mode draft' : ' --' + (options.endpoint ?? endpoint)) +
+      (options.promote ? ' --promote' : '');
     const event = { type: 'skill.invoked', id: 'human-request-' + (events.length + 1), data: {
       name: 'factory', pluginName: 'workloom', trigger: options.trigger ?? 'user-invoked',
-      arguments: 'octo/demo#42 --runner --v2' +
-        ((options.endpoint ?? endpoint) === 'draft' ? ' --mode draft' : ' --' + (options.endpoint ?? endpoint)) +
-        (options.promote ? ' --promote' : ''),
-    } };
+      ...(!options.argumentless && { arguments: text }),
+    }, ...(!options.argumentless && { timestamp: new Date().toISOString() }) };
     events.push(event);
+    if (options.argumentless) events.push({ type: 'user.message', id: `${event.id}-command`, parentId: event.id,
+      timestamp: new Date().toISOString(), data: { content: `/workloom:factory ${text}` } });
     return event;
   };
   const invoke = async (args) => {
@@ -3376,12 +3513,23 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
     return handle({ engine: 'v2', ...args }, { sessionId: session.sessionId });
   };
   const start = () => invoke({ action: 'start', scope, maxIterations: 2 });
+  const seedItemless = async () => {
+    const request = await observeV2Request({ session, scope, action: 'start', invocation: { sessionId: session.sessionId } });
+    const admission = { attempt: 1, request, actor: { id: 17, login: 'alice' } };
+    const run = { runId: 'itemless-predecessor', status: 'completed', workflowName: workflowV2Name, attempt: 1, liveAgentCount: 0 };
+    const record = { scope, admission, attempt: 1, legacyMaximum: 2 };
+    const key = `${v2IssueKey(scope)}:attempt-1`;
+    assert.ok(journal.claim(`${key}:reserve`, record));
+    assert.ok(journal.claim(`${key}:native`, { ...record, runId: run.runId }));
+    runs.set(run.runId, run);
+  };
   const run = async (admission, { replaceGuard, signal } = {}) => {
     const native = runs.get(admission.runId);
     const { ctx } = makeFakeContext({ ...native.args, fixtureDelivery: true }, async (prompt, { label }) => {
       if (label.startsWith('v2:plan:')) return { plan: 'Implement exact acceptance', blocked: false, reason: '' };
       if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
       if (label.startsWith('v2:build:')) {
+        state.builds = (state.builds ?? 0) + 1;
         buildHead(state);
         if (!draft) {
           const pr = await reality.ensureDraftPr({ branch: scope.branch, base: scope.base, title: 'feat: candidate', body: 'Closes #42' });
@@ -3389,6 +3537,7 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
         }
         return doneWriting;
       }
+      if (label.startsWith('v2:address:')) state.addresses = (state.addresses ?? 0) + 1;
       if (label.startsWith('v2:review:')) return cleanReview({
         lensCoverage: native.args.reviewLenses,
         contextRanges: [], relatedSections: [], contextPage: pageId(prompt),
@@ -3396,6 +3545,11 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
       });
       assert.fail('Unexpected candidate mutation worker ' + label);
     });
+    const reportPhase = ctx.phase;
+    ctx.phase = (phase) => {
+      state.activePhase = phase;
+      reportPhase(phase);
+    };
     Object.assign(ctx, { session, runId: native.runId, signal });
     const result = await currentWorkflow({ journal, realityFactory, legacyCandidateProtocol: !fixtureJournal, authorizeDelivery: replaceGuard ?? (async (input) => {
       activeBoundary = input.operation;
@@ -3406,8 +3560,142 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
     native.result = result;
     return result;
   };
-  return { invoke, start, run, scope, state, entries, runs, events, hostRequest, session };
+  return { invoke, start, run, scope, state, entries, runs, events, hostRequest, session, seedItemless };
 }
+
+test('#370 linked original intent is retained at the simulated guarded endpoint', async (t) => {
+  for (const [endpoint, status, effects] of [
+    ['draft', 'verified-draft', []], ['ready', 'verified-ready', ['ready']], ['merge', 'merged', ['ready', 'merge']],
+  ]) await t.test(endpoint, async () => {
+    const h = deliveryHarness({ endpoint, candidateRisk: () => 'moderate' });
+    h.hostRequest({ argumentless: true });
+    const admitted = await h.start();
+    assert.equal(h.runs.get(admitted.runId).args.admission.request.source, 'direct-command');
+    const result = await h.run(admitted);
+    assert.equal(result.status, status, result.blocker);
+    assert.equal(h.state.builds, 1);
+    assert.deepEqual(h.state.effects, effects);
+  });
+});
+
+test('#370 stop before checkout or supersession before Build and Address prevents the pending effects', async (t) => {
+  for (const step of ['checkout', 'build', 'address']) await t.test(step, async () => {
+    let h;
+    h = deliveryHarness({
+      async beforeCheckout() {
+        if (step === 'checkout') h.events.push({ type: 'user.message', data: { content: 'Stop this run' } });
+      },
+      async discoverPlanInputs(state, { revision, endpoint }) {
+        if (step === 'build') h.events.push({ type: 'user.message', data: { content: '/workloom:factory #42 --draft' } });
+        return { revision, endpoint, tree: revision, complete: true, scope: 'repository tree',
+          inventoryHash: byteHash(Buffer.from('fixture inventory')), blobs: [] };
+      },
+      async runValidation(_state, { suite }) {
+        if (step === 'address') return { ok: false, failedCommand: 'npm test', passed: ['git diff --check'], outputTail: 'Regression' };
+        return { ok: true, passed: suite.commands.map(({ label }) => label) };
+      },
+      async verifyWorktree(state) {
+        if (step === 'address' && state.activePhase === 'Address') {
+          h.events.push({ type: 'user.message', data: { content: '/workloom:factory #42 --draft' } });
+        }
+      },
+    });
+    h.hostRequest({ argumentless: true });
+    const result = await h.run(await h.start());
+    assert.equal(result.status, 'blocked');
+    assert.match(result.blocker, /stopped, replaced/);
+    assert.equal(h.state.checkoutWrites ?? 0, step === 'checkout' ? 0 : 1);
+    assert.equal(h.state.builds ?? 0, step === 'address' ? 1 : 0);
+    assert.equal(h.state.addresses ?? 0, 0);
+    assert.equal(h.state.pushCalls, 0);
+    assert.deepEqual(h.state.effects, []);
+  });
+});
+
+test('#370 itemless continuation checks authority before checkout Git writes', async (t) => {
+  for (const stop of [true, false]) await t.test(stop ? 'stopped before fetch' : 'retained intent', async () => {
+    const gitWrites = [];
+    let h;
+    let originReads = 0;
+    const { ensureWorktree } = createReality({ repository: 'octo/demo', actor: 'alice',
+      repoDir: fileURLToPath(new URL('../', import.meta.url)),
+      async exec(file, args) {
+        assert.equal(file, 'git');
+        const command = args[1];
+        if (command === 'remote') {
+          if (++originReads === 2 && stop) h.events.push({ type: 'user.message', data: { content: 'Stop this run' } });
+          return { stdout: `${PUBLIC_ROOT}.git\n` };
+        }
+        if (command === 'fetch' || command === 'worktree') gitWrites.push(command);
+        assert.ok(['rev-parse', 'for-each-ref', 'fetch', 'worktree'].includes(command), args.join(' '));
+        return { stdout: '' };
+      },
+    });
+    h = deliveryHarness({ endpoint: 'draft', realityAdapter: () => ({ ensureWorktree }) });
+    h.hostRequest({ argumentless: true });
+    await h.seedItemless();
+    const admitted = await h.start();
+    const { admission, repairItem } = h.runs.get(admitted.runId).args;
+    assert.equal(admission.attempt, 2);
+    assert.equal(repairItem, undefined);
+    const result = await h.run(admitted);
+    assert.equal(originReads, 2);
+    assert.deepEqual(gitWrites, stop ? [] : ['fetch', 'worktree']);
+    assert.equal(h.state.builds ?? 0, stop ? 0 : 1);
+    assert.equal(result.status, stop ? 'blocked' : 'verified-draft', result.blocker);
+    if (stop) assert.match(result.blocker, /stopped, replaced/);
+    assert.deepEqual(h.state.effects, []);
+  });
+});
+
+test('#370 unprepared review rechecks authority after the existing-review lookup', async (t) => {
+  for (const itemless of [false, true]) {
+    for (const stop of [true, false]) await t.test(`${itemless ? 'itemless' : 'legacy item'}, ${stop ? 'stopped' : 'current'}`, async () => {
+      const lookup = Promise.withResolvers(), release = Promise.withResolvers();
+      const posts = [];
+      const endpoint = 'repos/octo/demo/pulls/101/reviews';
+      const { postReviewIdempotent, verifyPublication } = createReality({ repository: 'octo/demo', actor: 'alice',
+        async exec(file, args, { input }) {
+          assert.equal(file, 'gh');
+          const reply = (value) => ({ stdout: JSON.stringify(value) });
+          if (args.includes(`${endpoint}?per_page=100`)) {
+            assert.equal(args[args.indexOf('--method') + 1], 'GET');
+            lookup.resolve();
+            await release.promise;
+            return reply([posts]);
+          }
+          if (args.includes(endpoint)) {
+            assert.equal(args[args.indexOf('--method') + 1], 'POST');
+            const review = JSON.parse(input);
+            assert.equal(review.event, 'COMMENT');
+            const posted = { id: 17, commit_id: review.commit_id, body: review.body, state: 'COMMENTED',
+              user: { login: 'alice' }, html_url: `${PUBLIC_ROOT}/pull/101#pullrequestreview-17` };
+            posts.push(posted);
+            return reply(posted);
+          }
+          assert.ok(args.includes(`${endpoint}/17`), args.join(' '));
+          return reply(posts[0]);
+        },
+      });
+      const h = deliveryHarness({ endpoint: 'draft', realityAdapter: ({ verifyPublication: verifyOtherPublication }) => ({
+        postReviewIdempotent,
+        verifyPublication: (params) => params.kind === 'review' ? verifyPublication(params) : verifyOtherPublication(params),
+      }) });
+      h.hostRequest({ argumentless: true });
+      if (itemless) await h.seedItemless();
+      const running = h.run(await h.start());
+      assert.equal(await Promise.race([lookup.promise, running]), undefined, 'workflow reached real review lookup');
+      if (stop) h.events.push({ type: 'user.message', data: { content: 'Stop this run' } });
+      release.resolve();
+      const result = await running;
+      assert.equal(posts.length, stop ? 0 : 1);
+      assert.equal(result.status, stop ? 'blocked' : 'verified-draft', result.blocker);
+      if (stop) assert.match(result.blocker, /stopped, replaced/);
+      else assert.equal(posts[0].commit_id, HEAD_SHA_1);
+      assert.deepEqual(h.state.effects, []);
+    });
+  }
+});
 
 function dependencyBatchFixture(t, selection, options = {}) {
   const workspace = join(process.cwd(), `.factory-batch-fixture-${randomUUID()}`);
@@ -6166,7 +6454,9 @@ test('v2 delivery observes live authority and reruns the gate after ready withou
     ['revoked after ready', (h) => { h.state.onAuthorityRead = (op) => { if (op === 'merge') h.events.push({
       type: 'user.message', data: { content: 'Stop this run', isAutopilotContinuation: false },
     }); }; }, ['ready'], /no longer verifiably current/],
-    ['native stop at pre-ready', (h) => { h.state.onAuthorityRead = () => { h.runs.values().next().value.status = 'cancelled'; }; }, [], /stopped/],
+    ['native stop at pre-ready', (h) => { h.state.onAuthorityRead = (op) => {
+      if (op === 'ready') h.runs.values().next().value.status = 'cancelled';
+    }; }, [], /stopped/],
     ['expired host consent after ready', (h) => { h.state.onAuthorityRead = (op) => {
       if (op === 'merge') h.events.splice(0, h.events.length);
     }; }, ['ready'], /No matching host-verified/],
@@ -6299,7 +6589,7 @@ test('#241 a reload continues the validated #238 draft at Review with the origin
         } });
       const full = ['durable', 'moved-base'].includes(authorityKind);
       const text = 'octo/demo#232 --runner --v2 --draft';
-      const events = [{ id: 'original', type: 'skill.invoked', data: {
+      const events = [{ id: 'original', type: 'skill.invoked', ...(full && { timestamp: '2026-12-13T14:00:00Z' }), data: {
         trigger: 'user-invoked', name: 'factory', pluginName: 'workloom', ...(full && { arguments: text }),
       } }, ...(full ? [] : [{ id: 'original-command', type: 'user.message', timestamp: '2026-12-13T14:00:00Z',
         data: { content: `/workloom:factory ${text}` } }])];
@@ -6311,14 +6601,16 @@ test('#241 a reload continues the validated #238 draft at Review with the origin
           return forms.length === 1 ? { action: 'accept', content: { decision: 'start' } } :
             authorityKind === 'declined' ? { action: 'decline' } : { action: 'accept', content: { decision: 'confirm' } };
         } } });
-      const reopen = () => {
+      const reopen = (historical = false) => {
         const journal = fx.reopenJournal();
         const authority = createV2RequestAuthority(journal, { now: () => Date.parse('2026-12-13T14:00:01Z') });
-        const controller = createController({ journal, session, v2RequestObserver: authority.observe, v2RenewRequest: authority.renew,
+        const observer = historical ? historicalConfirmation(journal, session, 'original', text) : authority.observe;
+        const controller = createController({ journal, session, v2RequestObserver: observer, v2RenewRequest: authority.renew,
           v2RealityFactory: fx.realityFactory, v2BoundedPlan: false });
         return (args) => controller(args, { sessionId: session.sessionId });
       };
-      const start = await reopen()({ action: 'start', engine: 'v2', scope, maxIterations: 3, reviewTopology: 'separate', publishPlan: true });
+      if (!full) forms.push('Historical start confirmation from the prior runner');
+      const start = await reopen(!full)({ action: 'start', engine: 'v2', scope, maxIterations: 3, reviewTopology: 'separate', publishPlan: true });
       const before = await fx.run(start, (_prompt, { label }) => {
         assert.match(label, /^v2:build:/);
         return buildHead(fx.state);
@@ -6572,10 +6864,16 @@ test('#241/#345 provider readiness finds exact interrupted attempts despite stal
     states.set(issue, state);
     const text = `octo/demo#${issue} --runner --v2 --${endpoint}`;
     const root = { trigger: 'user-invoked', name: 'factory', pluginName: 'workloom' };
-    events.push({ id: `original-${issue}`, type: 'skill.invoked', data: { ...root, ...(!fault.nativeConsent && { arguments: text }) } });
+    events.push({ id: `original-${issue}`, type: 'skill.invoked', ...(!fault.nativeConsent && { timestamp: new Date().toISOString() }),
+      data: { ...root, ...(!fault.nativeConsent && { arguments: text }) } });
     if (fault.nativeConsent) events.push({ id: `command-${issue}`, type: 'user.message', timestamp: new Date().toISOString(),
       data: { content: `/workloom:factory ${text}` } });
-    const admitted = await initial.call({ action: 'start', engine: 'v2', scope, maxIterations: 3 });
+    const args = { action: 'start', engine: 'v2', scope, maxIterations: 3 };
+    if (fault.nativeConsent) forms++;
+    const admitted = fault.nativeConsent ? await createController({ session, journal: initial.journal,
+      v2RequestObserver: historicalConfirmation(initial.journal, session, `original-${issue}`, text),
+      v2RealityFactory: ({ issue: number }) => ios.get(number),
+    })(args, { sessionId }) : await initial.call(args);
     assert.equal(admitted.nativeStatus, 'running', admitted.reason);
     const id = admitted.runId;
     const run = runs.get(id);
