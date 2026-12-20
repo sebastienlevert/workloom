@@ -39,6 +39,10 @@ class Node:
     start: int
     parent: object = None
     end: int = 0
+    open_end: int = 0
+    close_start: int = 0
+    duplicate_attrs: bool = False
+    self_closing: bool = False
     text: list = field(default_factory=list)
 
     def ancestors(self):
@@ -58,7 +62,7 @@ class Document(HTMLParser):
         self.lines = [0]
         for match in re.finditer("\n", source):
             self.lines.append(match.end())
-        self.nodes, self.stack, self.data = [], [], []
+        self.nodes, self.stack, self.data, self.unmatched_closings = [], [], [], []
         self.feed(source)
         self.close()
 
@@ -69,22 +73,27 @@ class Document(HTMLParser):
     def handle_starttag(self, tag, attrs):
         start = self.position()
         node = Node(tag, dict(attrs), start, self.stack[-1] if self.stack else None)
-        node.end = start + len(self.get_starttag_text())
+        node.end = node.open_end = start + len(self.get_starttag_text())
+        node.duplicate_attrs = len(node.attrs) != len(attrs)
         self.nodes.append(node)
         if tag not in VOID:
             self.stack.append(node)
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
+        self.nodes[-1].self_closing = True
         if tag not in VOID:
             self.stack.pop()
 
     def handle_endtag(self, tag):
         for index in range(len(self.stack) - 1, -1, -1):
             if self.stack[index].tag == tag:
+                self.stack[index].close_start = self.position()
                 self.stack[index].end = self.source.find(">", self.position()) + 1
                 del self.stack[index:]
                 break
+        else:
+            self.unmatched_closings.append(self.position())
 
     def handle_data(self, text):
         self.data.append((text, tuple(self.stack)))
@@ -126,10 +135,11 @@ def replace_node(source, identifier, content):
     return source[:node.start] + content + source[node.end:]
 
 
-def native_sections(source, preserve_tables=False):
+def native_sections(source):
     """Keep authored content/IDs while replacing legacy disclosure markup."""
     def can_normalize(node):
-        return not preserve_tables or not any(parent.tag == "table" for parent in node.ancestors())
+        return not any(parent.tag == "table" and any(
+            owner.attrs.get("id") == "terminology" for owner in parent.ancestors()) for parent in node.ancestors())
 
     document = Document(source)
     for node in sorted((node for node in document.nodes
@@ -266,6 +276,11 @@ def family_shell(source, layout, contract):
     return source.replace("</head>", layout_style(layout) + "</head>", 1)
 
 
+def glossary_style():
+    css = (BASE / "assets" / "glossary.css").read_text(encoding="utf-8")
+    return f'<style id="paper-glossary-style">\n{css}\n</style>'
+
+
 def restyle(source, layout):
     """Patch known presentation boundaries without reserializing a saved paper."""
     document = Document(source)
@@ -354,8 +369,15 @@ def restyle(source, layout):
         closing(heading)
         if any(node.attrs.get("class") == "paper-family-copy" for node in document.nodes if node.parent is section):
             raise ValueError(problem)
-    if layout == current:
+    glossary_patches = glossary_section(document, main, normalize_legacy=True)
+    if layout == current and not glossary_patches:
         return source
+    if layout == current:
+        patches = []
+    patches.extend(glossary_patches)
+    if not document.by_id("paper-glossary-style"):
+        offset = closing(head)
+        patches.append((offset, offset, glossary_style()))
     for start, end, value in sorted(patches, reverse=True):
         source = source[:start] + value + source[end:]
     return source
@@ -448,6 +470,9 @@ h1,h2,h3,h4{font-family:var(--paper-heading-font)}
     story = '<style id="paper-product-story-style">\n' + (BASE / "assets" / "product-story.css").read_text(encoding="utf-8") + "\n</style>"
     node = Document(source).by_id("paper-product-story-style")
     source = source[:node.start] + story + source[node.end:] if node else source.replace("</head>", story + "</head>", 1)
+    node = Document(source).by_id("paper-glossary-style")
+    style = glossary_style()
+    source = source[:node.start] + style + source[node.end:] if node else source.replace("</head>", style + "</head>", 1)
     contract = json_script(source, "paper-template-contract")
     contract["themeRule"] = definitions["rule"]
     contract["criticalRules"].update({"readerPersona": False, "nativeSubsections": True, "footer": False})
@@ -499,6 +524,187 @@ def remote_css(value):
         for match in re.finditer(r"url\(([^)]*)\)", value, re.I))
 
 
+GLOSSARY_HEADER = '<thead><tr><th scope="col">Term</th><th scope="col">Definition</th></tr></thead>'
+TABLE_TAGS = {"table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td", "colgroup", "col"}
+TABLE_DISPLAY = {"table": "table", "caption": "table-caption", "thead": "table-header-group",
+                 "tbody": "table-row-group", "tr": "table-row", "td": "table-cell", "th": "table-cell"}
+TABLE_ROLES = {"table": "table", "thead": "rowgroup", "tbody": "rowgroup", "tr": "row",
+               "th": "columnheader", "td": "cell"}
+INACTIVE_GLOSSARY_TAGS = {"datalist", "defs", "details", "dialog", "noscript", "script", "style", "template", "title"}
+
+
+def glossary_error(message):
+    return ValueError(f"Glossary (#terminology): {message}")
+
+
+def glossary_hidden(node):
+    style = re.sub(r"/\*.*?\*/", "", node.attrs.get("style") or "", flags=re.S)
+    return (node.tag in INACTIVE_GLOSSARY_TAGS
+            or any(attr in node.attrs for attr in ("hidden", "inert"))
+            or (node.attrs.get("aria-hidden") or "").strip().lower() == "true"
+            or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)"
+                         r"|content-visibility\s*:\s*hidden|opacity\s*:\s*(?:0+(?:\.0*)?|\.0+)%?)"
+                         r"\s*(?:!important\s*)?(?:;|$)", style, re.I))
+
+
+def glossary_text(document, node, ignore_permalink=False):
+    return "".join(text for text, stack in document.data if any(parent is node for parent in stack)
+                   and not any(glossary_hidden(parent) or (ignore_permalink and parent.tag == "a"
+                               and "heading-anchor" in (parent.attrs.get("class") or "").split())
+                               for parent in stack)).strip()
+
+
+def glossary_fragment(source, normalize_legacy=False):
+    """Validate a Glossary fragment, returning the exact source unless migrating legacy pairs."""
+    document = Document(source)
+
+    def children(parent):
+        return [node for node in document.nodes if node.parent is parent]
+
+    def require_no_stray_text(parent):
+        if any((stack[-1] if stack else None) is parent and text.strip() for text, stack in document.data):
+            raise glossary_error("Move loose text into a Term or Definition cell.")
+
+    def require_visible(node):
+        if glossary_hidden(node):
+            raise glossary_error("Keep the table, headers, rows and both cells visible; remove hiding attributes or styles.")
+
+    def require_cell_content(node):
+        require_visible(node)
+        if not any(char.isprintable() and not char.isspace() for char in glossary_text(document, node)):
+            raise glossary_error("Give each Term and Definition cell visible, nonempty text.")
+
+    if document.unmatched_closings or any(
+        node.duplicate_attrs or (node.tag not in VOID and not node.close_start
+                                 and not (node.self_closing and (node.tag == "svg" or any(
+                                     parent.tag == "svg" for parent in node.ancestors()))))
+        for node in document.nodes
+    ):
+        raise glossary_error("Fix malformed markup: balance explicit tags and remove duplicate attributes.")
+    if any(node.tag in {"plaintext", "xmp", "noembed", "noframes", "select", "textarea"} for node in document.nodes):
+        raise glossary_error("Use ordinary text markup, not raw-text elements or form controls.")
+    try:
+        slot_guard(source)
+    except ValueError as error:
+        raise glossary_error(str(error)) from error
+    require_no_stray_text(None)
+    roots = children(None)
+    if [node.tag for node in roots] != ["table"]:
+        if not normalize_legacy or any(node.tag == "table" for node in roots):
+            raise glossary_error("Use one native table with a Term and Definition header and body rows, without extra content.")
+        if not roots:
+            raise glossary_error("Supply one table or complete legacy term/definition pairs.")
+        wrapper = roots[0] if [node.tag for node in roots] == ["dl"] else None
+        if wrapper:
+            require_visible(wrapper)
+            require_no_stray_text(wrapper)
+        pairs = children(wrapper) if wrapper else roots
+        expected = ["dt", "dd"] if wrapper or (pairs and pairs[0].tag == "dt") else ["p", "blockquote"]
+        if not pairs or len(pairs) % 2 or [node.tag for node in pairs] != expected * (len(pairs) // 2):
+            raise glossary_error("Supply one table or ordered dt/dd or paragraph/blockquote term/definition pairs.")
+        for node in pairs:
+            require_cell_content(node)
+
+        def opening(node, tag):
+            return f"<{tag}" + source[node.start + len(node.tag) + 1:node.open_end]
+
+        def retag(node, tag):
+            # Keep attribute spelling, IDs, inner markup, and entity spellings as authored.
+            return opening(node, tag) + source[node.open_end:node.close_start] + f"</{tag}>"
+
+        body = [opening(wrapper, "tbody") if wrapper else "<tbody>"]
+        cursor = wrapper.open_end if wrapper else 0
+        for term, definition in zip(pairs[::2], pairs[1::2]):
+            body.extend((source[cursor:term.start], "<tr>", retag(term, "td"),
+                         source[term.end:definition.start], retag(definition, "td"), "</tr>"))
+            cursor = definition.end
+        end = wrapper.close_start if wrapper else len(source)
+        migrated = f"<table>{GLOSSARY_HEADER}{''.join(body)}{source[cursor:end]}</tbody></table>"
+        if wrapper:
+            migrated = source[:wrapper.start] + migrated + source[wrapper.end:]
+        return glossary_fragment(migrated)
+
+    table = roots[0]
+    parts = children(table)
+    caption = parts[:1] if parts and parts[0].tag == "caption" else []
+    groups = parts[len(caption):]
+    if len(groups) < 2 or groups[0].tag != "thead" or any(group.tag != "tbody" for group in groups[1:]):
+        raise glossary_error("Use one thead followed by one or more tbody groups (after an optional caption).")
+    structure = [table, *caption, *groups]
+    require_no_stray_text(table)
+    for group in groups:
+        require_no_stray_text(group)
+        rows = children(group)
+        if (not rows or any(row.tag != "tr" for row in rows) or (group.tag == "thead" and len(rows) != 1)):
+            raise glossary_error("Use one header row in thead and at least one entry row per tbody.")
+        structure.extend(rows)
+        for row in rows:
+            require_no_stray_text(row)
+            cells = children(row)
+            header = group.tag == "thead"
+            allowed = ({"th"}, {"th"}) if header else ({"td", "th"}, {"td"})
+            if len(cells) != 2 or any(cell.tag not in tags for cell, tags in zip(cells, allowed)):
+                raise glossary_error("Use exactly two cells per row: Term and Definition.")
+            if header and [glossary_text(document, cell) for cell in cells] != ["Term", "Definition"]:
+                raise glossary_error("Keep both column headers visible and label them Term and Definition, in that order.")
+            for cell in cells:
+                scope = "col" if header else "row"
+                if cell.tag == "th" and cell.attrs.get("scope", scope) != scope:
+                    raise glossary_error(f'Set the header cell scope to "{scope}" or omit it.')
+                if any((cell.attrs.get(attr, "1") or "").strip() != "1" for attr in ("rowspan", "colspan")):
+                    raise glossary_error("Remove merged cells; each entry needs separate Term and Definition cells.")
+                require_cell_content(cell)
+            structure.extend(cells)
+    if {node.start for node in document.nodes if node.tag in TABLE_TAGS} != {node.start for node in structure}:
+        raise glossary_error("Remove nested tables and misplaced table elements.")
+    for node in structure:
+        require_visible(node)
+        for display in re.findall(r"(?:^|;)\s*display\s*:\s*([-\w]+)",
+                                  re.sub(r"/\*.*?\*/", "", node.attrs.get("style") or "", flags=re.S), re.I):
+            if display.lower() != TABLE_DISPLAY[node.tag]:
+                raise glossary_error("Do not override native table display on the table or its cells.")
+        role = "rowheader" if node.tag == "th" and node.parent.parent.tag == "tbody" else TABLE_ROLES.get(node.tag)
+        if "role" in node.attrs and node.attrs["role"] != role:
+            raise glossary_error("Remove roles that override native table semantics.")
+    return source
+
+
+def glossary_section(document, main, normalize_legacy=False):
+    sections = [node for node in document.nodes if node.attrs.get("id") == "terminology"]
+    if len(sections) != 1 or sections[0] is main or not sections[0].inside(main):
+        raise glossary_error("Keep one #terminology section inside the paper.")
+    section = sections[0]
+    if any(glossary_hidden(node) for node in [section, *section.ancestors()]):
+        raise glossary_error("Keep the section and its ancestors visible.")
+    if section.tag not in {"div", "section"} or not section.close_start or section.duplicate_attrs:
+        raise glossary_error("Use a well-formed div or section for #terminology.")
+    if any(node.tag not in {"article", "aside", "div", "section"} for node in section.ancestors() if node is not main and node.inside(main)):
+        raise glossary_error("Place the section in ordinary paper content, not inside inline or table markup.")
+    children = [node for node in document.nodes if node.parent is section]
+    if not children or children[0].tag != "h3" or children[0].attrs.get("id") != "terminology-heading":
+        raise glossary_error('Start with an h3 titled "Glossary" at #terminology-heading.')
+    heading = children[0]
+    if (not heading.close_start or heading.duplicate_attrs
+            or re.sub(r"<!--.*?-->", "", document.source[section.open_end:heading.start], flags=re.S).strip()):
+        raise glossary_error("Keep a well-formed heading and move loose text into the table.")
+    title = glossary_text(document, heading, ignore_permalink=True)
+    patches = []
+    if title == "Terminology" and normalize_legacy:
+        contents = document.source[heading.open_end:heading.close_start]
+        renamed, changed = re.subn(r"^(\s*)Terminology(?=\s|<|$)", r"\1Glossary", contents)
+        if changed != 1:
+            raise glossary_error('Change the legacy heading to "Glossary" while retaining #terminology-heading.')
+        renamed = renamed.replace('aria-label="Link to Terminology"', 'aria-label="Link to Glossary"')
+        patches.append((heading.open_end, heading.close_start, renamed))
+    elif title != "Glossary":
+        raise glossary_error('Title the section "Glossary" and keep #terminology-heading.')
+    fragment = document.source[heading.end:section.close_start]
+    normalized = glossary_fragment(fragment, normalize_legacy)
+    if normalized != fragment:
+        patches.append((heading.end, section.close_start, normalized))
+    return patches
+
+
 def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
     selected = paper_type(identifier)
     if not selected:
@@ -523,7 +729,8 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
         "SIDEBAR_NOTE": selected["goal"],
         "FOOTER_HTML": "",
         "HERO_TITLE_HTML": "",
-        "TERMINOLOGY_HTML": "<dl><dt>[Author: Actual term]</dt><dd>[Author: Definition, distinction and material limit]</dd></dl>",
+        "TERMINOLOGY_HTML": f"<table>{GLOSSARY_HEADER}<tbody><tr><td>[Author: Actual term]</td>"
+                            "<td>[Author: Definition, distinction and material limit]</td></tr></tbody></table>",
     }
     topics = {item["id"]: item for kind in ("required", "recommended", "conditional") for item in selected[kind]}
     for index, group in enumerate(selected["mainSections"], 1):
@@ -546,8 +753,9 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
     if not fields["HERO_TITLE_HTML"]:
         fields["HERO_TITLE_HTML"] = html.escape(fields["TITLE"], quote=True)
     for key, value in fields.items():
-        if kinds[key] == "html":
+        if kinds[key] == "html" and key != "TERMINOLOGY_HTML":
             slot_guard(value)
+    fields["TERMINOLOGY_HTML"] = glossary_fragment(fields["TERMINOLOGY_HTML"], normalize_legacy=True)
     if any(node.tag not in {"span", "em", "strong", "code", "br", "small", "sup", "sub", "b", "i"}
            for node in Document(fields["HERO_TITLE_HTML"]).nodes):
         raise ValueError("HERO_TITLE_HTML accepts inline title formatting only.")
@@ -562,7 +770,8 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
         raise ValueError("The source template must declare main#paper.")
     groups = []
     for index in range(1, 6):
-        terms = '<div class="paper-terminology" id="terminology"><h3>Terminology</h3>{{TERMINOLOGY_HTML}}</div>' if index == 1 else ""
+        terms = ('<div class="paper-terminology" id="terminology"><h3 id="terminology-heading">Glossary</h3>'
+                 '{{TERMINOLOGY_HTML}}</div>') if index == 1 else ""
         content = f'{{{{SECTION_{index}_HTML}}}}{terms}'
         groups.append(f'<section id="paper-section-{index}"><h2>{{{{SECTION_{index}_HEADING}}}}</h2>{content}</section>')
     sections = [node for node in document.nodes if node.tag == "section" and node.parent is main]
@@ -581,6 +790,8 @@ def scaffold(identifier, overrides=None, palette="azure", layout="enriched"):
     source = re.sub(r'(<html\b[^>]*>)', lambda match: re.sub(
         r'(data-(?:default-)?palette=")[^"]*', lambda attr: attr[1] + palette, match[1]), source, count=1)
     source = source.replace("</head>", f'<meta name="paper-type" content="{identifier}"></head>', 1)
+    document = Document(source)
+    glossary_section(document, document.by_id("paper"))
     return native_sections(source)
 
 
@@ -627,13 +838,10 @@ def review(source, suffix=".html", receipt=None):
         issues.append("Every main section needs a useful overview.")
     if document.by_id("component-library") or any("data-template-library" in node.attrs for node in body):
         issues.append("Remove the optional authoring component library from the finished paper.")
-    terms = document.by_id("terminology")
-    definitions = [node for node in body if terms and node.inside(terms) and node.tag in {"dt", "dd"}]
-    if not terms or not terms.inside(main) or not any(node.tag == "dt" for node in definitions) or not any(node.tag == "dd" for node in definitions):
-        issues.append("Define actual terms in #terminology using dt/dd pairs.")
-    elif (sum(node.tag == "dt" for node in definitions) != sum(node.tag == "dd" for node in definitions)
-          or any(not "".join(node.text).strip() for node in definitions)):
-        issues.append("Each terminology entry needs a nonempty term and definition.")
+    try:
+        glossary_section(document, main)
+    except ValueError as error:
+        issues.append(str(error))
     if document.by_id("paper-reader-persona") or document.by_id("paper-palette") or document.by_id("paper-use-default"):
         issues.append("Remove reader persona/theme selectors and their reset controls; theme choice belongs to the author.")
     if any(node.tag in {"details", "summary"} or "data-reader-depth" in node.attrs for node in body):
