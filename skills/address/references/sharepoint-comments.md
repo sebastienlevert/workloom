@@ -15,12 +15,18 @@ the exact native schemas before making calls. Do not switch providers, use
 browser or shell network requests, or guess an endpoint or argument.
 
 1. Run helper `target`. Keep the original URL unchanged, including its query
-   and encoding. The helper produces the path from the full UTF-8 bytes:
+   and encoding. Exact sharing URLs include those on `onedrive.cloud.microsoft`.
+   The helper produces the path from the full UTF-8 bytes:
    unpadded base64url prefixed with `u!`. Fetch `/shares/{encodedSharingUrl}/driveItem`.
 2. Run `bind` with the native drive item. Verify the filename, `webUrl`,
    `siteUrl`, `sharepointIds.listId`, `sharepointIds.listItemId`, and file
    type. The current edit validator supports HTML only. Do not assume Word,
    Loop, folders, or an unknown MIME type are HTML because of the sharing link.
+   OneDrive site URLs use `https://onedrive.cloud.microsoft/{routingKey}`.
+   Keep the exact native site URL and filename. The sharing URL can use a
+   different origin because the native sharing lookup returns the bound drive
+   item. A `webUrl` on a different origin from `siteUrl` does not prove a
+   same-file site binding; stop rather than infer an alias between origins.
 3. Use `/sharepoint/get_site_key` with the bound `siteUrl`. Run `bind` with
    the returned site key and use its tuple for `/sharepoint/get_comments`.
    Use the **list item ID** as `itemId`, never the drive item ID.
@@ -29,7 +35,8 @@ browser or shell network requests, or guess an endpoint or argument.
    rerun `collect` with the whole chain before following another link. The
    helper accepts a native `get_comments` link with the full verified tuple
    or a REST comments link bound to the exact site/list/item, each with a
-   verifiable cursor. Do not compensate for an opaque or changed target by
+   verifiable cursor. For OneDrive REST links, keep the exact site routing
+   address. Do not compensate for an opaque or changed target by
    resupplying the original IDs. Stop on an unverifiable target, unexpected
    page, conflicting record, or repeated cursor. Do not edit with incomplete
    coverage, even if an exact ID appeared on an early page.

@@ -23,6 +23,7 @@ function https(value) {
 }
 
 const sharepointHost = (host) => /\.(sharepoint\.com|sharepoint\.us|sharepoint\.de|sharepoint\.cn)$/.test(host);
+const oneDriveCloudHost = (host) => host === 'onedrive.cloud.microsoft';
 
 export function target({ request }) {
   requireProof(request?.addressComments === true, 'An explicit request to address file comments is required');
@@ -33,14 +34,19 @@ export function target({ request }) {
   if (request.commentPermalink !== undefined) https(request.commentPermalink);
   const { sharingUrl } = request;
   const url = https(sharingUrl);
-  requireProof(sharepointHost(url.hostname) || ['1drv.ms', 'onedrive.live.com'].includes(url.hostname),
+  requireProof(sharepointHost(url.hostname) || oneDriveCloudHost(url.hostname) ||
+    ['1drv.ms', 'onedrive.live.com'].includes(url.hostname),
     'Expected a SharePoint or OneDrive sharing URL');
   const token = `u!${Buffer.from(sharingUrl, 'utf8').toString('base64url')}`;
   return { sharingUrl, driveItemPath: `/shares/${token}/driveItem` };
 }
 
 function filePath(url) {
-  try { return decodeURIComponent(url.pathname); } catch { throw new Error('Unverifiable file URL path'); }
+  let parts;
+  try { parts = url.pathname.split('/').map(decodeURIComponent); }
+  catch { throw new Error('Unverifiable file URL path'); }
+  requireProof(parts.every((part) => !/[\\/]/.test(part)), 'Unverifiable file URL path');
+  return parts.join('/');
 }
 
 export function bind({ request, driveItem, site }) {
@@ -57,7 +63,9 @@ export function bind({ request, driveItem, site }) {
   const verifiedSite = https(siteUrl);
   const sitePath = filePath(verifiedSite).replace(/\/$/, '');
   const documentPath = filePath(document);
-  requireProof(sharepointHost(verifiedSite.hostname) && !verifiedSite.search && !verifiedSite.hash &&
+  const supportedSite = sharepointHost(verifiedSite.hostname) ||
+    (oneDriveCloudHost(verifiedSite.hostname) && /^\/[^/]+$/.test(sitePath));
+  requireProof(supportedSite && !verifiedSite.search && !verifiedSite.hash &&
     document.origin === verifiedSite.origin && documentPath.startsWith(`${sitePath}/`) &&
     documentPath.split('/').at(-1) === name, 'File metadata does not bind to the verified site and filename');
   requireProof(!driveItem.folder && /\.html?$/i.test(name) && typeof file?.mimeType === 'string' &&
@@ -73,10 +81,13 @@ function verifyContinuation(nextLink, binding, request) {
   requireProof(exactString(nextLink), 'Broken comment continuation');
   // Only accept a native route with the full tuple or a site-bound REST comments link.
   const nativePath = '/sharepoint/get_comments';
-  const restPath = `${binding.siteUrl.replace(/\/$/, '')}/_api/web/lists(guid'${binding.listId}')/items(${binding.listItemId})/comments`;
+  const siteUrl = binding.siteUrl.replace(/\/$/, '');
+  const restPath = `${siteUrl}/_api/web/lists(guid'${binding.listId}')/items(${binding.listItemId})/comments`;
   const [route, query] = nextLink.split(/\?(.*)/s);
   const native = route === nativePath;
-  requireProof(native || route.toLowerCase() === restPath.toLowerCase(), 'Comment continuation does not bind to the same file');
+  const rest = route.toLowerCase() === restPath.toLowerCase() &&
+    (!oneDriveCloudHost(new URL(siteUrl).hostname) || route.startsWith(`${siteUrl}/`));
+  requireProof(native || rest, 'Comment continuation does not bind to the same file');
   requireProof(exactString(query) && !/[#?]/.test(query), 'Broken comment continuation');
   try { decodeURIComponent(query); } catch { throw new Error('Broken comment continuation'); }
   const parameters = new URLSearchParams(query);

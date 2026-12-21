@@ -36,6 +36,15 @@ function fixture() {
     ] };
 }
 
+function oneDriveFixture() {
+  const input = fixture();
+  const siteUrl = 'https://onedrive.cloud.microsoft/Fixture%2dRoutingKey';
+  input.request.sharingUrl = 'https://onedrive.cloud.microsoft/:u:/g/Résumé?keep=%2F%2b&n=Å#original';
+  input.driveItem.sharepointIds.siteUrl = siteUrl;
+  input.driveItem.webUrl = `${siteUrl}/Documents/Design%20brief.html?web=1`;
+  return input;
+}
+
 function invoke(op, input) {
   return spawnSync(process.execPath, [script], { input: JSON.stringify({ op, input }), encoding: 'utf8' });
 }
@@ -73,6 +82,45 @@ test('documented entry encodes exact UTF-8 bytes and binds reads to the SharePoi
   assert.deepEqual(run('bind', { ...input, site: undefined }).siteKeyRequest, { siteUrl });
   assert.deepEqual(run('bind', input).commentsRequest, { siteKey, listId, itemId: '42' });
   assert.notEqual(input.driveItem.id, '42');
+});
+
+test('OneDrive cloud sharing and site URLs retain exact bytes and bind the verified file', () => {
+  const input = oneDriveFixture();
+  const { sharingUrl } = input.request;
+  const { name, webUrl, sharepointIds: { siteUrl } } = input.driveItem;
+  assert.deepEqual(run('target', input), {
+    sharingUrl, driveItemPath: `/shares/u!${Buffer.from(sharingUrl).toString('base64url')}/driveItem`,
+  });
+  assert.deepEqual(run('bind', { ...input, site: undefined }).siteKeyRequest, { siteUrl });
+  const rest = `${siteUrl}/_api/web/lists(guid'${listId}')/items(42)/Comments?$skiptoken=second`;
+  input.pages[0].nextLink = input.pages[1].requestLink = rest;
+  input.request.commentPermalink = `${webUrl}&commentId=3`;
+  const { binding, comments, complete } = run('collect', input);
+  assert.deepEqual(binding, { sharingUrl, name, webUrl, siteUrl, listId, listItemId: '42' });
+  assert.equal(complete, true);
+  assert.deepEqual(comments.map(({ id }) => id), ['3']);
+  input.pages[0].nextLink = rest.replace('RoutingKey', 'routingkey');
+  fails('collect', input, /continuation does not bind to the same file/);
+});
+
+test('OneDrive rejects unverified host, routing path and filename matches', () => {
+  const input = oneDriveFixture();
+  const { webUrl, sharepointIds: { siteUrl } } = input.driveItem;
+  fails('target', {
+    request: { ...input.request, sharingUrl: input.request.sharingUrl.replace('.microsoft/', '.microsoft.example/') },
+  }, /sharing URL/);
+  for (const [site, document, pattern] of [
+    [siteUrl, webUrl.replace('onedrive.cloud.microsoft', 'fixture.sharepoint.com'), /verified site/],
+    [siteUrl.replace('onedrive.cloud.microsoft', 'fixture.sharepoint.com'), webUrl, /verified site/],
+    [siteUrl, webUrl.replace('RoutingKey/', 'OtherKey/'), /verified site/],
+    [siteUrl, webUrl.replace('RoutingKey/', 'RoutingKey%2F'), /file URL path/],
+    [siteUrl, webUrl.replace('Design%20brief', 'Different'), /filename/],
+    ['https://onedrive.cloud.microsoft', webUrl, /verified site/],
+  ]) {
+    input.driveItem.sharepointIds.siteUrl = site;
+    input.driveItem.webUrl = document;
+    fails('bind', input, pattern);
+  }
 });
 
 test('complete pagination precedes selection and grouping, including page-two IDs and same-file permalinks', () => {
