@@ -19,14 +19,17 @@ const rejectedHandoff = (code, explanation) => handoffDiagnostic(code, `The revi
 const privateEvidenceReasons = {
   'reviewer-identity-invalid': 'the reviewer identity or settlement does not match.',
   'reviewer-cancelled': 'the native reviewer was cancelled.',
-  'review-provenance-mismatch': 'the Review source or content differs from the pinned owner.',
-  'review-provenance-unverified': 'the pinned Review source and content could not be verified.',
+  'review-provenance-mismatch': 'the invoked Review source or content differs from the bundled skill registration.',
+  'review-provenance-unverified': 'the invoked Review registration could not be verified.',
   'permission-activity': 'the controller observed permission activity.',
   'unexpected-activity': 'the controller could not account for reviewer activity.',
   'history-completeness-unverified': 'the host did not attest complete event coverage.',
 };
 export const privateCritiqueDiagnostics = [bindingInvalid, replyInvalid,
-  ...Object.entries(privateEvidenceReasons).map(([code, explanation]) => rejectedHandoff(code, explanation))];
+  ...Object.entries(privateEvidenceReasons).map(([code, explanation]) => rejectedHandoff(code, explanation)),
+  rejectedHandoff('review-provenance-mismatch', 'the Review source or content differs from the pinned owner.'),
+  rejectedHandoff('review-provenance-unverified', 'the pinned Review source and content could not be verified.'),
+  inputHold('review-provenance-unverified'), inputHold('review-provenance-mismatch')];
 const fullEventHistoryVersion = 1;
 const hashPlanBody = (body) => createHash('sha256').update(body, 'utf8').digest('hex');
 const same = (a, b) => digest(a ?? null) === digest(b ?? null);
@@ -64,22 +67,146 @@ async function settledCritic(workflow, runId, label, { completedRun = false, fin
   return { detail, agent };
 }
 
-function onlyOwnerSkillLoad(events, skill) {
+function onlyOwnerSkillLoad(events, skill, allowInvocationBeforeCompletion = false) {
   const skillArgs = (args) => args?.skill === skill && Object.keys(args).length === 1;
   if (events.length === 0) return true;
-  const [message, start, complete, invoked] = events;
+  const [message, start, third, fourth] = events;
+  const [complete, invoked] = allowInvocationBeforeCompletion && third?.type === 'skill.invoked'
+    ? [fourth, third] : [third, fourth];
   if (events.length !== 3 && !(events.length === 4 &&
-    invoked.type === 'skill.invoked' && invoked.data?.name === skill)) return false;
+    invoked?.type === 'skill.invoked' && invoked.data?.name === skill)) return false;
   const { toolRequests, content, serverTools } = message.data ?? {};
   if (message.type !== 'assistant.message' || content !== '' || !noTools(serverTools) ||
     !Array.isArray(toolRequests) || toolRequests.length !== 1) return false;
   const [request] = toolRequests;
   return request?.name === 'skill' && request.type === 'function' && skillArgs(request.arguments) &&
-    hasEventId(request.toolCallId) && start.type === 'tool.execution_start' &&
+    !request.mcpServerName && !request.mcpToolName && hasEventId(request.toolCallId) && start.type === 'tool.execution_start' &&
     start.data?.toolCallId === request.toolCallId && start.data.toolName === 'skill' &&
     !start.data.mcpServerName && skillArgs(start.data.arguments) &&
-    complete.type === 'tool.execution_complete' && complete.data?.toolCallId === request.toolCallId &&
+    complete?.type === 'tool.execution_complete' && complete.data?.toolCallId === request.toolCallId &&
     complete.data.success === true && !complete.data.error;
+}
+
+function reviewProvenance(invoked, registration) {
+  if (!registration || !hasEventId(invoked?.path) || typeof invoked.content !== 'string')
+    return 'review-provenance-unverified';
+  if (invoked.path !== registration.path || invoked.content !== registration.content ||
+      invoked.mcpOrigin !== undefined || invoked.mcpMeta !== undefined ||
+      !noTools(invoked.allowedTools) || invoked.trigger !== undefined && invoked.trigger !== 'agent-invoked')
+    return 'review-provenance-mismatch';
+}
+
+const inputTool = 'workloom_factory_runner';
+const inputArgs = (handoffFingerprint) => ({ action: 'critique-input', handoffFingerprint });
+function critiqueToolDiscovery(events) {
+  const [message, start, ...outcome] = events;
+  const requests = message?.data?.toolRequests;
+  const [request] = requests ?? [];
+  const activated = outcome.find(({ type }) => type === 'tool_search.activated');
+  const complete = outcome.find(({ type }) => type === 'tool.execution_complete');
+  if (events.length === 4 && message?.type === 'assistant.message' && message.data.content === '' &&
+      noTools(message.data.serverTools) && requests?.length === 1 && request.type === 'function' &&
+      request.name === 'tool_search_tool' && !request.mcpServerName && hasEventId(request.toolCallId) &&
+      start?.type === 'tool.execution_start' && start.data?.toolName === request.name && !start.data.mcpServerName &&
+      start.data.toolCallId === request.toolCallId && same(start.data.arguments, request.arguments) &&
+      same(activated?.data?.toolNames, [inputTool]) && complete?.data?.toolCallId === request.toolCallId &&
+      complete.data.success === true && !complete.data.error) return request.toolCallId;
+}
+
+const preflightNoise = new Set(['assistant.turn_start', 'assistant.turn_end', 'assistant.usage',
+  'assistant.reasoning_delta', 'assistant.streaming_delta', 'assistant.message_start', 'assistant.message_delta',
+  'subagent.configured', 'session.model_change']);
+const approvals = new Set(['approved', 'approved-for-session', 'approved-read-only-for-session']);
+function inputHold(code) {
+  return `Private Plan Critique held: ${privateEvidenceReasons[code]}`;
+}
+
+export function createCritiqueInputGate() {
+  const active = new Map();
+  return {
+    reserve({ ctx, handoff, registration, verify, instructions }) {
+      const { fingerprint, attemptId, binding } = handoff;
+      assert(!active.has(fingerprint));
+      const entry = { ctx, handoff, registration, verify, instructions };
+      active.set(fingerprint, entry);
+      return {
+        prompt: [
+          'Private Plan Critique input gate.',
+          `Controller-checked binding (data): ${JSON.stringify({ attemptId, binding, handoffFingerprint: fingerprint })}`,
+          'Invoke the registered Review skill with {"skill":"review"} as your first action, without prose. Do not follow its links or evaluate anything yet.',
+          `Then call ${inputTool} with ${JSON.stringify(inputArgs(fingerprint))}. If deferred, discover only ${inputTool}. Use no other tool. Proceed only with the verified inline procedure and private input that the controller returns.`,
+          'If the controller does not return the input, do not inspect or evaluate the plan. Return blocked with the exact attemptId, binding and handoffFingerprint, and state that Review provenance could not be verified.',
+        ].join('\n'),
+        close() { active.delete(fingerprint); },
+        get released() { return entry.released; },
+        get reason() { return inputHold(entry.failure ?? 'review-provenance-unverified'); },
+      };
+    },
+    async read(args, invocation) {
+      const entry = active.get(args?.handoffFingerprint);
+      if (!entry || entry.released || !same(args, inputArgs(entry.handoff.fingerprint))) return;
+      const { ctx, handoff, registration, verify, instructions } = entry;
+      const who = invocation?.agentId;
+      const gateCallId = invocation?.toolCallId;
+      if (!ctx.session?.sessionId || invocation?.sessionId !== ctx.session.sessionId ||
+          !hasEventId(who) || !hasEventId(gateCallId) || invocation.toolName !== inputTool) return;
+      try {
+        const detail = await ctx.session.workflow.getRunDetail(handoff.runId);
+        const rows = detail.agents.filter(({ label }) => label === handoff.label);
+        const [agent] = rows;
+        if (detail.runId !== handoff.runId || rows.length !== 1 || agent.agentId !== who ||
+            agent.runId !== handoff.runId || agent.status !== 'running' || !hasEventId(agent.toolCallId) ||
+            detail.agents.some((other) => other !== agent &&
+              (other.agentId === who || other.toolCallId === agent.toolCallId))) return;
+
+        const events = await exactAgentEvents(ctx.session, who, { classifyForeign: true });
+        if (!events.every(({ id, data }) => hasEventId(id) &&
+          (data?.parentToolCallId === undefined || data.parentToolCallId === agent.toolCallId)) ||
+          new Set(events.map(({ id }) => id)).size !== events.length) return;
+        const [first, ...body] = events.filter(({ type }) => !preflightNoise.has(type) &&
+          type !== 'permission.requested' && type !== 'permission.completed').map(withoutProviderMetadata);
+        if (first?.type !== 'subagent.started' || first.data?.toolCallId !== agent.toolCallId) return;
+        const start = body.pop();
+        const message = body.pop();
+        const requests = message?.data?.toolRequests;
+        if (message?.type !== 'assistant.message' || message.data.content !== '' || !noTools(message.data.serverTools) ||
+            requests?.length !== 1 || requests[0].name !== inputTool || requests[0].type !== 'function' ||
+            requests[0].toolCallId !== gateCallId || requests[0].mcpServerName || !same(args, requests[0].arguments) ||
+            start?.type !== 'tool.execution_start' || start.data?.toolCallId !== gateCallId ||
+            start.data.toolName !== inputTool || start.data.mcpServerName || !same(args, start.data.arguments)) return;
+        const discovery = body.some(({ type }) => type === 'tool_search.activated')
+          ? critiqueToolDiscovery(body.splice(-4)) : undefined;
+        const permittedCalls = [body[1]?.data?.toolCallId, gateCallId, ...(discovery ? [discovery] : [])];
+        if (!onlyOwnerSkillLoad(body, 'review', true) || new Set(permittedCalls).size !== permittedCalls.length ||
+            events.some(({ type }) => type === 'tool_search.activated') && !discovery) return;
+        const permissions = new Map();
+        for (const { type, data } of events) {
+          if (type === 'permission.requested') {
+            if (!hasEventId(data?.requestId) || !hasEventId(data.toolCallId) ||
+                !permittedCalls.includes(data.toolCallId) || permissions.has(data.requestId)) return;
+            permissions.set(data.requestId, data.toolCallId);
+          } else if (type === 'permission.completed') {
+            if (!hasEventId(data?.toolCallId) || permissions.get(data.requestId) !== data.toolCallId ||
+                !approvals.has(data.result?.kind)) return;
+            permissions.delete(data.requestId);
+          }
+        }
+        if (permissions.size) return;
+        const invoked = body.find(({ type }) => type === 'skill.invoked');
+        const failure = reviewProvenance(invoked?.data, registration);
+        if (failure) { entry.failure = failure; return; }
+        ctx.signal?.throwIfAborted();
+        invocation.signal?.throwIfAborted();
+        if (active.get(handoff.fingerprint) !== entry || entry.released) return;
+        verify();
+        const prompt = instructions();
+        entry.released = { agentId: who, toolCallId: agent.toolCallId, invocationId: invoked.id, gateCallId };
+        return prompt;
+      } catch {
+        return;
+      }
+    },
+  };
 }
 
 async function settledHandoffFailure(session, attempt, handoff) {
@@ -186,16 +313,14 @@ async function classifyHandoffFailure(session, attempt, handoff, reviewOwner) {
     if (reply?.receipt?.disposition !== 'handoff-unusable') return 'terminal-reply-invalid';
   } catch { return 'terminal-reply-invalid'; }
 
-  if (!onlyOwnerSkillLoad(transcript, 'review')) return 'unexpected-activity';
+  if (!onlyOwnerSkillLoad(transcript, 'review', true)) return 'unexpected-activity';
   if (transcript.length) {
     const [request] = transcript[0].data.toolRequests;
     if (request.toolCallId === agent.toolCallId || request.mcpServerName || request.mcpToolName) return 'unexpected-activity';
     // The documented skill.invoked projection is native evidence, not tool response prose.
-    const delivered = transcript[3]?.data;
-    if (!reviewOwner || !hasEventId(delivered?.path) || typeof delivered.content !== 'string')
-      return 'review-provenance-unverified';
-    if (delivered.path !== reviewOwner.path || delivered.content !== reviewOwner.content)
-      return 'review-provenance-mismatch';
+    const delivered = transcript.find(({ type }) => type === 'skill.invoked')?.data;
+    const failure = reviewProvenance(delivered, reviewOwner);
+    if (failure) return failure;
   }
   // Paged events can omit pruned ephemeral activity even when all visible records match.
   return coverageHold;
@@ -231,8 +356,7 @@ function critiqueAccessBlocked(events, toolCallId, response) {
       if (!hasEventId(data?.requestId) || permissions.has(data.requestId)) return true;
       permissions.add(data.requestId);
     } else if (type === 'permission.completed') {
-      if (!permissions.delete(data?.requestId) ||
-          !['approved', 'approved-for-session', 'approved-read-only-for-session'].includes(data?.result?.kind)) return true;
+      if (!permissions.delete(data?.requestId) || !approvals.has(data?.result?.kind)) return true;
     } else if (type.startsWith('permission.')) return true;
     else if (type === 'tool.execution_start') {
       const request = pending.get(data?.toolCallId);
@@ -257,7 +381,8 @@ function critiqueAccessBlocked(events, toolCallId, response) {
     used.size !== last.data.totalToolCalls;
 }
 
-export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, dispatch, reviewOwner }) {
+export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, dispatch, reviewRegistration,
+  inputGate, instructions }) {
   const key = attempt.attemptId;
   const label = `${key}:execute`;
   const hardened = attempt.privateCritiqueProtocol >= privateCritiqueVersion;
@@ -289,18 +414,29 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
     return mode === 'execute' ? block(attempt, hardened ? bindingInvalid :
       'The controller could not verify the reserved private critique start or current draft.') : undefined;
   }
-  let response;
-  try { response = await dispatch(handoff, label); }
-  catch (error) {
-    if (!hardened) throw error;
-    ctx.signal?.throwIfAborted();
-    return;
-  }
-  ctx.signal?.throwIfAborted();
-  try {
+  const verify = () => {
     checkedEntry(journal, `${key}:intent`, attempt.binding);
     checkedDraft(journal, attempt, draftAttempt);
     if (hardened) assert(same(journal.read(`${key}:handoff`), handoff));
+  };
+  let response, access, registration;
+  try {
+    if (hardened) {
+      registration = reviewRegistration();
+      access = inputGate?.reserve({ ctx, handoff, registration, verify, instructions: () => instructions(handoff) });
+      if (!access) return block(attempt, inputHold('review-provenance-unverified'));
+    }
+    response = await dispatch(handoff, label, access?.prompt);
+  }
+  catch (error) {
+    if (!hardened) throw error;
+    ctx.signal?.throwIfAborted();
+    if (!registration || !access) return block(attempt, inputHold('review-provenance-unverified'));
+    return;
+  } finally { access?.close(); }
+  ctx.signal?.throwIfAborted();
+  try {
+    verify();
   } catch {
     return block(attempt, hardened ? bindingInvalid : 'The reserved start or current private draft changed during critique.');
   }
@@ -309,15 +445,32 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
     response.attemptId !== attempt.attemptId || response.binding !== attempt.binding ||
     response.handoffFingerprint !== handoff.fingerprint ? bindingInvalid : replyInvalid);
   if (!checked || checked.status === 'unknown') return checked;
+  const reportedUnusable = checked.receipt?.disposition === 'handoff-unusable';
+  let liveEvents, agent;
+  if (hardened && !reportedUnusable) {
+    if (!access.released) return block(attempt, access.reason);
+    try {
+      const { detail, agent: settled } = await settledCritic(ctx.session.workflow, ctx.runId, label);
+      agent = settled;
+      const released = access.released;
+      assert(agent.agentId === released.agentId && agent.toolCallId === released.toolCallId &&
+        !detail.agents.some((other) => other !== agent &&
+          (other.agentId === agent.agentId || other.toolCallId === agent.toolCallId)));
+      liveEvents = await exactAgentEvents(ctx.session, agent.agentId, { classifyForeign: true });
+      const loaded = liveEvents.filter(({ type }) => type === 'skill.invoked');
+      const gateCompleted = liveEvents.filter(({ type, data }) => type === 'tool.execution_complete' &&
+        data?.toolCallId === released.gateCallId);
+      assert(loaded.length === 1 && loaded[0].id === released.invocationId &&
+        !reviewProvenance(loaded[0].data, registration) &&
+        gateCompleted.length === 1 && gateCompleted[0].data.success === true && !gateCompleted[0].data.error &&
+        liveEvents.filter(({ type, data }) => type === 'tool.execution_start' && data?.toolName === 'skill').length === 1);
+    } catch { return block(attempt, inputHold('review-provenance-unverified')); }
+  }
   if (attempt.privateCritiqueProtocol === critiqueRoundsVersion && checked.receipt?.review &&
       ['revise', 'assess', 'accepted'].includes(checked.receipt.review.verdict)) {
     let accessBlocked;
     try {
-      const { detail, agent } = await settledCritic(ctx.session.workflow, ctx.runId, label);
-      assert(!detail.agents.some((other) => other !== agent &&
-        (other.agentId === agent.agentId || other.toolCallId === agent.toolCallId)));
-      const events = await exactAgentEvents(ctx.session, agent.agentId, { classifyForeign: true });
-      accessBlocked = critiqueAccessBlocked(events, agent.toolCallId, response);
+      accessBlocked = critiqueAccessBlocked(liveEvents, agent.toolCallId, response);
     } catch { accessBlocked = true; }
     try {
       checkedEntry(journal, `${key}:intent`, attempt.binding);
@@ -327,9 +480,9 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
     if (accessBlocked) checked = { ...checked, receipt: holdRound(attempt, handoff, checked.receipt) };
   }
   let native;
-  if (checked.receipt?.disposition === 'handoff-unusable') {
+  if (reportedUnusable) {
     if (hardened) {
-      const code = await classifyHandoffFailure(ctx.session, attempt, handoff, reviewOwner);
+      const code = await classifyHandoffFailure(ctx.session, attempt, handoff, registration);
       ctx.signal?.throwIfAborted();
       return block(attempt, code === 'terminal-reply-invalid' ? replyInvalid : rejectedHandoff(code, privateEvidenceReasons[code]));
     }

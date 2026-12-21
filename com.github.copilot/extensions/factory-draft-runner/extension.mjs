@@ -2,6 +2,7 @@ import { defineWorkflow, joinSession } from '@github/copilot-sdk/extension';
 import { openJournal } from './journal.mjs';
 import { createController, defineDraftWorkflow, pinProfile } from './adapter.mjs';
 import { nativeAssessmentVersion } from './phase-start.mjs';
+import { createCritiqueInputGate } from './private-critique.mjs';
 import { defineAutonomousWorkflow } from './v2/workflow.mjs';
 import { checkFreshV2Admission, createV2RequestAuthority, FactoryAuthorityHold, guardV2Delivery } from './v2/controller.mjs';
 import { BatchHold } from './v2/batch.mjs';
@@ -23,8 +24,10 @@ const journalAccess = {
   },
 };
 const nativeAssessmentSupport = nativeAssessmentVersion;
+const critiqueInputGate = createCritiqueInputGate();
 const authority = createV2RequestAuthority(journalAccess);
-const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model, { nativeAssessmentSupport }));
+const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model,
+  { nativeAssessmentSupport, critiqueInputGate }));
 const workflowV2 = defineWorkflow(defineAutonomousWorkflow({
   journal: journalAccess,
   checkResetConflicts: ({ ctx, reality }) => checkFreshV2Admission({ session, journal: journalAccess, scope: ctx.args.scope,
@@ -47,6 +50,11 @@ const session = await joinSession({
     ...manifest.tools[0],
     async handler(args, invocation) {
       try {
+        if (args.action === 'critique-input') {
+          const input = await critiqueInputGate.read(args, invocation);
+          return input ? { resultType: 'success', textResultForLlm: input } : { resultType: 'failure',
+            textResultForLlm: 'The controller could not verify the exact active reviewer and Review procedure. Do not evaluate the plan.' };
+        }
         const result = await handle(args, invocation);
         return { resultType: 'success', textResultForLlm: JSON.stringify(result) };
       } catch (error) {

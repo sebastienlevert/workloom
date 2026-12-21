@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createController, defineDraftWorkflow, pinProfile } from '../../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { scopeAtBase } from '../../com.github.copilot/extensions/factory-draft-runner/private-base.mjs';
+import { createCritiqueInputGate, handoffFailure } from '../../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
 import { issueKey } from '../../com.github.copilot/extensions/factory-draft-runner/runner.mjs';
 import { readFactoryConfig } from '../../skills/factory/scripts/phase-config.mjs';
 import { reviewPanelPolicy } from '../../skills/factory/scripts/review-panel.mjs';
@@ -102,7 +104,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders, projectProfile = (profile) => profile,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
   agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens,
-  nativeAssessmentSupport, now } = {}) {
+  nativeAssessmentSupport, now, rejectBeforeCritiqueInput = false, critiqueInputObservation } = {}) {
   const path = mkdtempSync(join(process.cwd(), '.workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -136,6 +138,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     },
   } };
   const agents = [], agentEvents = [];
+  const critiqueInputGate = createCritiqueInputGate();
   let peak = 0;
   const live = (runId) => agents.filter((agent) => agent.runId === runId && agent.status === 'running');
   const enter = (agent) => {
@@ -159,6 +162,17 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   } };
   const getRun = async (id) => { assert(nativeRuns.has(id)); return nativeRuns.get(id); };
   let ctx, native, limits, starts = 0;
+  const observeWorker = (opts, attempt) => ({
+    label: opts.label, runId: ctx.runId, agentId: `agent-${calls.length + 1}`,
+    toolCallId: `native-tool-${calls.length + 1}`, status: 'running',
+    startedAt: Date.UTC(2026, 11, 6, 18, 0, calls.length + 1),
+    model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort },
+    consumedNanoAiu: attempt?.phase === 'triage' ? 0 : (attempt?.scope.issue ?? scope.issue) * 100_000_000,
+  });
+  const completeWorker = (observation) => {
+    observation.completedAt = observation.startedAt + 500;
+    observation.status = 'completed';
+  };
   const nativeRuns = new Map();
   const nativePhases = [];
   async function settle() {
@@ -190,7 +204,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
             nativePhases.push(title);
           },
           log(line) { logs.push(line); },
-          session: { ...human, rpc: { eventLog, model }, workflow: { getRunDetail, getRun }, send: sendFollowUp,
+          session: { ...human, sessionId: invoker.sessionId, rpc: { eventLog, model }, workflow: { getRunDetail, getRun }, send: sendFollowUp,
             log: async (message) => { finishReports.push(message); } },
           pause: async (checkpoint) => { throw Object.assign(new Error('Paused'), { code: 'paused', checkpoint }); },
           agents: coordinatorAvailable ? { 'workloom-coordinator-v1': { id: 'workflow-restricted-coordinator' } } : {},
@@ -273,6 +287,59 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
               const result = recoverPromotion ? await recoverPromotion(receipt) : receipt;
               return result && recovery.fingerprint ? { phaseStartFingerprint: recovery.fingerprint, ...result } : result;
             }
+            let gatedWorker;
+            if (prompt.startsWith('Private Plan Critique input gate.')) {
+              const label = 'Controller-checked binding (data): ';
+              const binding = JSON.parse(prompt.split('\n').find((line) => line.startsWith(label)).slice(label.length));
+              const { handoffFingerprint, ...ids } = binding;
+              const attempt = { ...ids, phase: 'draft-critique',
+                selection: { model: opts.model, reasoningEffort: opts.reasoningEffort } };
+              const { agentId, toolCallId } = gatedWorker = observeWorker(opts);
+              enter(gatedWorker);
+              const event = (id, type, data) => ({ agentId, id: `${agentId}-${id}`, type, data });
+              const final = (reply) => event('reply', 'assistant.message', { content: JSON.stringify(reply) });
+              const settled = (reply) => {
+                calls.push({ attempt, mode: 'execute', prompt });
+                completeWorker(gatedWorker);
+                return reply;
+              };
+              if (rejectBeforeCritiqueInput) {
+                const reply = { ...binding, handoffFingerprint: rejectHandoff?.(binding) ?? handoffFingerprint,
+                  status: 'blocked', disposition: 'handoff-unusable', reason: handoffFailure };
+                agentEvents.push(...typedEvents(final(reply), { attempt, observation: gatedWorker }));
+                return settled(reply);
+              }
+              const args = { action: 'critique-input', handoffFingerprint };
+              const invocation = { sessionId: invoker.sessionId, agentId,
+                toolName: 'workloom_factory_runner', toolCallId: `input-${agentId}` };
+              const skillArgs = { skill: 'review' };
+              const skillCall = { toolCallId: `skill-${agentId}`, toolName: 'skill', arguments: skillArgs };
+              const registration = new URL('../../skills/review/SKILL.md', import.meta.url);
+              const request = (call) => ({ content: '', toolRequests: [{ name: call.toolName, type: 'function',
+                toolCallId: call.toolCallId, arguments: call.arguments }] });
+              const inputCall = { toolCallId: invocation.toolCallId, toolName: invocation.toolName, arguments: args };
+              const events = [
+                event('start', 'subagent.started', { toolCallId }),
+                event('skill-request', 'assistant.message', request(skillCall)),
+                event('skill-start', 'tool.execution_start', skillCall),
+                event('skill-invoked', 'skill.invoked', { name: 'review', path: fileURLToPath(registration),
+                  content: readFileSync(registration, 'utf8') }),
+                event('skill-complete', 'tool.execution_complete', { toolCallId: skillCall.toolCallId, success: true }),
+                event('input-request', 'assistant.message', request(inputCall)),
+                event('input-start', 'tool.execution_start', inputCall),
+              ];
+              const observed = critiqueInputObservation?.({ prompt, attempt, args, invocation, events }) ?? {};
+              agentEvents.push(...(observed.events ?? events));
+              const input = await critiqueInputGate.read(args, observed.invocation ?? invocation);
+              await observed.check?.(input, () => critiqueInputGate.read(args, invocation));
+              agentEvents.push(event('input-complete', 'tool.execution_complete', { toolCallId: inputCall.toolCallId, success: Boolean(input) }));
+              if (!input) {
+                const reply = observed.reply ?? { ...binding, status: 'blocked', reason: 'No verified Review procedure.' };
+                agentEvents.push(final(reply), event('end', 'subagent.completed', { toolCallId, totalToolCalls: 2 }));
+                return settled(reply);
+              }
+              prompt = input;
+            }
             const attempt = JSON.parse(prompt.split('\n').find((line) => line.startsWith('Bound input (data): '))
               .slice('Bound input (data): '.length));
             const mode = opts.label.split(':').at(-1);
@@ -345,14 +412,10 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
               assert.equal(opts.model, selection.model);
               assert.equal(opts.reasoningEffort, selection.reasoningEffort);
             }
+            const observation = gatedWorker ?? observeWorker(opts, attempt);
+            if (!gatedWorker) enter(observation);
             calls.push({ attempt, mode, prompt, handoff, packet, ...(nativeAssessment && { nativeAssessment: true }) });
             const result = passed(attempt, risky);
-            const observation = { label: opts.label, runId: ctx.runId, agentId: `agent-${calls.length}`,
-              toolCallId: `native-tool-${calls.length}`, status: 'running',
-              startedAt: Date.UTC(2026, 11, 6, 18, 0, calls.length),
-              model: { resolved: opts.model }, reasoningEffort: { resolved: opts.reasoningEffort },
-              consumedNanoAiu: attempt.phase === 'triage' ? 0 : attempt.scope.issue * 100_000_000 };
-            enter(observation);
             try {
               const response = respond ? await respond({ attempt, mode, prompt, result, publications, handoff, packet }) : result;
               if (nativeAssessment) return response;
@@ -413,20 +476,24 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
               }
               if (!handoff || !response) return response;
               const reply = { handoffFingerprint: rejectHandoff?.(handoff) ?? handoff.fingerprint, ...response };
-              if (attempt.privateCritiqueProtocol === 3 || response.disposition === 'handoff-unusable' ||
+              if (gatedWorker || attempt.privateCritiqueProtocol === 3 || response.disposition === 'handoff-unusable' ||
                   response.receipt?.disposition === 'base-moved') {
                 const { agentId, toolCallId } = observation;
                 const final = { agentId, type: 'assistant.message',
                   id: `reply-${agentId}`, data: { content: JSON.stringify(reply) } };
                 const events = typedEvents(final, { attempt, observation });
-                if (attempt.privateCritiqueProtocol === 3 && !response.disposition && !response.receipt?.disposition) {
-                  agentEvents.push({ agentId, id: `start-${agentId}`, type: 'subagent.started', data: { toolCallId } },
+                if (gatedWorker || attempt.privateCritiqueProtocol === 3 && !response.disposition && !response.receipt?.disposition) {
+                  const starterCalls = agentEvents.filter((event) => event.agentId === agentId &&
+                    event.type === 'tool.execution_start').length;
+                  agentEvents.push(...(gatedWorker ? [] :
+                    [{ agentId, id: `start-${agentId}`, type: 'subagent.started', data: { toolCallId } }]),
                     ...events, { agentId, id: `end-${agentId}`, type: 'subagent.completed',
-                      data: { toolCallId, totalToolCalls: events.filter(({ type }) => type === 'tool.execution_start').length } });
+                      data: { toolCallId, totalToolCalls: starterCalls +
+                        events.filter(({ type }) => type === 'tool.execution_start').length } });
                 } else agentEvents.push(...events);
               }
               return reply;
-            } finally { observation.completedAt = observation.startedAt + 500; observation.status = 'completed'; }
+            } finally { completeWorker(observation); }
           },
         };
         native = { runId: ctx.runId, attempt: 1, status: 'running' };
@@ -455,7 +522,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     } } : storage;
     workflow = defineDraftWorkflow(journal, undefined, {
       observeDecisionRoute, candidateEvidence: candidateEvidence ?? (async () => 'a'.repeat(64)), observeLens, now,
-      nativeAssessmentSupport: assessmentSupport,
+      nativeAssessmentSupport: assessmentSupport, critiqueInputGate,
     });
     controller = createController({ session, journal, workflow, feedbackProtocol: loop ? 1 : 0, panelProtocol: panel ? 1 : 0,
       schedulePanels: observePanelCapacity, coordinationEnabled: agentic,

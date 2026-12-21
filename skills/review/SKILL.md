@@ -53,7 +53,13 @@ authority, not grant new authority.
 ## Respect bound owners
 
 When the Factory runner supplies an inline pinned Review owner, use it and the
-bound Factory contracts instead of loading this standalone router or its procedures.
+inline Factory contracts, not this router's standalone procedures.
+
+For private critique behind the controller's input gate, invoke this registered
+skill as directed so the controller can verify the exact native load. Loading
+the router is not permission to follow its links. Do not evaluate the draft until
+the controller releases the verified inline procedure and private input. If it
+cannot, hold without a verdict. Do not retry the handoff or load another skill.
 
 - A bound [Factory critique](../factory/references/process-contract.md) reads
   the exact original-issue plan, not a PR. Return an accepted critique or a

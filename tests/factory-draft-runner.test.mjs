@@ -59,7 +59,7 @@ async function testPrivateCritique(suite) {
 
   await suite.test('fresh v2 handoff failures diagnose observed evidence but cannot authorize retry', async (t) => {
     const path = fileURLToPath(new URL('../skills/review/SKILL.md', import.meta.url));
-    const content = readFileSync(new URL('../skills/review/exact-factory-owner.md', import.meta.url), 'utf8');
+    const content = readFileSync(path, 'utf8');
     const canary = 'private-142-evidence-canary';
     const observed = new Map();
     const cases = {
@@ -73,6 +73,7 @@ async function testPrivateCritique(suite) {
       'foreign event owner': 'reviewer-identity-invalid',
       'wrong Review source': 'review-provenance-mismatch',
       'wrong Review bytes': 'review-provenance-mismatch',
+      'inline owner sent as registered Review': 'review-provenance-mismatch',
       'name-only Review': 'review-provenance-unverified',
       'unmatched stream': 'unexpected-activity',
       'unmatched turn': 'unexpected-activity',
@@ -88,6 +89,7 @@ async function testPrivateCritique(suite) {
       const pages = [];
       observed.set(name, pages);
       const h = await harness(t, { loop: true, risky: true, privateCritique: 'default', eventPageSize: 2,
+        rejectBeforeCritiqueInput: true,
         rejectHandoff: name === 'foreign handoff' ? () => 'f'.repeat(64) : undefined,
         afterClaim(key, _value, entryPath) {
           if (name !== 'changed draft' || key !== 'native-run:draft-critique:handoff') return;
@@ -96,8 +98,6 @@ async function testPrivateCritique(suite) {
           entry.value.receipt.body += `\n${canary}`;
           writeFileSync(draftPath, JSON.stringify({ ...entry, hash: digest(entry.value) }));
         },
-        respond: ({ attempt, result }) => attempt.phase === 'draft-critique'
-          ? privateBlock(attempt, handoffFailure, true) : result,
         projectEvents: (events) => name === 'hidden denial'
           ? events.filter((event) => event.type !== 'permission.completed') : events,
         readEventPage(page) {
@@ -123,7 +123,9 @@ async function testPrivateCritique(suite) {
           const invocation = event('invoked', 'skill.invoked', { name: 'review', ...(
             name === 'name-only Review' ? {} : {
               path: name === 'wrong Review source' ? `${path}.${canary}` : path,
-              content: name === 'wrong Review bytes' ? `${content}\n${canary}` : content,
+              content: name === 'wrong Review bytes' ? `${content}\n${canary}` :
+                name === 'inline owner sent as registered Review'
+                  ? readFileSync(new URL('../skills/review/exact-factory-owner.md', import.meta.url), 'utf8') : content,
             }) });
           const extra = name.endsWith('denial')
             ? [event('denied', 'permission.completed', { requestId: canary, result: { kind: 'denied' } }, true)]
@@ -175,10 +177,10 @@ async function testPrivateCritique(suite) {
     for (const lost of [true, false]) await t.test(lost ? 'lost dispatch' : 'foreign cached receipt', async (t) => {
       const privateError = 'private-142-dispatch-exception';
       const h = await harness(t, { loop: true, risky: true, privateCritique: 'default',
+        rejectBeforeCritiqueInput: !lost,
         respond({ attempt, result }) {
           if (attempt.phase !== 'draft-critique') return result;
           if (lost) throw new Error(privateError);
-          return privateBlock(attempt, handoffFailure, true);
         },
         afterClaim(key, value, entryPath) {
           if (lost || key !== 'native-run:draft-critique:result') return;
@@ -1585,6 +1587,80 @@ test('private Plan Critique handoff and recovery', async (t) => {
   await testPrivateCritique(t);
 });
 
+test('resumed private critique releases input only to the reviewer with the exact native Review load', async (t) => {
+  for (const variant of ['matching', 'deferred', 'foreign source', 'foreign worker', 'name only', 'later skill']) {
+    await t.test(variant, async (t) => {
+      const marker = 'private-critique-input-canary';
+      let interrupted = false, delivered = false, fingerprint;
+      const h = await harness(t, { loop: true, risky: true, privateCritique: 'default',
+        afterClaim(key) {
+          if (!interrupted && key === 'native-run:draft-plan:result') {
+            interrupted = true;
+            throw new Error('Interrupted before reserving critique');
+          }
+        },
+        critiqueInputObservation({ prompt, attempt, args, invocation, events }) {
+          assert(!prompt.includes(marker));
+          assert(!prompt.includes('Bound input (data)'));
+          assert(!prompt.includes('Owning skill from the installed Workloom package'));
+          const invoked = events.find(({ type }) => type === 'skill.invoked');
+          if (variant === 'foreign source') invoked.data.path += '.other';
+          if (variant === 'name only') invoked.data = { name: 'review' };
+          if (variant === 'deferred') {
+            const toolCallId = 'discover-critique-input';
+            const toolName = 'tool_search_tool';
+            const search = { query: 'workloom_factory_runner' };
+            const event = (id, type, data) => ({ agentId: invocation.agentId, id, type, data });
+            events.splice(-2, 0,
+              event('search-request', 'assistant.message', { content: '', toolRequests: [
+                { toolCallId, name: toolName, type: 'function', arguments: search },
+              ] }),
+              event('search-start', 'tool.execution_start', { toolCallId, toolName, arguments: search }),
+              event('search-activated', 'tool_search.activated', { toolNames: ['workloom_factory_runner'] }),
+              event('search-complete', 'tool.execution_complete', { toolCallId, success: true }));
+          }
+          return {
+            invocation: variant === 'foreign worker' ? { ...invocation, agentId: 'other-worker' } : invocation,
+            async check(input, again) {
+              delivered = Boolean(input);
+              if (!input) return;
+              assert.match(input, /private-critique-input-canary/);
+              assert.match(input, /only the inline pinned Review owner and inline Factory procedure/);
+              assert.equal(await again(), undefined);
+            },
+            reply: { attemptId: attempt.attemptId, binding: attempt.binding, handoffFingerprint: args.handoffFingerprint,
+              status: 'passed', receipt: { accepted: true, baseSha: scope.baseSha,
+                planFingerprint: fingerprint, source: 'Unverified reviewer' } },
+          };
+        },
+        projectEvents(events) {
+          if (variant !== 'later skill' || !events.some(({ type }) => type === 'subagent.completed')) return events;
+          const finished = events.find(({ type }) => type === 'subagent.completed');
+          return [...events, { agentId: finished.agentId, id: 'later-review', type: 'skill.invoked',
+            data: { name: 'review' } }];
+        },
+        respond({ attempt, result }) {
+          if (attempt.phase === 'draft-plan') {
+            result.receipt.body += `\n${marker}`;
+            result.receipt.fingerprint = fingerprint = hashBody(result.receipt.body);
+          }
+          return result;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      assert.equal((await h.settle()).status, 'halted');
+      h.connect();
+      const { result } = await h.invoke({ action: 'resume', ...select });
+      const verified = ['matching', 'deferred'].includes(variant);
+      assert.equal(delivered, verified || variant === 'later skill');
+      assert.equal(result.status, verified ? 'verified-draft' : 'blocked');
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique').length, 1);
+      assert.equal(Boolean(h.read('native-run:plan:intent')), verified);
+      assert.equal(h.read('native-run:draft-plan-2:intent'), undefined);
+    });
+  }
+});
+
 const privateEntry = (cause, observation, evidence = null) => ({
   cause, observation, impact: 'This leaves an observable acceptance condition untested.',
   resolution: 'Add a check that distinguishes this behavior from the fallback.', evidence,
@@ -1705,7 +1781,8 @@ test('private critique rounds hold without dropping bounded reviews or spending 
       const second = privateEntry('fallback', 'The fallback is not distinguished from terminal success.',
         'DB_PASSWORD=' + marker);
       const h = await harness(t, { loop: true, risky: true, privateCritique: 'current', correctionLimit: kind === 'repeated' ? 3 : 1,
-        projectEvents: (events) => kind.startsWith('permission') ? [...events,
+        projectEvents: (events) => kind.startsWith('permission') && events.some(({ type, agentId }) =>
+          type === 'subagent.completed' && agentId === 'agent-3') ? [...events,
           { type: 'permission.completed', id: 'denied', agentId: 'agent-3',
             data: { requestId: 'read', result: { kind: 'denied-by-rules' } } }] : events,
         respond({ attempt, result }) {
@@ -1859,8 +1936,13 @@ test('private critique acceptance requires a complete matching native call', asy
     assert.equal((await h.settle()).result.status, 'blocked');
     assert(!h.calls.some(({ attempt }) => ['plan', 'implement'].includes(attempt.phase)));
     const page = await h.invoke({ action: 'status', ...select, critiquePage: 1 });
-    assert.match(page.report, /permission evidence/);
-    assert.match(page.report, /The verified fixture covers the expected behavior/);
+    if (kind === 'empty history') {
+      assert.match(page.report, /No verified private critique/);
+      assert.match((await h.invoke({ action: 'status', ...select })).current.reason, /Review registration could not be verified/);
+    } else {
+      assert.match(page.report, /permission evidence/);
+      assert.match(page.report, /The verified fixture covers the expected behavior/);
+    }
   });
 });
 
@@ -4820,13 +4902,18 @@ const serialPanelOwners = crlfOwners ? 'dfaf7b3e573f9f60dc5d27705973e7b4ed0b7dbd
 const historicalCritiqueOwners = crlfOwners ? 'bbb0dd4a3ec5c4b1a23204899dc91d2fba5bd974d0c00c8dffc624d79c28b28f'
   : 'cae02be979790d670eb7979d85ba363c3e79c83536ac643ba4e34b095d080206';
 
-test('historical private critique and fresh Review ignore standalone owner and procedure changes', async (t) => {
+test('historical private critique verifies the standalone registration without using its procedures', async (t) => {
   const exact = readFileSync(new URL('../skills/review/exact-factory-owner.md', import.meta.url), 'utf8');
   const standalone = new URL('../skills/review/', import.meta.url).href;
   const standaloneReads = [];
+  let registrationReads = 0;
   const originalRead = fs.readFileSync;
   const restore = t.mock.method(fs, 'readFileSync', (path, ...args) => {
     if (path?.href?.startsWith(standalone) && !path.href.endsWith('/exact-factory-owner.md')) {
+      if (path.href.endsWith('/SKILL.md')) {
+        registrationReads++;
+        return originalRead(path, ...args);
+      }
       standaloneReads.push(path.href);
       return 'Foreign standalone Review procedure';
     }
@@ -4845,7 +4932,9 @@ test('historical private critique and fresh Review ignore standalone owner and p
     assert.equal(critiques.length, 1);
     const priorLF = exact.replaceAll('\r\n', '\n');
     assert.ok(critiques[0].prompt.includes(crlfOwners ? priorLF.replaceAll('\n', '\r\n') : priorLF));
-    assert.match(critiques[0].prompt, /Do not load Review by name or follow its standalone procedure links/);
+    assert.match(critiques[0].prompt, /registered Review load as provenance only/);
+    assert.match(critiques[0].prompt, /Do not load another skill or follow any procedure links/);
+    assert(registrationReads > 0);
 
     const fresh = await harness(t, { panel: true });
     await fresh.invoke({ action: 'start', scope });
