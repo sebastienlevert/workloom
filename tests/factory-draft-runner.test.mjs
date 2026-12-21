@@ -1696,6 +1696,84 @@ test('resumed private critique releases input only to the reviewer with the exac
   }
 });
 
+test('native deferred critique accepts only discovery linked to its exact gate and settled reply', async (t) => {
+  const definition = JSON.parse(readFileSync(
+    new URL('../com.github.copilot/extensions/factory-draft-runner/extension.json', import.meta.url), 'utf8'))
+    .tools.find(({ name }) => name === 'workloom_factory_runner');
+  for (const kind of ['v2', 'v3', 'unlinked', 'different turn', 'different target', 'mixed output', 'duplicate', 'before Review',
+    'changed registration', 'changed settled history', 'invalid terminal reply']) {
+    await t.test(kind, async (t) => {
+      const currentRounds = kind === 'v3' || kind === 'invalid terminal reply';
+      let released = false, searchId;
+      const h = await harness(t, { loop: true, risky: true, privateCritique: currentRounds ? 'current' : 'default',
+        eventPageSize: 2,
+        critiqueInputObservation({ prompt, events, invocation }) {
+          assert(!prompt.includes('## Full plan'));
+          const skill = events.find(({ data }) => data?.toolRequests?.[0]?.name === 'skill');
+          const invoked = events.find(({ type }) => type === 'skill.invoked');
+          const gate = events.find(({ data }) => data?.toolRequests?.[0]?.name === definition.name);
+          const skillComplete = events.find(({ type }) => type === 'tool.execution_complete');
+          const { output } = nativeProgramCall(skill);
+          nativeProgramCall(gate);
+          const turnId = `gate-turn-${invocation.agentId}`;
+          const provider = { provider: 'openai-responses', items: [
+            { type: 'tool_search_call', id: 'provider-search-call', call_id: null, execution: 'server',
+              status: 'completed', arguments: { paths: [definition.name] } },
+            { type: 'tool_search_output', id: 'provider-search-output', call_id: null, execution: 'server',
+              status: 'completed', tools: [{ type: 'function', name: definition.name, defer_loading: true,
+                allowed_callers: ['programmatic'], output_schema: null, strict: false,
+                description: definition.description, parameters: definition.parameters }] },
+          ] };
+          searchId = `provider-discovery-${invocation.agentId}`;
+          const discovered = { agentId: invocation.agentId, id: searchId, parentId: output.id, type: 'assistant.message',
+            data: { content: '', toolRequests: [], turnId, messageId: 'native-discovery', serverTools: provider } };
+          output.parentId = skillComplete.id;
+          gate.parentId = searchId;
+          gate.data.turnId = turnId;
+          gate.data.messageId = `input-message-${invocation.agentId}`;
+          if (kind === 'different turn') gate.data.turnId = 'another-turn';
+          if (kind === 'unlinked') gate.parentId = 'another-parent';
+          if (kind === 'different target') provider.items[1].tools[0].name = 'different-tool';
+          if (kind === 'mixed output') provider.items.push({ type: 'program_output' });
+          if (kind === 'changed registration') invoked.data.content += ' changed';
+          events.splice(events.indexOf(gate), 0, output);
+          const idx = kind === 'before Review' ? events.indexOf(skillComplete) : events.indexOf(gate);
+          events.splice(idx, 0, discovered);
+          if (kind === 'duplicate') events.splice(idx, 0, { ...discovered, id: 'second-discovery' });
+          return { async check(input, again) {
+            released = Boolean(input);
+            if (input) {
+              assert.match(input, /## Full plan/);
+              assert.equal(await again(), undefined);
+            }
+          } };
+        },
+        projectEvents(events) {
+          if (kind !== 'changed settled history' || !events.some(({ type }) => type === 'subagent.completed')) return events;
+          return events.map((e) => e.id === searchId ? { ...e, parentId: 'changed-parent' } : e);
+        },
+        typedEvents(final) {
+          if (kind !== 'invalid terminal reply') return [final];
+          return [{ ...final, data: { ...final.data, content: '{}' } }];
+        },
+        respond({ attempt, result }) {
+          if (!currentRounds) return result;
+          if (attempt.phase === 'draft-plan') result.receipt.accounting = [];
+          if (attempt.phase === 'draft-critique') return round(result, 'accepted');
+          return result;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      const { result } = await h.settle();
+      const passes = kind === 'v2' || kind === 'v3';
+      assert.equal(released, passes || ['changed settled history', 'invalid terminal reply'].includes(kind));
+      assert.equal(result.status, passes ? 'verified-draft' : 'blocked');
+      assert.equal(Boolean(h.read('native-run:plan:intent')), passes);
+      assert.equal(h.read('native-run:draft-plan-2:intent'), undefined);
+    });
+  }
+});
+
 const privateEntry = (cause, observation, evidence = null) => ({
   cause, observation, impact: 'This leaves an observable acceptance condition untested.',
   resolution: 'Add a check that distinguishes this behavior from the fallback.', evidence,

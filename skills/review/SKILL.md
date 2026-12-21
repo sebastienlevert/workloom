@@ -63,7 +63,8 @@ the router is not permission to follow its links. Do not evaluate the draft unti
 the controller releases the verified inline procedure and private input. If it
 cannot, hold without a verdict. Do not retry the handoff or load another skill.
 Provider program metadata does not substitute for a matching native tool call
-or Review provenance.
+or Review provenance. Deferred discovery also must be linked by native history
+to the exact input request; discovery does not grant access.
 
 - A bound [Factory critique](../factory/references/process-contract.md) reads
   the exact original-issue plan, not a PR. Return an accepted critique or a

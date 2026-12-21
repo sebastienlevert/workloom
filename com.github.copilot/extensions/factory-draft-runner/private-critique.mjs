@@ -167,6 +167,40 @@ function critiqueToolDiscovery(events) {
       complete.data.success === true && !complete.data.error) return request.toolCallId;
 }
 
+function serverCritiqueDiscovery(search, request) {
+  const data = search?.data;
+  const tools = data?.serverTools;
+  if (search?.type !== 'assistant.message' || data?.content !== '' ||
+      !Array.isArray(data.toolRequests) || data.toolRequests.length !== 0 ||
+      !hasEventId(search.parentId) || !hasEventId(data.turnId) || !hasEventId(data.messageId) ||
+      request?.type !== 'assistant.message' || request.parentId !== search.id ||
+      request.data?.turnId !== data.turnId || !hasEventId(request.data?.messageId) ||
+      request.data.messageId === data.messageId || !hasKeys(tools, 'provider', 'items') ||
+      tools.provider !== 'openai-responses' || !Array.isArray(tools.items) || tools.items.length !== 2) return false;
+  const [call, result] = tools.items;
+  if (!hasKeys(call, 'id', 'type', 'call_id', 'execution', 'status', 'arguments') ||
+      !hasKeys(result, 'id', 'type', 'call_id', 'execution', 'status', 'tools') ||
+      call.type !== 'tool_search_call' || result.type !== 'tool_search_output' ||
+      !hasEventId(call.id) || !hasEventId(result.id) || call.id === result.id ||
+      [call, result].some((item) => item.call_id !== null || item.execution !== 'server' || item.status !== 'completed') ||
+      !isDeepStrictEqual(call.arguments, { paths: [inputTool] }) ||
+      !Array.isArray(result.tools) || result.tools.length !== 1) return false;
+  const [definition] = result.tools;
+  const schema = definition?.parameters;
+  return hasKeys(definition, 'type', 'name', 'defer_loading', 'allowed_callers', 'output_schema', 'strict', 'description', 'parameters') &&
+    definition.type === 'function' && definition.name === inputTool && definition.defer_loading === true &&
+    isDeepStrictEqual(definition.allowed_callers, ['programmatic']) && definition.output_schema === null &&
+    definition.strict === false && hasEventId(definition.description) &&
+    hasKeys(schema, 'type', 'additionalProperties', 'properties', 'required') && schema.type === 'object' &&
+    schema.additionalProperties === false && isDeepStrictEqual(schema.required, ['action']) &&
+    schema.properties?.action?.type === 'string' && Array.isArray(schema.properties.action.enum) &&
+    schema.properties.action.enum.length > 0;
+}
+
+const serverDiscoveryFingerprint = (search, request) => digest([
+  search.parentId, search.data, request.parentId, request.data.turnId, request.data.messageId, request.data.toolRequests,
+]);
+
 const preflightNoise = new Set(['assistant.turn_start', 'assistant.turn_end', 'assistant.usage',
   'assistant.reasoning_delta', 'assistant.streaming_delta', 'assistant.message_start', 'assistant.message_delta',
   'subagent.configured', 'session.model_change']);
@@ -230,6 +264,16 @@ export function createCritiqueInputGate() {
             start.data.toolName !== inputTool || start.data.mcpServerName || !same(args, start.data.arguments)) return;
         const discovery = body.some(({ type }) => type === 'tool_search.activated')
           ? critiqueToolDiscovery(body.splice(-4)) : undefined;
+        const search = body.at(-1);
+        let serverDiscovery;
+        if (!discovery && serverCritiqueDiscovery(search, message)) {
+          // The provider IDs are null; bind the carrier through native history and the actual gate request instead.
+          const reviewEnd = events.findIndex(({ id }) => id === body.at(-2)?.id);
+          const predecessor = events.findIndex(({ id }) => id === search.parentId);
+          if (reviewEnd < 0 || predecessor < reviewEnd || predecessor >= events.findIndex(({ id }) => id === search.id)) return;
+          body.pop();
+          serverDiscovery = { id: search.id, requestId: message.id, fingerprint: serverDiscoveryFingerprint(search, message) };
+        }
         const permittedCalls = [body[1]?.data?.toolCallId, gateCallId, ...(discovery ? [discovery] : [])];
         if (!onlyOwnerSkillLoad(body, 'review', true) || new Set(permittedCalls).size !== permittedCalls.length ||
             events.some(({ type }) => type === 'tool_search.activated') && !discovery) return;
@@ -254,7 +298,8 @@ export function createCritiqueInputGate() {
         if (active.get(handoff.fingerprint) !== entry || entry.released) return;
         verify();
         const prompt = instructions();
-        entry.released = { agentId: who, toolCallId: agent.toolCallId, invocationId: invoked.id, gateCallId };
+        entry.released = { agentId: who, toolCallId: agent.toolCallId, invocationId: invoked.id, gateCallId,
+          ...(serverDiscovery && { serverDiscovery }) };
         return prompt;
       } catch {
         return;
@@ -512,6 +557,15 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
         !detail.agents.some((other) => other !== agent &&
           (other.agentId === agent.agentId || other.toolCallId === agent.toolCallId)));
       liveEvents = await exactAgentEvents(ctx.session, agent.agentId, { classifyForeign: true });
+      if (released.serverDiscovery) {
+        assert(liveEvents.every(({ id }) => hasEventId(id)) &&
+          new Set(liveEvents.map(({ id }) => id)).size === liveEvents.length);
+        const { id, requestId, fingerprint } = released.serverDiscovery;
+        const search = liveEvents.findIndex((event) => event.id === id);
+        const request = liveEvents.findIndex((event) => event.id === requestId);
+        assert(search >= 0 && request > search && serverCritiqueDiscovery(liveEvents[search], liveEvents[request]) &&
+          serverDiscoveryFingerprint(liveEvents[search], liveEvents[request]) === fingerprint);
+      }
       const loaded = liveEvents.filter(({ type }) => type === 'skill.invoked');
       const gateCompleted = liveEvents.filter(({ type, data }) => type === 'tool.execution_complete' &&
         data?.toolCallId === released.gateCallId);
