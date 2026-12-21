@@ -60,6 +60,8 @@ skill as directed so the controller can verify the exact native load. Loading
 the router is not permission to follow its links. Do not evaluate the draft until
 the controller releases the verified inline procedure and private input. If it
 cannot, hold without a verdict. Do not retry the handoff or load another skill.
+Provider program metadata does not substitute for a matching native tool call
+or Review provenance.
 
 - A bound [Factory critique](../factory/references/process-contract.md) reads
   the exact original-issue plan, not a PR. Return an accepted critique or a

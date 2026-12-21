@@ -26,6 +26,25 @@ import { scope, select, invoker, target, planHash, mergeScope, mergeCommit, priv
 const privateFinding = { cause: 'journal-owner', observation: 'The reviewer owns a controller-side file read.',
   expected: 'The controller verifies its own journal.', correction: 'Pass the checked receipt to the reviewer.',
   source: 'Controller dispatch and native reviewer trace' };
+
+function nativeProgramCall(message) {
+  const [request] = message.data.toolRequests;
+  const callId = `program-${request.toolCallId}`;
+  request.caller = { type: 'program', callerId: callId };
+  const fn = { type: 'function_call', id: `function-item-${request.toolCallId}`, call_id: request.toolCallId,
+    name: request.name, arguments: JSON.stringify(request.arguments), status: 'in_progress',
+    caller: { caller_id: callId, type: 'program' } };
+  message.data.serverTools = { provider: 'openai-responses', items: [
+    { type: 'program', id: `program-item-${request.toolCallId}`, call_id: callId, code: 'opaque program',
+      fingerprint: 'opaque fingerprint' }, fn,
+  ] };
+  return { fn, output: { ...message, id: `output-${message.id}`, data: { content: '',
+    messageId: `output-${message.data.messageId ?? message.id}`,
+    serverTools: { provider: 'openai-responses', items: [
+      { type: 'program_output', id: `output-item-${request.toolCallId}`, call_id: callId,
+        result: 'opaque output', status: 'completed' },
+    ] } } } };
+}
 const freshPrivateRetry = { action: 'retry', scope: { ...scope, authorityRef: 'user-turn-2' }, retryEvidence: privateEvidence };
 const baseB = '2'.repeat(40);
 const baseC = '3'.repeat(40);
@@ -64,6 +83,7 @@ async function testPrivateCritique(suite) {
     const observed = new Map();
     const cases = {
       'matching': 'history-completeness-unverified',
+      'matching native program': 'history-completeness-unverified',
       'hidden denial': 'history-completeness-unverified',
       'mismatched startup': 'unexpected-activity',
       'incomplete startup': 'unexpected-activity',
@@ -120,6 +140,7 @@ async function testPrivateCritique(suite) {
           if (name === 'malformed reply') reply.data.content = canary;
           const [request, ...skill] = reviewSkillLoad(final);
           request.data.messageId = 'load-review';
+          const output = name === 'matching native program' ? nativeProgramCall(request).output : undefined;
           const invocation = event('invoked', 'skill.invoked', { name: 'review', ...(
             name === 'name-only Review' ? {} : {
               path: name === 'wrong Review source' ? `${path}.${canary}` : path,
@@ -140,7 +161,7 @@ async function testPrivateCritique(suite) {
           ];
           const turn = event('turn-start', 'assistant.turn_start', { turnId: 'critique' });
           return [first, ...(name === 'late configuration' ? [turn, ...startup] : [...startup, turn]),
-            request, ...skill, invocation, ...extra,
+            request, ...skill, invocation, ...(output ? [output] : []), ...extra,
             event('reply-start', 'assistant.message_start', { messageId: 'reply' }, true),
             event('reply-delta', 'assistant.message_delta', {
               messageId: name === 'unmatched stream' ? 'other-message' : 'reply', deltaContent: reply.data.content,
@@ -1588,11 +1609,13 @@ test('private Plan Critique handoff and recovery', async (t) => {
 });
 
 test('resumed private critique releases input only to the reviewer with the exact native Review load', async (t) => {
-  for (const variant of ['matching', 'deferred', 'foreign source', 'foreign worker', 'name only', 'later skill']) {
+  for (const variant of ['matching', 'deferred', 'native program', 'native program rounds', 'native program extra call',
+    'native program changed args', 'native program foreign output', 'foreign source', 'foreign worker', 'name only', 'later skill']) {
     await t.test(variant, async (t) => {
       const marker = 'private-critique-input-canary';
       let interrupted = false, delivered = false, fingerprint;
-      const h = await harness(t, { loop: true, risky: true, privateCritique: 'default',
+      const currentRounds = variant === 'native program rounds';
+      const h = await harness(t, { loop: true, risky: true, privateCritique: currentRounds ? 'current' : 'default',
         afterClaim(key) {
           if (!interrupted && key === 'native-run:draft-plan:result') {
             interrupted = true;
@@ -1606,6 +1629,16 @@ test('resumed private critique releases input only to the reviewer with the exac
           const invoked = events.find(({ type }) => type === 'skill.invoked');
           if (variant === 'foreign source') invoked.data.path += '.other';
           if (variant === 'name only') invoked.data = { name: 'review' };
+          if (variant.startsWith('native program')) {
+            const skill = events.find(({ data }) => data?.toolRequests?.[0]?.name === 'skill');
+            const gate = events.find(({ data }) => data?.toolRequests?.[0]?.name === 'workloom_factory_runner');
+            const { fn, output } = nativeProgramCall(skill);
+            nativeProgramCall(gate);
+            if (variant === 'native program extra call') skill.data.serverTools.items.push({ ...fn, call_id: 'additional' });
+            if (variant === 'native program changed args') fn.arguments = '{"skill":"another"}';
+            if (variant === 'native program foreign output') output.data.serverTools.items[0].call_id = 'unbound';
+            events.splice(events.indexOf(gate), 0, output);
+          }
           if (variant === 'deferred') {
             const toolCallId = 'discover-critique-input';
             const toolName = 'tool_search_tool';
@@ -1643,7 +1676,9 @@ test('resumed private critique releases input only to the reviewer with the exac
           if (attempt.phase === 'draft-plan') {
             result.receipt.body += `\n${marker}`;
             result.receipt.fingerprint = fingerprint = hashBody(result.receipt.body);
+            if (currentRounds) result.receipt.accounting = [];
           }
+          if (currentRounds && attempt.phase === 'draft-critique') return round(result, 'accepted');
           return result;
         },
       });
@@ -1651,7 +1686,7 @@ test('resumed private critique releases input only to the reviewer with the exac
       assert.equal((await h.settle()).status, 'halted');
       h.connect();
       const { result } = await h.invoke({ action: 'resume', ...select });
-      const verified = ['matching', 'deferred'].includes(variant);
+      const verified = ['matching', 'deferred', 'native program', 'native program rounds'].includes(variant);
       assert.equal(delivered, verified || variant === 'later skill');
       assert.equal(result.status, verified ? 'verified-draft' : 'blocked');
       assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique').length, 1);
@@ -1915,11 +1950,13 @@ test('private critique rounds do not depend on optional terminal blocker detail'
 
 test('private critique acceptance requires a complete matching native call', async (t) => {
   for (const kind of ['empty history', 'unsettled read', 'wrong result', 'access denied', 'unrelated read',
-    'unstarted request']) await t.test(kind, async (t) => {
+    'unstarted request', 'unaccounted terminal provider activity']) await t.test(kind, async (t) => {
     const h = await harness(t, { loop: true, risky: true, privateCritique: 'current',
       projectEvents: (events) => kind === 'empty history' ? [] : events,
       typedEvents(final) {
         if (kind === 'wrong result') return [{ ...final, data: { content: '{}' } }];
+        if (kind === 'unaccounted terminal provider activity') return [{ ...final, data: { ...final.data,
+          serverTools: { provider: 'openai-responses', items: [{ type: 'tool_search_call' }] } } }];
         const read = critiqueRead(final, 'read', 'fixture.md', kind === 'access denied' ? 'EACCES' : 'ENOENT');
         if (kind === 'unstarted request') return [read[0], final];
         if (kind === 'unsettled read') return [...read.slice(0, 2), final];

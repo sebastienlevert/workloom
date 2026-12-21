@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { digest } from './journal.mjs';
 import { verifiedImplementHashProbes } from './implement-start-probes.mjs';
 import { baseObservation } from './private-base.mjs';
@@ -98,6 +99,59 @@ function reviewProvenance(invoked, registration) {
 
 const inputTool = 'workloom_factory_runner';
 const inputArgs = (handoffFingerprint) => ({ action: 'critique-input', handoffFingerprint });
+const hasKeys = (value, ...keys) => value && typeof value === 'object' && !Array.isArray(value) &&
+  Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+
+function critiqueProviderActivity(events) {
+  const programs = new Map(), calls = new Map();
+  return events.flatMap((event) => {
+    const { type, data } = event;
+    if (type === 'tool.execution_complete' && calls.has(data?.toolCallId)) {
+      calls.get(data.toolCallId).completed = data.success === true && !data.error;
+    }
+    const tools = data?.serverTools;
+    if (type !== 'assistant.message' || !hasKeys(tools, 'provider', 'items') ||
+        tools.provider !== 'openai-responses' || !Array.isArray(tools.items) || data.content !== '')
+      return [withoutProviderMetadata(event)];
+    const [program, fn] = tools.items;
+    const requests = data.toolRequests;
+    if (tools.items.length === 2 && Array.isArray(requests) && requests.length === 1 &&
+        hasKeys(program, 'type', 'id', 'call_id', 'code', 'fingerprint') && program.type === 'program' &&
+        hasEventId(program.id) && hasEventId(program.call_id) && hasEventId(program.code) &&
+        hasEventId(program.fingerprint) && !programs.has(program.call_id) && !calls.has(program.call_id) &&
+        hasKeys(fn, 'type', 'id', 'call_id', 'name', 'arguments', 'status', 'caller') &&
+        fn.type === 'function_call' && hasEventId(fn.id) && fn.id !== program.id &&
+        hasEventId(fn.call_id) && fn.call_id !== program.call_id && !calls.has(fn.call_id) && !programs.has(fn.call_id) &&
+        ['in_progress', 'completed'].includes(fn.status) && typeof fn.arguments === 'string') {
+      const [request] = requests;
+      if (request?.type === 'function' && [inputTool, 'skill', 'tool_search_tool'].includes(request.name) &&
+          !request.mcpServerName && !request.mcpToolName && request.name === fn.name &&
+          request.toolCallId === fn.call_id && isDeepStrictEqual(request.caller, { type: 'program', callerId: program.call_id }) &&
+          isDeepStrictEqual(fn.caller, { type: 'program', caller_id: program.call_id })) {
+        try {
+          if (isDeepStrictEqual(JSON.parse(fn.arguments), request.arguments)) {
+            const record = {};
+            programs.set(program.call_id, record);
+            calls.set(fn.call_id, record);
+            // The projected client call and its native execution remain in the transcript.
+            return [omitServerTools(event)];
+          }
+        } catch { /* An unparseable projection is not inert metadata. */ }
+      }
+    }
+    if (tools.items.length === 1 && noTools(requests) &&
+        hasKeys(program, 'type', 'id', 'call_id', 'result', 'status') && program.type === 'program_output' &&
+        hasEventId(program.id) && program.status === 'completed' && typeof program.result === 'string') {
+      const record = programs.get(program.call_id);
+      if (record?.completed && !record.output) {
+        record.output = true;
+        return [];
+      }
+    }
+    return [event];
+  });
+}
+
 function critiqueToolDiscovery(events) {
   const [message, start, ...outcome] = events;
   const requests = message?.data?.toolRequests;
@@ -163,8 +217,8 @@ export function createCritiqueInputGate() {
         if (!events.every(({ id, data }) => hasEventId(id) &&
           (data?.parentToolCallId === undefined || data.parentToolCallId === agent.toolCallId)) ||
           new Set(events.map(({ id }) => id)).size !== events.length) return;
-        const [first, ...body] = events.filter(({ type }) => !preflightNoise.has(type) &&
-          type !== 'permission.requested' && type !== 'permission.completed').map(withoutProviderMetadata);
+        const [first, ...body] = critiqueProviderActivity(events.filter(({ type }) => !preflightNoise.has(type) &&
+          type !== 'permission.requested' && type !== 'permission.completed'));
         if (first?.type !== 'subagent.started' || first.data?.toolCallId !== agent.toolCallId) return;
         const start = body.pop();
         const message = body.pop();
@@ -313,12 +367,13 @@ async function classifyHandoffFailure(session, attempt, handoff, reviewOwner) {
     if (reply?.receipt?.disposition !== 'handoff-unusable') return 'terminal-reply-invalid';
   } catch { return 'terminal-reply-invalid'; }
 
-  if (!onlyOwnerSkillLoad(transcript, 'review', true)) return 'unexpected-activity';
-  if (transcript.length) {
-    const [request] = transcript[0].data.toolRequests;
+  const activityBeforeReply = critiqueProviderActivity(transcript);
+  if (!onlyOwnerSkillLoad(activityBeforeReply, 'review', true)) return 'unexpected-activity';
+  if (activityBeforeReply.length) {
+    const [request] = activityBeforeReply[0].data.toolRequests;
     if (request.toolCallId === agent.toolCallId || request.mcpServerName || request.mcpToolName) return 'unexpected-activity';
     // The documented skill.invoked projection is native evidence, not tool response prose.
-    const delivered = transcript.find(({ type }) => type === 'skill.invoked')?.data;
+    const delivered = activityBeforeReply.find(({ type }) => type === 'skill.invoked')?.data;
     const failure = reviewProvenance(delivered, reviewOwner);
     if (failure) return failure;
   }
@@ -657,6 +712,10 @@ function withoutProviderMetadata(event) {
   const tools = event.data?.serverTools;
   if (event.type !== 'assistant.message' || tools?.provider !== 'openai-responses' ||
     Object.keys(tools).length !== 1) return event;
+  return omitServerTools(event);
+}
+
+function omitServerTools(event) {
   const { serverTools, ...data } = event.data;
   return { ...event, data };
 }
