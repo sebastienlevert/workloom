@@ -54,7 +54,7 @@ for scoped context and deliberate handoffs through the configured
 | [skill-eval](skills/skill-eval/SKILL.md) | Compare an explicitly selected workflow with a baseline using outcomes and effort. |
 | [triage](skills/triage/SKILL.md) | Assess a new issue's impact/priority, rank or publish a backlog, recommend next X work, and assess review feedback. |
 | [post](skills/post/SKILL.md) | Publish reviewed findings at their PR diff lines. |
-| [address](skills/address/SKILL.md) | Fix feedback and conflicts on one PR or your own open PRs in one repository. |
+| [address](skills/address/SKILL.md) | Fix feedback and conflicts on GitHub PRs, or address comments on one exact SharePoint/OneDrive file. |
 | [resolve](skills/resolve/SKILL.md) | Merge target advances into the PR branch, reconcile conflicts, and reply with evidence. |
 | [watch](skills/watch/SKILL.md) | Keep a PR's feedback, conflicts, and CI moving. |
 | [approve](skills/approve/SKILL.md) | Approve eligible PRs under repository policy. |
