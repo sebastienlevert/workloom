@@ -68,6 +68,9 @@ to the exact input request; discovery does not grant access.
 Interleaved session records can establish parent links, not reviewer activity.
 A matching agent selection or successful hook pair with no output does not
 replace the Review load, permission checks or a settled tool result.
+The controller also checks the submitted and final prompts against the exact
+bootstrap it sent, then rechecks that evidence at settlement. An altered prompt
+or a host-added wrapper without independent verification holds the critique.
 
 - A bound [Factory critique](../factory/references/process-contract.md) reads
   the exact original-issue plan, not a PR. Return an accepted critique or a

@@ -321,8 +321,17 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
               const request = (call) => ({ content: '', toolRequests: [{ name: call.toolName, type: 'function',
                 toolCallId: call.toolCallId, arguments: call.arguments }] });
               const inputCall = { toolCallId: invocation.toolCallId, toolName: invocation.toolName, arguments: args };
+              const bootstrap = { sessionId: 'child-logical-session', agentId, agentType: 'code-review',
+                parentAgentId: 'coordinator', cwd: scope.worktree, timestamp: 'fixture-time', prompt };
+              const promptHook = (hookType, input) => {
+                const data = { hookType, hookInvocationId: `${agentId}-${hookType}`, parentToolCallId: toolCallId };
+                return [event(`${hookType}-start`, 'hook.start', { ...data, input }),
+                  event(`${hookType}-end`, 'hook.end', { ...data, success: true })];
+              };
               const events = [
-                event('start', 'subagent.started', { toolCallId }),
+                event('start', 'subagent.started', { toolCallId, agentName: bootstrap.agentType }),
+                ...promptHook('userPromptSubmitted', bootstrap),
+                ...promptHook('userPromptTransformed', { ...bootstrap, transformedPrompt: prompt }),
                 event('skill-request', 'assistant.message', request(skillCall)),
                 event('skill-start', 'tool.execution_start', skillCall),
                 event('skill-invoked', 'skill.invoked', { name: 'review', path: fileURLToPath(registration),

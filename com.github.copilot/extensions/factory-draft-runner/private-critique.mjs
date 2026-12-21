@@ -22,6 +22,7 @@ const privateEvidenceReasons = {
   'reviewer-cancelled': 'the native reviewer was cancelled.',
   'review-provenance-mismatch': 'the invoked Review source or content differs from the bundled skill registration.',
   'review-provenance-unverified': 'the invoked Review registration could not be verified.',
+  'bootstrap-unverified': 'the native reviewer input did not match the issued bootstrap.',
   'permission-activity': 'the controller observed permission activity.',
   'unexpected-activity': 'the controller could not account for reviewer activity.',
   'history-completeness-unverified': 'the host did not attest complete event coverage.',
@@ -30,7 +31,7 @@ export const privateCritiqueDiagnostics = [bindingInvalid, replyInvalid,
   ...Object.entries(privateEvidenceReasons).map(([code, explanation]) => rejectedHandoff(code, explanation)),
   rejectedHandoff('review-provenance-mismatch', 'the Review source or content differs from the pinned owner.'),
   rejectedHandoff('review-provenance-unverified', 'the pinned Review source and content could not be verified.'),
-  inputHold('review-provenance-unverified'), inputHold('review-provenance-mismatch')];
+  inputHold('review-provenance-unverified'), inputHold('review-provenance-mismatch'), inputHold('bootstrap-unverified')];
 const fullEventHistoryVersion = 1;
 const hashPlanBody = (body) => createHash('sha256').update(body, 'utf8').digest('hex');
 const same = (a, b) => digest(a ?? null) === digest(b ?? null);
@@ -265,10 +266,13 @@ const preflightNoise = new Set(['assistant.turn_start', 'assistant.turn_end', 'a
   'assistant.reasoning_delta', 'assistant.streaming_delta', 'assistant.message_start', 'assistant.message_delta',
   'subagent.configured', 'session.model_change']);
 const approvals = new Set(['approved', 'approved-for-session', 'approved-read-only-for-session']);
-const promptHooks = new Set(['userPromptSubmitted', 'userPromptTransformed']);
+const promptHooks = ['userPromptSubmitted', 'userPromptTransformed'];
+const promptInputKeys = new Set(['sessionId', 'agentId', 'agentType', 'parentAgentId', 'cwd', 'timestamp', 'prompt']);
+const promptEvidence = (text) => ({ bytes: Buffer.byteLength(text, 'utf8'), sha256: hashPlanBody(text) });
+const bootstrapHold = Object.freeze({ failure: 'bootstrap-unverified' });
 
-function critiquePreflightActivity(events, agent) {
-  const routed = [], tools = new Map(), seen = new Set(), uses = new Set();
+function critiquePreflightActivity(events, agent, bootstrap) {
+  const routed = [], prompts = [], tools = new Map(), seen = new Set(), uses = new Set();
   let launch, firstMessage = false, selected = false, pending, session;
   for (const event of events) {
     const { type, data } = event;
@@ -289,11 +293,18 @@ function critiquePreflightActivity(events, agent) {
           !hasEventId(data.hookInvocationId) || seen.has(data.hookInvocationId) ||
           !hasEventId(data.input?.sessionId) || session && data.input.sessionId !== session) return;
       const { hookType, input, hookInvocationId } = data;
-      let use = hookType;
-      if (promptHooks.has(hookType)) {
+      let use = hookType, prompt;
+      if (promptHooks.includes(hookType)) {
+        const transformed = hookType === 'userPromptTransformed';
         if (firstMessage || input.agentId !== agent.agentId || !hasEventId(input.agentType) ||
-            input.agentType !== launch.agentName || typeof input.prompt !== 'string' ||
-            hookType === 'userPromptTransformed' && typeof input.transformedPrompt !== 'string') return;
+            input.agentType !== launch.agentName || hookType !== promptHooks[prompts.length] ||
+            input.prompt !== bootstrap || transformed && input.transformedPrompt !== bootstrap ||
+            !Object.keys(input).every((key) => promptInputKeys.has(key) || transformed && key === 'transformedPrompt'))
+          return bootstrapHold;
+        // No independently attested native wrapper is available: the entire final field must match.
+        prompt = { hookType, hookInvocationId, sessionId: input.sessionId, startId: event.id,
+          prompt: promptEvidence(input.prompt),
+          ...(transformed && { transformedPrompt: promptEvidence(input.transformedPrompt) }) };
       } else {
         let call;
         if (hookType === 'preToolUse' && Array.isArray(input.toolCalls) && input.toolCalls.length === 1 &&
@@ -308,16 +319,72 @@ function critiquePreflightActivity(events, agent) {
       session = input.sessionId;
       uses.add(use);
       seen.add(hookInvocationId);
-      pending = { hookType, hookInvocationId };
+      pending = { hookType, hookInvocationId, prompt };
     } else if (type === 'hook.end') {
       // The SDK retains effectful hook output. Only an observed successful, output-free pair is bookkeeping.
       if (!pending || !hasKeys(data, 'hookInvocationId', 'hookType', 'success', 'parentToolCallId') ||
           pending.hookInvocationId !== data.hookInvocationId || pending.hookType !== data.hookType ||
           data.success !== true || data.parentToolCallId !== agent.toolCallId) return;
+      if (pending.prompt) prompts.push({ ...pending.prompt, endId: event.id });
       pending = undefined;
     } else routed.push(event);
   }
-  if (!pending) return routed;
+  if (!pending) return prompts.length === promptHooks.length ? { routed, prompts } : bootstrapHold;
+}
+
+async function verifyCritiquePrefix({ session, events, agent, handoff, args, gateCallId, registration, bootstrap }) {
+  if (!events.length || !events.every(({ id, data }) => hasEventId(id) &&
+    (data?.parentToolCallId === undefined || data.parentToolCallId === agent.toolCallId)) ||
+    new Set(events.map(({ id }) => id)).size !== events.length) return;
+  const lifecycle = critiquePreflightActivity(events, agent, bootstrap);
+  if (!lifecycle || lifecycle.failure) return lifecycle;
+  const [first, ...body] = critiqueProviderActivity(lifecycle.routed.filter(({ type }) => !preflightNoise.has(type) &&
+    type !== 'permission.requested' && type !== 'permission.completed'));
+  if (first?.type !== 'subagent.started' || first.data?.toolCallId !== agent.toolCallId) return;
+  const start = body.pop();
+  const message = body.pop();
+  const requests = message?.data?.toolRequests;
+  if (message?.type !== 'assistant.message' || message.data.content !== '' || !noTools(message.data.serverTools) ||
+      requests?.length !== 1 || requests[0].name !== inputTool || requests[0].type !== 'function' ||
+      requests[0].toolCallId !== gateCallId || requests[0].mcpServerName || !same(args, requests[0].arguments) ||
+      start?.type !== 'tool.execution_start' || start.data?.toolCallId !== gateCallId ||
+      start.data.toolName !== inputTool || start.data.mcpServerName || !same(args, start.data.arguments)) return;
+  const discovery = body.some(({ type }) => type === 'tool_search.activated')
+    ? critiqueToolDiscovery(body.splice(-4)) : undefined;
+  const search = body.at(-1);
+  const nativeDiscovery = !discovery && serverCritiqueDiscovery(search, message);
+  if (nativeDiscovery) body.pop();
+  const permittedCalls = [body[1]?.data?.toolCallId, gateCallId, ...(discovery ? [discovery] : [])];
+  if (!onlyOwnerSkillLoad(body, 'review', true) || new Set(permittedCalls).size !== permittedCalls.length ||
+      events.some(({ type }) => type === 'tool_search.activated') && !discovery) return;
+  const permissions = new Map();
+  for (const { type, data } of events) {
+    if (type === 'permission.requested') {
+      if (!hasEventId(data?.requestId) || !hasEventId(data.toolCallId) ||
+          !permittedCalls.includes(data.toolCallId) || permissions.has(data.requestId)) return;
+      permissions.set(data.requestId, data.toolCallId);
+    } else if (type === 'permission.completed') {
+      if (!hasEventId(data?.toolCallId) || permissions.get(data.requestId) !== data.toolCallId ||
+          !approvals.has(data.result?.kind)) return;
+      permissions.delete(data.requestId);
+    }
+  }
+  if (permissions.size) return;
+  const invoked = body.find(({ type }) => type === 'skill.invoked');
+  const failure = reviewProvenance(invoked?.data, registration);
+  if (failure) return { failure };
+  let serverDiscovery;
+  if (nativeDiscovery) {
+    const reviewEndId = body.at(-1)?.id;
+    const ancestry = await serverDiscoveryAncestry(session, events, agent, reviewEndId, search, message);
+    if (!ancestry) return;
+    serverDiscovery = { id: search.id, requestId: message.id, reviewEndId, ancestry,
+      fingerprint: serverDiscoveryFingerprint(search, message) };
+  }
+  const bootstrapWitness = digest([session.sessionId, handoff.fingerprint, agent.runId, agent.label,
+    agent.agentId, agent.toolCallId, gateCallId, promptEvidence(bootstrap), lifecycle.prompts]);
+  return { agentId: agent.agentId, toolCallId: agent.toolCallId, invocationId: invoked.id, gateCallId,
+    prefixEndId: events.at(-1).id, bootstrapWitness, ...(serverDiscovery && { serverDiscovery }) };
 }
 
 function inputHold(code) {
@@ -330,25 +397,26 @@ export function createCritiqueInputGate() {
     reserve({ ctx, handoff, registration, verify, instructions }) {
       const { fingerprint, attemptId, binding } = handoff;
       assert(!active.has(fingerprint));
-      const entry = { ctx, handoff, registration, verify, instructions };
+      const bootstrap = [
+        'Private Plan Critique input gate.',
+        `Controller-checked binding (data): ${JSON.stringify({ attemptId, binding, handoffFingerprint: fingerprint })}`,
+        'Invoke the registered Review skill with {"skill":"review"} as your first action, without prose. Do not follow its links or evaluate anything yet.',
+        `Then call ${inputTool} with ${JSON.stringify(inputArgs(fingerprint))}. If deferred, discover only ${inputTool}. Use no other tool. Proceed only with the verified inline procedure and private input that the controller returns.`,
+        'If the controller does not return the input, do not inspect or evaluate the plan. Return blocked with the exact attemptId, binding and handoffFingerprint, and state that Review provenance could not be verified.',
+      ].join('\n');
+      const entry = { ctx, handoff, registration, verify, instructions, bootstrap };
       active.set(fingerprint, entry);
-      return {
-        prompt: [
-          'Private Plan Critique input gate.',
-          `Controller-checked binding (data): ${JSON.stringify({ attemptId, binding, handoffFingerprint: fingerprint })}`,
-          'Invoke the registered Review skill with {"skill":"review"} as your first action, without prose. Do not follow its links or evaluate anything yet.',
-          `Then call ${inputTool} with ${JSON.stringify(inputArgs(fingerprint))}. If deferred, discover only ${inputTool}. Use no other tool. Proceed only with the verified inline procedure and private input that the controller returns.`,
-          'If the controller does not return the input, do not inspect or evaluate the plan. Return blocked with the exact attemptId, binding and handoffFingerprint, and state that Review provenance could not be verified.',
-        ].join('\n'),
+      return Object.freeze({
+        prompt: bootstrap,
         close() { active.delete(fingerprint); },
         get released() { return entry.released; },
         get reason() { return inputHold(entry.failure ?? 'review-provenance-unverified'); },
-      };
+      });
     },
     async read(args, invocation) {
       const entry = active.get(args?.handoffFingerprint);
       if (!entry || entry.released || !same(args, inputArgs(entry.handoff.fingerprint))) return;
-      const { ctx, handoff, registration, verify, instructions } = entry;
+      const { ctx, handoff, registration, verify, instructions, bootstrap } = entry;
       const who = invocation?.agentId;
       const gateCallId = invocation?.toolCallId;
       if (!ctx.session?.sessionId || invocation?.sessionId !== ctx.session.sessionId ||
@@ -363,61 +431,16 @@ export function createCritiqueInputGate() {
               (other.agentId === who || other.toolCallId === agent.toolCallId))) return;
 
         const events = await exactAgentEvents(ctx.session, who, { classifyForeign: true });
-        if (!events.every(({ id, data }) => hasEventId(id) &&
-          (data?.parentToolCallId === undefined || data.parentToolCallId === agent.toolCallId)) ||
-          new Set(events.map(({ id }) => id)).size !== events.length) return;
-        const lifecycle = critiquePreflightActivity(events, agent);
-        if (!lifecycle) return;
-        const [first, ...body] = critiqueProviderActivity(lifecycle.filter(({ type }) => !preflightNoise.has(type) &&
-          type !== 'permission.requested' && type !== 'permission.completed'));
-        if (first?.type !== 'subagent.started' || first.data?.toolCallId !== agent.toolCallId) return;
-        const start = body.pop();
-        const message = body.pop();
-        const requests = message?.data?.toolRequests;
-        if (message?.type !== 'assistant.message' || message.data.content !== '' || !noTools(message.data.serverTools) ||
-            requests?.length !== 1 || requests[0].name !== inputTool || requests[0].type !== 'function' ||
-            requests[0].toolCallId !== gateCallId || requests[0].mcpServerName || !same(args, requests[0].arguments) ||
-            start?.type !== 'tool.execution_start' || start.data?.toolCallId !== gateCallId ||
-            start.data.toolName !== inputTool || start.data.mcpServerName || !same(args, start.data.arguments)) return;
-        const discovery = body.some(({ type }) => type === 'tool_search.activated')
-          ? critiqueToolDiscovery(body.splice(-4)) : undefined;
-        const search = body.at(-1);
-        const nativeDiscovery = !discovery && serverCritiqueDiscovery(search, message);
-        if (nativeDiscovery) body.pop();
-        const permittedCalls = [body[1]?.data?.toolCallId, gateCallId, ...(discovery ? [discovery] : [])];
-        if (!onlyOwnerSkillLoad(body, 'review', true) || new Set(permittedCalls).size !== permittedCalls.length ||
-            events.some(({ type }) => type === 'tool_search.activated') && !discovery) return;
-        const permissions = new Map();
-        for (const { type, data } of events) {
-          if (type === 'permission.requested') {
-            if (!hasEventId(data?.requestId) || !hasEventId(data.toolCallId) ||
-                !permittedCalls.includes(data.toolCallId) || permissions.has(data.requestId)) return;
-            permissions.set(data.requestId, data.toolCallId);
-          } else if (type === 'permission.completed') {
-            if (!hasEventId(data?.toolCallId) || permissions.get(data.requestId) !== data.toolCallId ||
-                !approvals.has(data.result?.kind)) return;
-            permissions.delete(data.requestId);
-          }
-        }
-        if (permissions.size) return;
-        const invoked = body.find(({ type }) => type === 'skill.invoked');
-        const failure = reviewProvenance(invoked?.data, registration);
-        if (failure) { entry.failure = failure; return; }
-        let serverDiscovery;
-        if (nativeDiscovery) {
-          const reviewEndId = body.at(-1)?.id;
-          const ancestry = await serverDiscoveryAncestry(ctx.session, events, agent, reviewEndId, search, message);
-          if (!ancestry) return;
-          serverDiscovery = { id: search.id, requestId: message.id, reviewEndId, ancestry,
-            fingerprint: serverDiscoveryFingerprint(search, message) };
-        }
+        const prefix = await verifyCritiquePrefix({ session: ctx.session, events, agent, handoff,
+          args, gateCallId, registration, bootstrap });
+        if (!prefix) return;
+        if (prefix.failure) { entry.failure = prefix.failure; return; }
         ctx.signal?.throwIfAborted();
         invocation.signal?.throwIfAborted();
         if (active.get(handoff.fingerprint) !== entry || entry.released) return;
         verify();
         const prompt = instructions();
-        entry.released = { agentId: who, toolCallId: agent.toolCallId, invocationId: invoked.id, gateCallId,
-          ...(serverDiscovery && { serverDiscovery }) };
+        entry.released = Object.freeze(prefix);
         return prompt;
       } catch {
         return;
@@ -678,14 +701,18 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
       if (released.serverDiscovery) {
         assert(liveEvents.every(({ id }) => hasEventId(id)) &&
           new Set(liveEvents.map(({ id }) => id)).size === liveEvents.length);
-        const { id, requestId, reviewEndId, ancestry, fingerprint } = released.serverDiscovery;
-        const search = liveEvents.findIndex((event) => event.id === id);
-        const request = liveEvents.findIndex((event) => event.id === requestId);
-        assert(search >= 0 && request > search && serverCritiqueDiscovery(liveEvents[search], liveEvents[request]) &&
-          serverDiscoveryFingerprint(liveEvents[search], liveEvents[request]) === fingerprint);
-        assert(await serverDiscoveryAncestry(ctx.session, liveEvents, agent, reviewEndId,
-          liveEvents[search], liveEvents[request]) === ancestry);
       }
+      const end = liveEvents.findIndex(({ id }) => id === released.prefixEndId);
+      assert(end >= 0 && end === liveEvents.findLastIndex(({ id }) => id === released.prefixEndId));
+      if (liveEvents.slice(end + 1).some(({ type, data }) => type === 'hook.start' && promptHooks.includes(data?.hookType)))
+        return block(attempt, inputHold('bootstrap-unverified'));
+      const replay = await verifyCritiquePrefix({ session: ctx.session, events: liveEvents.slice(0, end + 1), agent,
+        handoff, args: inputArgs(handoff.fingerprint), gateCallId: released.gateCallId, registration,
+        bootstrap: access.prompt });
+      if (replay?.failure === 'bootstrap-unverified' ||
+          replay?.bootstrapWitness && replay.bootstrapWitness !== released.bootstrapWitness)
+        return block(attempt, inputHold('bootstrap-unverified'));
+      assert(same(replay, released));
       const loaded = liveEvents.filter(({ type }) => type === 'skill.invoked');
       const gateCompleted = liveEvents.filter(({ type, data }) => type === 'tool.execution_complete' &&
         data?.toolCallId === released.gateCallId);

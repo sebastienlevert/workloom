@@ -1701,7 +1701,8 @@ test('native deferred critique accepts only discovery linked to its exact gate a
     new URL('../com.github.copilot/extensions/factory-draft-runner/extension.json', import.meta.url), 'utf8'))
     .tools.find(({ name }) => name === 'workloom_factory_runner');
   for (const kind of ['v2', 'v3', 'foreign bridge', 'missing bridge', 'reviewer bridge', 'misattributed bridge',
-    'changed settled bridge', 'unlinked', 'different turn', 'different target', 'mixed output', 'duplicate',
+    'unattributed bridge', 'changed settled bridge', 'changed bootstrap', 'unlinked', 'different turn',
+    'different target', 'mixed output', 'duplicate',
     'before Review', 'changed registration', 'changed settled history', 'invalid terminal reply']) {
     await t.test(kind, async (t) => {
       const currentRounds = kind === 'v3' || kind === 'invalid terminal reply';
@@ -1736,6 +1737,8 @@ test('native deferred critique accepts only discovery linked to its exact gate a
           if (kind === 'unlinked') gate.parentId = 'another-parent';
           if (kind === 'different target') provider.items[1].tools[0].name = 'different-tool';
           if (kind === 'mixed output') provider.items.push({ type: 'program_output' });
+          if (kind === 'changed bootstrap') events.find(({ type, data }) =>
+            type === 'hook.start' && data.hookType === 'userPromptTransformed').data.input.transformedPrompt += '\nOther prompt';
           if (kind === 'changed registration') invoked.data.content += ' changed';
           events.splice(events.indexOf(gate), 0, output);
           const idx = kind === 'before Review' ? events.indexOf(skillComplete) : events.indexOf(gate);
@@ -1753,6 +1756,7 @@ test('native deferred critique accepts only discovery linked to its exact gate a
             if (kind !== 'missing bridge') events.splice(events.indexOf(gate), 0, after);
             if (kind === 'reviewer bridge') after.agentId = invocation.agentId;
             if (kind === 'misattributed bridge') before.data.parentToolCallId = events[0].data.toolCallId;
+            if (kind === 'unattributed bridge') delete before.agentId;
           }
           return { async check(input, again) {
             released = Boolean(input);
@@ -1810,10 +1814,7 @@ test('critique gate accounts for passive native selection and paired no-output h
             return [event(hookInvocationId + '-start', 'hook.start', { ...data, input }),
               event(hookInvocationId + '-end', 'hook.end', { ...data, success: true })];
           };
-          const prompt = { sessionId: childSession, agentId: actor, agentType: 'code-review',
-            parentAgentId: 'coordinator', cwd: scope.worktree, timestamp: 'fixture-time', prompt: 'Bound critique' };
-          events.splice(1, 0, selection, ...hook('userPromptSubmitted', prompt, 'open'),
-            ...hook('userPromptTransformed', { ...prompt, transformedPrompt: prompt.prompt }, 'open'));
+          events.splice(1, 0, selection);
           const skill = events.find(({ type, data }) => type === 'tool.execution_start' && data.toolName === 'skill');
           const gate = events.find(({ type, data }) => type === 'tool.execution_start' && data.toolName === 'workloom_factory_runner');
           const pre = (start) => hook('preToolUse', { sessionId: childSession, cwd: scope.worktree,
@@ -1834,6 +1835,80 @@ test('critique gate accounts for passive native selection and paired no-output h
       assert.equal(released, passes);
       assert.equal(result.status, passes ? 'verified-draft' : 'blocked', `${result.phase}: ${result.reason ?? ''}`);
       assert.equal(Boolean(h.read('native-run:plan:intent')), passes);
+    });
+  }
+});
+
+test('hardened critique releases only for the dispatched bootstrap and rechecks it at settlement', async (t) => {
+  for (const kind of ['exact v2', 'exact v3', 'submitted differs', 'transformed original differs', 'final differs',
+    'equal but wrong', 'wrapper unverified', 'attachment', 'missing final', 'instruction update',
+    'settlement drift', 'late bootstrap']) {
+    await t.test(kind, async (t) => {
+      const currentRounds = kind === 'exact v3' || kind === 'settlement drift';
+      const canary = 'private-bootstrap-regression-canary';
+      let released = false, transformedId;
+      const h = await harness(t, { loop: true, risky: true, privateCritique: currentRounds ? 'current' : 'default',
+        eventPageSize: 2,
+        critiqueInputObservation({ prompt, events, invocation }) {
+          assert(!prompt.includes(canary));
+          const submitted = events.find(({ type, data }) => type === 'hook.start' && data.hookType === 'userPromptSubmitted');
+          const transformed = events.find(({ type, data }) => type === 'hook.start' && data.hookType === 'userPromptTransformed');
+          transformedId = transformed.id;
+          assert.equal(submitted.data.input.prompt, prompt);
+          assert.equal(transformed.data.input.prompt, prompt);
+          assert.equal(transformed.data.input.transformedPrompt, prompt);
+          if (kind === 'submitted differs') submitted.data.input.prompt += '\nOther text';
+          if (kind === 'transformed original differs') transformed.data.input.prompt += '\nOther text';
+          if (kind === 'final differs') transformed.data.input.transformedPrompt += '\nOther text';
+          if (kind === 'equal but wrong') {
+            submitted.data.input.prompt = transformed.data.input.prompt = transformed.data.input.transformedPrompt = 'Other text';
+          }
+          if (kind === 'wrapper unverified') transformed.data.input.transformedPrompt = `[Current date: 2026-12-21]\n\n${prompt}`;
+          if (kind === 'attachment') transformed.data.input.attachments = [{ name: 'unverified' }];
+          if (kind === 'missing final') events.splice(events.indexOf(transformed), 2);
+          if (kind === 'instruction update') events.splice(events.indexOf(transformed) + 2, 0, {
+            agentId: invocation.agentId, id: 'unverified-instruction', type: 'instruction.update',
+            data: { content: 'Other instructions' },
+          });
+          return { async check(input, again) {
+            released = Boolean(input);
+            if (input) assert(input.includes(canary));
+            assert.equal(await again(), undefined);
+          } };
+        },
+        projectEvents(events) {
+          if (!['settlement drift', 'late bootstrap'].includes(kind) ||
+              !events.some(({ type }) => type === 'subagent.completed')) return events;
+          if (kind === 'late bootstrap') {
+            const transformed = events.find(({ id }) => id === transformedId);
+            const complete = events.findIndex(({ type, agentId }) => type === 'subagent.completed' && agentId === transformed.agentId);
+            const data = { ...transformed.data, hookInvocationId: 'late-bootstrap' };
+            const { input, ...completion } = data;
+            return [...events.slice(0, complete), { ...transformed, id: 'late-start', data },
+              { ...transformed, id: 'late-end', type: 'hook.end', data: { ...completion, success: true } },
+              ...events.slice(complete)];
+          }
+          return events.map((e) => e.id === transformedId ? { ...e, data: { ...e.data,
+            input: { ...e.data.input, transformedPrompt: e.data.input.transformedPrompt + '\nChanged after release' },
+          } } : e);
+        },
+        respond({ attempt, result }) {
+          if (attempt.phase === 'draft-plan') {
+            result.receipt.body += `\n${canary}`;
+            result.receipt.fingerprint = hashBody(result.receipt.body);
+            if (currentRounds) result.receipt.accounting = [];
+          }
+          if (currentRounds && attempt.phase === 'draft-critique') return round(result, 'accepted');
+          return result;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      const { result } = await h.settle();
+      const passes = kind === 'exact v2' || kind === 'exact v3';
+      assert.equal(released, passes || ['settlement drift', 'late bootstrap'].includes(kind));
+      assert.equal(result.status, passes ? 'verified-draft' : 'blocked');
+      assert.equal(Boolean(h.read('native-run:plan:intent')), passes);
+      assert.equal(h.read('native-run:draft-plan-2:intent'), undefined);
     });
   }
 });
