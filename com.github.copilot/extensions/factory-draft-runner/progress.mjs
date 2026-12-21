@@ -2,7 +2,7 @@ import { githubRoot } from '../../../skills/setup-repo/scripts/github-target.mjs
 import { isPanelHoldReason } from '../../../skills/factory/scripts/review-panel.mjs';
 import { unresolvedReviewFinding } from './runner.mjs';
 import { phaseDiagnostics } from './phase-start.mjs';
-import { privateCritiqueDiagnostics, reviewOwnerUnavailable } from './private-critique.mjs';
+import { privateCritiqueDiagnostics } from './private-critique.mjs';
 import { roundAccess, roundBudget, roundExternal, roundStalled, roundUnavailable, writerBlocked } from './critique-rounds.mjs';
 import { recoveryExhausted, recoveryHold, recoveryPending } from './worker-recovery.mjs';
 import { capabilityHold, projectDiagnostic, unavailableHold, unresolvedCapability } from './capability-holds.mjs';
@@ -350,8 +350,7 @@ function selectOutcome(entry, scope, nativeStatus, draft, diagnostic) {
       skipped: id === 'critique' ? 'No recorded plan risk triggered a separate critique under the pinned policy.'
         : 'This phase was not dispatched.',
       pending: purpose,
-      'capability-hold': id === 'draft-critique' && reason === reviewOwnerUnavailable ? reason :
-        'The pinned model/effort is unavailable. Resume this run when the pair returns.',
+      'capability-hold': 'The pinned model/effort is unavailable. Resume this run when the pair returns.',
       'awaiting-evidence': attempt?.panelProtocol && ['review', 're-review'].includes(id)
         ? 'Panel intent recorded. Resume uses verified lens receipts and recovers or starts only unfinished lenses.'
         : mode === 'reconcile' ? 'Read-only recovery intent recorded; no verified result is recorded yet.'

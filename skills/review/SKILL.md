@@ -52,6 +52,9 @@ authority, not grant new authority.
 
 ## Respect bound owners
 
+When the Factory runner supplies an inline pinned Review owner, use it and the
+bound Factory contracts instead of loading this standalone router or its procedures.
+
 - A bound [Factory critique](../factory/references/process-contract.md) reads
   the exact original-issue plan, not a PR. Return an accepted critique or a
   concrete hold without writing. A bound [Factory panel](../factory/references/review-panel.md)

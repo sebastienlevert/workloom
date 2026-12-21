@@ -59,7 +59,7 @@ async function testPrivateCritique(suite) {
 
   await suite.test('fresh v2 handoff failures diagnose observed evidence but cannot authorize retry', async (t) => {
     const path = fileURLToPath(new URL('../skills/review/SKILL.md', import.meta.url));
-    const content = readFileSync(path, 'utf8');
+    const content = readFileSync(new URL('../skills/review/exact-factory-owner.md', import.meta.url), 'utf8');
     const canary = 'private-142-evidence-canary';
     const observed = new Map();
     const cases = {
@@ -4820,32 +4820,46 @@ const serialPanelOwners = crlfOwners ? 'dfaf7b3e573f9f60dc5d27705973e7b4ed0b7dbd
 const historicalCritiqueOwners = crlfOwners ? 'bbb0dd4a3ec5c4b1a23204899dc91d2fba5bd974d0c00c8dffc624d79c28b28f'
   : 'cae02be979790d670eb7979d85ba363c3e79c83536ac643ba4e34b095d080206';
 
-test('historical private critique pauses before loading a different Review owner', async (t) => {
-  const h = await harness(t, { loop: true, risky: true, privateCritique: 'default' });
-  await h.recordPinnedKickoff(scope, historicalCritiqueOwners, { feedbackProtocol: 1, privateCritiqueProtocol: 2 });
-  assert.equal((await h.settle()).status, 'paused');
-  assert.match(h.logs.join('\n'), /native Review skill does not match the pinned Review owner/);
-  const resumed = await h.invoke({ action: 'resume', ...select });
-  assert.equal(resumed.nativeStatus, 'paused');
-  assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage', 'draft-plan']);
-  assert.equal(h.read('native-run:draft-critique:intent'), undefined);
-  assert.equal(h.read('native-run:draft-critique:handoff'), undefined);
-
-  const livePath = new URL('../skills/review/SKILL.md', import.meta.url);
-  const priorLF = readFileSync(new URL('../skills/review/exact-factory-owner.md', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
-  const prior = crlfOwners ? priorLF.replaceAll('\n', '\r\n') : priorLF;
+test('historical private critique and fresh Review ignore standalone owner and procedure changes', async (t) => {
+  const exact = readFileSync(new URL('../skills/review/exact-factory-owner.md', import.meta.url), 'utf8');
+  const standalone = new URL('../skills/review/', import.meta.url).href;
+  const standaloneReads = [];
   const originalRead = fs.readFileSync;
-  const restore = t.mock.method(fs, 'readFileSync', (path, ...args) => path?.href === livePath.href ? prior : originalRead(path, ...args));
+  const restore = t.mock.method(fs, 'readFileSync', (path, ...args) => {
+    if (path?.href?.startsWith(standalone) && !path.href.endsWith('/exact-factory-owner.md')) {
+      standaloneReads.push(path.href);
+      return 'Foreign standalone Review procedure';
+    }
+    return originalRead(path, ...args);
+  });
   syncBuiltinESMExports();
   try {
+    const h = await harness(t, { loop: true, risky: true, privateCritique: 'default' });
+    h.setUnavailable('gpt-6.1-terra');
+    await h.recordPinnedKickoff(scope, historicalCritiqueOwners, { feedbackProtocol: 1, privateCritiqueProtocol: 2 });
+    assert.equal((await h.settle()).status, 'paused');
+    assert.equal(h.read('native-run:draft-critique:intent'), undefined);
+    h.setUnavailable(undefined);
     assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+    const critiques = h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique');
+    assert.equal(critiques.length, 1);
+    const priorLF = exact.replaceAll('\r\n', '\n');
+    assert.ok(critiques[0].prompt.includes(crlfOwners ? priorLF.replaceAll('\n', '\r\n') : priorLF));
+    assert.match(critiques[0].prompt, /Do not load Review by name or follow its standalone procedure links/);
+
+    const fresh = await harness(t, { panel: true });
+    await fresh.invoke({ action: 'start', scope });
+    assert.equal((await fresh.settle()).result.status, 'verified-draft');
+    assert.equal(fresh.lenses.length, 3);
+    for (const { prompt } of fresh.lenses) {
+      assert.ok(prompt.includes(exact));
+      assert.match(prompt, /Do not load Review by name or follow its standalone procedure links/);
+    }
+    assert.deepEqual(standaloneReads, []);
   } finally {
     restore.mock.restore();
     syncBuiltinESMExports();
   }
-  const critiques = h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique');
-  assert.equal(critiques.length, 1);
-  assert.ok(critiques[0].prompt.includes(prior));
 });
 
 test('an existing serial panel resumes under its original owner bytes and without a scheduling pin', async (t) => {
@@ -5168,7 +5182,7 @@ test('pinned owners preserve review output and optional communication independen
 
 test('pinned owners preserve review output after the standalone refresh without accepting foreign bytes', () => {
   const load = (path) => readFileSync(new URL('../skills/' + path, import.meta.url), 'utf8');
-  const review = load('review/SKILL.md');
+  const review = load('review/exact-factory-owner.md');
   const post = load('post/SKILL.md');
   const snapshot = load('review/exact-factory-owner.md').replaceAll('\r\n', '\n');
   // The actual predecessor blob, not a fingerprint regenerated from the refresh.

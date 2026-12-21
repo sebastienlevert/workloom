@@ -23,10 +23,11 @@ unless explicitly authorized for the exact scope and event.
 4. Report **reviewed**, **skipped** with reasons, **blocked** with the missing
    evidence, and **remaining** (or **unknown** if enumeration failed). State
    applied limits; do not claim a partial sweep is complete.
-5. For explicitly authorized recurrence, use only a scheduler the host
-   supports and verify its receipt. Reconcile an unknown start before
-   retrying, and stop the matching run on request or at its endpoint. Do not
-   launch a separate CLI or shell loop as a substitute.
+5. For explicitly authorized recurrence, run one bounded sweep now under the
+   same scope and report its result before scheduling repeats. Use only a
+   scheduler the host supports and verify its receipt. Reconcile an unknown
+   start before retrying, and stop the matching run on request or at its
+   endpoint. Do not launch a separate CLI or shell loop as a substitute.
 
 ## Explicit single-PR recurrence
 
@@ -36,8 +37,15 @@ cadence and any endpoint; do not substitute `--watch` backoff or expand to a que
 If the target or cadence is unclear, the cadence is unsupported or conflicts
 with `--watch`, or a caller already owns recurrence, create no schedule.
 
-Use only the host's supported scheduler. Reconcile any matching job before
-creating one. Bind its ticks to the same exact PR, review scope and publication
+At setup, reconcile any matching job before repeating work. For a new run,
+verify the current candidate and complete one bounded review or re-review now,
+under the same scope and publication authority. Reuse an existing review receipt
+only on verified unchanged evidence. Preview, plan and dry run create no schedule
+or post. If the initial pass is blocked, report the blocker; do not defer that
+pass by scheduling it.
+
+After the initial pass, use only the host's supported scheduler to schedule
+repeats. Bind its ticks to the same exact PR, review scope and publication
 authority. Verify the schedule receipt; reconcile an uncertain start rather
 than creating a duplicate. Stop only the matching run on request or at its
 endpoint, including when the PR closes or merges.

@@ -77,7 +77,9 @@ test('explicit recurring single-PR review retains its exact cadence and publicat
   assert.match(recurrence, /one verified\s+PR.*supported cadence/s);
   assert.match(recurrence, /requested\s+cadence.*do not.*backoff/is);
   assert.match(recurrence, /Do not publish.*unless.*explicitly authoriz/is);
-  assert.match(recurrence, /unsupported.*no schedule/is);
+  assert.match(recurrence, /unsupported[^.]+create no schedule/is);
+  assert.match(recurrence, /complete one bounded review or re-review now[\s\S]+If the initial pass is blocked, report the blocker[\s\S]+After the initial pass,[\s\S]+schedule\s+repeats/);
+  assert.match(sweep, /run one bounded sweep now\s+under the\s+same scope and report its result before scheduling repeats/);
   assert.match(row(router, 'Exact PR'), /once.*Do not schedule/);
   assert.match(row(router, 'Exact PR with `--watch`'), /sweep\.md#exact-pr-watch/);
 });

@@ -10,7 +10,6 @@ import { bindReportedHold, readReportedHold, saveReportedHold, verifyReportedHol
 import { critiqueRoundsVersion, holdRound, roundReceipt } from './critique-rounds.mjs';
 
 export const handoffFailure = 'The private Plan Critique start handoff was unusable before evaluation.';
-export const reviewOwnerUnavailable = 'The native Review skill does not match the pinned Review owner or could not be verified. Resume with the exact original owner. No critique worker was launched.';
 export const privateCritiqueVersion = 2;
 export const privateRetryKey = (runId) => `${runId}:private-critique-retry-v1`;
 const handoffDiagnostic = (code, explanation) => `${code}: ${explanation} No retry was authorized.`;
