@@ -65,6 +65,9 @@ cannot, hold without a verdict. Do not retry the handoff or load another skill.
 Provider program metadata does not substitute for a matching native tool call
 or Review provenance. Deferred discovery also must be linked by native history
 to the exact input request; discovery does not grant access.
+Interleaved session records can establish parent links, not reviewer activity.
+A matching agent selection or successful hook pair with no output does not
+replace the Review load, permission checks or a settled tool result.
 
 - A bound [Factory critique](../factory/references/process-contract.md) reads
   the exact original-issue plan, not a PR. Return an accepted critique or a

@@ -173,7 +173,7 @@ function serverCritiqueDiscovery(search, request) {
   if (search?.type !== 'assistant.message' || data?.content !== '' ||
       !Array.isArray(data.toolRequests) || data.toolRequests.length !== 0 ||
       !hasEventId(search.parentId) || !hasEventId(data.turnId) || !hasEventId(data.messageId) ||
-      request?.type !== 'assistant.message' || request.parentId !== search.id ||
+      request?.type !== 'assistant.message' || !hasEventId(request.parentId) ||
       request.data?.turnId !== data.turnId || !hasEventId(request.data?.messageId) ||
       request.data.messageId === data.messageId || !hasKeys(tools, 'provider', 'items') ||
       tools.provider !== 'openai-responses' || !Array.isArray(tools.items) || tools.items.length !== 2) return false;
@@ -201,10 +201,125 @@ const serverDiscoveryFingerprint = (search, request) => digest([
   search.parentId, search.data, request.parentId, request.data.turnId, request.data.messageId, request.data.toolRequests,
 ]);
 
+async function serverDiscoveryAncestry(session, events, agent, reviewEndId, search, request) {
+  const scoped = new Map(events.map((event, index) => [event.id, { event, index }]));
+  const prior = (event) => scoped.has(event.parentId) ? { id: event.parentId, bridge: [] } : undefined;
+  let beforeSearch = prior(search), beforeRequest = prior(request);
+  if (!beforeSearch || !beforeRequest) {
+    // Trace only missing parent edges in bounded durable history; foreign records are links, not reviewer evidence.
+    const history = new Map(), cursors = new Set();
+    const { agentId, toolCallId } = agent;
+    const nativeParent = (leaf) => {
+      let child = history.get(leaf.id);
+      if (!child) return;
+      assert(child.agentId === agentId && child.parentId === leaf.parentId && child.type === leaf.type);
+      const bridge = [];
+      while (true) {
+        const parent = history.get(child.parentId);
+        if (!parent) return;
+        assert(parent.order > child.order);
+        if (parent.agentId === agentId) {
+          const current = scoped.get(parent.id)?.event;
+          assert(current && current.parentId === parent.parentId && current.type === parent.type);
+          for (const row of history.values()) {
+            if (row.order <= history.get(leaf.id).order || row.order >= parent.order ||
+                row.agentId !== agentId && !row.claimsReviewer) continue;
+            const event = scoped.get(row.id)?.event;
+            assert(event && row.agentId === agentId && event.parentId === row.parentId && event.type === row.type);
+          }
+          return { id: parent.id, bridge };
+        }
+        assert(hasEventId(parent.agentId) && !parent.claimsReviewer);
+        bridge.push([parent.id, parent.parentId, parent.agentId]);
+        child = parent;
+      }
+    };
+    let cursor;
+    for (let page = 0; page < 10; page++) {
+      const next = await session.rpc.eventLog.read({ direction: 'backward', view: 'history', agentScope: 'all',
+        includeEphemeral: false, binaryReferences: 'keep', max: 100, ...(cursor ? { cursor } : {}) });
+      assert(next?.cursorStatus === 'ok' && typeof next.hasMore === 'boolean' &&
+        Array.isArray(next.events) && next.events.length <= 100);
+      for (const event of next.events.slice().reverse()) {
+        const { id, parentId, type, data } = event;
+        assert(hasEventId(id) && hasEventId(type) && !event.checkpoint && !event.ephemeral && !history.has(id));
+        history.set(id, { id, parentId, type, agentId: event.agentId, order: history.size,
+          claimsReviewer: data?.agentId === agentId || data?.parentToolCallId === toolCallId });
+      }
+      beforeSearch ??= nativeParent(search);
+      beforeRequest ??= nativeParent(request);
+      if (beforeSearch && beforeRequest || !next.hasMore) break;
+      assert(next.events.length > 0 && hasEventId(next.cursor) && !cursors.has(next.cursor));
+      cursors.add(next.cursor);
+      cursor = next.cursor;
+    }
+  }
+  const earlier = scoped.get(beforeSearch?.id)?.index;
+  const review = scoped.get(reviewEndId)?.index;
+  if (beforeRequest?.id !== search.id || review === undefined || earlier === undefined ||
+      earlier < review || earlier >= scoped.get(search.id)?.index) return;
+  return digest([beforeSearch, beforeRequest]);
+}
+
 const preflightNoise = new Set(['assistant.turn_start', 'assistant.turn_end', 'assistant.usage',
   'assistant.reasoning_delta', 'assistant.streaming_delta', 'assistant.message_start', 'assistant.message_delta',
   'subagent.configured', 'session.model_change']);
 const approvals = new Set(['approved', 'approved-for-session', 'approved-read-only-for-session']);
+const promptHooks = new Set(['userPromptSubmitted', 'userPromptTransformed']);
+
+function critiquePreflightActivity(events, agent) {
+  const routed = [], tools = new Map(), seen = new Set(), uses = new Set();
+  let launch, firstMessage = false, selected = false, pending, session;
+  for (const event of events) {
+    const { type, data } = event;
+    if (pending && type !== 'hook.end' && !preflightNoise.has(type)) return;
+    if (type === 'subagent.started') launch = data;
+    if (type === 'assistant.message') firstMessage = true;
+    if (type === 'tool.execution_start') tools.set(data?.toolCallId, data);
+    if (type === 'tool.execution_complete') tools.delete(data?.toolCallId);
+    if (type === 'subagent.selected') {
+      if (firstMessage || selected || launch?.toolCallId !== agent.toolCallId ||
+          !hasKeys(data, 'agentName', 'agentDisplayName', 'tools') || !hasEventId(data.agentName) ||
+          data.agentName !== launch.agentName || !hasEventId(data.agentDisplayName) ||
+          !Array.isArray(data.tools) || !data.tools.every(hasEventId)) return;
+      selected = true;
+    } else if (type === 'hook.start') {
+      if (!hasKeys(data, 'hookInvocationId', 'hookType', 'input', 'parentToolCallId') ||
+          launch?.toolCallId !== agent.toolCallId || data.parentToolCallId !== agent.toolCallId ||
+          !hasEventId(data.hookInvocationId) || seen.has(data.hookInvocationId) ||
+          !hasEventId(data.input?.sessionId) || session && data.input.sessionId !== session) return;
+      const { hookType, input, hookInvocationId } = data;
+      let use = hookType;
+      if (promptHooks.has(hookType)) {
+        if (firstMessage || input.agentId !== agent.agentId || !hasEventId(input.agentType) ||
+            input.agentType !== launch.agentName || typeof input.prompt !== 'string' ||
+            hookType === 'userPromptTransformed' && typeof input.transformedPrompt !== 'string') return;
+      } else {
+        let call;
+        if (hookType === 'preToolUse' && Array.isArray(input.toolCalls) && input.toolCalls.length === 1 &&
+            hasKeys(input.toolCalls[0], 'id', 'name', 'args')) [call] = input.toolCalls;
+        if (hookType === 'postToolUse') call = { id: input.toolCallId, name: input.toolName, args: input.toolArgs };
+        const start = tools.get(call?.id);
+        if (!hasEventId(call?.id) || !start || start.mcpServerName || start.toolName !== call.name ||
+            !['skill', 'tool_search_tool', inputTool].includes(call.name) || !isDeepStrictEqual(start.arguments, call.args)) return;
+        use += `:${call.id}`;
+      }
+      if (uses.has(use)) return;
+      session = input.sessionId;
+      uses.add(use);
+      seen.add(hookInvocationId);
+      pending = { hookType, hookInvocationId };
+    } else if (type === 'hook.end') {
+      // The SDK retains effectful hook output. Only an observed successful, output-free pair is bookkeeping.
+      if (!pending || !hasKeys(data, 'hookInvocationId', 'hookType', 'success', 'parentToolCallId') ||
+          pending.hookInvocationId !== data.hookInvocationId || pending.hookType !== data.hookType ||
+          data.success !== true || data.parentToolCallId !== agent.toolCallId) return;
+      pending = undefined;
+    } else routed.push(event);
+  }
+  if (!pending) return routed;
+}
+
 function inputHold(code) {
   return `Private Plan Critique held: ${privateEvidenceReasons[code]}`;
 }
@@ -251,7 +366,9 @@ export function createCritiqueInputGate() {
         if (!events.every(({ id, data }) => hasEventId(id) &&
           (data?.parentToolCallId === undefined || data.parentToolCallId === agent.toolCallId)) ||
           new Set(events.map(({ id }) => id)).size !== events.length) return;
-        const [first, ...body] = critiqueProviderActivity(events.filter(({ type }) => !preflightNoise.has(type) &&
+        const lifecycle = critiquePreflightActivity(events, agent);
+        if (!lifecycle) return;
+        const [first, ...body] = critiqueProviderActivity(lifecycle.filter(({ type }) => !preflightNoise.has(type) &&
           type !== 'permission.requested' && type !== 'permission.completed'));
         if (first?.type !== 'subagent.started' || first.data?.toolCallId !== agent.toolCallId) return;
         const start = body.pop();
@@ -265,15 +382,8 @@ export function createCritiqueInputGate() {
         const discovery = body.some(({ type }) => type === 'tool_search.activated')
           ? critiqueToolDiscovery(body.splice(-4)) : undefined;
         const search = body.at(-1);
-        let serverDiscovery;
-        if (!discovery && serverCritiqueDiscovery(search, message)) {
-          // The provider IDs are null; bind the carrier through native history and the actual gate request instead.
-          const reviewEnd = events.findIndex(({ id }) => id === body.at(-2)?.id);
-          const predecessor = events.findIndex(({ id }) => id === search.parentId);
-          if (reviewEnd < 0 || predecessor < reviewEnd || predecessor >= events.findIndex(({ id }) => id === search.id)) return;
-          body.pop();
-          serverDiscovery = { id: search.id, requestId: message.id, fingerprint: serverDiscoveryFingerprint(search, message) };
-        }
+        const nativeDiscovery = !discovery && serverCritiqueDiscovery(search, message);
+        if (nativeDiscovery) body.pop();
         const permittedCalls = [body[1]?.data?.toolCallId, gateCallId, ...(discovery ? [discovery] : [])];
         if (!onlyOwnerSkillLoad(body, 'review', true) || new Set(permittedCalls).size !== permittedCalls.length ||
             events.some(({ type }) => type === 'tool_search.activated') && !discovery) return;
@@ -293,6 +403,14 @@ export function createCritiqueInputGate() {
         const invoked = body.find(({ type }) => type === 'skill.invoked');
         const failure = reviewProvenance(invoked?.data, registration);
         if (failure) { entry.failure = failure; return; }
+        let serverDiscovery;
+        if (nativeDiscovery) {
+          const reviewEndId = body.at(-1)?.id;
+          const ancestry = await serverDiscoveryAncestry(ctx.session, events, agent, reviewEndId, search, message);
+          if (!ancestry) return;
+          serverDiscovery = { id: search.id, requestId: message.id, reviewEndId, ancestry,
+            fingerprint: serverDiscoveryFingerprint(search, message) };
+        }
         ctx.signal?.throwIfAborted();
         invocation.signal?.throwIfAborted();
         if (active.get(handoff.fingerprint) !== entry || entry.released) return;
@@ -560,11 +678,13 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
       if (released.serverDiscovery) {
         assert(liveEvents.every(({ id }) => hasEventId(id)) &&
           new Set(liveEvents.map(({ id }) => id)).size === liveEvents.length);
-        const { id, requestId, fingerprint } = released.serverDiscovery;
+        const { id, requestId, reviewEndId, ancestry, fingerprint } = released.serverDiscovery;
         const search = liveEvents.findIndex((event) => event.id === id);
         const request = liveEvents.findIndex((event) => event.id === requestId);
         assert(search >= 0 && request > search && serverCritiqueDiscovery(liveEvents[search], liveEvents[request]) &&
           serverDiscoveryFingerprint(liveEvents[search], liveEvents[request]) === fingerprint);
+        assert(await serverDiscoveryAncestry(ctx.session, liveEvents, agent, reviewEndId,
+          liveEvents[search], liveEvents[request]) === ancestry);
       }
       const loaded = liveEvents.filter(({ type }) => type === 'skill.invoked');
       const gateCompleted = liveEvents.filter(({ type, data }) => type === 'tool.execution_complete' &&

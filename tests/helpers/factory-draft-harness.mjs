@@ -153,12 +153,15 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
     ...(observePanelCapacity && { approved: panelApproval ?? { maxConcurrentSubagents: limits?.maxConcurrentSubagents ?? 1 } }),
     liveAgentCount: workerRecovery || observePanelCapacity ? live(runId).length : 0,
     agents: projectUsage(agents.filter((agent) => agent.runId === runId)) });
-  const eventLog = { async read({ agentIds, includeEphemeral, types, cursor }) {
+  const eventLog = { async read({ agentIds, includeEphemeral, types, cursor, direction }) {
     const matching = projectEvents(agentEvents).filter(({ agentId, ephemeral, type }) =>
-      agentIds.includes(agentId) && (includeEphemeral || !ephemeral) && (!types || types.includes(type)));
+      (!agentIds || agentIds.includes(agentId)) && (includeEphemeral || !ephemeral) && (!types || types.includes(type)));
     const offset = Number(cursor ?? 0);
     const next = offset + eventPageSize;
-    return readEventPage({ cursorStatus: 'ok', hasMore: next < matching.length, cursor: String(next), events: matching.slice(offset, next) });
+    const page = direction === 'backward'
+      ? matching.slice(Math.max(0, matching.length - next), Math.max(0, matching.length - offset))
+      : matching.slice(offset, next);
+    return readEventPage({ cursorStatus: 'ok', hasMore: next < matching.length, cursor: String(next), events: page });
   } };
   const getRun = async (id) => { assert(nativeRuns.has(id)); return nativeRuns.get(id); };
   let ctx, native, limits, starts = 0;

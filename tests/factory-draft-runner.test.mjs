@@ -1700,8 +1700,9 @@ test('native deferred critique accepts only discovery linked to its exact gate a
   const definition = JSON.parse(readFileSync(
     new URL('../com.github.copilot/extensions/factory-draft-runner/extension.json', import.meta.url), 'utf8'))
     .tools.find(({ name }) => name === 'workloom_factory_runner');
-  for (const kind of ['v2', 'v3', 'unlinked', 'different turn', 'different target', 'mixed output', 'duplicate', 'before Review',
-    'changed registration', 'changed settled history', 'invalid terminal reply']) {
+  for (const kind of ['v2', 'v3', 'foreign bridge', 'missing bridge', 'reviewer bridge', 'misattributed bridge',
+    'changed settled bridge', 'unlinked', 'different turn', 'different target', 'mixed output', 'duplicate',
+    'before Review', 'changed registration', 'changed settled history', 'invalid terminal reply']) {
     await t.test(kind, async (t) => {
       const currentRounds = kind === 'v3' || kind === 'invalid terminal reply';
       let released = false, searchId;
@@ -1740,6 +1741,19 @@ test('native deferred critique accepts only discovery linked to its exact gate a
           const idx = kind === 'before Review' ? events.indexOf(skillComplete) : events.indexOf(gate);
           events.splice(idx, 0, discovered);
           if (kind === 'duplicate') events.splice(idx, 0, { ...discovered, id: 'second-discovery' });
+          if (kind.includes('bridge')) {
+            const before = { agentId: 'other-native-actor', id: 'foreign-before-discovery',
+              parentId: output.id, type: 'hook.end', data: { hookInvocationId: 'other-hook',
+                hookType: 'preToolUse', success: true, parentToolCallId: 'other-spawn' } };
+            const after = { agentId: 'other-native-actor', id: 'foreign-after-discovery',
+              parentId: searchId, type: 'assistant.turn_start', data: { turnId: 'other-turn' } };
+            discovered.parentId = before.id;
+            gate.parentId = after.id;
+            events.splice(events.indexOf(discovered), 0, before);
+            if (kind !== 'missing bridge') events.splice(events.indexOf(gate), 0, after);
+            if (kind === 'reviewer bridge') after.agentId = invocation.agentId;
+            if (kind === 'misattributed bridge') before.data.parentToolCallId = events[0].data.toolCallId;
+          }
           return { async check(input, again) {
             released = Boolean(input);
             if (input) {
@@ -1749,8 +1763,10 @@ test('native deferred critique accepts only discovery linked to its exact gate a
           } };
         },
         projectEvents(events) {
-          if (kind !== 'changed settled history' || !events.some(({ type }) => type === 'subagent.completed')) return events;
-          return events.map((e) => e.id === searchId ? { ...e, parentId: 'changed-parent' } : e);
+          if (!['changed settled history', 'changed settled bridge'].includes(kind) ||
+              !events.some(({ type }) => type === 'subagent.completed')) return events;
+          const target = kind === 'changed settled bridge' ? 'foreign-after-discovery' : searchId;
+          return events.map((e) => e.id === target ? { ...e, parentId: 'changed-parent' } : e);
         },
         typedEvents(final) {
           if (kind !== 'invalid terminal reply') return [final];
@@ -1765,11 +1781,59 @@ test('native deferred critique accepts only discovery linked to its exact gate a
       });
       await h.invoke({ action: 'start', scope });
       const { result } = await h.settle();
-      const passes = kind === 'v2' || kind === 'v3';
-      assert.equal(released, passes || ['changed settled history', 'invalid terminal reply'].includes(kind));
+      const passes = ['v2', 'v3', 'foreign bridge'].includes(kind);
+      assert.equal(released, passes || ['changed settled bridge', 'changed settled history', 'invalid terminal reply'].includes(kind));
       assert.equal(result.status, passes ? 'verified-draft' : 'blocked');
       assert.equal(Boolean(h.read('native-run:plan:intent')), passes);
       assert.equal(h.read('native-run:draft-plan-2:intent'), undefined);
+    });
+  }
+});
+
+test('critique gate accounts for passive native selection and paired no-output hooks only', async (t) => {
+  for (const kind of ['passive', 'active output', 'unmatched hook', 'foreign scope', 'role switch']) {
+    await t.test(kind, async (t) => {
+      let released;
+      const h = await harness(t, { loop: true, risky: true, privateCritique: 'default', eventPageSize: 3,
+        critiqueInputObservation({ events, invocation }) {
+          const [started] = events;
+          const actor = invocation.agentId;
+          const scopeId = started.data.toolCallId;
+          started.data.agentName = 'code-review';
+          const event = (id, type, data) => ({ id, agentId: actor, type, data });
+          const selection = event('selected', 'subagent.selected', { agentName: kind === 'role switch' ? 'other' : 'code-review',
+            agentDisplayName: 'Code Review Agent', tools: ['skill', 'workloom_factory_runner'] });
+          const childSession = 'child-logical-session';
+          const hook = (hookType, input, suffix) => {
+            const hookInvocationId = `hook-${suffix}-${hookType}`;
+            const data = { hookType, hookInvocationId, parentToolCallId: scopeId };
+            return [event(hookInvocationId + '-start', 'hook.start', { ...data, input }),
+              event(hookInvocationId + '-end', 'hook.end', { ...data, success: true })];
+          };
+          const prompt = { sessionId: childSession, agentId: actor, agentType: 'code-review',
+            parentAgentId: 'coordinator', cwd: scope.worktree, timestamp: 'fixture-time', prompt: 'Bound critique' };
+          events.splice(1, 0, selection, ...hook('userPromptSubmitted', prompt, 'open'),
+            ...hook('userPromptTransformed', { ...prompt, transformedPrompt: prompt.prompt }, 'open'));
+          const skill = events.find(({ type, data }) => type === 'tool.execution_start' && data.toolName === 'skill');
+          const gate = events.find(({ type, data }) => type === 'tool.execution_start' && data.toolName === 'workloom_factory_runner');
+          const pre = (start) => hook('preToolUse', { sessionId: childSession, cwd: scope.worktree,
+            toolCalls: [{ id: start.data.toolCallId, name: start.data.toolName, args: start.data.arguments }] }, start.id);
+          const post = hook('postToolUse', { sessionId: childSession, timestamp: 'fixture-time', cwd: scope.worktree,
+            toolCallId: skill.data.toolCallId, toolName: skill.data.toolName, toolArgs: skill.data.arguments, toolResult: {} }, skill.id);
+          if (kind === 'active output') post[1].data.output = { additionalContext: 'Changed procedure' };
+          if (kind === 'unmatched hook') post.pop();
+          if (kind === 'foreign scope') post[0].data.parentToolCallId = 'another-spawn';
+          events.splice(events.indexOf(skill) + 1, 0, ...pre(skill), ...post);
+          events.splice(events.indexOf(gate) + 1, 0, ...pre(gate));
+          return { check(input) { released = Boolean(input); } };
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      const { result } = await h.settle();
+      const passes = kind === 'passive';
+      assert.equal(released, passes);
+      assert.equal(result.status, passes ? 'verified-draft' : 'blocked', `${result.phase}: ${result.reason ?? ''}`);
+      assert.equal(Boolean(h.read('native-run:plan:intent')), passes);
     });
   }
 });
