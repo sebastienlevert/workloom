@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { digest } from './journal.mjs';
 import { verifiedImplementHashProbes } from './implement-start-probes.mjs';
@@ -23,6 +24,7 @@ const privateEvidenceReasons = {
   'review-provenance-mismatch': 'the invoked Review source or content differs from the bundled skill registration.',
   'review-provenance-unverified': 'the invoked Review registration could not be verified.',
   'bootstrap-unverified': 'the native reviewer input did not match the issued bootstrap.',
+  'inline-owner-unverified': 'the registered Review owner or pinned Factory instructions could not be verified before dispatch.',
   'permission-activity': 'the controller observed permission activity.',
   'unexpected-activity': 'the controller could not account for reviewer activity.',
   'history-completeness-unverified': 'the host did not attest complete event coverage.',
@@ -31,7 +33,8 @@ export const privateCritiqueDiagnostics = [bindingInvalid, replyInvalid,
   ...Object.entries(privateEvidenceReasons).map(([code, explanation]) => rejectedHandoff(code, explanation)),
   rejectedHandoff('review-provenance-mismatch', 'the Review source or content differs from the pinned owner.'),
   rejectedHandoff('review-provenance-unverified', 'the pinned Review source and content could not be verified.'),
-  inputHold('review-provenance-unverified'), inputHold('review-provenance-mismatch'), inputHold('bootstrap-unverified')];
+  inputHold('review-provenance-unverified'), inputHold('review-provenance-mismatch'), inputHold('bootstrap-unverified'),
+  inputHold('inline-owner-unverified')];
 const fullEventHistoryVersion = 1;
 const hashPlanBody = (body) => createHash('sha256').update(body, 'utf8').digest('hex');
 const same = (a, b) => digest(a ?? null) === digest(b ?? null);
@@ -102,6 +105,33 @@ const inputTool = 'workloom_factory_runner';
 const inputArgs = (handoffFingerprint) => ({ action: 'critique-input', handoffFingerprint });
 const hasKeys = (value, ...keys) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+
+export function validInlineCritiquePin(pin) {
+  return hasKeys(pin, 'version', 'registrationSha256', 'processSha256') && pin.version === 1 &&
+    [pin.registrationSha256, pin.processSha256].every((value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value));
+}
+
+export async function verifyRegisteredReview(session, registration) {
+  const skills = session.rpc?.skills;
+  const [inventory, catalog] = await Promise.all([skills.getDefinitions(), skills.list()]);
+  assert(Array.isArray(inventory?.errors) && inventory.errors.length === 0 &&
+    Array.isArray(inventory.skills) && Array.isArray(catalog?.skills));
+  const names = new Set(['review', 'workloom:review']);
+  const review = (skill) => [skill?.name, skill?.invocationName, skill?.declaredName, skill?.commandName]
+    .some((name) => names.has(name));
+  const definitions = inventory.skills.filter(review);
+  const entries = catalog.skills.filter(review);
+  const [definition] = definitions;
+  const [entry] = entries;
+  const bundled = (skill, path) => skill?.source === 'plugin' && skill.pluginName === 'workloom' &&
+    path === registration.path && skill.isCommand !== true;
+  assert(definitions.length === 1 && entries.length === 1 &&
+    bundled(definition, definition.filePath) && definition.baseDir === dirname(registration.path) &&
+    bundled(entry, entry.path) && !entry.mcpOrigin && entry.enabled === true &&
+    names.has(definition.invocationName ?? definition.name) && names.has(entry.commandName ?? entry.name) &&
+    definition.disableModelInvocation === false && Array.isArray(definition.allowedTools) && definition.allowedTools.length === 0 &&
+    definition.content === registration.content);
+}
 
 function critiqueProviderActivity(events) {
   const programs = new Map(), calls = new Map();
@@ -623,14 +653,16 @@ function critiqueAccessBlocked(events, toolCallId, response) {
 }
 
 export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAttempt, mode, dispatch, reviewRegistration,
-  inputGate, instructions }) {
+  inputGate, instructions, verifyInlineOwner }) {
   const key = attempt.attemptId;
   const label = `${key}:execute`;
   const hardened = attempt.privateCritiqueProtocol >= privateCritiqueVersion;
+  const inline = attempt.privateCritiqueInline !== undefined;
   let handoff;
   try {
     const { binding, ...data } = attempt;
     assert(digest(data) === binding && (hardened || attempt.privateCritiqueProtocol === 1) && draftAttempt.phase === 'draft-plan');
+    assert(!inline || hardened && validInlineCritiquePin(attempt.privateCritiqueInline));
     const start = checkedEntry(journal, `${key}:intent`, binding);
     if (mode === 'reconcile') checkedEntry(journal, `${key}:reconcile`, binding);
     const plan = checkedDraft(journal, attempt, draftAttempt);
@@ -660,19 +692,32 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
     checkedDraft(journal, attempt, draftAttempt);
     if (hardened) assert(same(journal.read(`${key}:handoff`), handoff));
   };
-  let response, access, registration;
+  let response, access, registration, inlineProcess;
+  if (inline) {
+    try {
+      registration = reviewRegistration();
+      inlineProcess = await verifyInlineOwner(attempt.privateCritiqueInline, registration);
+      assert(typeof inlineProcess === 'string' && hashPlanBody(registration.content) === attempt.privateCritiqueInline.registrationSha256 &&
+        hashPlanBody(inlineProcess) === attempt.privateCritiqueInline.processSha256);
+      ctx.signal?.throwIfAborted();
+      verify();
+    } catch {
+      ctx.signal?.throwIfAborted();
+      return block(attempt, inputHold('inline-owner-unverified'));
+    }
+  }
   try {
-    if (hardened) {
+    if (hardened && !inline) {
       registration = reviewRegistration();
       access = inputGate?.reserve({ ctx, handoff, registration, verify, instructions: () => instructions(handoff) });
       if (!access) return block(attempt, inputHold('review-provenance-unverified'));
     }
-    response = await dispatch(handoff, label, access?.prompt);
+    response = await dispatch(handoff, label, access?.prompt, inlineProcess);
   }
   catch (error) {
     if (!hardened) throw error;
     ctx.signal?.throwIfAborted();
-    if (!registration || !access) return block(attempt, inputHold('review-provenance-unverified'));
+    if (!inline && (!registration || !access)) return block(attempt, inputHold('review-provenance-unverified'));
     return;
   } finally { access?.close(); }
   ctx.signal?.throwIfAborted();
@@ -688,7 +733,7 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
   if (!checked || checked.status === 'unknown') return checked;
   const reportedUnusable = checked.receipt?.disposition === 'handoff-unusable';
   let liveEvents, agent;
-  if (hardened && !reportedUnusable) {
+  if (hardened && !inline && !reportedUnusable) {
     if (!access.released) return block(attempt, access.reason);
     try {
       const { detail, agent: settled } = await settledCritic(ctx.session.workflow, ctx.runId, label);
@@ -726,6 +771,13 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
       ['revise', 'assess', 'accepted'].includes(checked.receipt.review.verdict)) {
     let accessBlocked;
     try {
+      if (inline) {
+        const { detail, agent: settled } = await settledCritic(ctx.session.workflow, ctx.runId, label);
+        agent = settled;
+        assert(!detail.agents.some((other) => other !== agent &&
+          (other.agentId === agent.agentId || other.toolCallId === agent.toolCallId)));
+        liveEvents = await exactAgentEvents(ctx.session, agent.agentId, { classifyForeign: true });
+      }
       accessBlocked = critiqueAccessBlocked(liveEvents, agent.toolCallId, response);
     } catch { accessBlocked = true; }
     try {

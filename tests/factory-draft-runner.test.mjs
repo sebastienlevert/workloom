@@ -1913,6 +1913,101 @@ test('hardened critique releases only for the dispatched bootstrap and rechecks 
   }
 });
 
+test('a fresh pinned inline admission preserves the ordinary matching-owner critique contract', async (t) => {
+  for (const kind of ['fresh v2', 'fresh v3', 'resumed', 'completed', 'uncertain', 'old ambiguous', 'unverified registry',
+    'mismatched registration', 'reference drift', 'explicit handoff failure']) {
+    await t.test(kind, async (t) => {
+      const currentRounds = kind === 'fresh v3';
+      const path = fileURLToPath(new URL('../skills/review/SKILL.md', import.meta.url));
+      const content = readFileSync(path, 'utf8');
+      const active = { name: 'review', commandName: 'workloom:review', source: 'plugin', pluginName: 'workloom',
+        path, isCommand: false, enabled: true };
+      const definition = { ...active, filePath: path, baseDir: dirname(path), invocationName: 'workloom:review',
+        disableModelInvocation: false, allowedTools: [], content };
+      let interrupted = false, drift = false, gated = false, registryReads = 0;
+      const registry = {
+        async getDefinitions() {
+          registryReads++;
+          return { errors: kind === 'unverified registry' ? ['Registration unavailable.'] : [],
+            skills: [{ ...definition, content: kind === 'mismatched registration' ? content + ' different' : content }] };
+        },
+        async list() { registryReads++; return { skills: [active] }; },
+      };
+      if (kind === 'reference drift') {
+        const read = fs.readFileSync;
+        const mock = t.mock.method(fs, 'readFileSync', (file, ...args) =>
+          drift && file?.href?.endsWith('/factory/references/process-contract.md')
+            ? read(file, ...args) + '\nChanged process instruction.' : read(file, ...args));
+        syncBuiltinESMExports();
+        t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+      }
+      const h = await harness(t, { loop: true, risky: true, privateCritique: currentRounds ? 'current' : 'default',
+        inlineCritiqueBaseline: kind !== 'old ambiguous', skills: registry,
+        afterClaim(key) {
+          if (key === 'native-run:draft-plan:result' && kind === 'reference drift') drift = true;
+          if (!interrupted && (['resumed', 'old ambiguous'].includes(kind) && key === 'native-run:draft-plan:result' ||
+              kind === 'completed' && key === 'native-run:draft-critique:handoff-result')) {
+            interrupted = true;
+            throw new Error('Fixture interruption');
+          }
+        },
+        critiqueInputObservation({ events }) {
+          gated = true;
+          assert.equal(kind, 'old ambiguous');
+          events.splice(1, 2);
+        },
+        typedEvents(final, { observation }) {
+          if (kind !== 'explicit handoff failure') return [final];
+          const args = { skill: 'review' };
+          const event = (id, type, data) => ({ ...final, id, type, data });
+          return [
+            event('started', 'subagent.started', { toolCallId: observation.toolCallId }),
+            event('request', 'assistant.message', { messageId: 'native-request', content: '', toolRequests: [
+              { toolCallId: 'skill-load', name: 'skill', type: 'function', arguments: args },
+            ] }),
+            event('load-started', 'tool.execution_start', { toolCallId: 'skill-load', toolName: 'skill', arguments: args }),
+            event('load-result', 'tool.execution_complete', { toolCallId: 'skill-load', success: true }),
+            event('load-source', 'skill.invoked', { name: 'review', path, content: content + ' foreign' }),
+            { ...final, data: { ...final.data, messageId: 'native-final' } },
+            event('settled', 'subagent.completed', { toolCallId: observation.toolCallId, totalToolCalls: 1 }),
+          ];
+        },
+        respond({ attempt, result, prompt }) {
+          if (currentRounds && attempt.phase === 'draft-plan') result.receipt.accounting = [];
+          if (attempt.phase !== 'draft-critique') return result;
+          assert.equal(registryReads, 2);
+          assert.match(prompt, /the bundled Review registration and pinned instructions/);
+          assert.match(prompt, /Exact pinned Factory process contract:/);
+          assert.doesNotMatch(prompt, /Private Plan Critique input gate/);
+          if (kind === 'uncertain') throw new Error('Fixture lost after dispatch');
+          if (kind === 'explicit handoff failure') return privateBlock(attempt, handoffFailure, true);
+          return currentRounds ? round(result, 'accepted') : result;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      let completed = await h.settle();
+      const originalPin = h.read(issueKey(scope)).binding.privateCritiqueInline;
+      if (['resumed', 'completed', 'old ambiguous', 'uncertain'].includes(kind)) {
+        h.connect(currentRounds ? undefined : 2, undefined, kind === 'old ambiguous');
+        completed = await h.invoke({ action: 'resume', ...select });
+        assert.deepEqual(h.read(issueKey(scope)).binding.privateCritiqueInline, originalPin);
+      }
+      const passes = ['fresh v2', 'fresh v3', 'resumed', 'completed'].includes(kind);
+      assert.equal(Boolean(originalPin), kind !== 'old ambiguous');
+      assert.equal(gated, kind === 'old ambiguous');
+      assert.equal(Boolean(h.read('native-run:plan:intent')), passes);
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique').length,
+        ['mismatched registration', 'unverified registry', 'reference drift'].includes(kind) ? 0 : 1);
+      if (passes) assert.equal(completed.result.status, 'verified-draft');
+      if (kind === 'explicit handoff failure') {
+        assert.match(completed.result.reason, /^review-provenance-mismatch:/);
+        assert.equal(h.read('native-run:private-critique-retry-v1'), undefined);
+      }
+      if (kind === 'uncertain') assert.equal(h.read('native-run:draft-critique:handoff-result'), undefined);
+    });
+  }
+});
+
 const privateEntry = (cause, observation, evidence = null) => ({
   cause, observation, impact: 'This leaves an observable acceptance condition untested.',
   resolution: 'Add a check that distinguishes this behavior from the fallback.', evidence,

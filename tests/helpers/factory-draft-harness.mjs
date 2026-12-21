@@ -104,7 +104,8 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   movement = false, legacyDrift, phaseStart = false, rejectPhaseStart, profileReaders, projectProfile = (profile) => profile,
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
   agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens,
-  nativeAssessmentSupport, now, rejectBeforeCritiqueInput = false, critiqueInputObservation } = {}) {
+  nativeAssessmentSupport, now, rejectBeforeCritiqueInput = false, critiqueInputObservation,
+  inlineCritiqueBaseline = false, skills } = {}) {
   const path = mkdtempSync(join(process.cwd(), '.workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -191,7 +192,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   }
 
   const session = {
-    ...human, sessionId: invoker.sessionId, rpc: { model, mode: { get: async () => mode }, eventLog },
+    ...human, sessionId: invoker.sessionId, rpc: { model, mode: { get: async () => mode }, eventLog, skills },
     workflow: {
       start: async (definition, options) => {
         assert.equal(definition, workflow);
@@ -207,7 +208,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
             nativePhases.push(title);
           },
           log(line) { logs.push(line); },
-          session: { ...human, sessionId: invoker.sessionId, rpc: { eventLog, model }, workflow: { getRunDetail, getRun }, send: sendFollowUp,
+          session: { ...human, sessionId: invoker.sessionId, rpc: { eventLog, model, skills }, workflow: { getRunDetail, getRun }, send: sendFollowUp,
             log: async (message) => { finishReports.push(message); } },
           pause: async (checkpoint) => { throw Object.assign(new Error('Paused'), { code: 'paused', checkpoint }); },
           agents: coordinatorAvailable ? { 'workloom-coordinator-v1': { id: 'workflow-restricted-coordinator' } } : {},
@@ -525,7 +526,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   };
   let controller;
   const connect = (privateProtocol = privateCritique === 'current' ? undefined : privateCritique === 'default' ? 2 : privateCritique ? 1 : 0,
-    assessmentSupport = nativeAssessmentSupport) => {
+    assessmentSupport = nativeAssessmentSupport, preferInline = inlineCritiqueBaseline) => {
     const storage = openJournal(path);
     journal = afterClaim ? { ...storage, claim(key, value) {
       const claimed = storage.claim(key, value);
@@ -543,6 +544,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
       baseMovement: movement ? 1 : 0, workerRecoveryProtocol: workerRecovery ? 1 : 0,
       capabilityProtocol: capability ? 1 : 0,
       nativeAssessmentSupport: assessmentSupport,
+      inlineCritiqueBaseline: preferInline,
       ...(profileReaders ? { profileReaders: { homeDirectory: () => path, ...profileReaders } }
         : { resolveProfile: async () => projectProfile(profile) }) });
   };
