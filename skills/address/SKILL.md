@@ -9,12 +9,13 @@ description: >
   optionally including drafts with --draft. Optional --watch uses one session
   schedule: 1h, 2h, 4h, 12h, then daily for one PR; 8h instead of 12h for a
   repository. Preserve PR state; never merge. Plan-only and conflict-only
-  requests remain scoped.
+  requests remain scoped. Also address comments on an exact SharePoint or
+  OneDrive file, optionally limited to one comment ID or permalink.
 ---
 
 # Address
 
-Finish corrections on existing PRs: validate and push to the same branch,
+On GitHub, finish corrections on existing PRs: validate and push to the same branch,
 reply with evidence when authorized, and resolve only fully addressed threads.
 Never ready, approve or merge a PR as part of this workflow.
 
@@ -37,9 +38,10 @@ Standalone and legacy Address behavior below is unchanged.
 
 | Request | Owner and scope |
 |---|---|
-| An exact PR or feedback permalink | Follow the [exact-PR owner instructions](exact-pr-owner.md), also used by existing exact-PR callers. |
+| An exact GitHub PR or GitHub feedback permalink | Follow the [exact-PR owner instructions](exact-pr-owner.md), also used by existing exact-PR callers. |
 | `/address --repo owner/repo [--draft] [--watch]` | Follow the [repository contract](references/repo-watch-contract.md). Address discovers the authenticated actor's open PRs and calls exact-PR owners in sequence. |
 | `/address status --repo owner/repo` or `/address stop --repo owner/repo` | Read or stop only the matching repository watch in this session. |
+| An exact SharePoint/OneDrive sharing URL and a request to address its comments | Follow the [SharePoint file comment contract](references/sharepoint-comments.md). An optional exact comment ID or same-file permalink limits the pass to that comment. A bare URL is not edit authority. |
 
 Use `--repo host/owner/repo` for an explicit Enterprise target. Include
 `--draft` to scan drafts **alongside ready PRs**, on a one-shot pass or a watch;
@@ -47,7 +49,9 @@ this never changes readiness. Repository mode only handles existing actionable
 feedback and confirmed conflicts. Reject mixed selectors and unsupported options
 before writes. A repository plan/dry-run is read-only and cannot schedule.
 
-## Optional watch
+SharePoint mode rejects mixed selectors, GitHub options and watch commands before effects.
+
+## Optional GitHub watch
 
 ```text
 /address owner/repo#123
@@ -76,7 +80,7 @@ canonical terms and aliases; reference the glossary in artifacts and pass its
 term map/revision to other owners. Consultation is read-only. Missing or changed
 terms remain proposals unless document writes are already authorized within scope.
 
-For either scope, bind all work to the
+For GitHub scopes only, bind all work to the
 [verified GitHub target](../setup-repo/references/github-target.md).
 
 ## Shared communication
