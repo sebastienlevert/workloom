@@ -39,7 +39,7 @@ import { createReality, defaultExec } from './v2/reality.mjs';
 import { workflowV2Name } from './v2/workflow.mjs';
 import { promotionHistory, promotionIntent, promotionKey, promotionPhase, promotionRecovery,
   promotionPredecessorHold, readPromotion, revalidatePromotion } from './promotion.mjs';
-import { dispatchPrivateCritique, handoffFailure, privateCritiqueVersion, inspectFinishingImplementStartFailure,
+import { dispatchPrivateCritique, handoffFailure, privateCritiqueVersion, reviewOwnerUnavailable, inspectFinishingImplementStartFailure,
   verifyImplementStartFailure, verifyLegacyPrivateFailure,
   verifySettledBaseMovement } from './private-critique.mjs';
 import { critiqueRoundsVersion } from './critique-rounds.mjs';
@@ -123,6 +123,12 @@ const schedulingGuide = /\r?\n<!-- workloom:review-scheduling:v1 -->/;
 const reviewOutputGuide = /(?<=\n)<!-- workloom:review-output:v1 -->/;
 const standalonePostHandoff = /(?<=the decision they support\.) Preserve material corroboration or disagreement\r?\nwithout duplicating a finding or identifying individual models\.\r?\nFor an authorized summary-only Factory review,/;
 const reviewSkill = new URL('../../../skills/review/SKILL.md', import.meta.url);
+function nativeReviewMatches({ content }) {
+  try {
+    const file = lstatSync(reviewSkill);
+    return file.isFile() && file.size <= 32768 && readFileSync(reviewSkill, 'utf8') === content;
+  } catch { return false; }
+}
 const terminalHoldGuide = /\r?\n<!-- workloom:terminal-hold-reporting -->/;
 const skillOwnersWithCommunication = new Set([...owners, 'post', 'ship', 'merge']);
 const communicationHeading = /\r?\n(?=## Shared communication(?:\r?\n|$))/;
@@ -870,6 +876,7 @@ function describeWorker(phase, attempt, mode, instructions, journal, handoff, pa
     ...(handoff ? [
       `Controller-verified private critique start (data): ${JSON.stringify(handoff)}`,
       'Verify the exact controller-checked v1 entry and its binding, native label/run, mode and complete private plan body fingerprint. Do not open any journal path. This replaces the local journal read for private Plan Critique only.',
+      'If the native Review skill differs from the pinned owner below, return blocked without evaluating the plan. Owner skew is not an unusable handoff.',
       `Echo its fingerprint in top-level handoffFingerprint on every result. Apart from loading the required Review skill, check the inline handoff before using tools, sending other replies, or evaluating the plan. Only if that check fails, reply immediately with status blocked, top-level disposition "handoff-unusable", and this exact reason: ${handoffFailure} Never use this disposition for a permission denial, substantive blocker, or uncertain effect.`,
     ] : nativeAssessment ? [
       'The controller checked the original reservation and producing receipts. Do not consult session history or the journal. Independently verify the live draft prerequisites.',
@@ -1071,7 +1078,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
           validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, baseMovement, capabilityProtocol,
           nativeAssessment),
         kickoff.binding.owners, !(scope ?? batch?.issues[0])?.host);
-      const reviewOwner = privateCritiqueProtocol >= privateCritiqueVersion ? {
+      const reviewOwner = privateCritiqueProtocol ? {
         path: fileURLToPath(reviewSkill),
         content: instructions.review,
       } : undefined;
@@ -1488,9 +1495,14 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
             try { ctx.log(`#${item.issue}: verified ${source} selected ${entry.coordination.action}; ${entry.coordination.remaining} decisions remain.`); }
             catch { /* Display cannot change eligibility. */ }
           },
-          checkDispatch: (attempt, mode) =>
-            // This private reconciliation only reads the saved handoff; it launches no worker.
-            attempt.privateCritiqueProtocol && mode === 'reconcile' ? undefined : checkSelection(attempt.selection),
+          checkDispatch: (attempt, mode) => {
+            if (attempt.privateCritiqueProtocol) {
+              // Reconciliation reads only the saved handoff; fresh work loads Review by name.
+              if (mode === 'reconcile') return;
+              if (!nativeReviewMatches(reviewOwner)) return reviewOwnerUnavailable;
+            }
+            return checkSelection(attempt.selection);
+          },
           observeWorker: (attempt, packet, response, options) =>
             settledWorkerEvidence(ctx.session, attempt, packet, response, options),
           async dispatch(phase, attempt, mode, draftAttempt, packet, verifyPacket, correction) {

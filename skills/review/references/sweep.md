@@ -1,4 +1,4 @@
-# Bounded Review sweeps and exact-PR watch
+# Bounded Review sweeps and recurrence
 
 ## One-off or recurring repository sweep
 
@@ -27,6 +27,27 @@ unless explicitly authorized for the exact scope and event.
    supports and verify its receipt. Reconcile an unknown start before
    retrying, and stop the matching run on request or at its endpoint. Do not
    launch a separate CLI or shell loop as a substitute.
+
+## Explicit single-PR recurrence
+
+For a request such as “review `owner/repo#123` every 6 hours,” bind one verified
+PR and an explicitly requested, host-supported cadence. Retain the requested
+cadence and any endpoint; do not substitute `--watch` backoff or expand to a queue.
+If the target or cadence is unclear, the cadence is unsupported or conflicts
+with `--watch`, or a caller already owns recurrence, create no schedule.
+
+Use only the host's supported scheduler. Reconcile any matching job before
+creating one. Bind its ticks to the same exact PR, review scope and publication
+authority. Verify the schedule receipt; reconcile an uncertain start rather
+than creating a duplicate. Stop only the matching run on request or at its
+endpoint, including when the PR closes or merges.
+
+On each tick, verify the recorded authority, target and current candidate. Run
+at most one bounded review or [re-review](re-review.md) on changed evidence;
+reuse the receipt on verified unchanged input. Do not publish unless
+the user explicitly authorizes publication for the recurring scope and event.
+Keep authorized publication with Post; a tick starts no new schedule. Preview,
+plan and dry run create no schedule or post.
 
 ## Exact-PR watch
 

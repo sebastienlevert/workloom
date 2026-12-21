@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
@@ -4816,6 +4816,37 @@ const preHostOwners = crlfOwners ? 'ee079dbce6ecd10da711f7dd539b1b30d26da365ca48
 // Whole panel-owner digests on main@71838fa, before review scheduling.
 const serialPanelOwners = crlfOwners ? 'dfaf7b3e573f9f60dc5d27705973e7b4ed0b7dbd8b249d55aa3fe117eb2b3797'
   : '3ea63a5cc38b7a9d76f16ad3f31eb831ddd8fcf2c231739d667b4324d2402964';
+// Whole private-critique v2 owner packet from main@33ee95dd, before the Review refresh.
+const historicalCritiqueOwners = crlfOwners ? 'bbb0dd4a3ec5c4b1a23204899dc91d2fba5bd974d0c00c8dffc624d79c28b28f'
+  : 'cae02be979790d670eb7979d85ba363c3e79c83536ac643ba4e34b095d080206';
+
+test('historical private critique pauses before loading a different Review owner', async (t) => {
+  const h = await harness(t, { loop: true, risky: true, privateCritique: 'default' });
+  await h.recordPinnedKickoff(scope, historicalCritiqueOwners, { feedbackProtocol: 1, privateCritiqueProtocol: 2 });
+  assert.equal((await h.settle()).status, 'paused');
+  assert.match(h.logs.join('\n'), /native Review skill does not match the pinned Review owner/);
+  const resumed = await h.invoke({ action: 'resume', ...select });
+  assert.equal(resumed.nativeStatus, 'paused');
+  assert.deepEqual(h.calls.map(({ attempt }) => attempt.phase), ['triage', 'draft-plan']);
+  assert.equal(h.read('native-run:draft-critique:intent'), undefined);
+  assert.equal(h.read('native-run:draft-critique:handoff'), undefined);
+
+  const livePath = new URL('../skills/review/SKILL.md', import.meta.url);
+  const priorLF = readFileSync(new URL('../skills/review/exact-factory-owner.md', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  const prior = crlfOwners ? priorLF.replaceAll('\n', '\r\n') : priorLF;
+  const originalRead = fs.readFileSync;
+  const restore = t.mock.method(fs, 'readFileSync', (path, ...args) => path?.href === livePath.href ? prior : originalRead(path, ...args));
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+  } finally {
+    restore.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const critiques = h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique');
+  assert.equal(critiques.length, 1);
+  assert.ok(critiques[0].prompt.includes(prior));
+});
 
 test('an existing serial panel resumes under its original owner bytes and without a scheduling pin', async (t) => {
   let stopAfterFirst = true;

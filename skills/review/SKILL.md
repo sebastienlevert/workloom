@@ -3,7 +3,8 @@ name: review
 description: >
   Evidence-backed review of pull requests, local changes, and follow-up fixes in
   any repository or technology stack. Use for "review", "review this PR",
-  "review my changes", "re-review", or an explicitly requested PR sweep. Applies
+  "review my changes", "re-review", or an explicitly requested sweep or recurring
+  PR review. Applies
   architecture and implementation lenses plus change-specific checks, prioritizes
   compatibility and proportionate complexity, and consolidates actionable findings.
   Read-only by default. Optional --post invokes post after the review; --watch
@@ -27,6 +28,7 @@ Find consequential defects, not reasons to redesign working software.
 | Follow-up | Use [authored-delta re-review](references/re-review.md) to verify prior findings and review the changed scope. |
 | Explicit repository queue | Follow the [bounded sweep procedure](references/sweep.md). A one-off sweep does not schedule another pass. |
 | Exact PR with `--watch` | Follow the [exact-PR watch procedure](references/sweep.md#exact-pr-watch). This is not a repository queue. |
+| Explicit recurring review of one PR | Follow [explicit single-PR recurrence](references/sweep.md#explicit-single-pr-recurrence) with the requested cadence, not `--watch` backoff. |
 
 Use [evidence and lenses](references/evidence.md) to resolve the target, inspect
 the actual change and select coverage. Return one [consolidated
@@ -41,7 +43,8 @@ review. Other publication needs authority for that scope and event. Invoke
 [Post](../post/SKILL.md) with the report, exact candidate and stable finding IDs;
 Post owns revalidation, diff anchors, deduplication and verified readback. If
 Post is unavailable, report the completed review and publication blocker. In a
-watch, keep the same explicit publication choice; do not repost unchanged input.
+watch or explicit recurrence, keep the recorded publication choice; do not
+repost unchanged input.
 
 Review does not edit or commit fixes, approve, request changes, resolve threads,
 ready a draft, enable auto-merge or merge. Repository instructions may narrow

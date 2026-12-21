@@ -70,6 +70,18 @@ test('unchanged receipts, moved candidates, and failed queue pages do not repeat
   assert.match(post, /authorized summary-only Factory review,\s+publish its verified body unchanged/);
 });
 
+test('explicit recurring single-PR review retains its exact cadence and publication scope', () => {
+  assert.match(row(router, 'Explicit recurring review of one PR'), /sweep\.md#explicit-single-pr-recurrence/);
+  const recurrence = sweep.split('## Explicit single-PR recurrence\n')[1]?.split('\n## ')[0];
+  assert.ok(recurrence, 'The actual Review route must resolve to its owner procedure');
+  assert.match(recurrence, /one verified\s+PR.*supported cadence/s);
+  assert.match(recurrence, /requested\s+cadence.*do not.*backoff/is);
+  assert.match(recurrence, /Do not publish.*unless.*explicitly authoriz/is);
+  assert.match(recurrence, /unsupported.*no schedule/is);
+  assert.match(row(router, 'Exact PR'), /once.*Do not schedule/);
+  assert.match(row(router, 'Exact PR with `--watch`'), /sweep\.md#exact-pr-watch/);
+});
+
 test('the documented Git comparison separates authored changes and target integration', (t) => {
   const repo = mkdtempSync(join(dirname(root.replace(/[\\/]$/, '')), '.workloom-review-fixture-'));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
