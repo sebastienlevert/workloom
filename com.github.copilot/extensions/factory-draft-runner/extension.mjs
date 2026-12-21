@@ -3,6 +3,7 @@ import { openJournal } from './journal.mjs';
 import { createController, defineDraftWorkflow, pinProfile } from './adapter.mjs';
 import { nativeAssessmentVersion } from './phase-start.mjs';
 import { defineAutonomousWorkflow } from './v2/workflow.mjs';
+import { createReality } from './v2/reality.mjs';
 import { checkFreshV2Admission, createV2RequestAuthority, FactoryAuthorityHold, guardV2Delivery } from './v2/controller.mjs';
 import { BatchHold } from './v2/batch.mjs';
 import { publicReviewVersion } from './v2/review-publication.mjs';
@@ -24,7 +25,9 @@ const journalAccess = {
 };
 const nativeAssessmentSupport = nativeAssessmentVersion;
 const authority = createV2RequestAuthority(journalAccess);
-const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model, { nativeAssessmentSupport }));
+const workflow = defineWorkflow(defineDraftWorkflow(journalAccess, () => session.rpc?.model, {
+  nativeAssessmentSupport, ownerContextReality: createReality,
+}));
 const workflowV2 = defineWorkflow(defineAutonomousWorkflow({
   journal: journalAccess,
   checkResetConflicts: ({ ctx, reality }) => checkFreshV2Admission({ session, journal: journalAccess, scope: ctx.args.scope,
@@ -63,7 +66,7 @@ if (!session.workspacePath) throw new Error('Session-local durable Factory stora
 journal = openJournal(session.workspacePath);
 const batchObservation = new AbortController();
 session.on('session.shutdown', () => batchObservation.abort());
-handle = createController({ session, journal, workflow, workflowV2, nativeAssessmentSupport,
+handle = createController({ session, journal, workflow, workflowV2, nativeAssessmentSupport, ownerContextReality: createReality,
   v2PublicReviewSupport: publicReviewVersion,
   v2ResolveProfile: (target, options = {}) => pinProfile(session.rpc?.model, undefined, { target, ...options }),
   v2RequestObserver: authority.observe, v2BatchObserver: authority.observeBatch, v2ConfirmBatch: authority.confirmBatch,

@@ -301,6 +301,61 @@ export function createReality({
     };
   }
 
+  async function readOwnerContext({ issue: issueNumber, signal }) {
+    const query = `query($owner:String!,$repo:String!,$issue:Int!,$after:String){
+      repository(owner:$owner,name:$repo){nameWithOwner issue(number:$issue){
+        id number url title body state createdAt updatedAt lastEditedAt author{login} editor{login}
+        comments(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor}
+          nodes{id url body createdAt lastEditedAt author{login} editor{login}}
+        }
+      }}
+    }`;
+    const comments = new Map();
+    const cursors = new Set();
+    const root = `${githubRoot({ host, repository })}/issues/${issueNumber}`;
+    const revision = (row) => row.lastEditedAt ?? row.createdAt;
+    const revisionAuthor = (row) => (row.lastEditedAt ? row.editor : row.author)?.login ?? null;
+    let after = null, issue, count;
+    do {
+      const data = await ghGraphql(query, { owner, repo: repository.split('/')[1], issue: issueNumber, after }, signal);
+      const row = data.repository?.issue;
+      const page = row?.comments;
+      if (data.repository?.nameWithOwner?.toLowerCase() !== repository.toLowerCase() || row?.number !== issueNumber ||
+          row.url?.toLowerCase() !== root.toLowerCase() || !row.id || typeof row.title !== 'string' ||
+          typeof row.body !== 'string' || !['OPEN', 'CLOSED'].includes(row.state) || !row.updatedAt || !row.createdAt ||
+          !Number.isSafeInteger(page?.totalCount) || page.totalCount < 0 || page.totalCount > 500 ||
+          !Array.isArray(page.nodes) || typeof page.pageInfo?.hasNextPage !== 'boolean') {
+        throw new Error('Complete original issue context could not be verified.');
+      }
+      const observed = { nodeId: row.id, number: row.number, url: row.url, title: row.title, body: row.body,
+        state: row.state.toLowerCase(), updatedAt: row.updatedAt, revision: revision(row),
+        // GitHub does not attribute all title/body changes to a single editor.
+        revisionAuthor: row.lastEditedAt === row.updatedAt ? revisionAuthor(row) : null };
+      if (issue && (digest(issue) !== digest(observed) || count !== page.totalCount)) {
+        throw new Error('Issue context changed during pagination; no partial projection was accepted.');
+      }
+      issue = observed;
+      count = page.totalCount;
+      for (const comment of page.nodes) {
+        const databaseId = Number(comment?.url?.split('#issuecomment-')[1]);
+        if (!comment?.id || comments.has(comment.id) || !Number.isSafeInteger(databaseId) || databaseId <= 0 ||
+            comment.url?.toLowerCase() !== `${root.toLowerCase()}#issuecomment-${databaseId}` ||
+            typeof comment.body !== 'string' || !revision(comment)) {
+          throw new Error('Issue comment identity or revision could not be verified.');
+        }
+        comments.set(comment.id, { id: comment.id, databaseId, body: comment.body,
+          author: comment.author?.login ?? null, revision: revision(comment), revisionAuthor: revisionAuthor(comment) });
+      }
+      after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+      if (page.pageInfo.hasNextPage && (!after || cursors.has(after) || !page.nodes.length || comments.size >= count)) {
+        throw new Error('Issue comment pagination did not advance.');
+      }
+      cursors.add(after);
+    } while (after);
+    if (comments.size !== count) throw new Error('Issue comment projection is incomplete.');
+    return { issue, comments: [...comments.values()] };
+  }
+
   async function readBatchRepository(signal, { writable = false } = {}) {
     const data = await ghApi(repoRoot, { signal });
     if (data.full_name?.toLowerCase() !== repository.toLowerCase() ||
@@ -2242,6 +2297,11 @@ export function createReality({
         if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) latest.set(review.user.login.toLowerCase(), review);
       }
       if ([...latest.values()].some(({ state }) => state === 'CHANGES_REQUESTED')) return deny('PR has an active CHANGES_REQUESTED review.');
+      const revisedReview = evidence.ownerContext && approvers.find((review) => review.id === evidence.review.id &&
+        review.commit_id === headSha && review.state === 'COMMENTED');
+      if (evidence.ownerContext && !revisedReview) {
+        return deny('The independent review after owner context was not verified for fresh approval.');
+      }
 
       const files = await readAuthoredModes({ worktree, baseSha, headSha, signal });
       const pins = await readPolicyPins({ worktree, baseSha, files, signal });
@@ -2308,7 +2368,8 @@ export function createReality({
       if (approvalsNeeded || needsPusher || needsOwners || teamRules.length || pins.sidecar) {
         for (const review of latest.values()) {
           if (review.state !== 'APPROVED' || review.commit_id !== headSha ||
-              review.user.login.toLowerCase() === livePr.author.toLowerCase()) continue;
+              review.user.login.toLowerCase() === livePr.author.toLowerCase() ||
+              revisedReview && Date.parse(review.submitted_at) <= Date.parse(revisedReview.submitted_at)) continue;
           if (!['User', 'Bot'].includes(review.user.type)) return deny('Native reviewer identity is unknown.');
           const permission = await role(review.user.login);
           approvals.push({ login: review.user.login, kind: review.user.type === 'User' ? 'human' : 'bot',
@@ -2667,6 +2728,7 @@ export function createReality({
     repository,
     actor,
     readIssue,
+    readOwnerContext,
     readBatchIssue: (issue, signal) => readIssue(issue, signal, true),
     readBatchActor,
     readBatchRepository,

@@ -94,6 +94,7 @@ export const addressSchema = {
     reason: { type: 'string' },
     sourceHead: { type: 'string' },
     partial: { type: 'boolean' },
+    sourceAssessment: { type: 'string', enum: ['unchanged', 'updated'] },
     focusedChecks: { type: 'array', items: {
       type: 'object', required: ['finding', 'entryPoint', 'command', 'before', 'after', 'failure', 'rejection', 'success'],
       properties: Object.fromEntries(['finding', 'entryPoint', 'command', 'before', 'after', 'failure', 'rejection', 'success']
@@ -427,6 +428,7 @@ const addressInstructions = {
   'fix-tests': 'Diagnose and fix the failing local validation/test checks shown below. Keep changes scoped to the issue, verify the failing check passes locally, and commit your fix.',
   'fix-review': 'Address EVERY concrete P0/P1 blocking review finding shown below while preserving settled constraints from other lenses. Verify your fix locally with focused tests and commit your changes on the same branch.',
   'implement': 'Complete the original implementation on the same branch after the previous source-writing attempt. Verify the task checkout and commit the missing changes.',
+  'reassess-context': 'Assess the existing candidate against the independently accepted revised Plan. If it already satisfies the Plan, make no changes and report sourceAssessment "unchanged". Otherwise complete only the required scoped source work and report sourceAssessment "updated". In both cases return the exact git HEAD as sourceHead and preserve the original candidate. Do not push or post.',
   'fix-comments': 'Address the actionable PR review comments shown below cleanly on the same branch, verify with targeted tests, and commit your changes.',
   'fix-ci': 'Diagnose and fix the failing hosted CI check from the failure logs below. Verify locally and commit your fix on the same branch.',
   'clean-dirty': 'Review, stage, and commit (or clean) the uncommitted working-tree changes so the worktree is clean before validation.',
@@ -442,7 +444,9 @@ export function addressPrompt({ issue, repository, host, plan, worktree, branch,
       : addressInstructions[taskKind] ?? addressInstructions['fix-review'],
     ...(controllerValidation ? [
       'Native Factory v2 controller-owned validation protocol 1: this is a source-worker attempt. The controller Test phase owns required full-suite validation and publication; use the corresponding native-worker entry when loading Address or Implement.',
-      'Diagnose the named settled failure and change source only for an evidenced in-scope defect. Run focused checks only, not the full suite or a duplicate final gate. Settle each command before editing or committing; return the scoped commit and focused-check results without pushing or posting.',
+      taskKind === 'reassess-context'
+        ? 'Use focused checks to verify the revised requirement. Do not push, post or perform the full suite.'
+        : 'Diagnose the named settled failure and change source only for an evidenced in-scope defect. Run focused checks only, not the full suite or a duplicate final gate. Settle each command before editing or committing; return the scoped commit and focused-check results without pushing or posting.',
     ] : []),
     ...(taskKind === 'fix-review' ? ['Group symptoms with a common cause into one coherent repair; do not edit unrelated code.',
       'For each classified source finding, run its decisive behavior check at the real affected entry point. Before editing, observe the reported failure; on the corrected candidate show both the rejected input and the intended successful path. Return one focusedChecks row per supplied finding ID with exact before/after commit SHAs, entryPoint, command, and concrete failure, rejection and success results. A generic successful test command is not a result. If you cannot establish these outcomes, say what is missing; the controller will not start the next panel from worker prose.'] : []),

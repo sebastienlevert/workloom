@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createController, defineDraftWorkflow } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
+import { ownerContext } from '../com.github.copilot/extensions/factory-draft-runner/owner-context.mjs';
 import { checkFreshV2Admission, createV2RequestAuthority, factoryCommandName, guardV2Delivery, handleV2Action, observeV2Request, v2IssueKey }
   from '../com.github.copilot/extensions/factory-draft-runner/v2/controller.mjs';
 import { issueAcceptance } from '../com.github.copilot/extensions/factory-draft-runner/v2/evidence.mjs';
@@ -958,6 +959,15 @@ function makeFakeReality(overrides = {}) {
     repository: 'octo/demo',
     actor: 'alice',
     async readIssue() { return state.issue; },
+    ...(overrides.ownerContext && { async readOwnerContext() {
+      return structuredClone({
+        issue: { nodeId: 'I_42', revision: 'first', revisionAuthor: 'alice', ...state.issue },
+        comments: state.comments.filter(({ number }) => number === 42).map((row) => ({
+          id: `IC_${row.id}`, databaseId: row.id, body: `${row.marker}\n${row.body}`,
+          author: 'alice', revision: row.revision ?? 'first', revisionAuthor: 'alice',
+        })),
+      });
+    } }),
     async readRemoteRef() { return state.baseSha; },
     async readPublishedBranch() { return state.publishedBranchHead ?? state.pr?.headSha ?? null; },
     async findPrByBranch(branch) {
@@ -1820,6 +1830,375 @@ test('v2 happy path: publishPlan=true publishes plan comment and merge mode merg
   assert.equal(state.mergeCalls, 1);
 });
 
+test('#116 context recorded while Build is active is verified before Test or publication', async () => {
+  const { state, realityFactory } = makeFakeReality({ ownerContext: true });
+  const journal = memoryJournal();
+  const scope = makeScope();
+  const input = ownerContext({ journal, scope, item: 'run-v2-test', runId: 'run-v2-test' });
+  let builds = 0, plans = 0, revisedCritiques = 0;
+  let receipt;
+  const { ctx } = makeFakeContext({ scope }, async (prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) {
+      plans++;
+      if (plans === 2) {
+        assert.match(prompt, /check pagination while keeping the original contract/);
+        assert.equal(state.validateCalls, 0);
+        assert.equal(state.pushCalls, 0);
+      }
+      return { plan: plans === 1 ? 'Implement the original issue.' : 'Implement the original issue and check pagination.',
+        blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:plan-review:')) {
+      if (label.includes(':r2:')) {
+        assert.match(prompt, /Review mode: full/);
+        assert.match(prompt, /check pagination/);
+        revisedCritiques++;
+      }
+      return { verdict: 'clean' };
+    }
+    if (label.startsWith('v2:build:')) {
+      builds++;
+      receipt = input.receive('Also check pagination while keeping the original contract.');
+      assert.equal(receipt.disposition, 'pending');
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:address:')) {
+      assert.match(prompt, /check pagination/);
+      assert.equal(state.validateCalls, 0);
+      assert.equal(state.pushCalls, 0);
+      assert.equal(state.headSha, HEAD_SHA_1);
+      assert.equal(input.status().find(({ id }) => id === receipt.id).disposition, 'applied');
+      state.headSha = HEAD_SHA_2;
+      state.commitsAhead = 2;
+      return { done: true, summary: 'Implemented pagination on the original branch.', blocked: false, reason: '',
+        sourceAssessment: 'updated', sourceHead: HEAD_SHA_2 };
+    }
+    if (label.startsWith('v2:review:')) {
+      assert.equal(state.headSha, HEAD_SHA_2, 'Test and review must follow the required source revision');
+      assert.equal(input.status().find(({ id }) => id === receipt.id).disposition, 'applied');
+      return { verdict: 'clean' };
+    }
+    assert.fail(`Unexpected worker: ${label}`);
+  });
+  const result = await defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {} }).run(ctx);
+  assert.equal(result.status, 'verified-draft', result.blocker);
+  assert.equal(builds, 1);
+  assert.equal(plans, 2);
+  assert.equal(revisedCritiques, 3);
+  assert.equal(state.validateCalls, 1);
+  assert.equal(state.pushCalls, 1);
+  assert.equal(state.pr.number, 101);
+  assert.equal(state.pr.headSha, HEAD_SHA_2);
+});
+
+test('#116 v2 rejects a stale source assessment before Test or publication', async () => {
+  const { state, realityFactory } = makeFakeReality({ ownerContext: true });
+  const journal = memoryJournal();
+  const scope = makeScope();
+  const input = ownerContext({ journal, scope, item: 'run-v2-test', runId: 'run-v2-test' });
+  let built = false;
+  const { ctx } = makeFakeContext({ scope }, async (_prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return {
+      plan: built ? 'Implement corrected empty results.' : 'Implement the issue.', blocked: false, reason: '',
+    };
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean' };
+    if (label.startsWith('v2:build:')) {
+      built = true;
+      input.receive('Correct empty results on this candidate.');
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return doneWriting;
+    }
+    if (label.endsWith(':reassess-context')) return {
+      ...doneWriting, sourceHead: HEAD_SHA_2, sourceAssessment: 'updated',
+    };
+    assert.fail(`Unexpected worker: ${label}`);
+  });
+  const result = await defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {} }).run(ctx);
+  assert.equal(result.status, 'blocked', result.blocker);
+  assert.match(result.blocker, /source reassessment did not verify the exact revised candidate/i);
+  assert.equal(state.headSha, HEAD_SHA_1);
+  assert.deepEqual([state.validateCalls, state.pushCalls, state.reviews.length], [0, 0, 0]);
+});
+
+test('#116 issue acceptance reversion requires an exact owner disposition before dependent dispatch', async () => {
+  const journal = memoryJournal();
+  const scope = makeScope();
+  const input = ownerContext({ journal, scope, item: 'run-v2-test', runId: 'run-v2-test' });
+  const { state, realityFactory } = makeFakeReality({ ownerContext: true, runValidation: (state, { suite }) => {
+    if (state.validateCalls === 1) {
+      assert.equal(input.status().find(({ revision }) => revision === 'amended').disposition, 'applied');
+      Object.assign(state.issue, { body: baseline, revision: 'reverted', revisionAuthor: 'other-editor' });
+    }
+    return { ok: true, passed: suite.commands.map(({ label }) => label) };
+  } });
+  const baseline = state.issue.body;
+  let builds = 0, plans = 0, revisedCritiques = 0, reviews = 0;
+  let amended;
+  const { ctx } = makeFakeContext({ scope }, async (_prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) {
+      return { plan: `Plan ${++plans} for ${state.issue.body}`, blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:plan-review:')) {
+      if (plans === 3) revisedCritiques++;
+      return { verdict: 'clean' };
+    }
+    if (label.startsWith('v2:build:')) {
+      builds++;
+      Object.assign(state.issue, { body: 'Verify empty results as part of the acceptance.', revision: 'amended' });
+      await assert.rejects(input.observe(realityFactory()), /Owner context is pending/);
+      amended = input.status().find(({ source, revision }) => source === 'issue' && revision === 'amended');
+      assert.equal(amended.disposition, 'pending');
+      input.decide(amended.id, 'accept');
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
+    }
+    if (label.endsWith(':reassess-context')) return {
+      done: true, sourceHead: state.headSha, sourceAssessment: 'unchanged',
+    };
+    if (label.startsWith('v2:review:')) {
+      reviews++;
+      return { verdict: 'clean' };
+    }
+    assert.fail(`Unexpected worker: ${label}`);
+  });
+  const wf = defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {} });
+  const held = await wf.run(ctx);
+  assert.equal(held.status, 'blocked',
+    `Result ${held.status}; Test=${state.validateCalls}, pushes=${state.pushCalls}, Review=${reviews}; ${held.blocker ?? ''}`);
+  const reverted = input.status().find(({ source, revision }) => source === 'issue' && revision === 'reverted');
+  assert.ok(reverted, `Reverted issue revision was not retained; blocker: ${held.blocker}`);
+  assert.equal(reverted.author, 'other-editor');
+  assert.equal(reverted.disposition, 'pending');
+  assert.equal(input.status().find(({ id }) => id === amended.id).disposition, 'applied');
+  assert.deepEqual([builds, plans, state.validateCalls, state.pushCalls, reviews], [1, 2, 1, 0, 0]);
+
+  input.decide(reverted.id, 'reject');
+  const rejected = await wf.run(ctx);
+  assert.equal(rejected.status, 'blocked', rejected.blocker);
+  assert.deepEqual([builds, plans, state.validateCalls, state.pushCalls, reviews], [1, 2, 1, 0, 0]);
+
+  Object.assign(state.issue, { revision: 'owner-reverted', revisionAuthor: 'alice' });
+  assert.equal((await wf.run(ctx)).status, 'blocked', 'The rejected observation cannot decide a newer revision');
+  const ownerRevision = input.status().find(({ source, revision }) => source === 'issue' && revision === 'owner-reverted');
+  assert.equal(ownerRevision.disposition, 'pending');
+  input.decide(ownerRevision.id, 'accept');
+  const result = await wf.run(ctx);
+  assert.equal(result.status, 'verified-draft', result.blocker);
+  assert.equal(input.status().find(({ id }) => id === ownerRevision.id).disposition, 'applied');
+  assert.deepEqual([builds, plans, revisedCritiques, state.validateCalls, state.pushCalls, state.reviews.length],
+    [1, 3, 3, 2, 1, 1]);
+  assert.equal(state.pr.headSha, HEAD_SHA_1);
+});
+
+test('#116 issue acceptance reversion with colliding provider metadata requires a new decision', async () => {
+  const a = { body: 'Verify empty results.', revision: '2026-12-14T12:00:01Z', revisionAuthor: 'other-editor' };
+  const b = { ...a, body: 'Verify cursor pagination instead.' };
+  const h = deliveryHarness({ ownerContext: true, endpoint: 'draft', reassessContext: (state) => ({
+    done: true, sourceHead: state.headSha, sourceAssessment: 'unchanged',
+  }), runValidation(state, { suite }) {
+    const next = [a, b, a][state.validateCalls - 1];
+    if (next) Object.assign(state.issue, next);
+    return { ok: true, passed: suite.commands.map(({ label }) => label) };
+  } });
+  h.hostRequest();
+  // Use the supported Plan allowance that fits the initial Plan and three independently reviewed revisions.
+  const admission = await handleV2Action({ session: h.session, journal: h.journal, workflowV2: { name: workflowV2Name },
+    invocation: { sessionId: h.session.sessionId }, boundedPlan: true,
+    verifyActor: () => ({ login: 'alice', id: 17 }),
+    args: { engine: 'v2', action: 'start', scope: h.scope, maxIterations: 3, maxPlanRounds: 5 } });
+  const { runId } = admission;
+  const item = h.runs.get(runId).args.repairItem.key;
+  const open = () => ownerContext({ journal: h.journal, scope: h.scope, item, runId });
+  const current = () => open().status().find(({ source, disposition }) => source === 'issue' && disposition === 'pending');
+  const disposition = (observation) => open().status().find(({ id }) => id === observation.id).disposition;
+  const counts = () => [h.state.validateCalls, h.state.pushCalls, h.state.reviews.length];
+  const run = () => h.run(admission);
+  const approve = async (edit) => {
+    const held = await run();
+    assert.equal(held.status, 'blocked', held.blocker);
+    const pending = current();
+    assert.ok(pending, held.blocker);
+    assert.equal(pending.fingerprint, issueAcceptance({ ...h.state.issue, ...edit }, h.scope.issue));
+    open().decide(pending.id, 'accept');
+    return pending;
+  };
+  const firstA = await approve(a);
+  const appliedB = await approve(b);
+  assert.equal(disposition(firstA), 'applied');
+  const held = await run();
+  assert.equal(disposition(appliedB), 'applied', held.blocker);
+  const restored = current();
+  assert.ok(restored, `No pending A→B→A transition: ${held.status}; dispatched ${counts().join(', ')}; ${held.blocker ?? ''}`);
+  assert.equal(held.status, 'blocked', held.blocker);
+  assert.notEqual(restored.id, firstA.id);
+  assert.deepEqual([restored.revision, restored.fingerprint, restored.author],
+    [firstA.revision, firstA.fingerprint, firstA.author]);
+  assert.deepEqual(counts(), [3, 0, 0]);
+
+  assert.throws(() => open().decide(firstA.id, 'accept'), /exact revision/);
+  assert.equal((await run()).status, 'blocked');
+  assert.equal(current().id, restored.id);
+  assert.deepEqual(counts(), [3, 0, 0]);
+
+  open().decide(restored.id, 'accept');
+  const complete = await run();
+  assert.equal(complete.status, 'verified-draft', complete.blocker);
+  assert.equal(disposition(restored), 'applied');
+  assert.deepEqual(counts(), [4, 1, 1]);
+  assert.equal(h.state.pr.headSha, HEAD_SHA_1);
+});
+
+test('#116 context after draft creation invalidates same-head Test and review without making a second PR', async () => {
+  const { state, realityFactory } = makeFakeReality({ ownerContext: true });
+  const journal = memoryJournal();
+  const scope = makeScope();
+  const input = ownerContext({ journal, scope, item: 'run-v2-test', runId: 'run-v2-test' });
+  let builds = 0, plans = 0, originalPr, firstReview = true;
+  const { ctx } = makeFakeContext({ scope }, async (prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) {
+      if (++plans === 2) assert.match(prompt, /confirm empty-result handling/);
+      return { plan: `Implementation plan revision ${plans}`, blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean' };
+    if (label.startsWith('v2:build:')) {
+      builds++;
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
+    }
+    if (label.endsWith(':reassess-context')) {
+      assert.equal(state.pr.nodeId, originalPr);
+      assert.equal(state.validateCalls, 1);
+      return { done: true, sourceHead: state.headSha, sourceAssessment: 'unchanged' };
+    }
+    if (label.startsWith('v2:review:')) {
+      if (firstReview) {
+        firstReview = false;
+        originalPr = state.pr.nodeId;
+        assert.equal(state.validateCalls, 1);
+        input.receive('Also confirm empty-result handling within the agreed contract.');
+      }
+      return { verdict: 'clean' };
+    }
+    assert.fail(`Unexpected worker: ${label}`);
+  });
+  const result = await defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {} }).run(ctx);
+  assert.equal(result.status, 'verified-draft', result.blocker);
+  assert.equal(plans, 2);
+  assert.equal(builds, 1);
+  assert.equal(state.validateCalls, 2);
+  assert.equal(state.reviews.length, 1);
+  assert.equal(state.comments.length, 1, 'Only current proof was published');
+  assert.equal(state.pr.nodeId, originalPr);
+  assert.equal(state.pr.headSha, HEAD_SHA_1);
+});
+
+test('#116 d29c38fc32f0db2e v2 fences edits to the Plan first published after owner context', async () => {
+  const { state, realityFactory } = makeFakeReality({ ownerContext: true });
+  const reality = realityFactory();
+  let originalBody, publicationVerified = false;
+  const readContext = reality.readOwnerContext;
+  const verifyPublication = reality.verifyPublication;
+  reality.verifyPublication = async (params) => {
+    const verified = await verifyPublication(params);
+    if (verified && params.kind === 'plan') publicationVerified = true;
+    return verified;
+  };
+  reality.readOwnerContext = async (...args) => {
+    if (publicationVerified && !originalBody) {
+      const [comment] = state.comments;
+      originalBody = comment.body;
+      comment.body += '\nConcurrent Plan change';
+      comment.revision = 'owner-edit';
+    }
+    return readContext(...args);
+  };
+  const journal = memoryJournal();
+  const scope = makeScope();
+  const input = ownerContext({ journal, scope, item: 'run-v2-test', runId: 'run-v2-test' });
+  const context = input.receive('Verify pagination without widening scope.');
+  let builds = 0;
+  const { ctx } = makeFakeContext({ scope, publishPlan: true }, async (prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) {
+      assert.match(prompt, /Verify pagination/);
+      return { plan: 'Implement the original issue and verify pagination.', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean' };
+    if (label.startsWith('v2:build:')) {
+      builds++;
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
+    }
+    if (label.startsWith('v2:review:')) return { verdict: 'clean' };
+    assert.fail(`Unexpected worker: ${label}`);
+  });
+  const wf = defineAutonomousWorkflow({ journal, realityFactory: () => reality, sleep: async () => {} });
+  const held = await wf.run(ctx);
+  assert.equal(held.status, 'blocked', `edited Plan escaped: Build ${builds}, Test ${state.validateCalls}, push ${state.pushCalls}`);
+  assert.match(held.blocker, /published Plan changed/);
+  assert.equal(builds, 0);
+  assert.equal(state.validateCalls, 0);
+  const [original] = state.comments;
+  assert.match(original.body, /Concurrent Plan change/);
+  original.body = originalBody;
+  original.revision = 'restored';
+  const complete = await wf.run(ctx);
+  assert.equal(complete.status, 'verified-draft', complete.blocker);
+  assert.equal(complete.planUrl, original.url);
+  assert.equal(input.status().find(({ id }) => id === context.id).disposition, 'applied');
+  assert.equal(state.comments.filter(({ number }) => number === 42).length, 1);
+  assert.equal(builds, 1);
+  assert.equal(state.validateCalls, 1);
+});
+
+test('#116 published Plan needs exact same-comment owner readback before the native candidate proceeds', async () => {
+  const { state, realityFactory } = makeFakeReality({ ownerContext: true });
+  const journal = memoryJournal();
+  const scope = makeScope();
+  const input = ownerContext({ journal, scope, item: 'run-v2-test', runId: 'run-v2-test' });
+  let builds = 0, plans = 0;
+  const { ctx } = makeFakeContext({ scope, publishPlan: true }, async (_prompt, { label }) => {
+    if (label.startsWith('v2:plan:')) return { plan: `Implementation plan revision ${++plans}`, blocked: false, reason: '' };
+    if (label.startsWith('v2:plan-review:')) return { verdict: 'clean' };
+    if (label.startsWith('v2:build:')) {
+      builds++;
+      input.receive('Exercise the documented boundary case.');
+      state.headSha = HEAD_SHA_1;
+      state.commitsAhead = 1;
+      return { done: true, summary: 'Built and committed.', blocked: false, reason: '' };
+    }
+    if (label.endsWith(':reassess-context')) return {
+      done: true, sourceHead: state.headSha, sourceAssessment: 'unchanged',
+    };
+    if (label.startsWith('v2:review:')) return { verdict: 'clean' };
+    assert.fail(`Unexpected worker: ${label}`);
+  });
+  const wf = defineAutonomousWorkflow({ journal, realityFactory, sleep: async () => {} });
+  const held = await wf.run(ctx);
+  assert.equal(held.status, 'blocked');
+  assert.match(held.blocker, /original published Plan is not synchronized/);
+  const [edit] = input.planEdits();
+  const [original] = state.comments;
+  assert.equal(edit.ref.id, original.id);
+  assert.equal(state.validateCalls, 0);
+  assert.equal(state.pushCalls, 0);
+  assert.equal(state.comments.length, 1);
+  original.body = edit.body.slice(original.marker.length + 1);
+  original.revision = 'owner-edit';
+  const done = await wf.run(ctx);
+  assert.equal(done.status, 'verified-draft', done.blocker);
+  assert.equal(done.planUrl, original.url);
+  assert.equal(state.comments.filter(({ number }) => number === 42).length, 1);
+  assert.equal(builds, 1);
+  assert.equal(plans, 2);
+  assert.deepEqual(input.planEdits(), []);
+});
+
 test('v2 self-heals multi-round long prose plan review and transient read-only worker disconnects', async () => {
   const { state, realityFactory } = makeFakeReality();
   const wf = defineAutonomousWorkflow({ realityFactory, sleep: async () => {} });
@@ -2337,6 +2716,22 @@ function deliveryReality(overrides = {}) {
   });
   return { reality, state, candidate, evaluate: (changes) => reality.evaluateMergeGate({ ...candidate, ...changes }) };
 }
+
+test('#116 same-head native approval must follow the independently reviewed context revision', async () => {
+  const approval = { id: 1, user: { login: 'bob', type: 'User' }, state: 'APPROVED', commit_id: HEAD_SHA_1,
+    submitted_at: '2026-01-02T00:00:00Z' };
+  const revised = { id: testEvidence.review.id, user: { login: 'alice', type: 'User' }, state: 'COMMENTED',
+    commit_id: HEAD_SHA_1, submitted_at: '2026-01-02T00:00:01Z' };
+  const provider = deliveryReality({ explicitReviews: [approval, revised],
+    protection: { required_pull_request_reviews: { required_approving_review_count: 1 } } });
+  const changes = { evidence: { ...testEvidence, ownerContext: { revision: INPUT_SHA, planRevision: INPUT_SHA } } };
+  assert.equal((await provider.evaluate()).eligible, true, 'The old approval was valid for the old inputs.');
+  assert.match((await provider.evaluate(changes)).reason, /independent approvals/);
+  approval.submitted_at = revised.submitted_at;
+  assert.match((await provider.evaluate(changes)).reason, /independent approvals/);
+  approval.submitted_at = '2026-01-02T00:00:02Z';
+  assert.equal((await provider.evaluate(changes)).eligible, true);
+});
 
 test('#316 native ready requires independent current target evidence when the PR projection is old', async () => {
   const f = deliveryReality({ isDraft: true, projectedBase: BASE_SHA_2 });
@@ -3593,7 +3988,7 @@ test('#277 the real finite executor reports a deadline without treating it as an
   assert.equal(result.timeoutMs, 30);
 });
 
-function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, candidateRisk, realityAdapter, ...overrides } = {}) {
+function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, candidateRisk, reassessContext, realityAdapter, ...overrides } = {}) {
   const events = [];
   const entries = new Map(), runs = new Map();
   const journal = fixtureJournal ?? memoryJournal(entries);
@@ -3660,6 +4055,7 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
   };
   const run = async (admission, { replaceGuard, signal } = {}) => {
     const native = runs.get(admission.runId);
+    if (native.status === 'completed' && native.result?.status === 'blocked') await session.workflow.resume(native.runId);
     const { ctx } = makeFakeContext({ ...native.args, fixtureDelivery: true }, async (prompt, { label }) => {
       if (label.startsWith('v2:plan:')) return { plan: 'Implement exact acceptance', blocked: false, reason: '' };
       if (label.startsWith('v2:plan-review:')) return { verdict: 'clean', summary: 'Plan accepted' };
@@ -3678,6 +4074,7 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
         contextRanges: [], relatedSections: [], contextPage: pageId(prompt),
         risk: { value: candidateRisk?.(label) ?? 'moderate', recovery: 'Revert the candidate commit.' },
       });
+      if (label.endsWith(':reassess-context') && reassessContext) return reassessContext(state);
       assert.fail('Unexpected candidate mutation worker ' + label);
     });
     const reportPhase = ctx.phase;
@@ -3695,7 +4092,7 @@ function deliveryHarness({ endpoint = 'merge', draft = true, fixtureJournal, can
     native.result = result;
     return result;
   };
-  return { invoke, start, run, scope, state, entries, runs, events, hostRequest, session, seedItemless };
+  return { invoke, start, run, scope, state, entries, runs, events, hostRequest, session, journal, seedItemless };
 }
 
 test('#370 linked original intent is retained at the simulated guarded endpoint', async (t) => {
@@ -6877,6 +7274,56 @@ test('v2 durable intent never replays uncertain native acceptance on resume or s
     assert.equal(h.state.validateCalls, 1);
     assert.deepEqual(repaired.repairs, first.repairs);
   });
+});
+
+test('#116 pending owner context cannot replay a native enqueue after a lost acknowledgement', async () => {
+  const h = deliveryHarness({ ownerContext: true,
+    initial: { mergeGate: { eligible: true, queue: true } },
+    afterEnqueue: () => { throw new Error('lost enqueue response'); } });
+  h.hostRequest();
+  const admission = await h.start();
+  const first = await h.run(admission);
+  assert.equal(first.status, 'blocked', first.blocker);
+  assert.match(first.blocker, /lost enqueue response/);
+  const item = h.runs.get(admission.runId).args.repairItem.key;
+  const input = ownerContext({ journal: h.journal, scope: h.scope, item, runId: admission.runId });
+  assert.equal(input.receive('Verify pagination before further delivery.').disposition, 'pending');
+  const held = await h.run(admission);
+  assert.match(held.blocker, /Outstanding native enqueue intent/);
+  assert.deepEqual(h.state.effects, ['ready', 'enqueue']);
+  assert.equal(h.state.validateCalls, 1);
+  assert.equal(input.status()[0].disposition, 'pending');
+});
+
+test('#116 controller intake only acknowledges the original owner and exact run/issue', async () => {
+  const h = deliveryHarness({ ownerContext: true, endpoint: 'draft' });
+  h.hostRequest();
+  const { runId } = await h.start();
+  const native = h.runs.get(runId);
+  native.workflowName = workflowV2Name;
+  let formCalls = 0, actorId = 17;
+  h.session.capabilities = { ui: { elicitation: true } };
+  h.session.ui = { async elicitation() {
+    formCalls++;
+    return { action: 'accept', content: { context: 'Cover the missing empty-result case.' } };
+  } };
+  const handle = createController({ session: h.session, journal: h.journal, workflowV2: { name: workflowV2Name },
+    v2VerifyActor: async () => ({ login: 'alice', id: actorId }) });
+  const args = { action: 'context', runId, issue: 42 };
+  await assert.rejects(handle(args, { sessionId: 'unrelated' }), /original root session/);
+  const invoke = (args) => handle(args, { sessionId: h.session.sessionId });
+  assert.equal((await invoke({ ...args, issue: 43 })).status, 'not-found');
+  actorId = 99;
+  await assert.rejects(invoke(args), /admitted GitHub actor is not verified/);
+  assert.equal(formCalls, 0);
+  actorId = 17;
+  const receipt = await invoke(args);
+  assert.equal(receipt.receipt, 'received');
+  assert.equal(receipt.disposition, 'pending');
+  assert.equal((await invoke(args)).id, receipt.id);
+  const status = await invoke({ ...args, action: 'context-status' });
+  assert.deepEqual(status.observations.map(({ id, disposition }) => [id, disposition]), [[receipt.id, 'pending']]);
+  assert.equal(h.runs.size, 1);
 });
 
 test('v2 queue follow-up reconciles read-only before allowing any mutation', async (t) => {
