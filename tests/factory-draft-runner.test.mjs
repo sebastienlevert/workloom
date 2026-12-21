@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
-import { createController, defineDraftWorkflow, legacySourceOwner, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
+import { createController, defineDraftWorkflow, factoryPostOwner, legacySourceOwner, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { observeHoldCheckout } from '../com.github.copilot/extensions/factory-draft-runner/hold-checkout.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
@@ -26,6 +26,25 @@ import { scope, select, invoker, target, planHash, mergeScope, mergeCommit, priv
 const privateFinding = { cause: 'journal-owner', observation: 'The reviewer owns a controller-side file read.',
   expected: 'The controller verifies its own journal.', correction: 'Pass the checked receipt to the reviewer.',
   source: 'Controller dispatch and native reviewer trace' };
+
+function nativeProgramCall(message) {
+  const [request] = message.data.toolRequests;
+  const callId = `program-${request.toolCallId}`;
+  request.caller = { type: 'program', callerId: callId };
+  const fn = { type: 'function_call', id: `function-item-${request.toolCallId}`, call_id: request.toolCallId,
+    name: request.name, arguments: JSON.stringify(request.arguments), status: 'in_progress',
+    caller: { caller_id: callId, type: 'program' } };
+  message.data.serverTools = { provider: 'openai-responses', items: [
+    { type: 'program', id: `program-item-${request.toolCallId}`, call_id: callId, code: 'opaque program',
+      fingerprint: 'opaque fingerprint' }, fn,
+  ] };
+  return { fn, output: { ...message, id: `output-${message.id}`, data: { content: '',
+    messageId: `output-${message.data.messageId ?? message.id}`,
+    serverTools: { provider: 'openai-responses', items: [
+      { type: 'program_output', id: `output-item-${request.toolCallId}`, call_id: callId,
+        result: 'opaque output', status: 'completed' },
+    ] } } } };
+}
 const freshPrivateRetry = { action: 'retry', scope: { ...scope, authorityRef: 'user-turn-2' }, retryEvidence: privateEvidence };
 const baseB = '2'.repeat(40);
 const baseC = '3'.repeat(40);
@@ -64,6 +83,7 @@ async function testPrivateCritique(suite) {
     const observed = new Map();
     const cases = {
       'matching': 'history-completeness-unverified',
+      'matching native program': 'history-completeness-unverified',
       'hidden denial': 'history-completeness-unverified',
       'mismatched startup': 'unexpected-activity',
       'incomplete startup': 'unexpected-activity',
@@ -73,6 +93,7 @@ async function testPrivateCritique(suite) {
       'foreign event owner': 'reviewer-identity-invalid',
       'wrong Review source': 'review-provenance-mismatch',
       'wrong Review bytes': 'review-provenance-mismatch',
+      'inline owner sent as registered Review': 'review-provenance-mismatch',
       'name-only Review': 'review-provenance-unverified',
       'unmatched stream': 'unexpected-activity',
       'unmatched turn': 'unexpected-activity',
@@ -88,6 +109,7 @@ async function testPrivateCritique(suite) {
       const pages = [];
       observed.set(name, pages);
       const h = await harness(t, { loop: true, risky: true, privateCritique: 'default', eventPageSize: 2,
+        rejectBeforeCritiqueInput: true,
         rejectHandoff: name === 'foreign handoff' ? () => 'f'.repeat(64) : undefined,
         afterClaim(key, _value, entryPath) {
           if (name !== 'changed draft' || key !== 'native-run:draft-critique:handoff') return;
@@ -96,8 +118,6 @@ async function testPrivateCritique(suite) {
           entry.value.receipt.body += `\n${canary}`;
           writeFileSync(draftPath, JSON.stringify({ ...entry, hash: digest(entry.value) }));
         },
-        respond: ({ attempt, result }) => attempt.phase === 'draft-critique'
-          ? privateBlock(attempt, handoffFailure, true) : result,
         projectEvents: (events) => name === 'hidden denial'
           ? events.filter((event) => event.type !== 'permission.completed') : events,
         readEventPage(page) {
@@ -120,10 +140,13 @@ async function testPrivateCritique(suite) {
           if (name === 'malformed reply') reply.data.content = canary;
           const [request, ...skill] = reviewSkillLoad(final);
           request.data.messageId = 'load-review';
+          const output = name === 'matching native program' ? nativeProgramCall(request).output : undefined;
           const invocation = event('invoked', 'skill.invoked', { name: 'review', ...(
             name === 'name-only Review' ? {} : {
               path: name === 'wrong Review source' ? `${path}.${canary}` : path,
-              content: name === 'wrong Review bytes' ? `${content}\n${canary}` : content,
+              content: name === 'wrong Review bytes' ? `${content}\n${canary}` :
+                name === 'inline owner sent as registered Review'
+                  ? readFileSync(new URL('../skills/review/exact-factory-owner.md', import.meta.url), 'utf8') : content,
             }) });
           const extra = name.endsWith('denial')
             ? [event('denied', 'permission.completed', { requestId: canary, result: { kind: 'denied' } }, true)]
@@ -138,7 +161,7 @@ async function testPrivateCritique(suite) {
           ];
           const turn = event('turn-start', 'assistant.turn_start', { turnId: 'critique' });
           return [first, ...(name === 'late configuration' ? [turn, ...startup] : [...startup, turn]),
-            request, ...skill, invocation, ...extra,
+            request, ...skill, invocation, ...(output ? [output] : []), ...extra,
             event('reply-start', 'assistant.message_start', { messageId: 'reply' }, true),
             event('reply-delta', 'assistant.message_delta', {
               messageId: name === 'unmatched stream' ? 'other-message' : 'reply', deltaContent: reply.data.content,
@@ -175,10 +198,10 @@ async function testPrivateCritique(suite) {
     for (const lost of [true, false]) await t.test(lost ? 'lost dispatch' : 'foreign cached receipt', async (t) => {
       const privateError = 'private-142-dispatch-exception';
       const h = await harness(t, { loop: true, risky: true, privateCritique: 'default',
+        rejectBeforeCritiqueInput: !lost,
         respond({ attempt, result }) {
           if (attempt.phase !== 'draft-critique') return result;
           if (lost) throw new Error(privateError);
-          return privateBlock(attempt, handoffFailure, true);
         },
         afterClaim(key, value, entryPath) {
           if (lost || key !== 'native-run:draft-critique:result') return;
@@ -1585,6 +1608,438 @@ test('private Plan Critique handoff and recovery', async (t) => {
   await testPrivateCritique(t);
 });
 
+test('resumed private critique releases input only to the reviewer with the exact native Review load', async (t) => {
+  for (const variant of ['matching', 'deferred', 'native program', 'native program rounds', 'native program extra call',
+    'native program changed args', 'native program foreign output', 'foreign source', 'foreign worker', 'name only', 'later skill']) {
+    await t.test(variant, async (t) => {
+      const marker = 'private-critique-input-canary';
+      let interrupted = false, delivered = false, fingerprint;
+      const currentRounds = variant === 'native program rounds';
+      const h = await harness(t, { loop: true, risky: true, privateCritique: currentRounds ? 'current' : 'default',
+        afterClaim(key) {
+          if (!interrupted && key === 'native-run:draft-plan:result') {
+            interrupted = true;
+            throw new Error('Interrupted before reserving critique');
+          }
+        },
+        critiqueInputObservation({ prompt, attempt, args, invocation, events }) {
+          assert(!prompt.includes(marker));
+          assert(!prompt.includes('Bound input (data)'));
+          assert(!prompt.includes('Owning skill from the installed Workloom package'));
+          const invoked = events.find(({ type }) => type === 'skill.invoked');
+          if (variant === 'foreign source') invoked.data.path += '.other';
+          if (variant === 'name only') invoked.data = { name: 'review' };
+          if (variant.startsWith('native program')) {
+            const skill = events.find(({ data }) => data?.toolRequests?.[0]?.name === 'skill');
+            const gate = events.find(({ data }) => data?.toolRequests?.[0]?.name === 'workloom_factory_runner');
+            const { fn, output } = nativeProgramCall(skill);
+            nativeProgramCall(gate);
+            if (variant === 'native program extra call') skill.data.serverTools.items.push({ ...fn, call_id: 'additional' });
+            if (variant === 'native program changed args') fn.arguments = '{"skill":"another"}';
+            if (variant === 'native program foreign output') output.data.serverTools.items[0].call_id = 'unbound';
+            events.splice(events.indexOf(gate), 0, output);
+          }
+          if (variant === 'deferred') {
+            const toolCallId = 'discover-critique-input';
+            const toolName = 'tool_search_tool';
+            const search = { query: 'workloom_factory_runner' };
+            const event = (id, type, data) => ({ agentId: invocation.agentId, id, type, data });
+            events.splice(-2, 0,
+              event('search-request', 'assistant.message', { content: '', toolRequests: [
+                { toolCallId, name: toolName, type: 'function', arguments: search },
+              ] }),
+              event('search-start', 'tool.execution_start', { toolCallId, toolName, arguments: search }),
+              event('search-activated', 'tool_search.activated', { toolNames: ['workloom_factory_runner'] }),
+              event('search-complete', 'tool.execution_complete', { toolCallId, success: true }));
+          }
+          return {
+            invocation: variant === 'foreign worker' ? { ...invocation, agentId: 'other-worker' } : invocation,
+            async check(input, again) {
+              delivered = Boolean(input);
+              if (!input) return;
+              assert.match(input, /private-critique-input-canary/);
+              assert.match(input, /only the inline pinned Review owner and inline Factory procedure/);
+              assert.equal(await again(), undefined);
+            },
+            reply: { attemptId: attempt.attemptId, binding: attempt.binding, handoffFingerprint: args.handoffFingerprint,
+              status: 'passed', receipt: { accepted: true, baseSha: scope.baseSha,
+                planFingerprint: fingerprint, source: 'Unverified reviewer' } },
+          };
+        },
+        projectEvents(events) {
+          if (variant !== 'later skill' || !events.some(({ type }) => type === 'subagent.completed')) return events;
+          const finished = events.find(({ type }) => type === 'subagent.completed');
+          return [...events, { agentId: finished.agentId, id: 'later-review', type: 'skill.invoked',
+            data: { name: 'review' } }];
+        },
+        respond({ attempt, result }) {
+          if (attempt.phase === 'draft-plan') {
+            result.receipt.body += `\n${marker}`;
+            result.receipt.fingerprint = fingerprint = hashBody(result.receipt.body);
+            if (currentRounds) result.receipt.accounting = [];
+          }
+          if (currentRounds && attempt.phase === 'draft-critique') return round(result, 'accepted');
+          return result;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      assert.equal((await h.settle()).status, 'halted');
+      h.connect();
+      const { result } = await h.invoke({ action: 'resume', ...select });
+      const verified = ['matching', 'deferred', 'native program', 'native program rounds'].includes(variant);
+      assert.equal(delivered, verified || variant === 'later skill');
+      assert.equal(result.status, verified ? 'verified-draft' : 'blocked');
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique').length, 1);
+      assert.equal(Boolean(h.read('native-run:plan:intent')), verified);
+      assert.equal(h.read('native-run:draft-plan-2:intent'), undefined);
+    });
+  }
+});
+
+test('native deferred critique accepts only discovery linked to its exact gate and settled reply', async (t) => {
+  const definition = JSON.parse(readFileSync(
+    new URL('../com.github.copilot/extensions/factory-draft-runner/extension.json', import.meta.url), 'utf8'))
+    .tools.find(({ name }) => name === 'workloom_factory_runner');
+  for (const kind of ['v2', 'v3', 'foreign bridge', 'missing bridge', 'reviewer bridge', 'misattributed bridge',
+    'unattributed bridge', 'changed settled bridge', 'changed bootstrap', 'unlinked', 'different turn',
+    'different target', 'mixed output', 'duplicate',
+    'before Review', 'changed registration', 'changed settled history', 'invalid terminal reply']) {
+    await t.test(kind, async (t) => {
+      const currentRounds = kind === 'v3' || kind === 'invalid terminal reply';
+      let released = false, searchId;
+      const h = await harness(t, { loop: true, risky: true, privateCritique: currentRounds ? 'current' : 'default',
+        eventPageSize: 2,
+        critiqueInputObservation({ prompt, events, invocation }) {
+          assert(!prompt.includes('## Full plan'));
+          const skill = events.find(({ data }) => data?.toolRequests?.[0]?.name === 'skill');
+          const invoked = events.find(({ type }) => type === 'skill.invoked');
+          const gate = events.find(({ data }) => data?.toolRequests?.[0]?.name === definition.name);
+          const skillComplete = events.find(({ type }) => type === 'tool.execution_complete');
+          const { output } = nativeProgramCall(skill);
+          nativeProgramCall(gate);
+          const turnId = `gate-turn-${invocation.agentId}`;
+          const provider = { provider: 'openai-responses', items: [
+            { type: 'tool_search_call', id: 'provider-search-call', call_id: null, execution: 'server',
+              status: 'completed', arguments: { paths: [definition.name] } },
+            { type: 'tool_search_output', id: 'provider-search-output', call_id: null, execution: 'server',
+              status: 'completed', tools: [{ type: 'function', name: definition.name, defer_loading: true,
+                allowed_callers: ['programmatic'], output_schema: null, strict: false,
+                description: definition.description, parameters: definition.parameters }] },
+          ] };
+          searchId = `provider-discovery-${invocation.agentId}`;
+          const discovered = { agentId: invocation.agentId, id: searchId, parentId: output.id, type: 'assistant.message',
+            data: { content: '', toolRequests: [], turnId, messageId: 'native-discovery', serverTools: provider } };
+          output.parentId = skillComplete.id;
+          gate.parentId = searchId;
+          gate.data.turnId = turnId;
+          gate.data.messageId = `input-message-${invocation.agentId}`;
+          if (kind === 'different turn') gate.data.turnId = 'another-turn';
+          if (kind === 'unlinked') gate.parentId = 'another-parent';
+          if (kind === 'different target') provider.items[1].tools[0].name = 'different-tool';
+          if (kind === 'mixed output') provider.items.push({ type: 'program_output' });
+          if (kind === 'changed bootstrap') events.find(({ type, data }) =>
+            type === 'hook.start' && data.hookType === 'userPromptTransformed').data.input.transformedPrompt += '\nOther prompt';
+          if (kind === 'changed registration') invoked.data.content += ' changed';
+          events.splice(events.indexOf(gate), 0, output);
+          const idx = kind === 'before Review' ? events.indexOf(skillComplete) : events.indexOf(gate);
+          events.splice(idx, 0, discovered);
+          if (kind === 'duplicate') events.splice(idx, 0, { ...discovered, id: 'second-discovery' });
+          if (kind.includes('bridge')) {
+            const before = { agentId: 'other-native-actor', id: 'foreign-before-discovery',
+              parentId: output.id, type: 'hook.end', data: { hookInvocationId: 'other-hook',
+                hookType: 'preToolUse', success: true, parentToolCallId: 'other-spawn' } };
+            const after = { agentId: 'other-native-actor', id: 'foreign-after-discovery',
+              parentId: searchId, type: 'assistant.turn_start', data: { turnId: 'other-turn' } };
+            discovered.parentId = before.id;
+            gate.parentId = after.id;
+            events.splice(events.indexOf(discovered), 0, before);
+            if (kind !== 'missing bridge') events.splice(events.indexOf(gate), 0, after);
+            if (kind === 'reviewer bridge') after.agentId = invocation.agentId;
+            if (kind === 'misattributed bridge') before.data.parentToolCallId = events[0].data.toolCallId;
+            if (kind === 'unattributed bridge') delete before.agentId;
+          }
+          return { async check(input, again) {
+            released = Boolean(input);
+            if (input) {
+              assert.match(input, /## Full plan/);
+              assert.equal(await again(), undefined);
+            }
+          } };
+        },
+        projectEvents(events) {
+          if (!['changed settled history', 'changed settled bridge'].includes(kind) ||
+              !events.some(({ type }) => type === 'subagent.completed')) return events;
+          const target = kind === 'changed settled bridge' ? 'foreign-after-discovery' : searchId;
+          return events.map((e) => e.id === target ? { ...e, parentId: 'changed-parent' } : e);
+        },
+        typedEvents(final) {
+          if (kind !== 'invalid terminal reply') return [final];
+          return [{ ...final, data: { ...final.data, content: '{}' } }];
+        },
+        respond({ attempt, result }) {
+          if (!currentRounds) return result;
+          if (attempt.phase === 'draft-plan') result.receipt.accounting = [];
+          if (attempt.phase === 'draft-critique') return round(result, 'accepted');
+          return result;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      const { result } = await h.settle();
+      const passes = ['v2', 'v3', 'foreign bridge'].includes(kind);
+      assert.equal(released, passes || ['changed settled bridge', 'changed settled history', 'invalid terminal reply'].includes(kind));
+      assert.equal(result.status, passes ? 'verified-draft' : 'blocked');
+      assert.equal(Boolean(h.read('native-run:plan:intent')), passes);
+      assert.equal(h.read('native-run:draft-plan-2:intent'), undefined);
+    });
+  }
+});
+
+test('critique gate accounts for passive native selection and paired no-output hooks only', async (t) => {
+  for (const kind of ['passive', 'active output', 'unmatched hook', 'foreign scope', 'role switch']) {
+    await t.test(kind, async (t) => {
+      let released;
+      const h = await harness(t, { loop: true, risky: true, privateCritique: 'default', eventPageSize: 3,
+        critiqueInputObservation({ events, invocation }) {
+          const [started] = events;
+          const actor = invocation.agentId;
+          const scopeId = started.data.toolCallId;
+          started.data.agentName = 'code-review';
+          const event = (id, type, data) => ({ id, agentId: actor, type, data });
+          const selection = event('selected', 'subagent.selected', { agentName: kind === 'role switch' ? 'other' : 'code-review',
+            agentDisplayName: 'Code Review Agent', tools: ['skill', 'workloom_factory_runner'] });
+          const childSession = 'child-logical-session';
+          const hook = (hookType, input, suffix) => {
+            const hookInvocationId = `hook-${suffix}-${hookType}`;
+            const data = { hookType, hookInvocationId, parentToolCallId: scopeId };
+            return [event(hookInvocationId + '-start', 'hook.start', { ...data, input }),
+              event(hookInvocationId + '-end', 'hook.end', { ...data, success: true })];
+          };
+          events.splice(1, 0, selection);
+          const skill = events.find(({ type, data }) => type === 'tool.execution_start' && data.toolName === 'skill');
+          const gate = events.find(({ type, data }) => type === 'tool.execution_start' && data.toolName === 'workloom_factory_runner');
+          const pre = (start) => hook('preToolUse', { sessionId: childSession, cwd: scope.worktree,
+            toolCalls: [{ id: start.data.toolCallId, name: start.data.toolName, args: start.data.arguments }] }, start.id);
+          const post = hook('postToolUse', { sessionId: childSession, timestamp: 'fixture-time', cwd: scope.worktree,
+            toolCallId: skill.data.toolCallId, toolName: skill.data.toolName, toolArgs: skill.data.arguments, toolResult: {} }, skill.id);
+          if (kind === 'active output') post[1].data.output = { additionalContext: 'Changed procedure' };
+          if (kind === 'unmatched hook') post.pop();
+          if (kind === 'foreign scope') post[0].data.parentToolCallId = 'another-spawn';
+          events.splice(events.indexOf(skill) + 1, 0, ...pre(skill), ...post);
+          events.splice(events.indexOf(gate) + 1, 0, ...pre(gate));
+          return { check(input) { released = Boolean(input); } };
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      const { result } = await h.settle();
+      const passes = kind === 'passive';
+      assert.equal(released, passes);
+      assert.equal(result.status, passes ? 'verified-draft' : 'blocked', `${result.phase}: ${result.reason ?? ''}`);
+      assert.equal(Boolean(h.read('native-run:plan:intent')), passes);
+    });
+  }
+});
+
+test('hardened critique releases only for the dispatched bootstrap and rechecks it at settlement', async (t) => {
+  for (const kind of ['exact v2', 'exact v3', 'submitted differs', 'transformed original differs', 'final differs',
+    'equal but wrong', 'wrapper unverified', 'attachment', 'missing final', 'instruction update',
+    'settlement drift', 'late bootstrap']) {
+    await t.test(kind, async (t) => {
+      const currentRounds = kind === 'exact v3' || kind === 'settlement drift';
+      const canary = 'private-bootstrap-regression-canary';
+      let released = false, transformedId;
+      const h = await harness(t, { loop: true, risky: true, privateCritique: currentRounds ? 'current' : 'default',
+        eventPageSize: 2,
+        critiqueInputObservation({ prompt, events, invocation }) {
+          assert(!prompt.includes(canary));
+          const submitted = events.find(({ type, data }) => type === 'hook.start' && data.hookType === 'userPromptSubmitted');
+          const transformed = events.find(({ type, data }) => type === 'hook.start' && data.hookType === 'userPromptTransformed');
+          transformedId = transformed.id;
+          assert.equal(submitted.data.input.prompt, prompt);
+          assert.equal(transformed.data.input.prompt, prompt);
+          assert.equal(transformed.data.input.transformedPrompt, prompt);
+          if (kind === 'submitted differs') submitted.data.input.prompt += '\nOther text';
+          if (kind === 'transformed original differs') transformed.data.input.prompt += '\nOther text';
+          if (kind === 'final differs') transformed.data.input.transformedPrompt += '\nOther text';
+          if (kind === 'equal but wrong') {
+            submitted.data.input.prompt = transformed.data.input.prompt = transformed.data.input.transformedPrompt = 'Other text';
+          }
+          if (kind === 'wrapper unverified') transformed.data.input.transformedPrompt = `[Current date: 2026-12-21]\n\n${prompt}`;
+          if (kind === 'attachment') transformed.data.input.attachments = [{ name: 'unverified' }];
+          if (kind === 'missing final') events.splice(events.indexOf(transformed), 2);
+          if (kind === 'instruction update') events.splice(events.indexOf(transformed) + 2, 0, {
+            agentId: invocation.agentId, id: 'unverified-instruction', type: 'instruction.update',
+            data: { content: 'Other instructions' },
+          });
+          return { async check(input, again) {
+            released = Boolean(input);
+            if (input) assert(input.includes(canary));
+            assert.equal(await again(), undefined);
+          } };
+        },
+        projectEvents(events) {
+          if (!['settlement drift', 'late bootstrap'].includes(kind) ||
+              !events.some(({ type }) => type === 'subagent.completed')) return events;
+          if (kind === 'late bootstrap') {
+            const transformed = events.find(({ id }) => id === transformedId);
+            const complete = events.findIndex(({ type, agentId }) => type === 'subagent.completed' && agentId === transformed.agentId);
+            const data = { ...transformed.data, hookInvocationId: 'late-bootstrap' };
+            const { input, ...completion } = data;
+            return [...events.slice(0, complete), { ...transformed, id: 'late-start', data },
+              { ...transformed, id: 'late-end', type: 'hook.end', data: { ...completion, success: true } },
+              ...events.slice(complete)];
+          }
+          return events.map((e) => e.id === transformedId ? { ...e, data: { ...e.data,
+            input: { ...e.data.input, transformedPrompt: e.data.input.transformedPrompt + '\nChanged after release' },
+          } } : e);
+        },
+        respond({ attempt, result }) {
+          if (attempt.phase === 'draft-plan') {
+            result.receipt.body += `\n${canary}`;
+            result.receipt.fingerprint = hashBody(result.receipt.body);
+            if (currentRounds) result.receipt.accounting = [];
+          }
+          if (currentRounds && attempt.phase === 'draft-critique') return round(result, 'accepted');
+          return result;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      const { result } = await h.settle();
+      const passes = kind === 'exact v2' || kind === 'exact v3';
+      assert.equal(released, passes || ['settlement drift', 'late bootstrap'].includes(kind));
+      assert.equal(result.status, passes ? 'verified-draft' : 'blocked');
+      assert.equal(Boolean(h.read('native-run:plan:intent')), passes);
+      assert.equal(h.read('native-run:draft-plan-2:intent'), undefined);
+    });
+  }
+});
+
+test('a fresh pinned inline admission preserves the ordinary matching-owner critique contract', async (t) => {
+  for (const kind of ['fresh v2', 'fresh v3', 'resumed', 'completed', 'uncertain', 'old ambiguous', 'unverified registry',
+    'mismatched registration', 'reference drift', 'explicit handoff failure', 'disabled unrelated registration', 'disabled without invocation name',
+    'unknown unrelated enablement', 'unmatched disabled registration', 'active unrelated registration',
+    'observed foreign v2', 'observed foreign v3', 'observed foreign partial history v2',
+    'observed pathless v2', 'observed pathless v3']) {
+    await t.test(kind, async (t) => {
+      const currentRounds = kind.endsWith('v3');
+      const pathless = kind.startsWith('observed pathless');
+      const foreign = kind.startsWith('observed foreign') || pathless;
+      const unrelated = ['disabled unrelated registration', 'disabled without invocation name', 'unknown unrelated enablement',
+        'unmatched disabled registration', 'active unrelated registration'].includes(kind);
+      const path = fileURLToPath(new URL('../skills/review/SKILL.md', import.meta.url));
+      const content = readFileSync(path, 'utf8');
+      const active = { name: 'review', commandName: 'workloom:review', source: 'plugin', pluginName: 'workloom',
+        path, isCommand: false, enabled: true };
+      const definition = { ...active, filePath: path, baseDir: dirname(path), invocationName: 'workloom:review',
+        disableModelInvocation: false, allowedTools: [], content };
+      const unrelatedPath = join(dirname(path), 'unrelated', 'SKILL.md');
+      const unrelatedDefinition = { name: 'review',
+        ...(kind !== 'disabled without invocation name' && { invocationName: 'other:review' }), source: 'plugin', pluginName: 'other',
+        filePath: unrelatedPath, baseDir: dirname(unrelatedPath), isCommand: false,
+        disableModelInvocation: false, allowedTools: [], content: 'Unrelated fixture' };
+      const unrelatedEntry = { name: 'other:review', commandName: 'other:review', source: 'plugin', pluginName: 'other',
+        isCommand: false, path: kind === 'unmatched disabled registration' ? path : unrelatedPath,
+        ...(kind !== 'unknown unrelated enablement' && { enabled: kind === 'active unrelated registration' }) };
+      let interrupted = false, drift = false, gated = false, registryReads = 0;
+      const registry = {
+        async getDefinitions() {
+          registryReads++;
+          return { errors: kind === 'unverified registry' ? ['Registration unavailable.'] : [],
+            skills: [{ ...definition, content: kind === 'mismatched registration' ? content + ' different' : content },
+              ...(unrelated ? [unrelatedDefinition] : [])] };
+        },
+        async list() { registryReads++; return { skills: [active, ...(unrelated ? [unrelatedEntry] : [])] }; },
+      };
+      if (kind === 'reference drift') {
+        const read = fs.readFileSync;
+        const mock = t.mock.method(fs, 'readFileSync', (file, ...args) =>
+          drift && file?.href?.endsWith('/factory/references/process-contract.md')
+            ? read(file, ...args) + '\nChanged process instruction.' : read(file, ...args));
+        syncBuiltinESMExports();
+        t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+      }
+      const h = await harness(t, { loop: true, risky: true, privateCritique: currentRounds ? 'current' : 'default',
+        inlineCritiqueBaseline: kind !== 'old ambiguous', skills: registry,
+        recordInlineCritiqueHistory: foreign, eventPageSize: kind === 'observed foreign partial history v2' ? 2 : 100,
+        readEventPage(page) {
+          if (kind === 'observed foreign partial history v2' && page.events.some(({ type }) => type === 'subagent.completed'))
+            return { ...page, cursorStatus: 'expired', events: [] };
+          return page;
+        },
+        afterClaim(key) {
+          if (key === 'native-run:draft-plan:result' && kind === 'reference drift') drift = true;
+          if (!interrupted && (['resumed', 'old ambiguous'].includes(kind) && key === 'native-run:draft-plan:result' ||
+              kind === 'completed' && key === 'native-run:draft-critique:handoff-result')) {
+            interrupted = true;
+            throw new Error('Fixture interruption');
+          }
+        },
+        critiqueInputObservation({ events }) {
+          gated = true;
+          assert.equal(kind, 'old ambiguous');
+          events.splice(1, 2);
+        },
+        typedEvents(final, { observation }) {
+          if (foreign) return [{ ...final, id: 'foreign-skill', type: 'skill.invoked',
+            data: { name: 'review', path: pathless ? '' : unrelatedPath,
+              content: pathless ? content : 'Foreign Review procedure' } }, final];
+          if (kind !== 'explicit handoff failure') return [final];
+          const args = { skill: 'review' };
+          const event = (id, type, data) => ({ ...final, id, type, data });
+          return [
+            event('started', 'subagent.started', { toolCallId: observation.toolCallId }),
+            event('request', 'assistant.message', { messageId: 'native-request', content: '', toolRequests: [
+              { toolCallId: 'skill-load', name: 'skill', type: 'function', arguments: args },
+            ] }),
+            event('load-started', 'tool.execution_start', { toolCallId: 'skill-load', toolName: 'skill', arguments: args }),
+            event('load-result', 'tool.execution_complete', { toolCallId: 'skill-load', success: true }),
+            event('load-source', 'skill.invoked', { name: 'review', path, content: content + ' foreign' }),
+            { ...final, data: { ...final.data, messageId: 'native-final' } },
+            event('settled', 'subagent.completed', { toolCallId: observation.toolCallId, totalToolCalls: 1 }),
+          ];
+        },
+        respond({ attempt, result, prompt }) {
+          if (currentRounds && attempt.phase === 'draft-plan') result.receipt.accounting = [];
+          if (attempt.phase !== 'draft-critique') return result;
+          assert.equal(registryReads, 2);
+          assert.match(prompt, /the bundled Review registration and pinned instructions/);
+          assert.match(prompt, /Exact pinned Factory process contract:/);
+          assert.doesNotMatch(prompt, /Private Plan Critique input gate/);
+          if (kind === 'uncertain') throw new Error('Fixture lost after dispatch');
+          if (kind === 'explicit handoff failure') return privateBlock(attempt, handoffFailure, true);
+          return currentRounds ? round(result, 'accepted') : result;
+        },
+      });
+      await h.invoke({ action: 'start', scope });
+      let completed = await h.settle();
+      const originalPin = h.read(issueKey(scope)).binding.privateCritiqueInline;
+      if (['resumed', 'completed', 'old ambiguous', 'uncertain'].includes(kind)) {
+        h.connect(currentRounds ? undefined : 2, undefined, kind === 'old ambiguous');
+        completed = await h.invoke({ action: 'resume', ...select });
+        assert.deepEqual(h.read(issueKey(scope)).binding.privateCritiqueInline, originalPin);
+      }
+      const passes = ['fresh v2', 'fresh v3', 'resumed', 'completed', 'disabled unrelated registration',
+        'disabled without invocation name'].includes(kind);
+      assert.equal(Boolean(originalPin), kind !== 'old ambiguous');
+      assert.equal(gated, kind === 'old ambiguous');
+      assert.equal(Boolean(h.read('native-run:plan:intent')), passes);
+      assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique').length,
+        ['mismatched registration', 'unverified registry', 'reference drift', 'unknown unrelated enablement',
+          'unmatched disabled registration', 'active unrelated registration'].includes(kind) ? 0 : 1);
+      if (passes) assert.equal(completed.result.status, 'verified-draft');
+      if (foreign) {
+        assert.match(completed.result.reason, /Review source or content differs/);
+        assert.equal(h.read('native-run:draft-critique:handoff-result'), undefined);
+        assert.equal(h.read('native-run:draft-plan-2:intent'), undefined);
+      }
+      if (kind === 'explicit handoff failure') {
+        assert.match(completed.result.reason, /^review-provenance-mismatch:/);
+        assert.equal(h.read('native-run:private-critique-retry-v1'), undefined);
+      }
+      if (kind === 'uncertain') assert.equal(h.read('native-run:draft-critique:handoff-result'), undefined);
+    });
+  }
+});
+
 const privateEntry = (cause, observation, evidence = null) => ({
   cause, observation, impact: 'This leaves an observable acceptance condition untested.',
   resolution: 'Add a check that distinguishes this behavior from the fallback.', evidence,
@@ -1705,7 +2160,8 @@ test('private critique rounds hold without dropping bounded reviews or spending 
       const second = privateEntry('fallback', 'The fallback is not distinguished from terminal success.',
         'DB_PASSWORD=' + marker);
       const h = await harness(t, { loop: true, risky: true, privateCritique: 'current', correctionLimit: kind === 'repeated' ? 3 : 1,
-        projectEvents: (events) => kind.startsWith('permission') ? [...events,
+        projectEvents: (events) => kind.startsWith('permission') && events.some(({ type, agentId }) =>
+          type === 'subagent.completed' && agentId === 'agent-3') ? [...events,
           { type: 'permission.completed', id: 'denied', agentId: 'agent-3',
             data: { requestId: 'read', result: { kind: 'denied-by-rules' } } }] : events,
         respond({ attempt, result }) {
@@ -1838,11 +2294,13 @@ test('private critique rounds do not depend on optional terminal blocker detail'
 
 test('private critique acceptance requires a complete matching native call', async (t) => {
   for (const kind of ['empty history', 'unsettled read', 'wrong result', 'access denied', 'unrelated read',
-    'unstarted request']) await t.test(kind, async (t) => {
+    'unstarted request', 'unaccounted terminal provider activity']) await t.test(kind, async (t) => {
     const h = await harness(t, { loop: true, risky: true, privateCritique: 'current',
       projectEvents: (events) => kind === 'empty history' ? [] : events,
       typedEvents(final) {
         if (kind === 'wrong result') return [{ ...final, data: { content: '{}' } }];
+        if (kind === 'unaccounted terminal provider activity') return [{ ...final, data: { ...final.data,
+          serverTools: { provider: 'openai-responses', items: [{ type: 'tool_search_call' }] } } }];
         const read = critiqueRead(final, 'read', 'fixture.md', kind === 'access denied' ? 'EACCES' : 'ENOENT');
         if (kind === 'unstarted request') return [read[0], final];
         if (kind === 'unsettled read') return [...read.slice(0, 2), final];
@@ -1859,8 +2317,13 @@ test('private critique acceptance requires a complete matching native call', asy
     assert.equal((await h.settle()).result.status, 'blocked');
     assert(!h.calls.some(({ attempt }) => ['plan', 'implement'].includes(attempt.phase)));
     const page = await h.invoke({ action: 'status', ...select, critiquePage: 1 });
-    assert.match(page.report, /permission evidence/);
-    assert.match(page.report, /The verified fixture covers the expected behavior/);
+    if (kind === 'empty history') {
+      assert.match(page.report, /No verified private critique/);
+      assert.match((await h.invoke({ action: 'status', ...select })).current.reason, /Review registration could not be verified/);
+    } else {
+      assert.match(page.report, /permission evidence/);
+      assert.match(page.report, /The verified fixture covers the expected behavior/);
+    }
   });
 });
 
@@ -4816,6 +5279,58 @@ const preHostOwners = crlfOwners ? 'ee079dbce6ecd10da711f7dd539b1b30d26da365ca48
 // Whole panel-owner digests on main@71838fa, before review scheduling.
 const serialPanelOwners = crlfOwners ? 'dfaf7b3e573f9f60dc5d27705973e7b4ed0b7dbd8b249d55aa3fe117eb2b3797'
   : '3ea63a5cc38b7a9d76f16ad3f31eb831ddd8fcf2c231739d667b4324d2402964';
+// Whole private-critique v2 owner packet from main@33ee95dd, before the Review refresh.
+const historicalCritiqueOwners = crlfOwners ? 'bbb0dd4a3ec5c4b1a23204899dc91d2fba5bd974d0c00c8dffc624d79c28b28f'
+  : 'cae02be979790d670eb7979d85ba363c3e79c83536ac643ba4e34b095d080206';
+
+test('historical private critique verifies the standalone registration without using its procedures', async (t) => {
+  const exact = readFileSync(new URL('../skills/review/exact-factory-owner.md', import.meta.url), 'utf8');
+  const standalone = new URL('../skills/review/', import.meta.url).href;
+  const standaloneReads = [];
+  let registrationReads = 0;
+  const originalRead = fs.readFileSync;
+  const restore = t.mock.method(fs, 'readFileSync', (path, ...args) => {
+    if (path?.href?.startsWith(standalone) && !path.href.endsWith('/exact-factory-owner.md')) {
+      if (path.href.endsWith('/SKILL.md')) {
+        registrationReads++;
+        return originalRead(path, ...args);
+      }
+      standaloneReads.push(path.href);
+      return 'Foreign standalone Review procedure';
+    }
+    return originalRead(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const h = await harness(t, { loop: true, risky: true, privateCritique: 'default' });
+    h.setUnavailable('gpt-6.1-terra');
+    await h.recordPinnedKickoff(scope, historicalCritiqueOwners, { feedbackProtocol: 1, privateCritiqueProtocol: 2 });
+    assert.equal((await h.settle()).status, 'paused');
+    assert.equal(h.read('native-run:draft-critique:intent'), undefined);
+    h.setUnavailable(undefined);
+    assert.equal((await h.invoke({ action: 'resume', ...select })).result.status, 'verified-draft');
+    const critiques = h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique');
+    assert.equal(critiques.length, 1);
+    const priorLF = exact.replaceAll('\r\n', '\n');
+    assert.ok(critiques[0].prompt.includes(crlfOwners ? priorLF.replaceAll('\n', '\r\n') : priorLF));
+    assert.match(critiques[0].prompt, /registered Review load as provenance only/);
+    assert.match(critiques[0].prompt, /Do not load another skill or follow any procedure links/);
+    assert(registrationReads > 0);
+
+    const fresh = await harness(t, { panel: true });
+    await fresh.invoke({ action: 'start', scope });
+    assert.equal((await fresh.settle()).result.status, 'verified-draft');
+    assert.equal(fresh.lenses.length, 3);
+    for (const { prompt } of fresh.lenses) {
+      assert.ok(prompt.includes(exact));
+      assert.match(prompt, /Do not load Review by name or follow its standalone procedure links/);
+    }
+    assert.deepEqual(standaloneReads, []);
+  } finally {
+    restore.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test('an existing serial panel resumes under its original owner bytes and without a scheduling pin', async (t) => {
   let stopAfterFirst = true;
@@ -4834,6 +5349,9 @@ test('an existing serial panel resumes under its original owner bytes and withou
   assert.equal(settled.result.status, 'verified-draft');
   assert.equal(h.read('panel-capacity:native-run'), undefined);
   assert.deepEqual(h.lenses.map(({ subject }) => subject.lens.id), ['architecture', 'engineering', 'security']);
+  const publication = h.calls.find(({ attempt }) => attempt.phase === 'publish-review');
+  assert.match(publication.attempt.inputs.review.panel.body, /^Workloom review panel v1 on head /);
+  assert.doesNotMatch(publication.prompt, /Publish a completed standalone review|Merge confidence:/);
 });
 
 test('the native runner pins the winning bytes and exact dispatch through reconciliation', async (t) => {
@@ -5132,6 +5650,41 @@ test('pinned owners preserve review output and optional communication independen
       assert.throws(() => pinnedOwnerInstructions({ [owner]: `${original.replace('Original', 'Changed')}${guide}${footer}` },
         digest(prior), false), /Pinned owning skills changed/);
     }
+  }
+});
+
+test('pinned owners preserve review output after the standalone refresh without accepting foreign bytes', () => {
+  const load = (path) => readFileSync(new URL('../skills/' + path, import.meta.url), 'utf8');
+  const review = load('review/exact-factory-owner.md');
+  const standalonePost = load('post/SKILL.md');
+  const post = factoryPostOwner(standalonePost);
+  assert.equal(createHash('sha256').update(post.replaceAll('\r\n', '\n')).digest('hex'),
+    '57b75a840b5d76232b292e9eff6a4360dbadb487d27c11872eeca91e1902ab82');
+  const overlay = standalonePost.slice(post.length);
+  assert.match(overlay, /Publish a completed standalone review/);
+  assert.throws(() => factoryPostOwner(standalonePost + overlay), /Ambiguous standalone Post body guidance/);
+  const snapshot = load('review/exact-factory-owner.md').replaceAll('\r\n', '\n');
+  // The actual predecessor blob, not a fingerprint regenerated from the refresh.
+  assert.equal(createHash('sha256').update(snapshot).digest('hex'),
+    'ec773306ec68e46d3f1452d8efdb06bfd97f457dfb522b18e54b0764222e7c81');
+  const live = { review, post, triage: 'unrelated owner' };
+  assert.deepEqual(pinnedOwnerInstructions(live, digest(live), false), live);
+  const guide = '\n## Shared communication\n';
+  const priorPost = post.replace(/ Preserve material corroboration or disagreement\r?\nwithout duplicating a finding or identifying individual models\.\r?\nFor an authorized/, ' For an authorized');
+  assert.notEqual(priorPost, post);
+  for (const newline of ['\n', '\r\n']) {
+    const historical = { ...live, review: snapshot.replaceAll('\n', newline), post: priorPost };
+    assert.deepEqual(pinnedOwnerInstructions(live, digest(historical), false), historical);
+    const withoutFooter = {
+      ...historical, review: historical.review.split(guide.replaceAll('\n', newline))[0],
+      post: historical.post.split(/\r?\n## Shared communication\r?\n/)[0],
+    };
+    assert.deepEqual(pinnedOwnerInstructions(live, digest(withoutFooter), false), withoutFooter);
+    for (const changed of [
+      { ...live, review: review.replace('actual', 'claimed') },
+      { ...live, post: post.replace('retain', 'fabricate').replace('verified body', 'other body') },
+      { ...live, triage: 'unrelated foreign owner' },
+    ]) assert.throws(() => pinnedOwnerInstructions(changed, digest(historical), false), /Pinned owning skills changed/);
   }
 });
 

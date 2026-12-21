@@ -16,7 +16,11 @@
         "additionalProperties": false,
         "required": ["action"],
         "properties": {
-          "action": { "type": "string", "enum": ["preflight", "dispatch", "overview", "start", "status", "resume", "adopt-source", "release", "resume-member", "retry", "checkpoint", "continue", "promote"] },
+          "action": { "type": "string", "enum": ["preflight", "dispatch", "overview", "start", "status", "resume", "adopt-source", "release", "resume-member", "retry", "checkpoint", "continue", "promote", "critique-input"] },
+          "handoffFingerprint": {
+            "type": "string", "pattern": "^[a-f0-9]{64}$",
+            "description": "Internal critique-input only. A matching live native critic can read its verified private input once, after its registered Review load is independently verified."
+          },
           "request": {
             "type": "string", "minLength": 1, "maxLength": 4096,
             "description": "Only with preflight or dispatch. Exact original Factory arguments without the slash command. Preflight performs no delivery effects; dispatch admits supported native work only after verifying the original request."

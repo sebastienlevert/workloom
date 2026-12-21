@@ -391,7 +391,7 @@ export const selectPinnedPhase = (profile, phase) => profile.profileSource
   : profile.selections[phase];
 
 function makeAttempt({ runId, scope, configFingerprint, splitProof, validationProtocol, critiqueRecovery, feedbackProtocol,
-  panelProtocol, privateCritiqueProtocol, privateRecovery, checkpointAcceptanceSha256, baseMovement, movementRecovery,
+  panelProtocol, privateCritiqueProtocol, privateCritiqueInline, privateRecovery, checkpointAcceptanceSha256, baseMovement, movementRecovery,
   phaseStartProtocol, implementRecovery, workerRecoveryProtocol, capabilityProtocol, checkpointSeedFingerprint, coordination, panelIntake, nativeAssessment },
   phase, inputs, select,
   id = phase.attemptName ?? phase.id) {
@@ -400,6 +400,7 @@ function makeAttempt({ runId, scope, configFingerprint, splitProof, validationPr
     ...(validationProtocol ? { validationProtocol } : {}), ...(critiqueRecovery ? { critiqueRecovery } : {}),
     ...(feedbackProtocol ? { feedbackProtocol } : {}), ...(panelProtocol ? { panelProtocol } : {}),
     ...(privateCritiqueProtocol && phase.id === 'draft-critique' ? { privateCritiqueProtocol } : {}),
+    ...(privateCritiqueInline !== undefined && phase.id === 'draft-critique' ? { privateCritiqueInline } : {}),
     ...(privateCritiqueProtocol === critiqueRoundsVersion && phase.id === 'draft-plan' ? { critiqueRounds: true } : {}),
     ...(privateRecovery ? { privateRecovery } : {}),
     ...(baseMovement ? { baseMovement, planMarker: `${movementRecovery?.runId ?? runId}:plan` } : {}),
@@ -1026,7 +1027,7 @@ export function privatePredecessor(journal, scope, runId, kickoffFingerprint) {
     digest(original.binding) === kickoffFingerprint && native?.runId === runId && native.fingerprint === kickoffFingerprint,
   'Private critique recovery predecessor no longer matches');
   const { scope: originalScope, profile, feedback, splitProof, validationProtocol, panelProtocol, feedbackProtocol,
-    privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, capabilityProtocol, coordination, panelIntake } = original.binding;
+    privateCritiqueProtocol, privateCritiqueInline, phaseStartProtocol, workerRecoveryProtocol, capabilityProtocol, coordination, panelIntake } = original.binding;
   assert(feedback && feedbackProtocol === 1 && !original.binding.batch && !original.binding.retryOf &&
     !original.binding.privateRecovery && !original.binding.checkpoint && !original.binding.promotion &&
     digest({ ...originalScope, authorityRef: scope.authorityRef }) === digest(scope) &&
@@ -1034,8 +1035,8 @@ export function privatePredecessor(journal, scope, runId, kickoffFingerprint) {
   'Private critique recovery does not match the exact original scope and new authority');
   const timeline = readTimeline({
     binding: { runId, scope: originalScope, configFingerprint: profile.configFingerprint, feedback, splitProof,
-      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol,
-      capabilityProtocol, coordination, panelIntake },
+      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateCritiqueInline, phaseStartProtocol,
+      workerRecoveryProtocol, capabilityProtocol, coordination, panelIntake },
     config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal,
   });
   const hold = timeline.at(-1);
@@ -1094,11 +1095,11 @@ export function inspectImplementPredecessor(journal, scope, runId, kickoffFinger
     digest({ ...binding.scope, authorityRef: scope.authorityRef }) === digest(scope),
   'The original Implement scope, base, authority or admission does not match.');
   const { profile, scope: originalScope, feedback, splitProof, validationProtocol, feedbackProtocol, panelProtocol,
-    privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol, baseMovement, capabilityProtocol, coordination, panelIntake } = binding;
+    privateCritiqueProtocol, privateCritiqueInline, phaseStartProtocol, workerRecoveryProtocol, baseMovement, capabilityProtocol, coordination, panelIntake } = binding;
   const timeline = readTimeline({
     binding: { runId, scope: originalScope, configFingerprint: profile.configFingerprint, feedback, splitProof,
-      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, phaseStartProtocol, workerRecoveryProtocol,
-      baseMovement, capabilityProtocol, coordination, panelIntake },
+      validationProtocol, feedbackProtocol, panelProtocol, privateCritiqueProtocol, privateCritiqueInline, phaseStartProtocol,
+      workerRecoveryProtocol, baseMovement, capabilityProtocol, coordination, panelIntake },
     config: profile.config, select: (phase) => selectPinnedPhase(profile, phase), journal,
   });
   const frontier = timeline.findIndex(({ phase }) => phase.id === 'implement');

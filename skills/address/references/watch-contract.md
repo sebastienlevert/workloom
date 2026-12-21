@@ -2,9 +2,10 @@
 
 Shared by [address](../SKILL.md), [resolve](../../resolve/SKILL.md) and
 [review](../../review/SKILL.md). These are skill-request options, not executable CLI
-flags. Without explicit `--watch`, each skill still makes one bounded pass.
+flags. An ordinary invocation without `--watch` makes one bounded pass.
 Installation, an internal owner call, preview or plan/dry-run never starts jobs.
-This contract does not change ship's separate watch lifecycle.
+This contract does not apply to [Review's explicit single-PR recurrence](../../review/references/sweep.md#explicit-single-pr-recurrence)
+or change Ship's separate watch lifecycle.
 
 ## Cadence and authority
 
