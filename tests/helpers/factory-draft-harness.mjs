@@ -105,7 +105,7 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
   workerRecovery = false, recoveryEvents = (final) => [final], capability = false,
   agentic = false, decideAction, coordinatorAvailable = true, observeDecisionRoute, candidateEvidence, observeLens,
   nativeAssessmentSupport, now, rejectBeforeCritiqueInput = false, critiqueInputObservation,
-  inlineCritiqueBaseline = false, skills } = {}) {
+  inlineCritiqueBaseline = false, skills, recordInlineCritiqueHistory = false } = {}) {
   const path = mkdtempSync(join(process.cwd(), '.workloom-draft-runner-'));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   let journal, workflow;
@@ -489,13 +489,15 @@ export async function harness(t, { risky = false, respond, failAdmission, projec
               }
               if (!handoff || !response) return response;
               const reply = { handoffFingerprint: rejectHandoff?.(handoff) ?? handoff.fingerprint, ...response };
-              if (gatedWorker || attempt.privateCritiqueProtocol === 3 || response.disposition === 'handoff-unusable' ||
+              const recordInline = recordInlineCritiqueHistory && attempt.privateCritiqueInline !== undefined;
+              if (gatedWorker || recordInline || attempt.privateCritiqueProtocol === 3 || response.disposition === 'handoff-unusable' ||
                   response.receipt?.disposition === 'base-moved') {
                 const { agentId, toolCallId } = observation;
                 const final = { agentId, type: 'assistant.message',
                   id: `reply-${agentId}`, data: { content: JSON.stringify(reply) } };
                 const events = typedEvents(final, { attempt, observation });
-                if (gatedWorker || attempt.privateCritiqueProtocol === 3 && !response.disposition && !response.receipt?.disposition) {
+                if (gatedWorker || (recordInline || attempt.privateCritiqueProtocol === 3) &&
+                    !response.disposition && !response.receipt?.disposition) {
                   const starterCalls = agentEvents.filter((event) => event.agentId === agentId &&
                     event.type === 'tool.execution_start').length;
                   agentEvents.push(...(gatedWorker ? [] :

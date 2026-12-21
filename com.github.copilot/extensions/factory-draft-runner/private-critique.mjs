@@ -102,6 +102,7 @@ function reviewProvenance(invoked, registration) {
 }
 
 const inputTool = 'workloom_factory_runner';
+const reviewNames = new Set(['review', 'workloom:review']);
 const inputArgs = (handoffFingerprint) => ({ action: 'critique-input', handoffFingerprint });
 const hasKeys = (value, ...keys) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
@@ -116,11 +117,27 @@ export async function verifyRegisteredReview(session, registration) {
   const [inventory, catalog] = await Promise.all([skills.getDefinitions(), skills.list()]);
   assert(Array.isArray(inventory?.errors) && inventory.errors.length === 0 &&
     Array.isArray(inventory.skills) && Array.isArray(catalog?.skills));
-  const names = new Set(['review', 'workloom:review']);
   const review = (skill) => [skill?.name, skill?.invocationName, skill?.declaredName, skill?.commandName]
-    .some((name) => names.has(name));
-  const definitions = inventory.skills.filter(review);
-  const entries = catalog.skills.filter(review);
+    .some((name) => reviewNames.has(name));
+  const disabled = new Set();
+  const definitions = inventory.skills.filter(review).filter((skill) => {
+    if (!hasEventId(skill.filePath) || !hasEventId(skill.source) ||
+        skill.source === 'plugin' && !hasEventId(skill.pluginName)) return true;
+    const sameOrigin = (candidate, path) => candidate?.[path] === skill.filePath && candidate.source === skill.source &&
+      (skill.source !== 'plugin' || candidate.pluginName === skill.pluginName);
+    const candidates = catalog.skills.filter((candidate) => sameOrigin(candidate, 'path'));
+    const [entry] = candidates;
+    const identity = entry?.commandName ?? entry?.name;
+    if (candidates.length !== 1 || entry.enabled !== false || reviewNames.has(entry.name) ||
+        reviewNames.has(entry.commandName) || !hasEventId(identity) || entry.mcpOrigin ||
+        skill.invocationName !== undefined && skill.invocationName !== identity ||
+        inventory.skills.filter((candidate) => sameOrigin(candidate, 'filePath') || candidate?.invocationName === identity).length !== 1 ||
+        catalog.skills.filter((candidate) => candidate?.name === identity || candidate?.commandName === identity).length !== 1) return true;
+    // Definitions include disabled skills; only a uniquely matched native catalog entry can establish that state.
+    disabled.add(entry);
+    return false;
+  });
+  const entries = catalog.skills.filter((entry) => review(entry) && !disabled.has(entry));
   const [definition] = definitions;
   const [entry] = entries;
   const bundled = (skill, path) => skill?.source === 'plugin' && skill.pluginName === 'workloom' &&
@@ -128,9 +145,22 @@ export async function verifyRegisteredReview(session, registration) {
   assert(definitions.length === 1 && entries.length === 1 &&
     bundled(definition, definition.filePath) && definition.baseDir === dirname(registration.path) &&
     bundled(entry, entry.path) && !entry.mcpOrigin && entry.enabled === true &&
-    names.has(definition.invocationName ?? definition.name) && names.has(entry.commandName ?? entry.name) &&
+    reviewNames.has(definition.invocationName ?? definition.name) && reviewNames.has(entry.commandName ?? entry.name) &&
     definition.disableModelInvocation === false && Array.isArray(definition.allowedTools) && definition.allowedTools.length === 0 &&
     definition.content === registration.content);
+}
+
+function observedReviewMismatch(event, agent, registration) {
+  const { type, id, data } = event;
+  if (type !== 'skill.invoked' || !hasEventId(id) || !data ||
+      data.parentToolCallId !== undefined && data.parentToolCallId !== agent.toolCallId) return false;
+  return hasEventId(data.name) && !reviewNames.has(data.name) ||
+    hasEventId(data.path) && data.path !== registration.path ||
+    typeof data.content === 'string' && data.content !== registration.content ||
+    hasEventId(data.source) && data.source !== 'plugin' ||
+    hasEventId(data.pluginName) && data.pluginName !== 'workloom' ||
+    data.mcpOrigin != null || data.mcpMeta != null ||
+    Array.isArray(data.allowedTools) && data.allowedTools.length > 0;
 }
 
 function critiqueProviderActivity(events) {
@@ -733,6 +763,20 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
   if (!checked || checked.status === 'unknown') return checked;
   const reportedUnusable = checked.receipt?.disposition === 'handoff-unusable';
   let liveEvents, agent;
+  if (inline && (checked.status === 'passed' || checked.receipt?.disposition === 'base-moved')) {
+    let mismatch = false;
+    try {
+      const { detail, agent: settled } = await settledCritic(ctx.session.workflow, ctx.runId, label);
+      agent = settled;
+      assert(!detail.agents.some((other) => other !== agent &&
+        (other.agentId === agent.agentId || other.toolCallId === agent.toolCallId)));
+      liveEvents = await exactAgentEvents(ctx.session, agent.agentId, { classifyForeign: true,
+        observe: (event) => { mismatch ||= observedReviewMismatch(event, agent, registration); } });
+    } catch { /* Missing native detail alone does not reject the ordinary inline v2 result. */ }
+    ctx.signal?.throwIfAborted();
+    if (mismatch) return block(attempt, inputHold('review-provenance-mismatch'));
+    try { verify(); } catch { return block(attempt, bindingInvalid); }
+  }
   if (hardened && !inline && !reportedUnusable) {
     if (!access.released) return block(attempt, access.reason);
     try {
@@ -771,13 +815,6 @@ export async function dispatchPrivateCritique({ ctx, journal, attempt, draftAtte
       ['revise', 'assess', 'accepted'].includes(checked.receipt.review.verdict)) {
     let accessBlocked;
     try {
-      if (inline) {
-        const { detail, agent: settled } = await settledCritic(ctx.session.workflow, ctx.runId, label);
-        agent = settled;
-        assert(!detail.agents.some((other) => other !== agent &&
-          (other.agentId === agent.agentId || other.toolCallId === agent.toolCallId)));
-        liveEvents = await exactAgentEvents(ctx.session, agent.agentId, { classifyForeign: true });
-      }
       accessBlocked = critiqueAccessBlocked(liveEvents, agent.toolCallId, response);
     } catch { accessBlocked = true; }
     try {
@@ -892,7 +929,7 @@ export function verifyPrivateOutcome(journal, attempt, result, { displayOnly = f
 }
 
 const foreignReviewerEvent = Symbol('foreign reviewer event');
-export async function exactAgentEvents(session, agentId, { classifyForeign = false } = {}) {
+export async function exactAgentEvents(session, agentId, { classifyForeign = false, observe } = {}) {
   const read = (query) => session.rpc.eventLog.read(query);
   const events = [];
   const cursors = new Set();
@@ -905,6 +942,7 @@ export async function exactAgentEvents(session, agentId, { classifyForeign = fal
     assert(next.cursorStatus === 'ok' && typeof next.hasMore === 'boolean' && Array.isArray(next.events) &&
       next.events.every((event) => event.agentId === agentId && !event.checkpoint));
     if (classifyForeign) assert(next.events.length <= 100);
+    if (observe) next.events.forEach(observe);
     events.push(...next.events);
     if (!next.hasMore) return events;
     assert(next.cursor && next.cursor !== cursor);

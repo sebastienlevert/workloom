@@ -60,7 +60,9 @@ inline Factory contracts, not this router's standalone procedures.
 For a fresh admission that pins inline private critique, the controller verifies
 the trusted Review registration and pinned instructions before supplying the
 draft. Missing or changed evidence holds that attempt; it does not switch
-paths. Older gated or ambiguous admissions keep their existing gate.
+paths. A recorded load from a different owner also holds the result, even if
+registration matched before dispatch. Older gated or ambiguous admissions keep
+their existing gate.
 
 For private critique behind the controller's input gate, invoke this registered
 skill as directed so the controller can verify the exact native load. Loading

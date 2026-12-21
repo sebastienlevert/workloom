@@ -1915,23 +1915,37 @@ test('hardened critique releases only for the dispatched bootstrap and rechecks 
 
 test('a fresh pinned inline admission preserves the ordinary matching-owner critique contract', async (t) => {
   for (const kind of ['fresh v2', 'fresh v3', 'resumed', 'completed', 'uncertain', 'old ambiguous', 'unverified registry',
-    'mismatched registration', 'reference drift', 'explicit handoff failure']) {
+    'mismatched registration', 'reference drift', 'explicit handoff failure', 'disabled unrelated registration', 'disabled without invocation name',
+    'unknown unrelated enablement', 'unmatched disabled registration', 'active unrelated registration',
+    'observed foreign v2', 'observed foreign v3', 'observed foreign partial history v2']) {
     await t.test(kind, async (t) => {
-      const currentRounds = kind === 'fresh v3';
+      const currentRounds = kind === 'fresh v3' || kind === 'observed foreign v3';
+      const foreign = kind.startsWith('observed foreign');
+      const unrelated = ['disabled unrelated registration', 'disabled without invocation name', 'unknown unrelated enablement',
+        'unmatched disabled registration', 'active unrelated registration'].includes(kind);
       const path = fileURLToPath(new URL('../skills/review/SKILL.md', import.meta.url));
       const content = readFileSync(path, 'utf8');
       const active = { name: 'review', commandName: 'workloom:review', source: 'plugin', pluginName: 'workloom',
         path, isCommand: false, enabled: true };
       const definition = { ...active, filePath: path, baseDir: dirname(path), invocationName: 'workloom:review',
         disableModelInvocation: false, allowedTools: [], content };
+      const unrelatedPath = join(dirname(path), 'unrelated', 'SKILL.md');
+      const unrelatedDefinition = { name: 'review',
+        ...(kind !== 'disabled without invocation name' && { invocationName: 'other:review' }), source: 'plugin', pluginName: 'other',
+        filePath: unrelatedPath, baseDir: dirname(unrelatedPath), isCommand: false,
+        disableModelInvocation: false, allowedTools: [], content: 'Unrelated fixture' };
+      const unrelatedEntry = { name: 'other:review', commandName: 'other:review', source: 'plugin', pluginName: 'other',
+        isCommand: false, path: kind === 'unmatched disabled registration' ? path : unrelatedPath,
+        ...(kind !== 'unknown unrelated enablement' && { enabled: kind === 'active unrelated registration' }) };
       let interrupted = false, drift = false, gated = false, registryReads = 0;
       const registry = {
         async getDefinitions() {
           registryReads++;
           return { errors: kind === 'unverified registry' ? ['Registration unavailable.'] : [],
-            skills: [{ ...definition, content: kind === 'mismatched registration' ? content + ' different' : content }] };
+            skills: [{ ...definition, content: kind === 'mismatched registration' ? content + ' different' : content },
+              ...(unrelated ? [unrelatedDefinition] : [])] };
         },
-        async list() { registryReads++; return { skills: [active] }; },
+        async list() { registryReads++; return { skills: [active, ...(unrelated ? [unrelatedEntry] : [])] }; },
       };
       if (kind === 'reference drift') {
         const read = fs.readFileSync;
@@ -1943,6 +1957,12 @@ test('a fresh pinned inline admission preserves the ordinary matching-owner crit
       }
       const h = await harness(t, { loop: true, risky: true, privateCritique: currentRounds ? 'current' : 'default',
         inlineCritiqueBaseline: kind !== 'old ambiguous', skills: registry,
+        recordInlineCritiqueHistory: foreign, eventPageSize: kind === 'observed foreign partial history v2' ? 2 : 100,
+        readEventPage(page) {
+          if (kind === 'observed foreign partial history v2' && page.events.some(({ type }) => type === 'subagent.completed'))
+            return { ...page, cursorStatus: 'expired', events: [] };
+          return page;
+        },
         afterClaim(key) {
           if (key === 'native-run:draft-plan:result' && kind === 'reference drift') drift = true;
           if (!interrupted && (['resumed', 'old ambiguous'].includes(kind) && key === 'native-run:draft-plan:result' ||
@@ -1957,6 +1977,8 @@ test('a fresh pinned inline admission preserves the ordinary matching-owner crit
           events.splice(1, 2);
         },
         typedEvents(final, { observation }) {
+          if (foreign) return [{ ...final, id: 'foreign-skill', type: 'skill.invoked',
+            data: { name: 'review', path: unrelatedPath, content: 'Foreign Review procedure' } }, final];
           if (kind !== 'explicit handoff failure') return [final];
           const args = { skill: 'review' };
           const event = (id, type, data) => ({ ...final, id, type, data });
@@ -1992,13 +2014,20 @@ test('a fresh pinned inline admission preserves the ordinary matching-owner crit
         completed = await h.invoke({ action: 'resume', ...select });
         assert.deepEqual(h.read(issueKey(scope)).binding.privateCritiqueInline, originalPin);
       }
-      const passes = ['fresh v2', 'fresh v3', 'resumed', 'completed'].includes(kind);
+      const passes = ['fresh v2', 'fresh v3', 'resumed', 'completed', 'disabled unrelated registration',
+        'disabled without invocation name'].includes(kind);
       assert.equal(Boolean(originalPin), kind !== 'old ambiguous');
       assert.equal(gated, kind === 'old ambiguous');
       assert.equal(Boolean(h.read('native-run:plan:intent')), passes);
       assert.equal(h.calls.filter(({ attempt }) => attempt.phase === 'draft-critique').length,
-        ['mismatched registration', 'unverified registry', 'reference drift'].includes(kind) ? 0 : 1);
+        ['mismatched registration', 'unverified registry', 'reference drift', 'unknown unrelated enablement',
+          'unmatched disabled registration', 'active unrelated registration'].includes(kind) ? 0 : 1);
       if (passes) assert.equal(completed.result.status, 'verified-draft');
+      if (foreign) {
+        assert.match(completed.result.reason, /Review source or content differs/);
+        assert.equal(h.read('native-run:draft-critique:handoff-result'), undefined);
+        assert.equal(h.read('native-run:draft-plan-2:intent'), undefined);
+      }
       if (kind === 'explicit handoff failure') {
         assert.match(completed.result.reason, /^review-provenance-mismatch:/);
         assert.equal(h.read('native-run:private-critique-retry-v1'), undefined);
