@@ -155,7 +155,7 @@ function observedReviewMismatch(event, agent, registration) {
   if (type !== 'skill.invoked' || !hasEventId(id) || !data ||
       data.parentToolCallId !== undefined && data.parentToolCallId !== agent.toolCallId) return false;
   return hasEventId(data.name) && !reviewNames.has(data.name) ||
-    hasEventId(data.path) && data.path !== registration.path ||
+    data.path !== registration.path ||
     typeof data.content === 'string' && data.content !== registration.content ||
     hasEventId(data.source) && data.source !== 'plugin' ||
     hasEventId(data.pluginName) && data.pluginName !== 'workloom' ||

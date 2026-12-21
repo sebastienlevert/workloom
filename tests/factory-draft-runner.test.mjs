@@ -1917,10 +1917,12 @@ test('a fresh pinned inline admission preserves the ordinary matching-owner crit
   for (const kind of ['fresh v2', 'fresh v3', 'resumed', 'completed', 'uncertain', 'old ambiguous', 'unverified registry',
     'mismatched registration', 'reference drift', 'explicit handoff failure', 'disabled unrelated registration', 'disabled without invocation name',
     'unknown unrelated enablement', 'unmatched disabled registration', 'active unrelated registration',
-    'observed foreign v2', 'observed foreign v3', 'observed foreign partial history v2']) {
+    'observed foreign v2', 'observed foreign v3', 'observed foreign partial history v2',
+    'observed pathless v2', 'observed pathless v3']) {
     await t.test(kind, async (t) => {
-      const currentRounds = kind === 'fresh v3' || kind === 'observed foreign v3';
-      const foreign = kind.startsWith('observed foreign');
+      const currentRounds = kind.endsWith('v3');
+      const pathless = kind.startsWith('observed pathless');
+      const foreign = kind.startsWith('observed foreign') || pathless;
       const unrelated = ['disabled unrelated registration', 'disabled without invocation name', 'unknown unrelated enablement',
         'unmatched disabled registration', 'active unrelated registration'].includes(kind);
       const path = fileURLToPath(new URL('../skills/review/SKILL.md', import.meta.url));
@@ -1978,7 +1980,8 @@ test('a fresh pinned inline admission preserves the ordinary matching-owner crit
         },
         typedEvents(final, { observation }) {
           if (foreign) return [{ ...final, id: 'foreign-skill', type: 'skill.invoked',
-            data: { name: 'review', path: unrelatedPath, content: 'Foreign Review procedure' } }, final];
+            data: { name: 'review', path: pathless ? '' : unrelatedPath,
+              content: pathless ? content : 'Foreign Review procedure' } }, final];
           if (kind !== 'explicit handoff failure') return [final];
           const args = { skill: 'review' };
           const event = (id, type, data) => ({ ...final, id, type, data });
