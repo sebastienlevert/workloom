@@ -232,7 +232,9 @@ recommendation, actual scope, concrete lens coverage and material check limits
 in the summary, even with no inline comments. Explain why the review found no
 actionable defect, or why the evidence is insufficient. Do not imply that
 missing checks passed. Do not copy inline findings into the summary; identify
-the decision they support. For an authorized summary-only Factory review,
+the decision they support. Preserve material corroboration or disagreement
+without duplicating a finding or identifying individual models.
+For an authorized summary-only Factory review,
 publish its verified body unchanged. Do not add a review, change the event
 or invent evidence to complete the format.
 

@@ -121,6 +121,8 @@ const assessmentOverlay = /\r?\n<!-- workloom:native-assessment:v1 -->\r?\n/;
 const routingGuide = /\r?\n<!-- workloom:repository-routing:v1 -->/;
 const schedulingGuide = /\r?\n<!-- workloom:review-scheduling:v1 -->/;
 const reviewOutputGuide = /(?<=\n)<!-- workloom:review-output:v1 -->/;
+const standalonePostHandoff = /(?<=the decision they support\.) Preserve material corroboration or disagreement\r?\nwithout duplicating a finding or identifying individual models\.\r?\nFor an authorized summary-only Factory review,/;
+const reviewSkill = new URL('../../../skills/review/SKILL.md', import.meta.url);
 const terminalHoldGuide = /\r?\n<!-- workloom:terminal-hold-reporting -->/;
 const skillOwnersWithCommunication = new Set([...owners, 'post', 'ship', 'merge']);
 const communicationHeading = /\r?\n(?=## Shared communication(?:\r?\n|$))/;
@@ -181,6 +183,29 @@ function matchesPinnedOwners(instructions, expected) {
 }
 
 export function pinnedOwnerInstructions(instructions, expected, legacyPublic) {
+  const pinned = compatibleOwnerInstructions(instructions, expected, legacyPublic);
+  if (pinned) return pinned;
+
+  // Recover the exact predecessor packet; never substitute the refresh for a stored pin.
+  const predecessor = { ...instructions };
+  if (predecessor.post) predecessor.post = predecessor.post.replace(standalonePostHandoff,
+    ' For an authorized summary-only Factory review,');
+  if (predecessor.review && predecessor.review === readFileSync(reviewSkill, 'utf8')) {
+    const snapshot = new URL('../../../skills/review/exact-factory-owner.md', import.meta.url);
+    const file = lstatSync(snapshot);
+    assert(file.isFile() && file.size <= 32768, 'Bundled predecessor Review instructions unavailable');
+    const lf = readFileSync(snapshot, 'utf8').replaceAll('\r\n', '\n');
+    for (const review of [lf, lf.replaceAll('\n', '\r\n')]) {
+      const historical = compatibleOwnerInstructions({ ...predecessor, review }, expected, legacyPublic);
+      if (historical) return historical;
+    }
+  }
+  const historical = compatibleOwnerInstructions(predecessor, expected, legacyPublic);
+  if (historical) return historical;
+  assert.fail('Pinned owning skills changed; hold original run');
+}
+
+function compatibleOwnerInstructions(instructions, expected, legacyPublic) {
   if (matchesPinnedOwners(instructions, expected)) return instructions;
 
   // Older runs predate the optional footer. Restore its exact predecessor bytes before
@@ -206,7 +231,6 @@ export function pinnedOwnerInstructions(instructions, expected, legacyPublic) {
     const pinned = historicalOwnerInstructions(candidate, expected, legacyPublic);
     if (pinned) return pinned;
   }
-  assert.fail('Pinned owning skills changed; hold original run');
 }
 
 function historicalOwnerInstructions(instructions, expected, legacyPublic) {
@@ -1048,7 +1072,7 @@ export function defineDraftWorkflow(journal, getModelApi = (ctx) => ctx.session.
           nativeAssessment),
         kickoff.binding.owners, !(scope ?? batch?.issues[0])?.host);
       const reviewOwner = privateCritiqueProtocol >= privateCritiqueVersion ? {
-        path: fileURLToPath(new URL('../../../skills/review/SKILL.md', import.meta.url)),
+        path: fileURLToPath(reviewSkill),
         content: instructions.review,
       } : undefined;
       const run = { runId: ctx.runId, fingerprint: kickoff.fingerprint };

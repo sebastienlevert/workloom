@@ -5135,6 +5135,35 @@ test('pinned owners preserve review output and optional communication independen
   }
 });
 
+test('pinned owners preserve review output after the standalone refresh without accepting foreign bytes', () => {
+  const load = (path) => readFileSync(new URL('../skills/' + path, import.meta.url), 'utf8');
+  const review = load('review/SKILL.md');
+  const post = load('post/SKILL.md');
+  const snapshot = load('review/exact-factory-owner.md').replaceAll('\r\n', '\n');
+  // The actual predecessor blob, not a fingerprint regenerated from the refresh.
+  assert.equal(createHash('sha256').update(snapshot).digest('hex'),
+    'ec773306ec68e46d3f1452d8efdb06bfd97f457dfb522b18e54b0764222e7c81');
+  const live = { review, post, triage: 'unrelated owner' };
+  assert.deepEqual(pinnedOwnerInstructions(live, digest(live), false), live);
+  const guide = '\n## Shared communication\n';
+  const priorPost = post.replace(/ Preserve material corroboration or disagreement\r?\nwithout duplicating a finding or identifying individual models\.\r?\nFor an authorized/, ' For an authorized');
+  assert.notEqual(priorPost, post);
+  for (const newline of ['\n', '\r\n']) {
+    const historical = { ...live, review: snapshot.replaceAll('\n', newline), post: priorPost };
+    assert.deepEqual(pinnedOwnerInstructions(live, digest(historical), false), historical);
+    const withoutFooter = {
+      ...historical, review: historical.review.split(guide.replaceAll('\n', newline))[0],
+      post: historical.post.split(/\r?\n## Shared communication\r?\n/)[0],
+    };
+    assert.deepEqual(pinnedOwnerInstructions(live, digest(withoutFooter), false), withoutFooter);
+    for (const changed of [
+      { ...live, review: review.replace('actual', 'claimed') },
+      { ...live, post: post.replace('retain', 'fabricate').replace('verified body', 'other body') },
+      { ...live, triage: 'unrelated foreign owner' },
+    ]) assert.throws(() => pinnedOwnerInstructions(changed, digest(historical), false), /Pinned owning skills changed/);
+  }
+});
+
 test('an explicit-public batch reuses the historical public reservation and derived run ID', async (t) => {
   const h = await harness(t);
   const scopes = [scope, { ...scope, issue: 8, branch: 'feat/8-example', worktree: 'E:\\project\\8-example' }];
