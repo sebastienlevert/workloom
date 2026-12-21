@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
-import { createController, defineDraftWorkflow, legacySourceOwner, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
+import { createController, defineDraftWorkflow, factoryPostOwner, legacySourceOwner, pinnedOwnerInstructions } from '../com.github.copilot/extensions/factory-draft-runner/adapter.mjs';
 import { observeHoldCheckout } from '../com.github.copilot/extensions/factory-draft-runner/hold-checkout.mjs';
 import { digest, openJournal } from '../com.github.copilot/extensions/factory-draft-runner/journal.mjs';
 import { handoffFailure } from '../com.github.copilot/extensions/factory-draft-runner/private-critique.mjs';
@@ -5005,6 +5005,9 @@ test('an existing serial panel resumes under its original owner bytes and withou
   assert.equal(settled.result.status, 'verified-draft');
   assert.equal(h.read('panel-capacity:native-run'), undefined);
   assert.deepEqual(h.lenses.map(({ subject }) => subject.lens.id), ['architecture', 'engineering', 'security']);
+  const publication = h.calls.find(({ attempt }) => attempt.phase === 'publish-review');
+  assert.match(publication.attempt.inputs.review.panel.body, /^Workloom review panel v1 on head /);
+  assert.doesNotMatch(publication.prompt, /Publish a completed standalone review|Merge confidence:/);
 });
 
 test('the native runner pins the winning bytes and exact dispatch through reconciliation', async (t) => {
@@ -5309,7 +5312,13 @@ test('pinned owners preserve review output and optional communication independen
 test('pinned owners preserve review output after the standalone refresh without accepting foreign bytes', () => {
   const load = (path) => readFileSync(new URL('../skills/' + path, import.meta.url), 'utf8');
   const review = load('review/exact-factory-owner.md');
-  const post = load('post/SKILL.md');
+  const standalonePost = load('post/SKILL.md');
+  const post = factoryPostOwner(standalonePost);
+  assert.equal(createHash('sha256').update(post.replaceAll('\r\n', '\n')).digest('hex'),
+    '57b75a840b5d76232b292e9eff6a4360dbadb487d27c11872eeca91e1902ab82');
+  const overlay = standalonePost.slice(post.length);
+  assert.match(overlay, /Publish a completed standalone review/);
+  assert.throws(() => factoryPostOwner(standalonePost + overlay), /Ambiguous standalone Post body guidance/);
   const snapshot = load('review/exact-factory-owner.md').replaceAll('\r\n', '\n');
   // The actual predecessor blob, not a fingerprint regenerated from the refresh.
   assert.equal(createHash('sha256').update(snapshot).digest('hex'),

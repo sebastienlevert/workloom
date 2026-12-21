@@ -121,6 +121,7 @@ const assessmentOverlay = /\r?\n<!-- workloom:native-assessment:v1 -->\r?\n/;
 const routingGuide = /\r?\n<!-- workloom:repository-routing:v1 -->/;
 const schedulingGuide = /\r?\n<!-- workloom:review-scheduling:v1 -->/;
 const reviewOutputGuide = /(?<=\n)<!-- workloom:review-output:v1 -->/;
+const standalonePostBody = /(?<=\n)<!-- workloom:standalone-post-body:v1 -->\r?\n/;
 const standalonePostHandoff = /(?<=the decision they support\.) Preserve material corroboration or disagreement\r?\nwithout duplicating a finding or identifying individual models\.\r?\nFor an authorized summary-only Factory review,/;
 const reviewSkill = new URL('../../../skills/review/SKILL.md', import.meta.url);
 const exactReviewOwner = new URL('../../../skills/review/exact-factory-owner.md', import.meta.url);
@@ -148,6 +149,12 @@ export function legacySourceOwner(text) {
   return parts[0];
 }
 
+export function factoryPostOwner(text) {
+  const parts = text.split(standalonePostBody);
+  assert(parts.length <= 2, 'Ambiguous standalone Post body guidance; hold original run');
+  return parts[0];
+}
+
 function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validationProtocol, panelProtocol, baseMovement) {
   const mergeOwners = endpoint === 'merge' ? ['merge-runner', 'ship', 'merge'] : [];
   return Object.fromEntries([...owners, 'draft-runner', ...mergeOwners, ...(endpoint === 'ready' ? ['ready-runner'] : []),
@@ -163,7 +170,7 @@ function loadOwners(endpoint, feedback, splitProof, requiredChecksOnly, validati
     assert(file.isFile() && file.size <= (owner === 'ship' ? 49152 : 32768),
       `Bundled ${owner} instructions unavailable`);
     const raw = readFileSync(path, 'utf8');
-    const text = owner === 'implement' ? legacySourceOwner(raw) : raw;
+    const text = owner === 'implement' ? legacySourceOwner(raw) : owner === 'post' ? factoryPostOwner(raw) : raw;
     // Terminal reporting is controller guidance, not part of a worker's pinned instructions.
     return [owner, owner === 'draft-runner' ? ownerVersion(text.split(terminalHoldGuide)[0], baseMovement) :
       owner === 'review-panel' ? text.split(schedulingGuide)[0] : text];

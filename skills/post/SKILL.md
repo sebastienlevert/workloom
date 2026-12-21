@@ -243,3 +243,32 @@ or invent evidence to complete the format.
 When relevant and authorized, use [workloom:communicate](../communicate/SKILL.md)
 within this skill's existing authority and tool access. Loading this skill does
 not trigger storage calls.
+<!-- workloom:standalone-post-body:v1 -->
+
+## Publish a completed standalone review
+
+For a completed [grouped Review report](../review/references/report.md), use
+its exact Markdown as the review `body` in step 4, including the finding groups
+and AI disclaimer. This replaces the compact body guidance for that handoff
+only. Preserve the reviewed head/base, confidence rationale or Not assessed,
+counts and limits. Do not recalculate confidence, score a second summary or
+turn the recommendation into approval or authority to merge.
+
+| Completed standalone handoff | Review body | New inline threads |
+|---|---|---|
+| Default with findings | Exact grouped body | At most one verified inline thread per actionable finding not already posted. |
+| Explicit summary-only | Same grouped body | None. |
+| Completed clean review | Same grouped body | None; do not invent findings or anchors. |
+
+Use the authorized event, defaulting to `COMMENT` even if checks pass.
+Approvals and merge require separate authority and native gates. Apply the
+same anchor checks, deduplication and readback to default inline publication.
+Use a supported file-level anchor when appropriate; otherwise keep the finding
+in its existing body group and report the anchor exception rather than inventing
+a line or duplicate thread. A change in format alone does not justify reposting
+an equivalent review. If the candidate, scope
+or material evidence changed, return the affected review for revalidation
+instead of relabeling its body.
+
+This handoff does not apply to a bound Factory panel. Publish that panel's
+verified body unchanged under its existing owner and event.

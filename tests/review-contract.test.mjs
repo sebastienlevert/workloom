@@ -18,6 +18,13 @@ const row = (document, name) => {
   assert.ok(match, 'Missing mode or lens: ' + name);
   return match;
 };
+const example = (title) => {
+  const body = report.split('### ' + title + '\n\n~~~markdown\n')[1]?.split('\n~~~')[0];
+  assert.ok(body, 'Missing packaged Review example: ' + title);
+  return body;
+};
+const reviewSection = (body, heading) =>
+  body.split('\n## ' + heading + '\n')[1]?.split('\n## ')[0];
 
 test('a known local change stays advisory and Review links each procedure', () => {
   for (const owner of ['evidence', 'report', 're-review', 'sweep'])
@@ -49,9 +56,67 @@ test('a duplicate cause, confirmed solo defect, and missing check get different 
   assert.match(report, /one responsible owner\s+and one stable finding ID/);
   assert.match(report, /Keep distinct causes separate.*independent corroboration once; one demonstrated\s+defect is enough/s);
   assert.match(report, /speculative nits\s+separate from verified defects/);
-  assert.match(report, /If no actionable finding remains,\s+explain why the observed behavior supports the decision and what the review did\s+not establish/);
-  assert.match(report, /Strongest objection: .*objection tested and disposition, or a real coverage limit/);
-  assert.match(report, /recovery under\s+load was not tested/);
+  assert.match(report, /If no actionable finding\s+remains and the reviewed evidence supports a clean result[\s\S]*?remains untested/);
+  assert.match(report, /strongest\s+objection tested with its disposition, or the real coverage limit/);
+  assert.match(report, /recovery under\s+load was not tested/i);
+});
+
+test('the packaged mixed Review counts distinct defects under selected lenses and grounds the estimate', () => {
+  const body = example('Mixed PR review');
+  assert.match(body, /^Reviewed at [0-9a-f]{40,64}\n\nComparison: authored PR delta against \S+ at [0-9a-f]{40,64}/);
+  assert.match(body, /Merge confidence: 🔎 ~[0-9]+%\n\nUncalibrated reviewer heuristic:.*timeout test.*reconnect.*COMMENT, not approval/);
+  assert.match(reviewSection(body, 'Highlights'), /fallback retains the caller's deadline.*assertion passed on this head/);
+  const selected = ['Architecture', 'Implementation', 'Testing'].map((name) =>
+    row(evidence, name).split(' | ')[1] + ' ' + name);
+  assert.deepEqual(reviewSection(body, 'Reviewers').trim().split('\n'), selected.map((name) => '- ' + name));
+  assert.deepEqual([...body.matchAll(/^### (.+)$/gm)].map(([, heading]) => heading), selected);
+  assert.match(body, /^## Findings: P0: 0 · P1: 1 · P2: 0 · P3: 1$/m);
+  assert.deepEqual([...body.matchAll(/^- \*\*(F\d+) — (P[0-3]):/gm)].map(([, id, priority]) => [id, priority]),
+    [['F1', 'P1'], ['F2', 'P3']]);
+  assert.match(body, /Implementation corroborated the shared counter path/);
+  assert.match(body, /F2 — P3:[^\n]+`src\/retry\.js:57`[^\n]+Return the existing retry-exhaustion reason/);
+  assert.match(body, /No retained findings[^\n]+no reconnect-under-load coverage was available/);
+});
+
+test('limited evidence omits the estimate and optional surface but keeps lens limits and receipts', () => {
+  const limited = example('Limited PR review');
+  const mixed = example('Mixed PR review');
+  assert.match(limited, /Merge confidence: ⚪ Not assessed\n\nInsufficient evidence:[^\n]+COMMENT, not approval/);
+  assert.doesNotMatch(limited, /[0-9]+%/);
+  assert.match(reviewSection(limited, 'Highlights'), /No substantiated highlights/);
+  assert.match(limited, /^## Findings: P0: 0 · P1: 0 · P2: 0 · P3: 0$/m);
+  assert.match(limited, /### 🏛️ Architecture\n- \*\*No retained findings\*\*[^\n]+downstream generated caller was unavailable/);
+  assert.match(limited, /### 🛠️ Implementation\n- \*\*No retained findings\*\*[^\n]+no end-to-end invocation was available/);
+  const headings = (body) => [...body.matchAll(/^## (.+)$/gm)].map(([, title]) =>
+    title.startsWith('Findings: ') ? 'Findings' : title);
+  const required = ['Reviewers', 'Highlights', 'Findings', 'Quality checklist'];
+  assert.deepEqual(headings(limited), [...required, 'AI disclaimer']);
+  assert.deepEqual(headings(mixed), [...required, 'Surface checklist — Retry behavior', 'AI disclaimer']);
+  assert.match(reviewSection(limited, 'Quality checklist'), /Requirements: Unavailable[\s\S]+Tests: Not run[\s\S]+CI: Pending/);
+  assert.match(reviewSection(mixed, 'Quality checklist'), /Tests: Observed pass — `node --test[^\n]+` on this head \(1 passed\)/);
+  assert.match(reviewSection(mixed, 'AI disclaimer'), /AI-assisted[^\n]+not certification/);
+  assert.match(report, /Add a generic \*\*Surface checklist\*\*\s+only when the changed contract warrants it/);
+});
+
+test('a local overlay labels the baseline and a changed candidate or evidence is not relabeled', () => {
+  const local = example('Local overlay opening');
+  assert.match(local, /^Reviewed at [0-9a-f]{40,64} \(local HEAD baseline; overlays uncommitted\)/);
+  assert.match(local, /staged .*against HEAD, unstaged .*against the index, and untracked/);
+  assert.match(report, /If HEAD is unborn or unavailable, say so without\s+inventing a SHA/);
+  assert.match(report, /moved head or base, or changed material checks on the same\s+head, requires .*affected reassessment.*not a relabeled report/);
+  assert.match(post, /material evidence changed, return the affected review for revalidation\s+instead of relabeling its body/);
+});
+
+test('Post keeps a single completed grouped body while selecting only authorized verified threads', () => {
+  const groupedHandoff = post.split('## Publish a completed standalone review\n')[1];
+  assert.ok(groupedHandoff);
+  assert.match(groupedHandoff, /exact Markdown as the review `body`[\s\S]+Do not recalculate confidence, score a second summary/);
+  assert.match(row(groupedHandoff, 'Default with findings'), /Exact grouped body.*At most one verified inline thread per actionable finding not already posted/);
+  assert.match(row(groupedHandoff, 'Explicit summary-only'), /Same grouped body\s+\| None/);
+  assert.match(row(groupedHandoff, 'Completed clean review'), /Same grouped body\s+\| None; do not invent findings or anchors/);
+  assert.match(groupedHandoff, /defaulting to `COMMENT` even if checks pass[\s\S]+Approvals and merge require separate authority and native gates/);
+  assert.match(groupedHandoff, /format\s+alone does not justify reposting\s+an equivalent review/);
+  assert.match(groupedHandoff, /does not apply to a bound Factory panel\. Publish that panel's\s+verified body unchanged/);
 });
 
 test('unchanged receipts, moved candidates, and failed queue pages do not repeat or hide effects', () => {

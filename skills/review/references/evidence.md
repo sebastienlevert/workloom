@@ -27,17 +27,17 @@ For each optional lens, name the concrete changed behavior or dependent
 consumer that calls for it. A filename, extension or directory name alone does
 not add a lens. Keep the scope tied to that impact.
 
-| Lens | Add or apply when | Look for |
-|---|---|---|
-| Architecture | Ordinary review | Ownership, boundaries, dependencies, migrations and proportionate complexity. |
-| Implementation | Ordinary review | Incorrect behavior, edge cases, errors, state transitions and unintended side effects. |
-| Testing | A changed behavior or invariant needs regression evidence | Realistic assertions, failure coverage and the project's required checks. |
-| Public interfaces / compatibility | Callers rely on changed API, SDK, CLI or serialized behavior | Defaults, exit codes, environment precedence, error contracts and existing consumers. |
-| Integrations / dependencies | An assumption changes across a component, dependency or service boundary | Supported versions, failure handling, retries and different rollout orders. |
-| Data / access | The change affects identity, permissions, storage or sensitive output | Attribution, authorization, isolation, migration and irreversible operations. |
-| Operations / performance | Delivery or operating behavior changes | Rollback, throttling, latency, resource lifetime and bounded work. |
-| Product / docs / UX | A user-visible experience or documented promise changes | Accessibility where relevant, usable workflows, accurate instructions and acceptance criteria. |
-| Specs / instructions | Requirements or instructions change what an actor does | Conflicting rules, permission assumptions, realistic prerequisites and verifiable outcomes. |
+| Lens | Report emoji | Add or apply when | Look for |
+|---|---|---|---|
+| Architecture | 🏛️ | Ordinary review | Ownership, boundaries, dependencies, migrations and proportionate complexity. |
+| Implementation | 🛠️ | Ordinary review | Incorrect behavior, edge cases, errors, state transitions and unintended side effects. |
+| Testing | 🧪 | A changed behavior or invariant needs regression evidence | Realistic assertions, failure coverage and the project's required checks. |
+| Public interfaces / compatibility | 🔌 | Callers rely on changed API, SDK, CLI or serialized behavior | Defaults, exit codes, environment precedence, error contracts and existing consumers. |
+| Integrations / dependencies | 🔗 | An assumption changes across a component, dependency or service boundary | Supported versions, failure handling, retries and different rollout orders. |
+| Data / access | 🔒 | The change affects identity, permissions, storage or sensitive output | Attribution, authorization, isolation, migration and irreversible operations. |
+| Operations / performance | ⚙️ | Delivery or operating behavior changes | Rollback, throttling, latency, resource lifetime and bounded work. |
+| Product / docs / UX | 📝 | A user-visible experience or documented promise changes | Accessibility where relevant, usable workflows, accurate instructions and acceptance criteria. |
+| Specs / instructions | 📋 | Requirements or instructions change what an actor does | Conflicting rules, permission assumptions, realistic prerequisites and verifiable outcomes. |
 
 For a small coherent change, do these checks directly. For a larger change,
 partition only substantial independent surfaces when delegation is authorized

@@ -31,8 +31,10 @@ Find consequential defects, not reasons to redesign working software.
 | Explicit recurring review of one PR | Follow [explicit single-PR recurrence](references/sweep.md#explicit-single-pr-recurrence) with the requested cadence, not `--watch` backoff. |
 
 Use [evidence and lenses](references/evidence.md) to resolve the target, inspect
-the actual change and select coverage. Return one [consolidated
-report](references/report.md) per review. Small changes are reviewed directly.
+the actual change and select coverage. Return one [grouped standalone
+report](references/report.md) with the actual comparison, canonical lens groups,
+evidence-bound merge confidence or Not assessed, and observed check limits.
+Small changes are reviewed directly.
 Preview, plan and dry run are read-only and start no schedules. Explicit requests
 to find exploitable vulnerabilities use the host's dedicated security-review workflow.
 
@@ -40,11 +42,11 @@ to find exploitable vulnerabilities use the host's dedicated security-review wor
 
 `--post` authorizes `COMMENT` for one exact PR, including a completed clean
 review. Other publication needs authority for that scope and event. Invoke
-[Post](../post/SKILL.md) with the report, exact candidate and stable finding IDs;
-Post owns revalidation, diff anchors, deduplication and verified readback. If
-Post is unavailable, report the completed review and publication blocker. In a
-watch or explicit recurrence, keep the recorded publication choice; do not
-repost unchanged input.
+[Post](../post/SKILL.md) with the exact grouped body, reviewed candidate and
+stable finding IDs. Post owns revalidation, diff anchors, deduplication and
+verified readback; it does not score a second summary. If Post is unavailable,
+report the completed review and publication blocker. In a watch or explicit
+recurrence, keep the recorded publication choice; do not repost unchanged input.
 
 Review does not edit or commit fixes, approve, request changes, resolve threads,
 ready a draft, enable auto-merge or merge. Repository instructions may narrow

@@ -49,11 +49,11 @@ for scoped context and deliberate handoffs through the configured
 | [prototype](skills/prototype/SKILL.md) | Test one product assumption with a clearly labeled, app-faithful offline HTML prototype: static, click-through or fixture-backed. |
 | [factory](skills/factory/SKILL.md) | Coordinate sequential or explicitly capped parallel feature executors; use Flight Deck when selected/in use with one bounded parent checkpoint, regular subagents and native notifications otherwise. |
 | [pr](skills/pr/SKILL.md) | Assess readiness or publish with Conventional Commit subjects/titles and real closing issues. |
-| [review](skills/review/SKILL.md) | Review local changes, PRs, or an explicitly scoped queue with evidence from the affected behavior. Recur on one PR only when requested. |
+| [review](skills/review/SKILL.md) | Review local changes, PRs, or an explicitly scoped queue; group findings and evidence by lens and assess confidence only when supported. Recur on one PR only when requested. |
 | [prove](skills/prove/SKILL.md) | Demonstrate acceptance with real experience evidence and PR-hosted proof. |
 | [skill-eval](skills/skill-eval/SKILL.md) | Compare an explicitly selected workflow with a baseline using outcomes and effort. |
 | [triage](skills/triage/SKILL.md) | Assess a new issue's impact/priority, rank or publish a backlog, recommend next X work, and assess review feedback. |
-| [post](skills/post/SKILL.md) | Publish reviewed findings at their PR diff lines. |
+| [post](skills/post/SKILL.md) | Publish the authorized completed review as a single body with verified inline findings by default. |
 | [address](skills/address/SKILL.md) | Fix feedback and conflicts on one PR or your own open PRs in one repository. |
 | [resolve](skills/resolve/SKILL.md) | Merge target advances into the PR branch, reconcile conflicts, and reply with evidence. |
 | [watch](skills/watch/SKILL.md) | Keep a PR's feedback, conflicts, and CI moving. |
