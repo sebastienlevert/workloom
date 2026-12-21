@@ -1,5 +1,8 @@
 # Shared Markdown store
 
+[Workloom Communicate](../skills/communicate/SKILL.md) defines when skills use
+this optional interface and what they pass to another caller.
+
 Workloom can read an existing Markdown collection and write under one dedicated
 subdirectory. Configure it once at `~/.workloom/config.json` (the current user's
 home directory). Create or edit that file explicitly; Workloom never creates or
@@ -63,9 +66,7 @@ or sandbox a caller with independent filesystem or shell access.
 | Caller | Supported local path and boundary |
 | --- | --- |
 | Person, script, plugin or automation | Use the CLI or request client when the configured collection and allowed local entry point are available. Decide what to read or write explicitly. |
-| Standalone [Investigate](../skills/investigate/SKILL.md) | Opt in with a scoped reference or search when relevant and authorized; use the read-only CLI. |
-| [Factory feature coordinator](../skills/factory/SKILL.md) | Use the same interface only when useful for the authorized item. Pass selected bounded references, not the collection, local absolute paths or raw logs. |
-| [Factory phase worker](../skills/factory/references/phase-contract.md) | If the host permits it, resolve only specifically authorized references. Use the read-only mode for a read-only worker; propose writes for an authorized owner to evaluate. |
+| Standalone skill, workflow coordinator or phase worker | Follow [Workloom Communicate](../skills/communicate/SKILL.md) within the invoking role's existing access and scope. |
 | Hosted agent or local host without an approved entry point | Unsupported in that host. Do not assume a workstation path is reachable or grant a new tool. A later hosted connector needs an explicit, independently authorized connection to the same contract. |
 
 None of these routes adds a readiness, review or delivery gate. A disabled,

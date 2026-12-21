@@ -124,6 +124,15 @@ const routingGuide = /\r?\n<!-- workloom:repository-routing:v1 -->/;
 const schedulingGuide = /\r?\n<!-- workloom:review-scheduling:v1 -->/;
 const reviewOutputGuide = /(?<=\n)<!-- workloom:review-output:v1 -->/;
 const terminalHoldGuide = /\r?\n<!-- workloom:terminal-hold-reporting -->/;
+const skillOwnersWithCommunication = new Set([...owners, 'post', 'ship', 'merge']);
+const communicationHeading = /\r?\n(?=## Shared communication(?:\r?\n|$))/;
+const communicationGuide = `## Shared communication
+
+When relevant and authorized, use [workloom:communicate](../communicate/SKILL.md)
+within this skill's existing authority and tool access. Loading this skill does
+not trigger storage calls.
+`;
+const communicationGuideCrlf = communicationGuide.replaceAll('\n', '\r\n');
 const ownerVersion = (text, movement) => {
   if (movement) return text;
   const [base, overlay] = text.split(movementOverlay);
@@ -175,6 +184,19 @@ function matchesPinnedOwners(instructions, expected) {
 
 export function pinnedOwnerInstructions(instructions, expected, legacyPublic) {
   if (matchesPinnedOwners(instructions, expected)) return instructions;
+
+  // Older runs predate the optional footer. Restore its exact predecessor bytes before
+  // applying the existing compatibility projections, which still require the full pin.
+  instructions = Object.fromEntries(Object.entries(instructions).map(([owner, text]) => {
+    if (!skillOwnersWithCommunication.has(owner)) return [owner, text];
+    const parts = text.split(communicationHeading);
+    if (parts.length === 1) return [owner, text];
+    assert(parts.length === 2 && [communicationGuide, communicationGuideCrlf].includes(parts[1]),
+      'Unexpected shared communication guidance; hold original run');
+    return [owner, parts[0]];
+  }));
+  if (matchesPinnedOwners(instructions, expected)) return instructions;
+
   const legacyReview = { ...instructions };
   for (const owner of ['review', 'post']) {
     const sections = instructions[owner]?.split(reviewOutputGuide);

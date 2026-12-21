@@ -49,13 +49,6 @@ for an obvious small fix.
 Work directly for a coherent trace. Do not start a workflow, a fixed agent cast,
 or a model comparison merely to produce an investigation.
 
-If the request authorizes relevant local Markdown context, use the shared
-[second-brain capability](../../docs/second-brain.md#capability-discovery-and-access).
-Use the `--read-only` interface and `discover`, then read only the needed
-reference or make a scoped search. Do not write during an investigation. If
-the local interface is not supported or the store is unavailable, continue
-with the evidence already authorized; do not ask for broader access.
-
 ## Return an actionable result
 
 Use the shortest useful structure:
@@ -103,3 +96,11 @@ canonical terms and aliases; reference the glossary in artifacts and pass its
 term map/revision to other owners. Consultation is read-only. Missing or changed
 terms remain proposals unless document writes are already authorized within scope;
 include needed edits in the task's existing plan/worktree/PR.
+
+## Shared communication
+
+When relevant and authorized, use [workloom:communicate](../communicate/SKILL.md)
+within this skill's existing authority and tool access. Loading this skill does
+not trigger storage calls.
+
+Investigate uses this capability read-only.

@@ -515,6 +515,17 @@ original consent reference and actual invocation/verified authority,
 endpoint, remaining budget and reply route. Load the actual skills in the child;
 ordinary subagents do not automatically inherit parent skills.
 
+If the receiving host has a supported entry point, include this optional line
+in the private kickoff:
+
+```text
+Optional shared context: after start, use workloom:communicate for <authorized issue scope or record refs>, within <existing access limit>.
+```
+
+Select references and access limits under
+[workloom:communicate](../communicate/SKILL.md). Use the same owner when
+preparing the worker handoff under the phase contract.
+
 The first child turn is a **readiness handshake**, not implementation. Record
 the returned agent/session ID and launch receipt, reconcile the child's matching
 readiness report, then send one bound start message. Only that verified start
@@ -689,15 +700,6 @@ Cross-process exclusivity cannot be inferred from a local receipt: recheck remot
 ownership and stop on competing implementation rather than claiming a lock.
 
 ## Per-issue owner chain
-
-An authorized feature coordinator can optionally use the shared local
-[second-brain capability](../../docs/second-brain.md#capability-discovery-and-access)
-for the current issue. When it serves the actual request, use the installed
-interface's `discover` before selecting an operation. This does not authorize
-new writes or a new host connection. Pass only the minimum useful structured
-references to eligible workers under the existing phase contract, never a
-collection path, bulk content or private evidence. Do not check the store by
-default, make availability a gate, or substitute notes for Factory evidence.
 
 For a new run use the [Factory review panel](references/review-panel.md) with
 [bounded lens scheduling](references/review-scheduling.md) for
@@ -938,3 +940,9 @@ include needed edits in the task's existing plan/worktree/PR.
 Use the [verified GitHub target](../setup-repo/references/github-target.md)
 for admission, checkpoints and phase handoffs. Include the hostname in
 Enterprise kickoff and original-run lookups.
+
+## Shared communication
+
+When relevant and authorized, use [workloom:communicate](../communicate/SKILL.md)
+within this skill's existing authority and tool access. Loading this skill does
+not trigger storage calls.

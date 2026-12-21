@@ -314,3 +314,9 @@ through the caller’s existing retry path.”
 
 Give Post this same decision and scope, coverage, findings and limits when
 publication is authorized. Do not start another review to populate the format.
+
+## Shared communication
+
+When relevant and authorized, use [workloom:communicate](../communicate/SKILL.md)
+within this skill's existing authority and tool access. Loading this skill does
+not trigger storage calls.

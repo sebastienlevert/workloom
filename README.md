@@ -25,8 +25,9 @@ workflow guidance and vocabulary, respectively.
 | A capability contract | [`/workloom:spec`](skills/spec/SKILL.md) authors a spec or recovers observed behavior. |
 | A significant architectural choice | [`/workloom:adr`](skills/adr/SKILL.md) records the decision and its tradeoffs or recovers existing decision evidence. |
 
-The optional [shared Markdown store](docs/second-brain.md) gives local callers
-one user-configured collection without requiring a Factory or Copilot session.
+Every skill can opt in to [Workloom Communicate](skills/communicate/SKILL.md)
+for scoped context and deliberate handoffs through the configured
+[shared Markdown store](docs/second-brain.md).
 
 ## Skills
 
@@ -35,6 +36,7 @@ one user-configured collection without requiring a Factory or Copilot session.
 | [init](skills/init/SKILL.md) | Initialize a workspace, or append engineering-only repository guidance with `--repo`. |
 | [setup-repo](skills/setup-repo/SKILL.md) | Set up a repository and sibling worktrees. |
 | [glossary](skills/glossary/SKILL.md) | Create, consult, maintain, or reverse-engineer connected project vocabulary in root GLOSSARY.md. |
+| [communicate](skills/communicate/SKILL.md) | Consult authorized shared context or leave a scoped handoff or reply. |
 | [clarify](skills/clarify/SKILL.md) | Interview for missing ADR, epic, or issue context and confirm an artifact-ready brief. |
 | [issue](skills/issue/SKILL.md) | Research, draft, or create an issue with automatic impact triage and project-native priority. |
 | [plan-issue](skills/plan-issue/SKILL.md) | Post and maintain the full implementation plan in a comment on the original issue. |

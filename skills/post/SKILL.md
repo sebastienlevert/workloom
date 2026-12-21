@@ -235,3 +235,9 @@ missing checks passed. Do not copy inline findings into the summary; identify
 the decision they support. For an authorized summary-only Factory review,
 publish its verified body unchanged. Do not add a review, change the event
 or invent evidence to complete the format.
+
+## Shared communication
+
+When relevant and authorized, use [workloom:communicate](../communicate/SKILL.md)
+within this skill's existing authority and tool access. Loading this skill does
+not trigger storage calls.
